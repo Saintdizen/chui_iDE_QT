@@ -1,0 +1,169 @@
+#include "document/DocumentModel.h"
+
+#include "document/CodeDocument.h"
+
+DocumentModel::DocumentModel(QObject *parent)
+    : QAbstractListModel(parent)
+{
+}
+
+DocumentModel::~DocumentModel() = default;
+
+int DocumentModel::rowCount(const QModelIndex &parent) const
+{
+    if (parent.isValid())
+        return 0;
+    return m_documents.size();
+}
+
+QVariant DocumentModel::data(const QModelIndex &index, int role) const
+{
+    if (!index.isValid() || index.row() < 0 || index.row() >= m_documents.size())
+        return {};
+
+    CodeDocument *doc = m_documents.at(index.row());
+    if (!doc)
+        return {};
+
+    switch (role) {
+    case FileNameRole:
+        return doc->fileName();
+    case FilePathRole:
+        return doc->filePath();
+    case TooltipRole:
+        return doc->filePath().isEmpty() ? doc->title() : doc->filePath();
+    case ModifiedRole:
+        return doc->isModified();
+    case ActiveRole:
+        return index.row() == m_active;
+    default:
+        return {};
+    }
+}
+
+QHash<int, QByteArray> DocumentModel::roleNames() const
+{
+    return {
+        {FileNameRole, "fileName"},
+        {FilePathRole, "filePath"},
+        {TooltipRole, "tooltip"},
+        {ModifiedRole, "modified"},
+        {ActiveRole, "active"},
+    };
+}
+
+void DocumentModel::setActiveIndex(int index)
+{
+    if (index < -1 || index >= m_documents.size() || index == m_active)
+        return;
+
+    const int previous = m_active;
+    m_active = index;
+
+    if (previous >= 0 && previous < m_documents.size())
+        emit dataChanged(this->index(previous), this->index(previous), {ActiveRole});
+    if (m_active >= 0 && m_active < m_documents.size())
+        emit dataChanged(this->index(m_active), this->index(m_active), {ActiveRole});
+
+    emit activeIndexChanged();
+}
+
+CodeDocument *DocumentModel::documentAt(int row) const
+{
+    if (row < 0 || row >= m_documents.size())
+        return nullptr;
+    return m_documents.at(row);
+}
+
+int DocumentModel::indexOfDocument(const CodeDocument *doc) const
+{
+    return rowOfDocument(doc);
+}
+
+int DocumentModel::rowOfDocument(const CodeDocument *doc) const
+{
+    if (!doc)
+        return -1;
+    for (int i = 0; i < m_documents.size(); ++i) {
+        if (m_documents.at(i) == doc)
+            return i;
+    }
+    return -1;
+}
+
+int DocumentModel::append(CodeDocument *document)
+{
+    if (!document)
+        return -1;
+
+    const int row = m_documents.size();
+    beginInsertRows(QModelIndex(), row, row);
+    m_documents.append(document);
+    endInsertRows();
+
+    connect(document, &CodeDocument::modificationChanged, this,
+            &DocumentModel::onDocumentModifiedChanged, Qt::UniqueConnection);
+
+    emit countChanged();
+    return row;
+}
+
+CodeDocument *DocumentModel::takeDocument(int row)
+{
+    if (row < 0 || row >= m_documents.size())
+        return nullptr;
+
+    CodeDocument *doc = m_documents.at(row);
+    if (doc)
+        disconnect(doc, nullptr, this, nullptr);
+
+    beginRemoveRows(QModelIndex(), row, row);
+    m_documents.removeAt(row);
+    endRemoveRows();
+
+    if (m_active == row) {
+        m_active = m_documents.isEmpty() ? -1
+                                         : qMin(row, m_documents.size() - 1);
+        emit activeIndexChanged();
+    } else if (m_active > row) {
+        --m_active;
+        emit activeIndexChanged();
+    }
+
+    emit countChanged();
+    return doc;
+}
+
+void DocumentModel::removeAt(int row)
+{
+    if (CodeDocument *doc = takeDocument(row))
+        doc->deleteLater();
+}
+
+void DocumentModel::clear()
+{
+    if (m_documents.isEmpty())
+        return;
+
+    beginResetModel();
+    for (CodeDocument *doc : std::as_const(m_documents)) {
+        if (doc)
+            disconnect(doc, nullptr, this, nullptr);
+    }
+    m_documents.clear();
+    m_active = -1;
+    endResetModel();
+
+    emit countChanged();
+    emit activeIndexChanged();
+}
+
+void DocumentModel::onDocumentModifiedChanged(bool)
+{
+    // Правка приходит от CodeDocument; обновляем ровно одну строку и ровно одну роль.
+    const int row = rowOfDocument(qobject_cast<CodeDocument *>(sender()));
+    if (row < 0)
+        return;
+    const QModelIndex idx = index(row, 0);
+    emit dataChanged(idx, idx, {ModifiedRole});
+}

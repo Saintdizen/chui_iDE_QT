@@ -1,0 +1,88 @@
+cmake_minimum_required(VERSION 3.21)
+
+project(chui_ide
+    VERSION 0.1.0
+    DESCRIPTION "chui_iDE — Qt/QML code editor"
+    LANGUAGES CXX
+)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+set(CMAKE_AUTOMOC ON)
+set(CMAKE_AUTORCC ON)
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)
+endif()
+
+find_package(Qt6 6.5 REQUIRED COMPONENTS
+    Core Gui Widgets Qml Quick QuickControls2 Concurrent Network
+)
+
+qt_standard_project_setup()
+
+qt_add_executable(chui_ide
+    src/main.cpp
+    src/app/ApplicationController.h
+    src/app/ApplicationController.cpp
+    src/document/CodeDocument.h
+    src/document/CodeDocument.cpp
+    src/document/DocumentModel.h
+    src/document/DocumentModel.cpp
+    src/editor/CodeEditor.h
+    src/editor/CodeEditor.cpp
+    src/editor/CodeEditorItem.h
+    src/editor/CodeEditorItem.cpp
+    src/editor/CppHighlighter.h
+    src/editor/CppHighlighter.cpp
+    src/project/FileTreeModel.h
+    src/project/FileTreeModel.cpp
+)
+
+target_include_directories(chui_ide PRIVATE
+    src
+    src/app
+    src/document
+    src/editor
+    src/project
+    ${CMAKE_CURRENT_BINARY_DIR}
+)
+
+target_link_libraries(chui_ide PRIVATE
+    Qt6::Core
+    Qt6::Gui
+    Qt6::Widgets
+    Qt6::Qml
+    Qt6::Quick
+    Qt6::QuickControls2
+    Qt6::Concurrent
+    Qt6::Network
+)
+
+set_source_files_properties(qml/Theme.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
+
+qt_add_qml_module(chui_ide
+    URI ChuiIde
+    VERSION 1.0
+    QML_FILES
+        qml/Main.qml
+        qml/EditorPane.qml
+        qml/ProjectPanel.qml
+        qml/TabStrip.qml
+        qml/StatusBar.qml
+        qml/Theme.qml
+    RESOURCES
+        qml/assets/icons.qrc
+)
+
+set_target_properties(chui_ide PROPERTIES
+    WIN32_EXECUTABLE TRUE
+    MACOSX_BUNDLE TRUE
+)
+
+install(TARGETS chui_ide
+    BUNDLE DESTINATION .
+    RUNTIME DESTINATION bin
+)

@@ -1,0 +1,82 @@
+// CodeDocument — модель текстового документа для редактора кода.
+// Владеет QTextDocument: один документ на модель и на виджет, без второй копии
+// текста. Тяжёлая работа с текстом (буфер, undo, подсветка) выполняется на
+// стороне QPlainTextEdit в CodeEditorItem; CodeDocument отвечает за файловый
+// жизненный цикл и уведомляет QML об изменениях.
+#pragma once
+
+#include <QObject>
+#include <QQmlEngine>
+#include <QString>
+#include <QUrl>
+
+class QTextDocument;
+
+class CodeDocument : public QObject
+{
+    Q_OBJECT
+    QML_ELEMENT
+    QML_UNCREATABLE("Created by ApplicationController")
+    Q_PROPERTY(QString filePath READ filePath NOTIFY filePathChanged)
+    Q_PROPERTY(QString fileName READ fileName NOTIFY filePathChanged)
+    Q_PROPERTY(QString title READ title NOTIFY filePathChanged)
+    Q_PROPERTY(bool modified READ isModified NOTIFY modifiedChanged)
+    Q_PROPERTY(bool readOnly READ isReadOnly CONSTANT)
+    Q_PROPERTY(QUrl fileUrl READ fileUrl NOTIFY filePathChanged)
+    Q_PROPERTY(int lineCount READ lineCount NOTIFY contentsChanged)
+
+public:
+    explicit CodeDocument(QObject *parent = nullptr);
+    explicit CodeDocument(const QString &filePath, QObject *parent = nullptr);
+    ~CodeDocument() override;
+
+    // Создать документ из уже прочитанного содержимого (контроллер читает файл сам).
+    void setFileContent(const QString &filePath, const QString &contents);
+    // Имя для документа без файла на диске («Без имени N»).
+    void setDisplayName(const QString &name);
+
+    QString filePath() const { return m_filePath; }
+    QString fileName() const;
+    int lineCount() const;
+    QString title() const;
+    bool isModified() const { return m_modified; }
+    bool isReadOnly() const { return m_readOnly; }
+    QUrl fileUrl() const;
+
+    // Документ Qt, общий для модели и редактора: подсветка и правки применяются
+    // к нему напрямую, без пересылки содержимого между двумя копиями.
+    QTextDocument *textDocument() const { return m_textDocument; }
+    // Текущий текст — всегда берётся из общего QTextDocument.
+    QString contents() const;
+
+    bool load(const QString &filePath, QString *error = nullptr);
+    bool save(QString *error = nullptr);
+    bool saveAs(const QString &filePath, QString *error = nullptr);
+    void reload();
+
+    // Вызывается из C++ при правке текста в редакторе.
+    void setModified(bool modified);
+    // Переносит текст в общий QTextDocument (правка приходит извне, например reload).
+    void setContents(const QString &contents);
+
+signals:
+    void filePathChanged();
+    void modifiedChanged();
+    void contentsChanged();
+    void modificationChanged(bool modified);
+    void contentsReloaded(const QString &contents);
+    void saved();
+    void saveFailed(const QString &error);
+
+private:
+    void setFilePath(const QString &path);
+    void initDocument();
+    void onTextChanged();
+
+    QString m_displayName;
+    QString m_filePath;
+    QTextDocument *m_textDocument = nullptr;
+    bool m_applyingContents = false;
+    bool m_modified = false;
+    bool m_readOnly = false;
+};

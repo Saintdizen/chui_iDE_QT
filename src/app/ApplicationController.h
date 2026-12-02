@@ -1,0 +1,80 @@
+#pragma once
+
+#include <QObject>
+#include <QQmlEngine>
+#include <QString>
+#include <QUrl>
+#include <QVariant>
+#include <QVector>
+
+#include "document/CodeDocument.h"
+#include "document/DocumentModel.h"
+#include "project/FileTreeModel.h"
+
+// ApplicationController — фасад приложения для QML: вкладки документов, модель
+// дерева проекта, активный документ.
+class ApplicationController : public QObject
+{
+    Q_OBJECT
+    QML_ELEMENT
+    QML_SINGLETON
+    Q_PROPERTY(FileTreeModel *fileTree READ fileTree CONSTANT)
+    Q_PROPERTY(DocumentModel *documents READ documents CONSTANT)
+    Q_PROPERTY(CodeDocument *activeDocument READ activeDocument NOTIFY activeDocumentChanged)
+    Q_PROPERTY(QString projectPath READ projectPath NOTIFY projectPathChanged)
+    Q_PROPERTY(int tabCount READ tabCount NOTIFY tabsChanged)
+    Q_PROPERTY(int activeIndex READ activeIndex NOTIFY activeIndexChanged)
+    Q_PROPERTY(QString statusText READ statusText NOTIFY statusTextChanged)
+    Q_PROPERTY(QString activeFileName READ activeFileName NOTIFY activeDocumentChanged)
+
+public:
+    explicit ApplicationController(QObject *parent = nullptr);
+    ~ApplicationController() override;
+
+    FileTreeModel *fileTree() const { return m_fileTree; }
+    DocumentModel *documents() const { return m_documents; }
+    CodeDocument *activeDocument() const { return m_activeDocument; }
+    QString projectPath() const { return m_projectPath; }
+    int tabCount() const { return m_documents->count(); }
+    int activeIndex() const { return m_activeIndex; }
+    QString statusText() const { return m_statusText; }
+    QString activeFileName() const { return m_activeDocument ? m_activeDocument->fileName() : QString(); }
+
+    Q_INVOKABLE void openFile(const QUrl &url);
+    Q_INVOKABLE void openPath(const QString &path);
+    Q_INVOKABLE void setProjectPath(const QString &path);
+    Q_INVOKABLE void closeTab(int index);
+    Q_INVOKABLE void setActiveIndex(int index);
+    Q_INVOKABLE CodeDocument *documentAt(int index) const;
+    Q_INVOKABLE QString fileNameAt(int index) const;
+    Q_INVOKABLE bool isModifiedAt(int index) const;
+    Q_INVOKABLE void newUntitled();
+    Q_INVOKABLE bool save();
+    Q_INVOKABLE bool saveAs(const QUrl &url);
+    Q_INVOKABLE void quitApplication();
+
+signals:
+    void activeDocumentChanged();
+    void activeIndexChanged();
+    void projectPathChanged();
+    void tabsChanged();
+    void documentAdded(int index);
+    void documentRemoved(int index);
+    void statusMessage(const QString &text);
+    void statusTextChanged();
+
+private:
+    int indexOf(CodeDocument *doc) const;
+    void setActiveIndexInternal(int index);
+    void postStatus(const QString &text);
+    void loadStartingProject();
+
+    FileTreeModel *m_fileTree = nullptr;
+    DocumentModel *m_documents = nullptr;
+    int m_activeIndex = -1;
+    QString m_statusText;
+    QVector<CodeDocument *> m_ownedDocuments;
+    CodeDocument *m_activeDocument = nullptr;
+    QString m_projectPath;
+    int m_untitledCounter = 0;
+};
