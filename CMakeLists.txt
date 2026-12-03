@@ -21,6 +21,9 @@ find_package(Qt6 6.5 REQUIRED COMPONENTS
     Core Gui Widgets Qml Quick QuickControls2 Concurrent Network
 )
 
+# Только для отладочной проверки кликов (CHUI_DEBUG_CLICK).
+find_package(Qt6 6.5 QUIET COMPONENTS Test)
+
 qt_standard_project_setup()
 
 qt_add_executable(chui_ide
@@ -31,8 +34,6 @@ qt_add_executable(chui_ide
     src/document/CodeDocument.cpp
     src/document/DocumentModel.h
     src/document/DocumentModel.cpp
-    src/editor/CodeEditor.h
-    src/editor/CodeEditor.cpp
     src/editor/CodeEditorItem.h
     src/editor/CodeEditorItem.cpp
     src/editor/CppHighlighter.h
@@ -61,6 +62,11 @@ target_link_libraries(chui_ide PRIVATE
     Qt6::Network
 )
 
+if(TARGET Qt6::Test)
+    target_link_libraries(chui_ide PRIVATE Qt6::Test)
+    target_compile_definitions(chui_ide PRIVATE CHUI_HAVE_QTTEST=1)
+endif()
+
 set_source_files_properties(qml/Theme.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
 
 qt_add_qml_module(chui_ide
@@ -68,13 +74,17 @@ qt_add_qml_module(chui_ide
     VERSION 1.0
     QML_FILES
         qml/Main.qml
+        qml/CodeEditorView.qml
         qml/EditorPane.qml
         qml/ProjectPanel.qml
+        qml/Island.qml
         qml/TabStrip.qml
         qml/StatusBar.qml
+        qml/WindowControls.qml
         qml/Theme.qml
     RESOURCES
         qml/assets/icons.qrc
+        qml/assets/fonts.qrc
 )
 
 set_target_properties(chui_ide PROPERTIES

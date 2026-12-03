@@ -1,19 +1,96 @@
 pragma Singleton
 import QtQuick
 
+// Палитра перенесена из example/src/renderer/styles/theme.css (Dark+).
+// Ключи названы по ролям палитры, а старые имена (background/panel/…)
+// сохранены как ссылки — компоненты писать не пришлось.
 QtObject {
-    readonly property color background: "#1e1f22"
-    readonly property color panel: "#2b2d30"
-    readonly property color surface: "#1e1f22"
-    readonly property color accent: "#2f65ca"
-    readonly property color accentText: "#ffffff"
-    readonly property color text: "#a9b7c6"
-    readonly property color textDim: "#6f7785"
-    readonly property color border: "#393b40"
-    readonly property color modified: "#d5a44c"
+    // ── поверхности ───────────────────────────────────────────────────────
+    // Фон окна светлее островов: виден в зазорах и скруглённых углах.
+    readonly property color surfaceWindow: "#252526"
+    readonly property color surfaceContent: "#1e1e1e"
+    readonly property color surfacePopup: "#2d2d30"
+    readonly property color tabActiveBackground: "#2d2d30"
+
+    // Старые имена — теперь ссылки на ступени палитры.
+    readonly property color background: surfaceWindow
+    readonly property color panel: surfaceContent
+    // Заголовок островка: палитра даёт островам один тон; шапка — попап-ступень.
+    readonly property color panelAlt: surfacePopup
+    // Фон островка (редактор, проводник).
+    readonly property color islandBg: surfaceContent
+    readonly property color surface: surfaceWindow
+    readonly property color popup: surfacePopup
+
+    // ── линии ─────────────────────────
+    readonly property color border: "#38383c"
+    readonly property color borderHover: "#48484c"
+    readonly property color separator: "#38383c"
+
+    // ── текст: ступени идут по плотности ──────────────
+    readonly property color text: "#d4d4d4"
+    readonly property color textSecondary: Qt.rgba(1, 1, 1, 0.74)
+    readonly property color textTertiary: Qt.rgba(1, 1, 1, 0.58)
+    readonly property color textDisabled: Qt.rgba(1, 1, 1, 0.55)
+    readonly property color placeholderText: textTertiary
+    readonly property color textHover: "#ffffff"
+    readonly property color textError: "#ff7067"
+    readonly property color textDim: textTertiary
+
+    // ── акценты ───────────────────────────────────
+    // Синий — «включено», кольцо фокуса, главное действие.
+    readonly property color accent: "#0a84ff"
+    readonly property color accentFill: "#0a6edc"
+    readonly property color dangerFill: "#d93025"
+    readonly property color red: "#ff4245"
+    readonly property color yellow: "#ffd600"
+    readonly property color green: "#30d158"
+    readonly property color purple: "#db34f2"
+    readonly property color link: "#0098ff"
+    readonly property color accentText: textHover
+    readonly property color focusRing: accent
+
+    // Выделение строки/пункта/текста — тёмная ступень того же синего.
+    readonly property color selection: "#264f78"
+    // Строка, на которой стоит отладчик.
+    readonly property color debugLine: "#183248"
+    readonly property color highlight: "#3d3a17"
+
+    // ── состояния ─────────────────────────────────
+    readonly property color modified: yellow // git: изменён
+    readonly property color added: green
+    readonly property color deleted: "#ff5b5e"
+    readonly property color renamed: "#00d2e0"
+    readonly property color conflicted: "#ff9230"
+    readonly property color error: "#e5484d"
+    readonly property color warning: "#d29922"
+    readonly property color info: "#5c9bd6"
+    readonly property color runAccent: "#7fd18b"
+
+    // ── заливки контролов и полоса прокрутки ────────
+    readonly property color control: Qt.rgba(120 / 255, 120 / 255, 128 / 255, 0.32)
+    readonly property color controlHover: "#545459"
+    readonly property color controlDisabled: "#38383b"
+    readonly property color scrollbarThumb: "#4a4a4d"
+    readonly property color scrollbarThumbHover: "#6a6a6e"
 
     readonly property int radius: 4
+    // Скругление островков крупнее обычных контролов.
+    readonly property int islandRadius: 8
+    // Скругление самого окна: крупнее островков, чтобы рамка читалась.
+    readonly property int windowRadius: 12
+    // Толщина обводки окна.
+    readonly property int windowBorderWidth: 1
+    // Ширина щели между островками и толщина сплиттера.
+    readonly property int islandGap: 6
     readonly property int spacing: 8
     readonly property int fontSize: 13
-    readonly property string monoFont: "Monospace"
+    // Высота строки дерева проекта — настройка проводника.
+    readonly property int treeRowHeight: 24
+    readonly property real lineHeight: 1.45
+
+    // Семейства embedded-шрифтов (см. qml/assets/fonts.qrc,
+    // регистрируются в main.cpp через QFontDatabase::addApplicationFont).
+    readonly property string uiFont: "Inter"
+    readonly property string monoFont: "JetBrains Mono"
 }

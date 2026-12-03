@@ -4,7 +4,9 @@ import ChuiIde
 
 Rectangle {
     id: strip
-    color: Theme.background
+    // Табы живут в шапке островка: фон шапки, без своего отступа.
+    color: "transparent"
+    implicitHeight: 28
 
     property var controller: null
 
@@ -20,7 +22,7 @@ Rectangle {
         delegate: Rectangle {
             width: Math.max(110, label.implicitWidth + 44)
             height: strip.height
-            color: ListView.isCurrentItem ? Theme.surface : Theme.background
+            color: ListView.isCurrentItem ? Theme.surface : "transparent"
 
             Text {
                 id: label

@@ -7,14 +7,32 @@ ApplicationWindow {
     id: root
     width: 1280
     height: 800
+    // Окно frameless с прозрачным буфером: нативную декорацию ставит
+    // main.cpp флагами ДО создания сцены, поэтому visible здесь — true.
     visible: true
-    title: root.ctrl && root.ctrl.activeFileName !== "" ? root.ctrl.activeFileName : qsTr("chui_iDE")
-    color: Theme.background
+    // фон окна прозрачный — заливку даёт скруглённый слой ниже
+    color: "transparent"
+
+    // UI-шрифт приложения — Inter (embedded, см. Theme.uiFont).
+    // Моноширинный для кода задаётся там, где нужен: Theme.monoFont.
+    font.family: Theme.uiFont
+    font.pixelSize: Theme.fontSize
 
     // Кастомная шапка: убираем нативную рамку окна
-    flags: Qt.Window | Qt.FramelessWindowHint
+    // Frameless + скругление даёт QML; Qt.Window здесь не нужен — он
+    // переопределяет тип окна и сбрасывает хинты.
+    flags: Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint
 
     property string statusText: ""
+
+    // Имя проекта для шапки: последний сегмент projectPath.
+    readonly property string projectName: {
+        const p = root.ctrl ? root.ctrl.projectPath : "";
+        if (!p)
+            return "";
+        const i = p.lastIndexOf("/");
+        return i >= 0 ? (p.substring(i + 1) || p) : p;
+    }
 
     readonly property var ctrl: controller
 
@@ -25,13 +43,27 @@ ApplicationWindow {
             root.showMaximized();
     }
 
+    // Фон окна: заливка со скруглением и обводка по краю.
+    // Живёт в background, а не в contentItem: background рисуется под всем
+    // окном и не клипается, поэтому скругление видно и под нативными
+    // header/footer, которые иначе остались бы прямоугольными.
+    background: Rectangle {
+        id: windowFrame
+        radius: Theme.windowRadius
+        color: Theme.background
+        border.width: Theme.windowBorderWidth
+        border.color: Theme.border
+    }
+
     // ----------------------------------------------------------------
     // Шапка окна: меню, вкладки, кнопки управления
     // ----------------------------------------------------------------
     header: Rectangle {
         id: titleBar
         implicitHeight: 36
-        color: Theme.background
+        // Фон и скругление даёт windowFrame: шапка — нативная область окна,
+        // она рисуется вне contentItem и прямоугольником срезала бы углы.
+        color: "transparent"
         z: 1000
 
         // Перетаскивание за пустую часть шапки (нативно, с Aero Snap)
@@ -43,6 +75,25 @@ ApplicationWindow {
         TapHandler {
             acceptedButtons: Qt.LeftButton
             onDoubleTapped: root.toggleMaximize()
+        }
+
+        // Имя проекта — по центру шапки, отдельным слоем поверх RowLayout,
+        // чтобы не участвовать в его раскладке и не сдвигать меню/кнопки.
+        Text {
+            anchors.horizontalCenter: parent.horizontalCenter
+            anchors.verticalCenter: parent.verticalCenter
+            width: Math.min(implicitWidth, parent.width * 0.4)
+            horizontalAlignment: Text.AlignHCenter
+            text: root.projectName
+            elide: Text.ElideMiddle
+            color: Theme.textDim
+            font.bold: true
+            font.pixelSize: 12
+            ToolTip.text: root.ctrl ? root.ctrl.projectPath : ""
+            ToolTip.visible: titleHover.hovered && text.length > 0
+            ToolTip.delay: 700
+
+            HoverHandler { id: titleHover }
         }
 
         RowLayout {
@@ -98,48 +149,15 @@ ApplicationWindow {
                 }
             }
 
-            // --- Вкладки документов ---
-            TabStrip {
-                Layout.fillWidth: true
-                Layout.preferredHeight: titleBar.height
-                Layout.minimumWidth: 120
-                controller: root.ctrl
-            }
+            // --- Вкладки документов: живут в шапке островка редактора ---
+
+            // Распорка: выталкивает кнопки управления к правому краю шапки.
+            Item { Layout.fillWidth: true; Layout.preferredWidth: 0 }
 
             // --- Кнопки управления окном ---
-            Row {
-                spacing: 0
-                height: titleBar.height
-
-                component WinButton: Rectangle {
-                    id: btn
-                    property string glyph
-                    property bool danger: false
-                    signal clicked()
-                    width: 46
-                    height: titleBar.height
-                    color: hoverHandler.hovered
-                           ? (btn.danger ? "#e81123" : Theme.surface)
-                           : "transparent"
-                    Text {
-                        anchors.centerIn: parent
-                        text: btn.glyph
-                        color: btn.danger && hoverHandler.hovered ? "#ffffff" : Theme.text
-                        font.pixelSize: Theme.fontSize + 2
-                    }
-                    HoverHandler { id: hoverHandler }
-                    TapHandler {
-                        acceptedButtons: Qt.LeftButton
-                        onTapped: btn.clicked()
-                    }
-                }
-
-                WinButton { glyph: "\u2014"; onClicked: root.showMinimized() }
-                WinButton {
-                    glyph: root.visibility === Window.Maximized ? "\u2750" : "\u25A1"
-                    onClicked: root.toggleMaximize()
-                }
-                WinButton { glyph: "\u2715"; danger: true; onClicked: root.close() }
+            WindowControls {
+                target: root
+                Layout.fillHeight: true
             }
         }
     }
@@ -250,24 +268,81 @@ ApplicationWindow {
         width: 8; height: 8
     }
 
-    RowLayout {
+    // ----------------------------------------------------------------
+    // Рабочая область: островки на общем фоне, проводник слева, редактор
+    // справа, между ними перетаскиваемый сплиттер. Островки вплотную к шапке,
+    // статусбару и краям окна — щели есть только между ними.
+    // ----------------------------------------------------------------
+    SplitView {
+        id: workspace
         anchors.fill: parent
+        padding: 0
+        // spacing даёт щель по вертикали (между островками) и ширину сплиттера;
+        // внешних отступов сверху/снизу из-за него быть не должно.
         spacing: 0
+        orientation: Qt.Horizontal
 
-        ProjectPanel {
-            Layout.preferredWidth: 240
-            Layout.fillHeight: true
-            controller: root.ctrl
+        handle: Rectangle {
+            implicitWidth: Theme.islandGap
+            implicitHeight: 0
+            color: "transparent"
+
+            // Полоска-ручка появляется только под курсором, иначе между
+            // островами остаётся чистая фоновая щель.
+            Rectangle {
+                anchors.centerIn: parent
+                width: 2
+                height: parent.height * 0.25
+                radius: 1
+                color: Theme.accent
+                opacity: SplitHandle.hovered || SplitHandle.pressed ? 0.9 : 0
+                Behavior on opacity { NumberAnimation { duration: 120 } }
+            }
         }
 
-        EditorPane {
-            Layout.fillWidth: true
-            Layout.fillHeight: true
-            controller: root.ctrl
+        Island {
+            id: explorerIsland
+            SplitView.preferredWidth: 260
+            SplitView.minimumWidth: 160
+            SplitView.fillHeight: true
+            // Заголовок «Проводник» не нужен: фильтр и так первая строка.
+            headerVisible: false
+            backgroundColor: Theme.islandBg
+
+            ProjectPanel {
+                anchors.fill: parent
+                controller: root.ctrl
+            }
+        }
+
+        Island {
+            id: editorIsland
+            SplitView.fillWidth: true
+            SplitView.minimumWidth: 240
+            SplitView.fillHeight: true
+            backgroundColor: Theme.islandBg
+
+            // Шапка редактора — полоса табов активных документов.
+            headerVisible: root.ctrl && root.ctrl.tabCount > 0
+            titleBar: tabHeader
+
+            Component {
+                id: tabHeader
+                TabStrip {
+                    anchors.fill: parent
+                    controller: root.ctrl
+                }
+            }
+
+            EditorPane {
+                anchors.fill: parent
+                controller: root.ctrl
+            }
         }
     }
 
     footer: StatusBar {
+        id: statusBar
         height: 24
         controller: root.ctrl
         message: root.statusText

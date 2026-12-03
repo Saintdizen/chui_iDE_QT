@@ -3,7 +3,6 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
-#include <QPlainTextDocumentLayout>
 #include <QSaveFile>
 #include <QTextDocument>
 
@@ -24,9 +23,9 @@ CodeDocument::CodeDocument(QObject *parent)
 void CodeDocument::initDocument()
 {
     m_textDocument = new QTextDocument(this);
-    // QPlainTextEdit принимает чужой документ только с QPlainTextDocumentLayout;
-    // без этого setDocument отказывает и редактор остаётся пустым.
-    m_textDocument->setDocumentLayout(new QPlainTextDocumentLayout(m_textDocument));
+    // Оставляем стандартный QTextDocumentLayout: с ним работает QML TextEdit.
+    // QPlainTextDocumentLayout подходит только QPlainTextEdit — QQuickTextEdit
+    // на нём падает в updatePaintNode (QTextFrame::begin() на чужих фреймах).
     connect(m_textDocument, &QTextDocument::contentsChange, this,
             [this](int, int, int) { onTextChanged(); });
 }

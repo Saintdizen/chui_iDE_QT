@@ -3,7 +3,9 @@ import ChuiIde
 
 Rectangle {
     id: bar
-    color: Theme.background
+    // Прозрачна: фон и скругления рисует слой окна, иначе статусбар
+    // закрывал бы нижние углы своим прямоугольником.
+    color: "transparent"
 
     property var controller: null
     property string message: ""

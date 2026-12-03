@@ -1,4 +1,8 @@
 <!DOCTYPE RCC>
 <RCC version="1.0">
+    <qresource prefix="/icons">
+        <file alias="folder.svg">folder.svg</file>
+        <file alias="file.svg">file.svg</file>
+    </qresource>
     <qresource prefix="/assets"/>
 </RCC>

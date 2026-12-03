@@ -39,6 +39,7 @@ void ApplicationController::setActiveIndexInternal(int index)
     m_activeDocument = doc;
     m_activeIndex = index;
     m_documents->setActiveIndex(index);
+
     emit activeDocumentChanged();
     emit activeIndexChanged();
 }

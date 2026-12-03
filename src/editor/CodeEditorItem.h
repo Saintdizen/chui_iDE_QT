@@ -1,59 +1,65 @@
 #pragma once
 
-#include <QPixmap>
+#include <QFont>
 #include <QQmlEngine>
-#include <QQuickPaintedItem>
+#include <QQuickItem>
 
 class CodeDocument;
-class CodeEditor;
+class QQuickTextDocument;
 
-// CodeEditorItem — QML-обёртка вокруг CodeEditor (QPlainTextEdit).
-// Рисует виджет в FBO через grab(), чтобы держать один и тот же редактор
-// и на QtWidgets, и в Quick.
-class CodeEditorItem : public QQuickPaintedItem
+// CodeEditorItem — QML-обёртка для редактора кода.
+//
+// Держит общий QTextDocument модели (CodeDocument) и отдаёт его в QML как
+// QQuickTextDocument. Само отображение делает TextEdit в CodeEditorItem.qml:
+// нативный курсор, IME, выделение и клавиатура — без ручного render() в pixmap.
+//
+// Почему так: QML TextEdit.textDocument — свойство только для чтения и
+// ставится исключительно из C++. Поэтому QML-обёртка передаёт сюда свой
+// QQuickTextDocument через attachTextDocument(), а этот item заполняет его
+// документом модели.
+class CodeEditorItem : public QQuickItem
 {
     Q_OBJECT
     QML_ELEMENT
     Q_PROPERTY(CodeDocument *document READ document WRITE setDocument NOTIFY documentChanged)
     Q_PROPERTY(int lineCount READ lineCount NOTIFY lineCountChanged)
-    Q_PROPERTY(int cursorLine READ cursorLine NOTIFY cursorMoved)
-    Q_PROPERTY(int cursorColumn READ cursorColumn NOTIFY cursorMoved)
+    Q_PROPERTY(int contentWidth READ contentWidth NOTIFY contentWidthChanged)
+    // Полная высота текста. Нужна, потому что TextEdit в Flickable больше не
+    // растягивается на весь текст: его contentHeight равен видимой области, и
+    // Flickable не смог бы долистать до конца (недоскролл).
+    Q_PROPERTY(int contentHeight READ contentHeight NOTIFY contentHeightChanged)
 
 public:
     explicit CodeEditorItem(QQuickItem *parent = nullptr);
     ~CodeEditorItem() override;
 
-    void paint(QPainter *painter) override;
-
     CodeDocument *document() const { return m_document; }
     void setDocument(CodeDocument *document);
 
     int lineCount() const;
-    int cursorLine() const { return m_cursorLine; }
-    int cursorColumn() const { return m_cursorColumn; }
+    int contentWidth() const;
+    int contentHeight() const;
+
+    // Вызывается QML-обёрткой, когда TextEdit создал свой QQuickTextDocument:
+    // только тогда есть куда отдать документ модели.
+    Q_INVOKABLE void attachTextDocument(QObject *quickDocument);
+
+    // Шрифт, которым TextEdit рисует текст. setTextDocument() НЕ переносит его
+    // в документ модели: тот приходит со своим defaultFont ("Sans Serif"), и
+    // редактор молча рисует системным шрифтом вместо JetBrains Mono.
+    Q_INVOKABLE void setEditorFont(const QFont &font);
 
 signals:
     void documentChanged();
     void lineCountChanged();
-    void cursorMoved();
-
-protected:
-    void geometryChange(const QRectF &newGeometry, const QRectF &oldGeometry) override;
-    void keyPressEvent(QKeyEvent *event) override;
-    void mousePressEvent(QMouseEvent *event) override;
-    void mouseMoveEvent(QMouseEvent *event) override;
-    void wheelEvent(QWheelEvent *event) override;
-
-private slots:
-    void onGrabRequested(const QRect &rect, int dy);
-    void onCursorPositionUpdated(int line, int column);
+    void contentWidthChanged();
+    void contentHeightChanged();
 
 private:
-    void resizeEditor();
+    void applyDocument();
+    void applyDocumentFont();
 
     CodeDocument *m_document = nullptr;
-    CodeEditor *m_editor = nullptr;
-    QPixmap m_backing;
-    int m_cursorLine = 1;
-    int m_cursorColumn = 1;
+    QQuickTextDocument *m_sink = nullptr;
+    QFont m_editorFont;
 };

@@ -1,0 +1,9 @@
+<!DOCTYPE RCC>
+<RCC version="1.0">
+    <qresource prefix="/fonts">
+        <file alias="Inter/Inter.ttf">fonts/Inter/Inter.ttf</file>
+        <file alias="Inter/Inter-Italic.ttf">fonts/Inter/Inter-Italic.ttf</file>
+        <file alias="JetBrainsMono/JetBrainsMono.ttf">fonts/JetBrainsMono/JetBrainsMono.ttf</file>
+        <file alias="JetBrainsMono/JetBrainsMono-Italic.ttf">fonts/JetBrainsMono/JetBrainsMono-Italic.ttf</file>
+    </qresource>
+</RCC>

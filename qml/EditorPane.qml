@@ -4,11 +4,12 @@ import ChuiIde
 
 Rectangle {
     id: pane
-    color: Theme.surface
+    // Фон даёт островок; панель лишь лежит поверх него.
+    color: "transparent"
 
     property var controller: null
 
-    CodeEditorItem {
+    CodeEditorView {
         id: editor
         objectName: "codeEditor"
         anchors.fill: parent

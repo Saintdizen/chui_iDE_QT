@@ -5,7 +5,8 @@ import ChuiIde
 
 Rectangle {
     id: panel
-    color: Theme.panel
+    // Фон даёт островок; панель лишь лежит поверх него.
+    color: "transparent"
 
     property var controller: null
     property var treeModel: controller ? controller.fileTree : null
@@ -17,83 +18,20 @@ Rectangle {
         anchors.fill: parent
         spacing: 0
 
-        // Заголовок: имя проекта + обновить / новая папка
-        Rectangle {
+        // Заголовок проводника убран: имя проекта живёт в главной шапке
+        // по центру (Main.qml), а кнопки переехали в строку фильтра.
+
+        // Фильтр по имени; справа от него — «новая папка» и «обновить».
+        RowLayout {
             Layout.fillWidth: true
-            implicitHeight: 28
-            color: Theme.panelAlt
-
-            RowLayout {
-                anchors.fill: parent
-                anchors.leftMargin: 8
-                anchors.rightMargin: 4
-                spacing: 2
-
-                Label {
-                    Layout.fillWidth: true
-                    text: {
-                        const p = panel.controller ? panel.controller.projectPath : ""
-                        if (!p)
-                            return qsTr("Нет проекта")
-                        const i = p.lastIndexOf("/")
-                        return i >= 0 ? (p.substring(i + 1) || p) : p
-                    }
-                    elide: Text.ElideMiddle
-                    color: Theme.textDim
-                    font.bold: true
-                    font.pixelSize: 11
-                    ToolTip.text: panel.controller ? panel.controller.projectPath : ""
-                    ToolTip.visible: headerHover.hovered
-                    ToolTip.delay: 700
-
-                    HoverHandler { id: headerHover }
-                }
-
-                ToolButton {
-                    text: "+"
-                    font.pixelSize: 14
-                    implicitWidth: 22
-                    implicitHeight: 22
-                    ToolTip.text: qsTr("Новая папка")
-                    ToolTip.visible: hovered
-                    enabled: !!panel.treeModel && !!panel.controller && !!panel.controller.projectPath
-                    onClicked: {
-                        panel.selectedPath = ""
-                        panel.selectedIsDir = true
-                        newItemDialog.mode = "folder"
-                        newItemField.text = ""
-                        newItemDialog.open()
-                    }
-                }
-
-                ToolButton {
-                    text: "\u21bb"
-                    font.pixelSize: 13
-                    implicitWidth: 22
-                    implicitHeight: 22
-                    ToolTip.text: qsTr("Обновить")
-                    ToolTip.visible: hovered
-                    enabled: !!panel.treeModel && !!panel.controller
-                    onClicked: if (panel.controller.projectPath)
-                                   panel.controller.setProjectPath(panel.controller.projectPath)
-                }
-            }
+            spacing: 2
 
             Rectangle {
-                anchors.bottom: parent.bottom
-                width: parent.width
-                height: 1
-                color: Theme.border
-            }
-        }
+                Layout.fillWidth: true
+                implicitHeight: 30
+                color: Theme.panel
 
-        // Фильтр по имени
-        Rectangle {
-            Layout.fillWidth: true
-            implicitHeight: 30
-            color: Theme.panel
-
-            TextField {
+                TextField {
                 id: filterField
                 anchors.fill: parent
                 anchors.margins: 4
@@ -126,24 +64,65 @@ Rectangle {
                     onClicked: filterField.text = ""
                 }
             }
+            }
+
+            ToolButton {
+                text: "+"
+                font.pixelSize: 14
+                implicitWidth: 22
+                implicitHeight: 22
+                Layout.alignment: Qt.AlignVCenter
+                ToolTip.text: qsTr("Новая папка")
+                ToolTip.visible: hovered
+                enabled: !!panel.treeModel && !!panel.controller && !!panel.controller.projectPath
+                onClicked: {
+                    panel.selectedPath = ""
+                    panel.selectedIsDir = true
+                    newItemDialog.mode = "folder"
+                    newItemField.text = ""
+                    newItemDialog.open()
+                }
+            }
+
+            ToolButton {
+                text: "\u21bb"
+                font.pixelSize: 13
+                implicitWidth: 22
+                implicitHeight: 22
+                Layout.alignment: Qt.AlignVCenter
+                ToolTip.text: qsTr("Обновить")
+                ToolTip.visible: hovered
+                enabled: !!panel.treeModel && !!panel.controller
+                onClicked: if (panel.controller.projectPath)
+                               panel.controller.setProjectPath(panel.controller.projectPath)
+            }
         }
 
         // Дерево файлов
         TreeView {
             id: treeView
+            objectName: "treeView"
             Layout.fillWidth: true
             Layout.fillHeight: true
             clip: true
             model: panel.treeModel
+            // FileTreeModel отдаёт одну колонку (columnCount = 1), так что
+            // columnWidthProvider не нужен — он лишь ломал ширину строки.
+
             // Прокси показывает весь диск; корень — папка проекта.
             rootIndex: panel.treeModel ? panel.treeModel.projectIndex : undefined
             boundsBehavior: Flickable.StopAtBounds
+            // selectionModel создаёт сам TreeView (или QML-овый): вручную
+            // built index + setCurrentIndex на СВОЕЙ selectionModel давал
+            // несогласованную пару индексов и ронял прокси в parent().
             selectionModel: ItemSelectionModel { model: panel.treeModel }
 
-            // У TreeView нет currentIndex: текущая строка живёт в selectionModel
+            // У TreeView нет currentIndex: текущая строка живёт в selectionModel.
+            // index(r, 0) берётся у ВИДА (он учитывает rootIndex), а не
+            // собирается руками — иначе выбор летит не туда.
             function selectRow(r) {
                 const idx = treeView.index(r, 0)
-                if (idx)
+                if (idx && idx.valid)
                     treeView.selectionModel.setCurrentIndex(idx, ItemSelectionModel.ClearAndSelect)
             }
 
@@ -151,23 +130,35 @@ Rectangle {
 
             delegate: Item {
                 id: rowItem
-                implicitHeight: 22
+                // TreeView требует implicitWidth > 0, иначе ширина контента схлопывается.
+                // Ширину берём по вьюпорту, высоту строки — фиксированную.
                 implicitWidth: treeView.width
+                implicitHeight: 22
+                required property int row
+                required property int column
 
+                // Свойства узла приходят из модели (TreeView их реифицирует).
                 required property bool isTreeNode
-                required property int index
                 required property bool expanded
                 required property int hasChildren
                 required property int depth
 
-                // index в TreeView — номер строки; методы модели ждут QModelIndex.
-                readonly property var qi: treeView.index(index, 0)
-                readonly property bool isDir: panel.treeModel ? panel.treeModel.isDir(qi) : false
-                readonly property string itemPath: panel.treeModel ? panel.treeModel.pathOf(qi) : ""
-                readonly property bool current: {
-                    const ci = treeView.selectionModel.currentIndex
-                    return ci && ci.valid && ci === qi
-                }
+                // Модель-индекс узла. TreeView.index(row, 0) строится от
+                // rootIndex, а видимые строки нумеруются тем же порядком,
+                // поэтому индекс верен для любой вложенности.
+                readonly property var qi: treeView.index(row, 0)
+
+                // indexPath строится ОТ rootIndex, а visible-строки TreeView
+                // нумеруются тоже от него, — поэтому индекс корректен для любого
+                // уровня вложенности. Колонка всегда 0: модель одно­колоночная.
+                readonly property var info: panel.treeModel && qi && qi.valid
+                    ? panel.treeModel.rowInfo(qi)
+                    : ({ valid: false, isDir: false, path: "", name: "" })
+                readonly property bool isDir: info.valid ? info.isDir : false
+                readonly property string itemPath: info.valid ? info.path : ""
+                readonly property string name: info.valid ? info.name : ""
+                readonly property bool current: info.valid && info.path.length > 0
+                                                 && info.path === panel.selectedPath
 
                 Rectangle {
                     anchors.fill: parent
@@ -199,16 +190,17 @@ Rectangle {
                         }
                     }
 
-                    Label {
+                    Image {
                         Layout.preferredWidth: 14
-                        text: rowItem.isDir ? "\u25a0" : "\u25a1"
-                        color: rowItem.isDir ? Theme.accent : Theme.textDim
-                        font.pixelSize: 11
+                        Layout.preferredHeight: 14
+                        source: rowItem.isDir ? "qrc:/icons/folder.svg" : "qrc:/icons/file.svg"
+                        fillMode: Image.PreserveAspectFit
+                        smooth: true
                     }
 
                     Label {
                         Layout.fillWidth: true
-                        text: panel.treeModel ? panel.treeModel.nameOf(rowItem.qi) : ""
+                        text: rowItem.name
                         color: Theme.text
                         font.pixelSize: 12
                         elide: Text.ElideRight
@@ -226,26 +218,34 @@ Rectangle {
 
                 HoverHandler { id: rowHover }
 
-                TapHandler {
-                    acceptedButtons: Qt.LeftButton
-                    onTapped: treeView.selectRow(index)
-                    onDoubleTapped: {
-                        treeView.selectRow(index)
-                        if (rowItem.isDir)
-                            treeView.toggleExpanded(index)
-                        else
-                            panel.treeModel.activate(rowItem.qi)
+                MouseArea {
+                    anchors.fill: parent
+                    acceptedButtons: Qt.LeftButton | Qt.RightButton
+                    onClicked: (m) => {
+                        if (!rowItem.info.valid)
+                            return
+                        panel.selectedPath = rowItem.info.path
+                        panel.selectedIsDir = rowItem.info.isDir
+                        // rowItem.qi НЕЛЬЗЯ отдавать в selectionModel: TreeView
+                        // с rootIndex строит индексы в пространстве видимых строк,
+                        // их model() — не прокси, и .valid про это не говорит.
+                        // setCurrentIndex принимает такой индекс за настоящий и
+                        // падает в QSortFilterProxyModel::parent(). Путь известен
+                        // из rowInfo — берём свежий индекс у модели по нему.
+                        const sel = panel.treeModel.indexForPath(rowItem.info.path)
+                        if (sel && sel.valid)
+                            treeView.selectionModel.setCurrentIndex(sel,
+                                ItemSelectionModel.Select | ItemSelectionModel.Current)
+                        if (m.button === Qt.RightButton)
+                            contextMenu.popup()
                     }
-                }
-
-                TapHandler {
-                    acceptedButtons: Qt.RightButton
-                    onTapped: {
-                        treeView.selectRow(index)
-                        panel.selectedIndex = rowItem.qi
-                        panel.selectedPath = rowItem.itemPath
-                        panel.selectedIsDir = rowItem.isDir
-                        contextMenu.popup()
+                    onDoubleClicked: (m) => {
+                        if (m.button !== Qt.LeftButton || !rowItem.info.valid)
+                            return
+                        if (rowItem.hasChildren > 0)
+                            treeView.toggleExpanded(row)
+                        else
+                            panel.treeModel.activatePath(rowItem.info.path)
                     }
                 }
             }
@@ -260,18 +260,19 @@ Rectangle {
             text: qsTr("Открыть")
             enabled: !!panel.selectedPath && !panel.selectedIsDir
             onTriggered: {
-                const idx = panel.selectedIndex
-                if (idx)
-                    panel.treeModel.activate(idx)
+                // От пути: activatePath() не зависит от пространства индексов.
+                if (panel.selectedPath)
+                    panel.treeModel.activatePath(panel.selectedPath)
             }
         }
         MenuItem {
             text: qsTr("Показать в системе")
             enabled: !!panel.selectedPath
             onTriggered: {
-                const idx = panel.treeModel.indexForPath(panel.selectedPath)
-                if (idx)
-                    panel.treeModel.openInSystem(idx)
+                // Работаем от пути, а не от индекса: для пути вне корня проекта
+                // indexForPath возвращает невалидный QModelIndex, и вызов молчал.
+                if (panel.selectedPath)
+                    panel.treeModel.openPathInSystem(panel.selectedPath)
             }
         }
         MenuSeparator {}
@@ -308,9 +309,10 @@ Rectangle {
             text: qsTr("Удалить")
             enabled: !!panel.selectedPath
             onTriggered: {
-                const idx = panel.treeModel.indexForPath(panel.selectedPath)
-                if (idx)
-                    panel.treeModel.removeItem(idx)
+                if (!panel.selectedPath)
+                    return
+                deleteDialog.targetPath = panel.selectedPath
+                deleteDialog.open()
             }
         }
     }
@@ -368,6 +370,59 @@ Rectangle {
             id: renameField
             anchors.fill: parent
             selectByMouse: true
+        }
+    }
+
+    Dialog {
+        id: deleteDialog
+        property string targetPath: ""
+        property bool targetIsDir: false
+
+        title: qsTr("Удалить")
+        modal: true
+        anchors.centerIn: parent
+        standardButtons: Dialog.DialogButtonBox.Cancel
+
+        // Удаление необратимо — никакого "просто спросим для вида".
+        // Для папки отдельно предупреждаем: removeRecursively снесёт всё внутри.
+        onOpened: {
+            const p = panel.selectedPath
+            if (p)
+                targetIsDir = panel.treeModel.isDir(panel.treeModel.indexForPath(p))
+        }
+
+        // Ширину задаём явно: implicitWidth от contentItem/header обходит
+        // друг друга через Fusion Dialog -> binding loop.
+        width: 400
+
+        contentItem: Column {
+            spacing: 10
+            Label {
+                width: 360
+                wrapMode: Text.Wrap
+                text: deleteDialog.targetIsDir
+                    ? qsTr("Удалить папку «%1» со всем содержимым? Отменить это будет нельзя.").arg(
+                          deleteDialog.targetPath.split("/").pop())
+                    : qsTr("Удалить файл «%1»? Отменить это будет нельзя.").arg(
+                          deleteDialog.targetPath.split("/").pop())
+            }
+        }
+
+        footer: DialogButtonBox {
+            Button {
+                text: qsTr("Удалить")
+                highlighted: true
+                onClicked: {
+                    const p = deleteDialog.targetPath
+                    deleteDialog.close()
+                    if (p)
+                        panel.treeModel.removeItem(panel.treeModel.indexForPath(p))
+                }
+            }
+            Button {
+                text: qsTr("Отмена")
+                onClicked: deleteDialog.close()
+            }
         }
     }
 }

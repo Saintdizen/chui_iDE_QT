@@ -1,8 +1,9 @@
 // CodeDocument — модель текстового документа для редактора кода.
 // Владеет QTextDocument: один документ на модель и на виджет, без второй копии
-// текста. Тяжёлая работа с текстом (буфер, undo, подсветка) выполняется на
-// стороне QPlainTextEdit в CodeEditorItem; CodeDocument отвечает за файловый
-// жизненный цикл и уведомляет QML об изменениях.
+// текста. Тяжёлая работа с текстом (буфер, undo, подсветка) выполняется
+// QPlainTextEdit; CodeDocument отвечает за файловый жизненный цикл и
+// уведомляет QML об изменениях. В QML документ попадает не напрямую, а через
+// QQuickTextDocument, который выдаёт ApplicationController.
 #pragma once
 
 #include <QObject>
@@ -24,7 +25,6 @@ class CodeDocument : public QObject
     Q_PROPERTY(bool readOnly READ isReadOnly CONSTANT)
     Q_PROPERTY(QUrl fileUrl READ fileUrl NOTIFY filePathChanged)
     Q_PROPERTY(int lineCount READ lineCount NOTIFY contentsChanged)
-
 public:
     explicit CodeDocument(QObject *parent = nullptr);
     explicit CodeDocument(const QString &filePath, QObject *parent = nullptr);
@@ -61,6 +61,9 @@ public:
 
 signals:
     void filePathChanged();
+    // Документ пересоздаётся при смене файла/перечитывании: редактору нужно
+    // перепривязать QQuickTextDocument, иначе он останется смотреть в старый.
+    void textDocumentChanged();
     void modifiedChanged();
     void contentsChanged();
     void modificationChanged(bool modified);

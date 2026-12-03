@@ -1,7 +1,8 @@
 #pragma once
 
-#include <QSortFilterProxyModel>
+#include <atomic>
 #include <QFileSystemModel>
+#include <QSortFilterProxyModel>
 #include <QQmlEngine>
 
 // FileTreeModel — прокси над QFileSystemModel для QML TreeView.
@@ -28,10 +29,17 @@ public:
     QString filterText() const { return m_filterText; }
     void setFilterText(const QString &text);
 
-    QModelIndex projectIndex() const { return m_projectIndex; }
+    QModelIndex projectIndex() const;
+
+    // Дерево показывает только имена: у QFileSystemModel четыре колонки
+    // (имя, размер, тип, дата), и TreeView рисовал делегат в каждой.
+    int columnCount(const QModelIndex &parent = QModelIndex()) const override;
 
     Q_INVOKABLE QModelIndex indexForPath(const QString &path) const;
     Q_INVOKABLE void activate(const QModelIndex &index);
+    // Надёжные пути для QML: индекс из делегата TreeView не всегда мапится.
+    Q_INVOKABLE void activatePath(const QString &path);
+    Q_INVOKABLE QVariantMap rowInfoByPath(const QString &path) const;
 
     Q_INVOKABLE bool isDir(const QModelIndex &index) const;
     Q_INVOKABLE QString sizeText(const QModelIndex &index) const;
@@ -45,6 +53,11 @@ public:
     Q_INVOKABLE QString pathOf(const QModelIndex &item) const;
     Q_INVOKABLE QString nameOf(const QModelIndex &item) const;
     Q_INVOKABLE bool openInSystem(const QModelIndex &item) const;
+    Q_INVOKABLE bool openPathInSystem(const QString &path) const;
+
+    // Одна выборка на строку делегата вместо трёх isDir/pathOf/nameOf:
+    // в QML избегаем трёх переходов через границу C++ на каждый ребинд.
+    Q_INVOKABLE QVariantMap rowInfo(const QModelIndex &index) const;
 
 signals:
     void rootPathChanged();
@@ -52,18 +65,35 @@ signals:
     void projectIndexChanged();
     void fileActivated(const QString &path);
     void operationFailed(const QString &message);
+    // Сообщают контроллеру, что открытый документ больше не соответствует диску.
+    void itemCreated(const QString &path);
+    void itemRenamed(const QString &oldPath, const QString &newPath);
+    void itemRemoved(const QString &path);
 
 protected:
     bool filterAcceptsRow(int sourceRow, const QModelIndex &sourceParent) const override;
+    // Папки всегда выше файлов на одном уровне, внутри группы — по имени.
+    bool lessThan(const QModelIndex &left, const QModelIndex &right) const override;
 
 private slots:
     void onDirectoryLoaded(const QString &dir);
 
 private:
     QModelIndex sourceOf(const QModelIndex &proxyIndex) const;
+    QModelIndex proxyIndexAt(int row) const;
+    bool rowMatchesRecursive(const QModelIndex &sourceIndex, int depth) const;
+    void refreshDir(const QString &dir);
 
     QFileSystemModel *m_fs = nullptr;
-    QModelIndex m_projectIndex;
+    // Прокси-индекс корня НЕЛЬЗЯ хранить: invalidateFilter() его убивает,
+    // а TreeView.rootIndex продолжает на него указывать. Отсюда SEGV
+    // в QSortFilterProxyModel::parent(). Держим путь и считаем индекс на месте.
     QString m_rootPath;
     QString m_filterText;
+
+    // filterAcceptsRow — const, но обход папок нужно ограничивать по бюджету:
+    // mutable, чтобы не заводить из-за счётчика неконстантный API.
+    // atomic: Qt 6 зовёт фильтр из нескольких потоков прокси-модели, и
+    // обычный int при --  в двух потоках уводит бюджет в минус без остановки.
+    mutable std::atomic<int> m_filterVisitBudget{0};
 };
