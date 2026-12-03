@@ -115,6 +115,10 @@ void ApplicationController::closeTab(int index)
             setActiveIndexInternal(qBound(0, index - 1, m_documents->count() - 1));
         else
             emit activeDocumentChanged();
+    } else if (index < m_activeIndex) {
+        // Закрыли вкладку левее активной — она сдвинулась на одну влево.
+        m_activeIndex = m_documents->activeIndex();
+        emit activeIndexChanged();
     }
 }
 

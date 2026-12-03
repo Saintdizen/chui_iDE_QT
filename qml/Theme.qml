@@ -52,6 +52,8 @@ QtObject {
 
     // Выделение строки/пункта/текста — тёмная ступень того же синего.
     readonly property color selection: "#264f78"
+    // Наведение на строку списка: та же ступень, что у вкладки под курсором.
+    readonly property color hover: "#252526"
     // Строка, на которой стоит отладчик.
     readonly property color debugLine: "#183248"
     readonly property color highlight: "#3d3a17"

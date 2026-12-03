@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Dialogs
 import QtQuick.Layouts
 import ChuiIde
 
@@ -99,53 +100,76 @@ ApplicationWindow {
         RowLayout {
             anchors.fill: parent
             anchors.leftMargin: 8
+            // Справа — тот же отступ, что сверху/снизу: (36 − 26) / 2 = 5.
+            anchors.rightMargin: (titleBar.implicitHeight - windowControls.controlSize) / 2
             spacing: 4
 
-            // --- Пункты меню ---
-            Row {
-                id: menuRow
-                spacing: 2
+            // --- Кнопка меню: гамбургер в левом углу шапки ---
+            // Все меню (Файл, Вид) убраны в это выпадающее меню: в шапке одна
+            // иконка вместо ряда текстовых пунктов.
+            Item {
+                id: menuButton
                 Layout.alignment: Qt.AlignVCenter
-                Layout.preferredWidth: implicitWidth
-                Repeater {
-                    model: [
-                        { label: qsTr("Файл"),  items: [
-                            { t: qsTr("Новый файл"), k: "Новый", a: "new" },
-                            { t: qsTr("Сохранить"),   k: "Сохранить", a: "save" },
-                            { sep: true },
-                            { t: qsTr("Выход"),       k: "", a: "quit" }
-                        ] },
-                        { label: qsTr("Вид"),   items: [
-                            { t: qsTr("Развернуть"), k: "", a: "maximize" }
-                        ] }
-                    ]
-                    delegate: Item {
-                        id: menuItem
-                        width: menuLabel.implicitWidth + 16
-                        height: titleBar.height
-                        property bool hovered: false
+                implicitWidth: 30
+                implicitHeight: 24
+                Layout.preferredWidth: 30
+                property bool hovered: false
+                readonly property bool active: hovered || menuPopup.visible
 
-                        Text {
-                            id: menuLabel
-                            anchors.centerIn: parent
-                            text: modelData.label
-                            color: menuItem.hovered ? Theme.text : Theme.textDim
-                            font.pixelSize: Theme.fontSize
-                        }
-                        HoverHandler {
-                            onHoveredChanged: menuItem.hovered = hovered
-                        }
-                        TapHandler {
-                            acceptedButtons: Qt.LeftButton
-                            onTapped: {
-                                var p = menuItem.mapToItem(menuPopup.parent, 0, menuItem.height);
-                                menuPopup.items = modelData.items;
-                                menuPopup.x = p.x;
-                                menuPopup.y = p.y;
-                                menuPopup.open();
-                            }
+                // Структура меню: header — заголовок группы, sep — разделитель,
+                // a — действие, которое выполняет пункт при клике.
+                readonly property var entries: [
+                    { header: true, t: qsTr("Файл") },
+                    { t: qsTr("Новый файл"), k: "Ctrl+N", a: "new" },
+                    { t: qsTr("Сохранить"), k: "Ctrl+S", a: "save" },
+                    { t: qsTr("Сохранить как…"), k: "Ctrl+Shift+S", a: "saveAs" },
+                    { sep: true },
+                    { t: qsTr("Выход"), k: "", a: "quit" },
+                    { sep: true },
+                    { header: true, t: qsTr("Вид") },
+                    { t: qsTr("Развернуть"), k: "", a: "maximize" }
+                ]
+
+                Rectangle {
+                    anchors.fill: parent
+                    radius: 4
+                    color: menuButton.active ? Theme.background : "transparent"
+                }
+
+                // Три полоски 14×2 с шагом 3 — гамбургер
+                Column {
+                    anchors.centerIn: parent
+                    spacing: 3
+                    Repeater {
+                        model: 3
+                        Rectangle {
+                            width: 14
+                            height: 2
+                            radius: 1
+                            color: menuButton.active ? Theme.text : Theme.textDim
                         }
                     }
+                }
+
+                HoverHandler {
+                    onHoveredChanged: menuButton.hovered = hovered
+                }
+                TapHandler {
+                    acceptedButtons: Qt.LeftButton
+                    onTapped: menuButton.openMenu()
+                }
+
+                // Открыть выпадающее меню под кнопкой (или закрыть, если открыто).
+                function openMenu() {
+                    if (menuPopup.visible) {
+                        menuPopup.close()
+                        return
+                    }
+                    menuPopup.items = entries
+                    var p = menuButton.mapToItem(menuPopup.parent, 0, menuButton.height)
+                    menuPopup.x = p.x
+                    menuPopup.y = p.y
+                    menuPopup.open()
                 }
             }
 
@@ -155,56 +179,93 @@ ApplicationWindow {
             Item { Layout.fillWidth: true; Layout.preferredWidth: 0 }
 
             // --- Кнопки управления окном ---
+            // Центрируем по вертикали шапки (fillHeight прижимал их к верхнему краю).
             WindowControls {
+                id: windowControls
                 target: root
-                Layout.fillHeight: true
+                Layout.alignment: Qt.AlignVCenter
             }
         }
+    }
+
+    // Открыть меню-гамбургер (кнопка в шапке и отладочный хук CHUI_DEBUG_MENU).
+    function openMenu() {
+        menuButton.openMenu()
     }
 
     // Всплывающее меню шапки (общий объект)
     Popup {
         id: menuPopup
         property var items: []
-        padding: 0
+        width: 240
+        padding: 6
         background: Rectangle {
-            implicitWidth: 200
-            color: Theme.surface
+            color: Theme.surfacePopup
+            radius: Theme.islandRadius
+            border.width: 1
             border.color: Theme.border
-            radius: 4
         }
         contentItem: Column {
+            width: menuPopup.availableWidth
+            spacing: 1
             Repeater {
                 model: menuPopup.items
                 delegate: Item {
-                    width: 200
-                    height: modelData.sep ? 9 : 28
+                    width: parent.width
+                    // header — заголовок группы меню, sep — разделитель
+                    height: modelData.sep ? 9 : (modelData.header ? 24 : 28)
                     Rectangle {
                         visible: !!modelData.sep
                         anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter
-                                  leftMargin: 8; rightMargin: 8 }
+                                  leftMargin: 2; rightMargin: 2 }
                         height: 1
                         color: Theme.border
                     }
-                    Rectangle {
+                    Item {
                         visible: !modelData.sep
                         anchors.fill: parent
-                        color: mh.hovered ? Theme.background : "transparent"
+                        // Подсветка пункта — та же «таблетка», что у кнопок шапки
+                        Rectangle {
+                            anchors.fill: parent
+                            radius: Theme.radius
+                            color: !modelData.header && mh.hovered ? Theme.control : "transparent"
+                        }
+                        // Заголовок группы: мелкий тусклый текст
                         Text {
-                            anchors { left: parent.left; verticalCenter: parent.verticalCenter; leftMargin: 12 }
-                            text: modelData.sep ? "" : modelData.t
-                            color: Theme.text
-                            font.pixelSize: Theme.fontSize
+                            visible: !!modelData.header
+                            anchors { left: parent.left; verticalCenter: parent.verticalCenter; leftMargin: 10 }
+                            text: modelData.header ? modelData.t : ""
+                            color: Theme.textDim
+                            font.pixelSize: Theme.fontSize - 2
+                            font.bold: true
+                            font.letterSpacing: 0.5
+                        }
+                        // Обычный пункт меню
+                        Text {
+                            visible: !modelData.header && !modelData.sep
+                            anchors { left: parent.left; verticalCenter: parent.verticalCenter; leftMargin: 10 }
+                            text: (modelData.header || modelData.sep) ? "" : modelData.t
+                            color: modelData.enabled === false ? Theme.textDisabled : Theme.text
+                            font.pixelSize: Theme.fontSize - 1
+                        }
+                        // Сочетание клавиш справа — те же, что в Shortcut ниже
+                        Text {
+                            visible: !!modelData.k
+                            anchors { right: parent.right; verticalCenter: parent.verticalCenter; rightMargin: 10 }
+                            text: modelData.k ? modelData.k : ""
+                            color: Theme.textDim
+                            font.pixelSize: Theme.fontSize - 2
                         }
                         HoverHandler { id: mh }
                         TapHandler {
                             acceptedButtons: Qt.LeftButton
-                            enabled: !modelData.sep
+                            enabled: !modelData.sep && !modelData.header
                             onTapped: {
                                 menuPopup.close();
                                 switch (modelData.a) {
                                 case "new":      if (root.ctrl) root.ctrl.newUntitled(); break;
-                                case "save":     if (root.ctrl) root.ctrl.save(); break;
+                                case "save":     root.saveActive(); break;
+                                case "saveAs":   saveDialog.open(); break;
                                 case "quit":     Qt.quit(); break;
                                 case "maximize": root.toggleMaximize(); break;
                                 }
@@ -215,6 +276,30 @@ ApplicationWindow {
             }
         }
     }
+
+    // ----------------------------------------------------------------
+    // Сохранение и горячие клавиши
+    // ----------------------------------------------------------------
+    // Ctrl+S у несохранённого буфера иначе некуда писать — открываем диалог.
+    function saveActive() {
+        if (!ctrl || !ctrl.activeDocument)
+            return false
+        if (ctrl.activeDocument.filePath === "")
+            return saveDialog.open()
+        return ctrl.save()
+    }
+
+    FileDialog {
+        id: saveDialog
+        title: qsTr("Сохранить файл")
+        fileMode: FileDialog.SaveFile
+        currentFile: ctrl && ctrl.activeDocument ? ctrl.activeDocument.fileUrl : ""
+        onAccepted: if (ctrl) ctrl.saveAs(selectedFile)
+    }
+
+    Shortcut { sequences: ["Ctrl+S"]; onActivated: root.saveActive() }
+    Shortcut { sequences: ["Ctrl+Shift+S"]; onActivated: saveDialog.open() }
+    Shortcut { sequences: ["Ctrl+N"]; onActivated: if (root.ctrl) root.ctrl.newUntitled() }
 
     // ----------------------------------------------------------------
     // Края и углы для изменения размера окна
@@ -270,15 +355,19 @@ ApplicationWindow {
 
     // ----------------------------------------------------------------
     // Рабочая область: островки на общем фоне, проводник слева, редактор
-    // справа, между ними перетаскиваемый сплиттер. Островки вплотную к шапке,
-    // статусбару и краям окна — щели есть только между ними.
+    // справа, между ними перетаскиваемый сплиттер. Островки вплотную к шапке
+    // и статусбару, но с боковыми отступами от краёв окна: слева от проводника
+    // и справа от редактора видна фоновая щель (Theme.islandGap).
     // ----------------------------------------------------------------
     SplitView {
         id: workspace
         anchors.fill: parent
+        anchors.leftMargin: Theme.islandGap
+        anchors.rightMargin: Theme.islandGap
         padding: 0
-        // spacing даёт щель по вертикали (между островками) и ширину сплиттера;
-        // внешних отступов сверху/снизу из-за него быть не должно.
+        // spacing = 0: щель между островками даёт сама ручка-сплиттер (её
+        // implicitWidth), а не отступы SplitView — иначе сверху/снизу тоже
+        // появились бы внешние поля, а островки должны касаться шапки/статусбара.
         spacing: 0
         orientation: Qt.Horizontal
 
@@ -324,6 +413,8 @@ ApplicationWindow {
 
             // Шапка редактора — полоса табов активных документов.
             headerVisible: root.ctrl && root.ctrl.tabCount > 0
+            // Полоса табов цветом редактора — линия под ней не нужна.
+            headerSeparator: false
             titleBar: tabHeader
 
             Component {

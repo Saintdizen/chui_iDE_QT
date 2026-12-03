@@ -104,6 +104,15 @@ int DocumentModel::append(CodeDocument *document)
     connect(document, &CodeDocument::modificationChanged, this,
             &DocumentModel::onDocumentModifiedChanged, Qt::UniqueConnection);
 
+    // «Сохранить как» меняет путь и имя файла — вкладка должна это увидеть.
+    connect(document, &CodeDocument::filePathChanged, this, [this, document]() {
+        const int row = rowOfDocument(document);
+        if (row < 0)
+            return;
+        const QModelIndex idx = index(row, 0);
+        emit dataChanged(idx, idx, {FileNameRole, FilePathRole, TooltipRole});
+    });
+
     emit countChanged();
     return row;
 }

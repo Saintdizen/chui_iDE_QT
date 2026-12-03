@@ -26,6 +26,9 @@ Rectangle {
     border.width: 1
     clip: true
 
+    // Линия под шапкой: выключаем, когда шапка сливается с телом (полоса табов).
+    property bool headerSeparator: true
+
     ColumnLayout {
         anchors.fill: parent
         anchors.margins: 1
@@ -37,6 +40,10 @@ Rectangle {
             implicitHeight: 28
             visible: island.headerVisible
             color: Theme.panelAlt
+            // clip режет по прямоугольнику: верхние углы шапки скругляем сами,
+            // иначе она закрашивает дугу островка квадратом.
+            topLeftRadius: Theme.islandRadius - 1
+            topRightRadius: Theme.islandRadius - 1
 
             // Кастомный заголовок — заменяет собой стандартный Label.
             Loader {
@@ -63,6 +70,7 @@ Rectangle {
                 width: parent.width
                 height: 1
                 color: Theme.border
+                visible: island.headerSeparator
             }
         }
 

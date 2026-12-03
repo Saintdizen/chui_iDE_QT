@@ -102,6 +102,36 @@ int main(int argc, char *argv[])
     if (startInfo.isFile())
         controller.openPath(startInfo.absoluteFilePath());
 
+    // CHUI_DEBUG_MENU=1 — перед снимком открыть меню-гамбургер (проверка попапа).
+    const bool debugMenu = qEnvironmentVariableIsSet("CHUI_DEBUG_MENU");
+
+    // CHUI_DEBUG_SHOT=<файл.png>: снять окно после отрисовки и выйти — для
+    // пиксельных проверок верстки без ручного скриншота.
+    if (qEnvironmentVariableIsSet("CHUI_DEBUG_SHOT") || debugMenu) {
+        QString shotPath = qEnvironmentVariable("CHUI_DEBUG_SHOT");
+        if (shotPath.isEmpty())
+            shotPath = QStringLiteral("/tmp/chui_menu.png");
+        if (debugMenu) {
+            QTimer::singleShot(900, &app, [&engine]() {
+                for (QObject *root : engine.rootObjects()) {
+                    if (root->metaObject()->indexOfMethod("openMenu()") >= 0)
+                        QMetaObject::invokeMethod(root, "openMenu");
+                }
+            });
+        }
+        QTimer::singleShot(1500, &app, [&engine, &app, shotPath]() {
+            for (QObject *root : engine.rootObjects()) {
+                if (auto *window = qobject_cast<QQuickWindow *>(root)) {
+                    const QImage shot = window->grabWindow();
+                    qInfo("SHOT %s %dx%d saved=%d", qUtf8Printable(shotPath), shot.width(),
+                          shot.height(), int(shot.save(shotPath)));
+                    break;
+                }
+            }
+            app.quit();
+        });
+    }
+
     if (qEnvironmentVariableIsSet("CHUI_DEBUG_DUMP")) {
         QTimer::singleShot(500, &app, [&engine, &controller, &app]() {
             QObject *root = engine.rootObjects().value(0);
@@ -130,6 +160,37 @@ int main(int argc, char *argv[])
                 }
             }
             app.quit();
+        });
+    }
+
+    // Регресс-сценарий «открыть → закрыть вкладку → открыть снова»: ловит
+    // висячий QTextDocument, на который ещё смотрит QQuickTextDocument.
+    if (qEnvironmentVariableIsSet("CHUI_DEBUG_SEQ")) {
+        // Регресс-смоук: вкладки открываются/закрываются вразнобой (в т.ч. до нуля),
+        // после каждого шага редактор перевешивает документ в QQuickTextDocument.
+        auto *c = &controller;
+        auto *appPtr = &app;
+        const QString f1 = QDir(controller.projectPath()).filePath(QStringLiteral("README.md"));
+        const QString f2 =
+            QDir(controller.projectPath()).filePath(QStringLiteral("CMakeLists.txt"));
+        int step = 0;
+        auto check = [c](const char *what) {
+            qInfo("SEQ %-14s tabs=%d active=%d", what, c->tabCount(), c->activeIndex());
+        };
+        auto schedule = [c, appPtr, &step, check](std::function<void()> fn) {
+            const int delay = 350 + 400 * (step++);
+            QTimer::singleShot(delay, c, [fn]() { fn(); });
+        };
+        schedule([c, f1, check]() { c->openPath(f1); check("open f1"); });
+        schedule([c, f2, check]() { c->openPath(f2); check("open f2"); });
+        schedule([c, check]() { c->closeTab(1); check("close active"); });
+        schedule([c, f2, check]() { c->openPath(f2); check("open f2 again"); });
+        schedule([c, check]() { c->closeTab(0); check("close inactive"); });
+        schedule([c, check]() { c->closeTab(0); check("close last"); });
+        schedule([c, f1, check]() { c->openPath(f1); check("open f1 after 0"); });
+        schedule([appPtr]() {
+            qInfo("SEQ alive");
+            appPtr->quit();
         });
     }
 

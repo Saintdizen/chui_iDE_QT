@@ -75,52 +75,110 @@ CppHighlighter::CppHighlighter(QTextDocument *parent)
                     makeFormat(numberColor)});
     m_rules.append({QRegularExpression(QStringLiteral("\\b[A-Za-z_]\\w*(?=\\s*\\()")),
                     makeFormat(functionColor)});
-    // Строки и символьные литералы.
-    m_rules.append({QRegularExpression(QStringLiteral("\"(?:[^\"\\\\]|\\\\.)*\"")),
-                    makeFormat(stringColor)});
-    m_rules.append({QRegularExpression(QStringLiteral("'(?:[^'\\\\]|\\\\.)*'")),
-                    makeFormat(stringColor)});
+    // Строки и символьные литералы разбирает highlightBlock целиком — иначе
+    // правила не отличают кавычки внутри комментариев и наоборот.
+    m_stringFormat = makeFormat(stringColor);
 }
 
 void CppHighlighter::highlightBlock(const QString &text)
 {
+    constexpr int StateInBlockComment = 1;
+
+    setCurrentBlockState(0);
+
+    const int len = text.length();
+    // Участки, занятые литералами и комментариями: правила слов к ним не применяем.
+    QVector<QPair<int, int>> protectedRanges;
+    int i = 0;
+
+    // Продолжение блочного комментария с предыдущей строки.
+    if (previousBlockState() == StateInBlockComment) {
+        const int end = text.indexOf(QStringLiteral("*/"));
+        if (end < 0) {
+            setFormat(0, len, m_commentFormat);
+            setCurrentBlockState(StateInBlockComment);
+            return;
+        }
+        setFormat(0, end + 2, m_commentFormat);
+        protectedRanges.append(qMakePair(0, end + 2));
+        i = end + 2;
+    }
+
+    // Один проход слева направо: литералы, комментарии, директива препроцессора.
+    while (i < len) {
+        const QChar c = text.at(i);
+
+        if (c == QLatin1Char('"') || c == QLatin1Char('\'')) {
+            const QChar quote = c;
+            int j = i + 1;
+            while (j < len) {
+                const QChar ch = text.at(j);
+                if (ch == QLatin1Char('\\')) {
+                    j += 2;
+                    continue;
+                }
+                ++j;
+                if (ch == quote)
+                    break;
+            }
+            if (j > len)
+                j = len;
+            setFormat(i, j - i, m_stringFormat);
+            protectedRanges.append(qMakePair(i, j));
+            i = j;
+            continue;
+        }
+
+        if (c == QLatin1Char('/') && i + 1 < len) {
+            if (text.at(i + 1) == QLatin1Char('/')) {
+                setFormat(i, len - i, m_commentFormat);
+                protectedRanges.append(qMakePair(i, len));
+                break;
+            }
+            if (text.at(i + 1) == QLatin1Char('*')) {
+                const int end = text.indexOf(QStringLiteral("*/"), i + 2);
+                if (end < 0) {
+                    setFormat(i, len - i, m_commentFormat);
+                    protectedRanges.append(qMakePair(i, len));
+                    setCurrentBlockState(StateInBlockComment);
+                    break;
+                }
+                setFormat(i, end + 2 - i, m_commentFormat);
+                protectedRanges.append(qMakePair(i, end + 2));
+                i = end + 2;
+                continue;
+            }
+        }
+
+        if (c == QLatin1Char('#')) {
+            int k = i - 1;
+            while (k >= 0 && (text.at(k) == QLatin1Char(' ') || text.at(k) == QLatin1Char('\t')))
+                --k;
+            if (k < 0) { // директива начинается с начала строки — до конца строки
+                setFormat(i, len - i, m_preprocessorFormat);
+                protectedRanges.append(qMakePair(i, len));
+                break;
+            }
+        }
+
+        ++i;
+    }
+
     for (const Rule &rule : m_rules) {
         auto it = rule.pattern.globalMatch(text);
         while (it.hasNext()) {
             const auto match = it.next();
-            setFormat(match.capturedStart(), match.capturedLength(), rule.format);
+            const int start = match.capturedStart();
+            const int end = start + match.capturedLength();
+            bool overlaps = false;
+            for (const auto &range : protectedRanges) {
+                if (start < range.second && range.first < end) {
+                    overlaps = true;
+                    break;
+                }
+            }
+            if (!overlaps)
+                setFormat(start, end - start, rule.format);
         }
     }
-
-    // Директивы препроцессора — до конца строки (с учётом переноса).
-    static const QRegularExpression preproc(QStringLiteral("^\\s*#\\s*\\w+"));
-    auto pit = preproc.globalMatch(text);
-    while (pit.hasNext()) {
-        const auto m = pit.next();
-        setFormat(m.capturedStart(), text.length() - m.capturedStart(), m_preprocessorFormat);
-    }
-
-    // Блочные комментарии /* ... */ с сохранением состояния между блоками.
-    setCurrentBlockState(0);
-    int startIndex = 0;
-    if (previousBlockState() != 1)
-        startIndex = text.indexOf(QStringLiteral("/*"));
-
-    while (startIndex >= 0) {
-        int endIndex = text.indexOf(QStringLiteral("*/"), startIndex);
-        int commentLength = 0;
-        if (endIndex < 0) {
-            setCurrentBlockState(1);
-            commentLength = text.length() - startIndex;
-        } else {
-            commentLength = endIndex - startIndex + 2;
-        }
-        setFormat(startIndex, commentLength, m_commentFormat);
-        startIndex = text.indexOf(QStringLiteral("/*"), startIndex + commentLength);
-    }
-
-    // Однострочные комментарии.
-    const int lineComment = text.indexOf(QStringLiteral("//"));
-    if (lineComment >= 0)
-        setFormat(lineComment, text.length() - lineComment, m_commentFormat);
 }

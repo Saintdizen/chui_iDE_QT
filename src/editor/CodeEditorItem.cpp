@@ -67,6 +67,10 @@ void CodeEditorItem::setDocument(CodeDocument *document)
     applyDocument();
     emit documentChanged();
     emit lineCountChanged();
+    // У нового документа свои размеры: без этих сигналов Flickable остаётся
+    // с contentHeight предыдущей вкладки и низ большого файла недоступен.
+    emit contentWidthChanged();
+    emit contentHeightChanged();
 }
 
 void CodeEditorItem::attachTextDocument(QObject *quickDocument)
@@ -112,8 +116,18 @@ void CodeEditorItem::applyDocument()
     // TextEdit внутри дёргает q_textChanged() -> QTextDocument::begin() на нуле.
     // Поэтому nullptr не передаём никогда — держим только реальный документ.
     QTextDocument *document = m_document ? m_document->textDocument() : nullptr;
-    if (!document)
+    if (!document) {
+        // Документа нет: вкладку закрыли, и CodeDocument уходит в deleteLater().
+        // Если оставить sink привязанным к его QTextDocument, то следующий
+        // setTextDocument() (открытие любого файла) внутри Qt делает
+        // QObject::disconnect от уже освобождённого объекта — SIGSEGV.
+        // Уводим sink на пустой «парковочный» документ, живущий вместе с item.
+        if (!m_park)
+            m_park = new QTextDocument(this);
+        if (m_sink->textDocument() != m_park)
+            m_sink->setTextDocument(m_park);
         return;
+    }
 
     // Повторный setTextDocument() тем же указателем ОЧИЩАЕТ документ: Qt
     // отвязывает его и оставляет внутри TextEdit пустой. attachTextDocument

@@ -8,7 +8,7 @@ Row {
     id: root
 
     property var target: null
-    property int controlSize: 30
+    property int controlSize: 26
     readonly property bool maximized: target && target.visibility === Window.Maximized
 
     height: controlSize

@@ -82,4 +82,6 @@ private:
     bool m_applyingContents = false;
     bool m_modified = false;
     bool m_readOnly = false;
+    // Файл был с CRLF: сохраняем в том же виде, чтобы не переписывать его целиком.
+    bool m_crlf = false;
 };

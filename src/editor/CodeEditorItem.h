@@ -1,8 +1,11 @@
 #pragma once
 
 #include <QFont>
+#include <QPointer>
 #include <QQmlEngine>
 #include <QQuickItem>
+
+class QTextDocument;
 
 class CodeDocument;
 class QQuickTextDocument;
@@ -23,10 +26,10 @@ class CodeEditorItem : public QQuickItem
     QML_ELEMENT
     Q_PROPERTY(CodeDocument *document READ document WRITE setDocument NOTIFY documentChanged)
     Q_PROPERTY(int lineCount READ lineCount NOTIFY lineCountChanged)
+    // Ширина/высота всего текста по документу. QML берёт их для размера
+    // TextEdit и прокрутки: считать это из самого TextEdit нельзя — его
+    // contentWidth зависит от его же width, отсюда binding loop.
     Q_PROPERTY(int contentWidth READ contentWidth NOTIFY contentWidthChanged)
-    // Полная высота текста. Нужна, потому что TextEdit в Flickable больше не
-    // растягивается на весь текст: его contentHeight равен видимой области, и
-    // Flickable не смог бы долистать до конца (недоскролл).
     Q_PROPERTY(int contentHeight READ contentHeight NOTIFY contentHeightChanged)
 
 public:
@@ -59,7 +62,12 @@ private:
     void applyDocument();
     void applyDocumentFont();
 
-    CodeDocument *m_document = nullptr;
-    QQuickTextDocument *m_sink = nullptr;
+    // QPointer: документ модели и QQuickTextDocument живут на стороне C++/QML
+    // и могут умереть раньше item (закрыли вкладку, TextEdit пересоздали).
+    QPointer<CodeDocument> m_document;
+    QPointer<QQuickTextDocument> m_sink;
+    // Пустой документ-«парковка»: QRTextEdit нельзя оставлять привязанным к
+    // QTextDocument, который сейчас удалят (см. applyDocument).
+    QTextDocument *m_park = nullptr;
     QFont m_editorFont;
 };

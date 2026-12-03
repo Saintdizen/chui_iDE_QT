@@ -24,23 +24,37 @@ Rectangle {
         // Фильтр по имени; справа от него — «новая папка» и «обновить».
         RowLayout {
             Layout.fillWidth: true
-            spacing: 2
+            Layout.topMargin: 6
+            Layout.bottomMargin: 4
+            Layout.leftMargin: 6
+            Layout.rightMargin: 6
+            spacing: 4
 
-            Rectangle {
-                Layout.fillWidth: true
-                implicitHeight: 30
-                color: Theme.panel
-
-                TextField {
+            TextField {
                 id: filterField
-                anchors.fill: parent
-                anchors.margins: 4
+                Layout.fillWidth: true
+                Layout.alignment: Qt.AlignVCenter
+                Layout.preferredHeight: 24
                 placeholderText: qsTr("Фильтр по имени…")
+                placeholderTextColor: Theme.placeholderText
+                color: Theme.text
                 font.pixelSize: 12
                 selectByMouse: true
                 leftPadding: 22
                 rightPadding: 22
+                topPadding: 0
+                bottomPadding: 0
+                verticalAlignment: TextInput.AlignVCenter
                 onTextChanged: if (panel.treeModel) panel.treeModel.filterText = text
+
+                // Базовый стиль рисует чёрный прямоугольник — фон даём сами,
+                // как у прочих полей окна: surface + тонкая рамка, акцент в фокусе.
+                background: Rectangle {
+                    radius: Theme.radius
+                    color: Theme.surface
+                    border.width: 1
+                    border.color: filterField.activeFocus ? Theme.accent : Theme.border
+                }
 
                 Label {
                     anchors.left: parent.left
@@ -49,26 +63,34 @@ Rectangle {
                     text: "\u2315"
                     color: Theme.textDim
                     font.pixelSize: 12
-                    visible: !filterField.text.length
                 }
 
                 ToolButton {
+                    id: clearButton
                     anchors.right: parent.right
-                    anchors.rightMargin: 1
+                    anchors.rightMargin: 2
                     anchors.verticalCenter: parent.verticalCenter
-                    implicitWidth: 20
-                    implicitHeight: 20
-                    text: "\u00d7"
-                    font.pixelSize: 12
+                    implicitWidth: 18
+                    implicitHeight: 18
                     visible: filterField.text.length > 0
                     onClicked: filterField.text = ""
+                    contentItem: Text {
+                        text: "\u00d7"
+                        font.pixelSize: 13
+                        color: clearButton.hovered ? Theme.textHover : Theme.textDim
+                        horizontalAlignment: Text.AlignHCenter
+                        verticalAlignment: Text.AlignVCenter
+                    }
+                    background: Rectangle {
+                        radius: Theme.radius - 1
+                        color: clearButton.hovered ? Theme.control : "transparent"
+                    }
                 }
-            }
             }
 
             ToolButton {
+                id: newFolderButton
                 text: "+"
-                font.pixelSize: 14
                 implicitWidth: 22
                 implicitHeight: 22
                 Layout.alignment: Qt.AlignVCenter
@@ -82,11 +104,24 @@ Rectangle {
                     newItemField.text = ""
                     newItemDialog.open()
                 }
+                contentItem: Text {
+                    text: newFolderButton.text
+                    font.pixelSize: 15
+                    color: !newFolderButton.enabled ? Theme.textDisabled
+                         : newFolderButton.hovered ? Theme.textHover : Theme.textSecondary
+                    horizontalAlignment: Text.AlignHCenter
+                    verticalAlignment: Text.AlignVCenter
+                }
+                background: Rectangle {
+                    radius: Theme.radius
+                    color: newFolderButton.hovered && newFolderButton.enabled
+                         ? Theme.control : "transparent"
+                }
             }
 
             ToolButton {
+                id: refreshButton
                 text: "\u21bb"
-                font.pixelSize: 13
                 implicitWidth: 22
                 implicitHeight: 22
                 Layout.alignment: Qt.AlignVCenter
@@ -95,6 +130,19 @@ Rectangle {
                 enabled: !!panel.treeModel && !!panel.controller
                 onClicked: if (panel.controller.projectPath)
                                panel.controller.setProjectPath(panel.controller.projectPath)
+                contentItem: Text {
+                    text: refreshButton.text
+                    font.pixelSize: 13
+                    color: !refreshButton.enabled ? Theme.textDisabled
+                         : refreshButton.hovered ? Theme.textHover : Theme.textSecondary
+                    horizontalAlignment: Text.AlignHCenter
+                    verticalAlignment: Text.AlignVCenter
+                }
+                background: Rectangle {
+                    radius: Theme.radius
+                    color: refreshButton.hovered && refreshButton.enabled
+                         ? Theme.control : "transparent"
+                }
             }
         }
 
@@ -160,8 +208,15 @@ Rectangle {
                 readonly property bool current: info.valid && info.path.length > 0
                                                  && info.path === panel.selectedPath
 
+                // Подложка строки — пилюлей в стиле вкладок: скруглённая
+                // и с отступом от кромок островка.
                 Rectangle {
                     anchors.fill: parent
+                    anchors.topMargin: 1
+                    anchors.bottomMargin: 1
+                    anchors.leftMargin: 4
+                    anchors.rightMargin: 4
+                    radius: Theme.radius
                     color: rowItem.current ? Theme.selection
                          : (rowHover.hovered ? Theme.hover : "transparent")
                 }
@@ -201,7 +256,7 @@ Rectangle {
                     Label {
                         Layout.fillWidth: true
                         text: rowItem.name
-                        color: Theme.text
+                        color: rowItem.current ? Theme.textHover : Theme.text
                         font.pixelSize: 12
                         elide: Text.ElideRight
                         verticalAlignment: Text.AlignVCenter
@@ -210,7 +265,7 @@ Rectangle {
                     Label {
                         Layout.preferredWidth: 54
                         text: (rowItem.isDir || !panel.treeModel) ? "" : panel.treeModel.sizeText(rowItem.qi)
-                        color: Theme.textDim
+                        color: rowItem.current ? Theme.textSecondary : Theme.textDim
                         font.pixelSize: 10
                         horizontalAlignment: Text.AlignRight
                     }
@@ -318,14 +373,15 @@ Rectangle {
     }
 
     // Диалоги
-    Dialog {
+    AppDialog {
         id: newItemDialog
         property string mode: "folder"
         title: mode === "folder" ? qsTr("Новая папка") : qsTr("Новый файл")
-        modal: true
-        standardButtons: Dialog.Ok | Dialog.Cancel
-        anchors.centerIn: Overlay.overlay
-        width: 320
+        width: 340
+        acceptText: qsTr("Создать")
+        acceptEnabled: newItemField.text.trim().length > 0
+
+        onOpened: newItemField.forceActiveFocus()
 
         onAccepted: {
             const base = (panel.selectedIsDir && panel.selectedPath.length)
@@ -341,23 +397,28 @@ Rectangle {
                 panel.treeModel.createFile(idx, name)
         }
 
-        TextField {
+        AppTextField {
             id: newItemField
-            anchors.fill: parent
+            width: parent.width
             placeholderText: newItemDialog.mode === "folder" ? qsTr("имя папки")
                                                              : qsTr("имя файла")
-            selectByMouse: true
+            onAccepted: if (newItemDialog.acceptEnabled)
+                            newItemDialog.accept()
         }
     }
 
-    Dialog {
+    AppDialog {
         id: renameDialog
         property string originalPath: ""
         title: qsTr("Переименовать")
-        modal: true
-        standardButtons: Dialog.Ok | Dialog.Cancel
-        anchors.centerIn: Overlay.overlay
-        width: 320
+        width: 340
+        acceptText: qsTr("Переименовать")
+        acceptEnabled: renameField.text.trim().length > 0
+
+        onOpened: {
+            renameField.forceActiveFocus()
+            renameField.selectAll()
+        }
 
         onAccepted: {
             const idx = panel.treeModel.indexForPath(originalPath)
@@ -366,22 +427,23 @@ Rectangle {
                 panel.treeModel.rename(idx, name)
         }
 
-        TextField {
+        AppTextField {
             id: renameField
-            anchors.fill: parent
-            selectByMouse: true
+            width: parent.width
+            onAccepted: if (renameDialog.acceptEnabled)
+                            renameDialog.accept()
         }
     }
 
-    Dialog {
+    AppDialog {
         id: deleteDialog
         property string targetPath: ""
         property bool targetIsDir: false
 
         title: qsTr("Удалить")
-        modal: true
-        anchors.centerIn: parent
-        standardButtons: Dialog.DialogButtonBox.Cancel
+        width: 400
+        danger: true
+        acceptText: qsTr("Удалить")
 
         // Удаление необратимо — никакого "просто спросим для вида".
         // Для папки отдельно предупреждаем: removeRecursively снесёт всё внутри.
@@ -391,38 +453,23 @@ Rectangle {
                 targetIsDir = panel.treeModel.isDir(panel.treeModel.indexForPath(p))
         }
 
-        // Ширину задаём явно: implicitWidth от contentItem/header обходит
-        // друг друга через Fusion Dialog -> binding loop.
-        width: 400
-
-        contentItem: Column {
-            spacing: 10
-            Label {
-                width: 360
-                wrapMode: Text.Wrap
-                text: deleteDialog.targetIsDir
-                    ? qsTr("Удалить папку «%1» со всем содержимым? Отменить это будет нельзя.").arg(
-                          deleteDialog.targetPath.split("/").pop())
-                    : qsTr("Удалить файл «%1»? Отменить это будет нельзя.").arg(
-                          deleteDialog.targetPath.split("/").pop())
-            }
+        onAccepted: {
+            const p = targetPath
+            if (p)
+                panel.treeModel.removeItem(panel.treeModel.indexForPath(p))
         }
 
-        footer: DialogButtonBox {
-            Button {
-                text: qsTr("Удалить")
-                highlighted: true
-                onClicked: {
-                    const p = deleteDialog.targetPath
-                    deleteDialog.close()
-                    if (p)
-                        panel.treeModel.removeItem(panel.treeModel.indexForPath(p))
-                }
-            }
-            Button {
-                text: qsTr("Отмена")
-                onClicked: deleteDialog.close()
-            }
+        Label {
+            width: parent.width
+            wrapMode: Text.Wrap
+            color: Theme.textSecondary
+            font.pixelSize: Theme.fontSize - 1
+            lineHeight: 1.25
+            text: deleteDialog.targetIsDir
+                ? qsTr("Удалить папку «%1» со всем содержимым? Отменить это будет нельзя.").arg(
+                      deleteDialog.targetPath.split("/").pop())
+                : qsTr("Удалить файл «%1»? Отменить это будет нельзя.").arg(
+                      deleteDialog.targetPath.split("/").pop())
         }
     }
 }

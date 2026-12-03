@@ -72,7 +72,8 @@ void FileTreeModel::setRootPath(const QString &path)
     // setRootPath асинхронный: строки придут после directoryLoaded.
     m_fs->setRootPath(path);
 
-    invalidateFilter();
+    beginFilterChange();
+    endFilterChange(QSortFilterProxyModel::Direction::Rows);
     emit rootPathChanged();
     emit projectIndexChanged();
 }
@@ -85,7 +86,8 @@ void FileTreeModel::setFilterText(const QString &text)
     // Свежий бюджет на весь проход фильтрации: без сброса он выгорел бы
     // на первой же папке и фильтр перестал бы находить совпадения.
     m_filterVisitBudget = kFilterVisitBudget;
-    invalidateFilter();
+    beginFilterChange();
+    endFilterChange(QSortFilterProxyModel::Direction::Rows);
     emit filterTextChanged();
 }
 
@@ -385,7 +387,8 @@ void FileTreeModel::refreshDir(const QString &dir)
         emit m_fs->dataChanged(m_fs->index(0, 0, src), m_fs->index(rows - 1, 0, src));
 
     // Если строка не появилась — кэш все равно устарел, сбрасываем корень.
-    invalidateFilter();
+    beginFilterChange();
+    endFilterChange(QSortFilterProxyModel::Direction::Rows);
 }
 
 void FileTreeModel::rename(const QModelIndex &item, const QString &newName)

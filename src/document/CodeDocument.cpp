@@ -1,5 +1,7 @@
 #include "document/CodeDocument.h"
 
+#include "editor/CppHighlighter.h"
+
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -28,6 +30,15 @@ void CodeDocument::initDocument()
     // на нём падает в updatePaintNode (QTextFrame::begin() на чужих фреймах).
     connect(m_textDocument, &QTextDocument::contentsChange, this,
             [this](int, int, int) { onTextChanged(); });
+    // Модифицированность считает сам документ: только он знает про откат undo
+    // назад к сохранённому состоянию. Ручной флаг оставался включённым после undo.
+    connect(m_textDocument, &QTextDocument::modificationChanged, this,
+            [this](bool modified) {
+                if (!m_applyingContents)
+                    setModified(modified);
+            });
+    // Подсветка C/C++ живёт вместе с документом (parent = документ).
+    new CppHighlighter(m_textDocument);
 }
 
 void CodeDocument::onTextChanged()
@@ -35,7 +46,6 @@ void CodeDocument::onTextChanged()
     if (m_applyingContents)
         return;
     emit contentsChanged();
-    setModified(true);
 }
 
 CodeDocument::CodeDocument(const QString &filePath, QObject *parent)
@@ -97,7 +107,7 @@ QUrl CodeDocument::fileUrl() const
 bool CodeDocument::load(const QString &filePath, QString *error)
 {
     QFile file(filePath);
-    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+    if (!file.open(QIODevice::ReadOnly)) {
         const QString msg = QStringLiteral("Не удалось открыть %1: %2")
                                 .arg(filePath, file.errorString());
         if (error)
@@ -105,13 +115,23 @@ bool CodeDocument::load(const QString &filePath, QString *error)
         return false;
     }
 
-    const QByteArray raw = file.readAll();
+    QByteArray raw = file.readAll();
     file.close();
 
-    const QString contents = QString::fromUtf8(raw);
+    // BOM иначе попадает в текст документа первым невидимым символом.
+    const bool hadBom = raw.startsWith("\xEF\xBB\xBF");
+    if (hadBom)
+        raw.remove(0, 3);
+
+    m_crlf = raw.contains("\r\n");
+    QString contents = QString::fromUtf8(raw);
+    if (m_crlf)
+        contents.remove(QLatin1Char('\r'));
+
     m_readOnly = !QFileInfo(filePath).isWritable();
     setFilePath(QFileInfo(filePath).absoluteFilePath());
     setContents(contents);
+    m_textDocument->setModified(false);
     setModified(false);
     emit contentsReloaded(contents);
     return true;
@@ -130,7 +150,7 @@ bool CodeDocument::save(QString *error)
 bool CodeDocument::saveAs(const QString &filePath, QString *error)
 {
     QSaveFile file(filePath);
-    if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
+    if (!file.open(QIODevice::WriteOnly)) {
         const QString msg = QStringLiteral("Не удалось записать %1: %2")
                                 .arg(filePath, file.errorString());
         if (error)
@@ -139,7 +159,9 @@ bool CodeDocument::saveAs(const QString &filePath, QString *error)
         return false;
     }
 
-    const QByteArray data = contents().toUtf8();
+    QByteArray data = contents().toUtf8();
+    if (m_crlf)
+        data.replace('\n', "\r\n");
     if (file.write(data) != data.size()) {
         const QString msg = QStringLiteral("Ошибка записи %1").arg(filePath);
         if (error)
@@ -157,7 +179,11 @@ bool CodeDocument::saveAs(const QString &filePath, QString *error)
         return false;
     }
 
+    // У бывшего «Безымянного» заголовок теперь берётся из пути.
+    m_displayName.clear();
+    m_readOnly = !QFileInfo(filePath).isWritable();
     setFilePath(QFileInfo(filePath).absoluteFilePath());
+    m_textDocument->setModified(false);
     setModified(false);
     emit saved();
     return true;

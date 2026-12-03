@@ -28,4 +28,5 @@ private:
     QVector<Rule> m_rules;
     QTextCharFormat m_commentFormat;
     QTextCharFormat m_preprocessorFormat;
+    QTextCharFormat m_stringFormat;
 };

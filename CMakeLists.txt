@@ -81,6 +81,9 @@ qt_add_qml_module(chui_ide
         qml/TabStrip.qml
         qml/StatusBar.qml
         qml/WindowControls.qml
+        qml/AppButton.qml
+        qml/AppTextField.qml
+        qml/AppDialog.qml
         qml/Theme.qml
     RESOURCES
         qml/assets/icons.qrc
