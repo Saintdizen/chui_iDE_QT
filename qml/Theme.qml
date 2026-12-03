@@ -76,6 +76,32 @@ QtObject {
     readonly property color scrollbarThumb: "#4a4a4d"
     readonly property color scrollbarThumbHover: "#6a6a6e"
 
+    // ── markdown в чате ────────────────────────────
+    // Подложка блока кода в ответе модели. Тон инлайн-кода живёт в
+    // src/ai/Markdown.cpp: html собирается до QML, там же продублирован #333338.
+    readonly property color codeBlockBackground: "#1b1b1d"
+
+    // ── лента чата ─────────────────────────────────
+    // Гибридная вёрстка: пузырь только у реплики пользователя, ответ агента —
+    // плоское полотно во всю ширину. Размеры — из спецификации ленты:
+    // радиус пузыря 18 (угол со стороны ленты поджат до 6), текст 14 px,
+    // интерлиньяж 1.75; служебные шапки — 11-12 px.
+    readonly property int chatBubbleRadius: 18
+    readonly property int chatBubbleTailRadius: 6
+    readonly property int chatCardRadius: 8
+    readonly property color chatBubble: "#171717"
+    // Подложка сворачиваемых панелей (размышления, карточка инструмента).
+    readonly property color chatCard: "#232326"
+    // Заливка карточки ошибки: красный настолько тусклый, чтобы не резать глаз.
+    readonly property color chatErrorFill: "#2a1719"
+    readonly property int chatFontSize: 14
+    readonly property int chatSecondaryFontSize: 12
+    readonly property int chatMetaFontSize: 11
+    readonly property real chatLineHeight: 1.75
+    // Ритм ленты: расстояние между репликами и поля от краёв панели.
+    readonly property int chatSpacing: 12
+    readonly property int chatPadding: 12
+
     readonly property int radius: 4
     // Скругление островков крупнее обычных контролов.
     readonly property int islandRadius: 8

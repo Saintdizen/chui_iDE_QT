@@ -42,6 +42,8 @@ qt_add_executable(chui_ide
     src/project/FileTreeModel.cpp
     src/ai/AiSettings.h
     src/ai/AiSettings.cpp
+    src/ai/Markdown.h
+    src/ai/Markdown.cpp
     src/ai/ChatController.h
     src/ai/ChatController.cpp
 )
@@ -63,6 +65,7 @@ target_link_libraries(chui_ide PRIVATE
     Qt6::Qml
     Qt6::Quick
     Qt6::QuickControls2
+    # QtConcurrent::run — файловые инструменты агента считаются вне UI-потока.
     Qt6::Concurrent
     Qt6::Network
 )

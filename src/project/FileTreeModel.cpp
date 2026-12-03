@@ -1,6 +1,7 @@
 #include "project/FileTreeModel.h"
 
 #include <QDir>
+#include <QDirIterator>
 #include <QFileInfo>
 #include <QThread>
 #include <QFile>
@@ -240,6 +241,55 @@ QVariantMap FileTreeModel::rowInfoByPath(const QString &path) const
     m.insert(QStringLiteral("valid"), true);
     m.insert(QStringLiteral("isDir"), QFileInfo(path).isDir());
     return m;
+}
+
+// --- палитра файлов ---------------------------------------------------------
+
+QVariantList FileTreeModel::listFiles(const QString &needle, int limit) const
+{
+    QVariantList out;
+    if (m_rootPath.isEmpty())
+        return out;
+
+    const QDir root(m_rootPath);
+    QDirIterator it(m_rootPath, QDir::Files | QDir::NoDotAndDotDot,
+                    QDirIterator::Subdirectories);
+
+    // Каталоги сборки и зависимости не показываем: в них тысячи файлов, и
+    // один заход в build/ вытесняет весь проект из потолка limit.
+    static const QStringList skipped = {
+        QStringLiteral("build"), QStringLiteral(".git"), QStringLiteral("node_modules"),
+        QStringLiteral("__pycache__"), QStringLiteral(".cache")
+    };
+    const QString lower = needle.trimmed().toLower();
+
+    while (it.hasNext() && out.size() < limit) {
+        it.next();
+        const QString rel = root.relativeFilePath(it.filePath());
+
+        bool skip = false;
+        const QStringList parts = rel.split(QLatin1Char('/'));
+        for (const QString &part : parts) {
+            if (skipped.contains(part)) { skip = true; break; }
+        }
+        if (skip)
+            continue;
+
+        // Подстрока, а не префикс: набирающий «editoritem» должен найти
+        // src/editor/CodeEditorItem.cpp.
+        if (!lower.isEmpty() && !rel.toLower().contains(lower))
+            continue;
+
+        QVariantMap row;
+        row.insert(QStringLiteral("path"), it.filePath());
+        row.insert(QStringLiteral("name"), it.fileName());
+        row.insert(QStringLiteral("relPath"), rel);
+        // dir — только для серой подписи под именем, поиск по нему уже идёт
+        // через relPath.
+        row.insert(QStringLiteral("dir"), QFileInfo(rel).path());
+        out.append(row);
+    }
+    return out;
 }
 
 // --- данные для делегата ----------------------------------------------------

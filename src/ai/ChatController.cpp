@@ -1,9 +1,19 @@
 #include "ai/ChatController.h"
 
+#include "ai/Markdown.h"
+
 #include <QDir>
 #include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
+#include <QElapsedTimer>
+#include <QFutureWatcher>
+#include <QtConcurrent/QtConcurrentRun>
+#include <QProcess>
+#include <QProcessEnvironment>
+#include <QThreadPool>
+#include <QRegularExpression>
+#include <QTimer>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -12,11 +22,31 @@
 #include <QNetworkRequest>
 #include <QUrl>
 
+#ifdef Q_OS_UNIX
+#include <csignal>
+#include <unistd.h>
+#endif
+
 namespace {
 // Больше контекста модели всё равно не влезет в окно, а запрос станет дорогим.
 constexpr int kContextLimit = 20000;
 constexpr int kHistoryLimit = 20;
 constexpr auto kDefaultBaseUrl = "https://api.deepseek.com";
+// Потолок вывода команды в памяти: модели всё равно уйдёт не больше 12 КБ,
+// а `yes` или `cat` мегабайтного лога не должны съесть память IDE.
+constexpr qsizetype kMaxCommandBytes = 256 * 1024;
+// Сколько вывода инструмента уходит модели, а сколько показываем в карточке.
+constexpr int kToolClipLimit = 12000;
+constexpr int kToolFeedLimit = 4000;
+constexpr int kToolFeedLines = 120;
+constexpr int kToolSummaryLimit = 72;
+// Порог «дёшево разобрать на месте». Markdown::blocks пробегает текст
+// посимвольно и с подсветкой кода, для короткой строки это микросекунды —
+// зато лента не мигает сырым текстом. Всё, что длиннее, уходит в пул агента.
+constexpr int kSyncMarkdownLimit = 1024;
+// Команда: дефолтный таймаут и потолок, который просит сама модель.
+constexpr int kCommandDefaultTimeoutMs = 60000;
+constexpr int kCommandMaxTimeoutMs = 120000;
 
 // Подсказка по коду ответа DeepSeek: 401 — ключ, 402 — баланс, 429 — лимит и т.д.
 QString statusHint(int status)
@@ -40,7 +70,308 @@ QString statusHint(int status)
         return QStringLiteral("ошибка запроса");
     }
 }
+
+// Окружение дочернего процесса — без секретов IDE. Это гигиена, а не граница
+// безопасности: файловая система и сеть всё равно доступны команде целиком,
+// поэтому ключи, токены и сессии вычищаем заранее, а не надеемся на фильтры строк.
+QProcessEnvironment commandEnvironment()
+{
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    static const QStringList secretHints{
+        QStringLiteral("KEY"),      QStringLiteral("TOKEN"),  QStringLiteral("SECRET"),
+        QStringLiteral("PASSWORD"), QStringLiteral("PASSWD"), QStringLiteral("CREDENTIAL"),
+        QStringLiteral("SESSION"),  QStringLiteral("COOKIE"), QStringLiteral("AUTH")};
+    const QStringList keys = env.keys();
+    for (const QString &key : keys) {
+        const QString upper = key.toUpper();
+        bool secret = upper.startsWith(QLatin1String("CHUI_"))
+                      || upper.startsWith(QLatin1String("DEEPSEEK_"));
+        for (const QString &hint : secretHints) {
+            if (upper.contains(hint)) {
+                secret = true;
+                break;
+            }
+        }
+        if (secret)
+            env.remove(key);
+    }
+    // Без LANG компилятор и git пишут в вывод локализованный мусор.
+    if (!env.contains(QLatin1String("LANG")))
+        env.insert(QStringLiteral("LANG"), QStringLiteral("C.UTF-8"));
+    return env;
+}
+
+// Обрезка длинных ответов инструмента: модель не должна получать мегабайты.
+QString clip(const QString &text, int limit)
+{
+    return text.size() > limit ? text.left(limit) + QStringLiteral("\n… ответ обрезан") : text;
+}
+
+bool isNoisyDir(const QString &dirPath)
+{
+    static const QStringList skip{QStringLiteral("/.git"), QStringLiteral("/build"),
+                                  QStringLiteral("/.cache")};
+    for (const QString &part : skip) {
+        if (dirPath.contains(part))
+            return true;
+    }
+    return false;
+}
+
+// Путь внутри корня проекта или пустая строка: агент не выходит за корень,
+// даже если модель попросит «../../etc/passwd» или абсолютный путь.
+QString resolveInProject(const QString &root, const QString &path, bool *ok)
+{
+    const QString cleanRoot = QDir(root).absolutePath();
+    QString relative = path.trimmed();
+    if (relative.startsWith(QLatin1Char('/')))
+        relative = QDir(cleanRoot).relativeFilePath(relative);
+    const QString absolute = QDir::cleanPath(QDir(cleanRoot).absoluteFilePath(relative));
+    const bool inside = absolute == cleanRoot || absolute.startsWith(cleanRoot + QLatin1Char('/'));
+    if (ok)
+        *ok = inside;
+    return inside ? absolute : QString();
+}
+
+// Вывод инструмента, который считается ошибкой: карточка красит шапку,
+// а модель получает текст, чтобы поправить аргументы следующего вызова.
+bool looksLikeToolError(const QString &output)
+{
+    static const QStringList prefixes{
+        QStringLiteral("инструменты недоступны"), QStringLiteral("путь вне проекта"),
+        QStringLiteral("нет такого"),             QStringLiteral("не открылся"),
+        QStringLiteral("не найдено"),             QStringLiteral("неизвестный инструмент"),
+        QStringLiteral("запись запрещена"),       QStringLiteral("не создался каталог"),
+        QStringLiteral("не записался"),           QStringLiteral("запись "),
+        QStringLiteral("пустой "),                QStringLiteral("пустая команда"),
+        QStringLiteral("запуск команд запрещён"),
+        QStringLiteral("команды с повышением прав")};
+    for (const QString &prefix : prefixes) {
+        if (output.startsWith(prefix))
+            return true;
+    }
+    return false;
+}
+
+// Снимок состояния для рабочего потока: сама задача не имеет права читать
+// поля контроллера, пока UI-поток их меняет.
+struct ToolContext
+{
+    QString root;
+    QString access;
+};
+
+struct ToolOutcome
+{
+    QString output;    // сырой вывод — уйдёт модели (обрезанный)
+    ChatController::ToolFeed feed; // готовый к показу вывод
+    bool ok = true;
+};
+
+// Файловые инструменты без сети и без QProcess: считаются в пуле агента.
+// run_command сюда не попадает — у него свой асинхронный путь (см. runNextCall).
+ToolOutcome runFileTool(const ToolContext &context, const QString &name,
+                        const QJsonObject &arguments)
+{
+    ToolOutcome outcome;
+    const QString path = arguments.value(QStringLiteral("path")).toString();
+    bool inside = false;
+
+    if (name == QLatin1String("list_dir")) {
+        const QString dirPath = resolveInProject(context.root, path, &inside);
+        if (!inside) {
+            outcome.output = QStringLiteral("путь вне проекта: %1").arg(path);
+            outcome.feed = ChatController::prepareToolFeed(outcome.output);
+            outcome.ok = false;
+            return outcome;
+        }
+        const QDir dir(dirPath);
+        if (!dir.exists()) {
+            outcome.output = QStringLiteral("нет такого каталога: %1").arg(path);
+            outcome.feed = ChatController::prepareToolFeed(outcome.output);
+            outcome.ok = false;
+            return outcome;
+        }
+        QStringList lines;
+        const QFileInfoList entries = dir.entryInfoList(QDir::AllEntries | QDir::NoDotAndDotDot,
+                                                       QDir::DirsFirst | QDir::Name);
+        for (const QFileInfo &info : entries) {
+            if (lines.size() >= 200) {
+                lines.append(QStringLiteral("… список обрезан"));
+                break;
+            }
+            lines.append(info.isDir() ? info.fileName() + QLatin1Char('/') : info.fileName());
+        }
+        outcome.output = lines.isEmpty() ? QStringLiteral("каталог пуст")
+                                         : lines.join(QLatin1Char('\n'));
+    } else if (name == QLatin1String("read_file")) {
+        const QString filePath = resolveInProject(context.root, path, &inside);
+        if (!inside) {
+            outcome.output = QStringLiteral("путь вне проекта: %1").arg(path);
+            outcome.feed = ChatController::prepareToolFeed(outcome.output);
+            outcome.ok = false;
+            return outcome;
+        }
+        QFile file(filePath);
+        if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+            outcome.output = QStringLiteral("не открылся %1: %2").arg(path, file.errorString());
+            outcome.feed = ChatController::prepareToolFeed(outcome.output);
+            outcome.ok = false;
+            return outcome;
+        }
+        const QStringList all = QString::fromUtf8(file.readAll()).split(QLatin1Char('\n'));
+        int first = arguments.value(QStringLiteral("start_line")).toInt(1);
+        int last = arguments.value(QStringLiteral("end_line")).toInt(0);
+        first = qBound(1, first, qMax(1, all.size()));
+        if (last <= 0 || last > all.size())
+            last = all.size();
+        if (first > last) {
+            outcome.output = QStringLiteral("пустой диапазон строк: %1-%2").arg(first).arg(last);
+            outcome.feed = ChatController::prepareToolFeed(outcome.output);
+            outcome.ok = false;
+            return outcome;
+        }
+        last = qMin(last, first + 399);
+        QStringList numbered;
+        for (int i = first; i <= last; ++i)
+            numbered.append(QStringLiteral("%1|%2").arg(i, 5).arg(all.at(i - 1)));
+        const QString head = QStringLiteral("%1 (строки %2-%3 из %4)")
+                                 .arg(path)
+                                 .arg(first)
+                                 .arg(last)
+                                 .arg(all.size());
+        outcome.output = clip(head + QLatin1Char('\n') + numbered.join(QLatin1Char('\n')),
+                              kToolClipLimit);
+    } else if (name == QLatin1String("search_text")) {
+        const QString query = arguments.value(QStringLiteral("query")).toString();
+        if (query.isEmpty()) {
+            outcome.output = QStringLiteral("пустой запрос");
+            outcome.feed = ChatController::prepareToolFeed(outcome.output);
+            outcome.ok = false;
+            return outcome;
+        }
+        const QString dirPath = resolveInProject(context.root, path, &inside);
+        if (!inside) {
+            outcome.output = QStringLiteral("путь вне проекта: %1").arg(path);
+            outcome.feed = ChatController::prepareToolFeed(outcome.output);
+            outcome.ok = false;
+            return outcome;
+        }
+        static const QStringList filters{QStringLiteral("*.cpp"),  QStringLiteral("*.h"),
+                                         QStringLiteral("*.c"),    QStringLiteral("*.qml"),
+                                         QStringLiteral("*.md"),   QStringLiteral("*.txt"),
+                                         QStringLiteral("*.json"), QStringLiteral("*.ini"),
+                                         QStringLiteral("*.sh")};
+        const QDir base(dirPath);
+        QStringList hits;
+        int scanned = 0;
+        QDirIterator it(dirPath, filters, QDir::Files, QDirIterator::Subdirectories);
+        while (it.hasNext() && hits.size() < 60 && scanned < 3000) {
+            const QString filePath = it.next();
+            if (isNoisyDir(filePath))
+                continue;
+            QFile file(filePath);
+            if (!file.open(QIODevice::ReadOnly | QIODevice::Text))
+                continue;
+            ++scanned;
+            const QStringList lines = QString::fromUtf8(file.readAll()).split(QLatin1Char('\n'));
+            for (int i = 0; i < lines.size() && hits.size() < 60; ++i) {
+                if (!lines.at(i).contains(query, Qt::CaseInsensitive))
+                    continue;
+                hits.append(QStringLiteral("%1:%2: %3")
+                                .arg(base.relativeFilePath(filePath))
+                                .arg(i + 1)
+                                .arg(lines.at(i).trimmed().left(160)));
+            }
+        }
+        outcome.output = hits.isEmpty() ? QStringLiteral("не найдено: %1").arg(query)
+                                        : clip(hits.join(QLatin1Char('\n')), kToolClipLimit);
+    } else if (name == QLatin1String("write_file")) {
+        if (context.access != QLatin1String("full")) {
+            outcome.output =
+                QStringLiteral("запись запрещена: доступ «Спрашивать». Покажи правку текстом.");
+            outcome.feed = ChatController::prepareToolFeed(outcome.output);
+            outcome.ok = false;
+            return outcome;
+        }
+        const QString filePath = resolveInProject(context.root, path, &inside);
+        if (!inside) {
+            outcome.output = QStringLiteral("путь вне проекта: %1").arg(path);
+            outcome.feed = ChatController::prepareToolFeed(outcome.output);
+            outcome.ok = false;
+            return outcome;
+        }
+        if (!QDir().mkpath(QFileInfo(filePath).absolutePath())) {
+            outcome.output = QStringLiteral("не создался каталог для %1").arg(path);
+            outcome.feed = ChatController::prepareToolFeed(outcome.output);
+            outcome.ok = false;
+            return outcome;
+        }
+        QFile file(filePath);
+        if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            outcome.output = QStringLiteral("не записался %1: %2").arg(path, file.errorString());
+            outcome.feed = ChatController::prepareToolFeed(outcome.output);
+            outcome.ok = false;
+            return outcome;
+        }
+        const QByteArray content = arguments.value(QStringLiteral("content")).toString().toUtf8();
+        if (file.write(content) != content.size()) {
+            outcome.output = QStringLiteral("запись %1 прервалась").arg(path);
+            outcome.feed = ChatController::prepareToolFeed(outcome.output);
+            outcome.ok = false;
+            return outcome;
+        }
+        outcome.output = QStringLiteral("записано: %1 (%2 байт)").arg(path).arg(content.size());
+    } else if (name == QLatin1String("run_command")) {
+        // Здесь только страховка: run_command уходит своим путём ещё в runNextCall.
+        outcome.output = QStringLiteral("run_command запускается отдельным путём (см. runNextCall)");
+        outcome.feed = ChatController::prepareToolFeed(outcome.output);
+        outcome.ok = false;
+        return outcome;
+    } else {
+        outcome.output = QStringLiteral("неизвестный инструмент: %1").arg(name);
+        outcome.feed = ChatController::prepareToolFeed(outcome.output);
+        outcome.ok = false;
+        return outcome;
+    }
+
+    outcome.feed = ChatController::prepareToolFeed(outcome.output);
+    outcome.ok = !looksLikeToolError(outcome.output);
+    return outcome;
+}
+
 } // namespace
+
+// Вывод инструмента — это код: обрезаем по строкам и символам (в ленте карточка
+// не место для мегабайта лога), оборачиваем в ``` и разбираем один раз здесь,
+// в потоке агента. Сводка для шапки — первая непустая строка вывода.
+ChatController::ToolFeed ChatController::prepareToolFeed(const QString &output)
+{
+    ToolFeed feed;
+    QString body = output;
+    if (body.trimmed().isEmpty())
+        body = QStringLiteral("(пустой результат)");
+
+    const QStringList lines = body.split(QLatin1Char('\n'));
+    if (lines.size() > kToolFeedLines) {
+        body = QStringList(lines.mid(0, kToolFeedLines)).join(QLatin1Char('\n'))
+               + QStringLiteral("\n… лента показывает начало вывода");
+    }
+    if (body.size() > kToolFeedLimit)
+        body = body.left(kToolFeedLimit) + QStringLiteral("\n… вывод обрезан");
+
+    feed.text = QStringLiteral("```\n%1\n```").arg(body);
+    feed.blocks = Markdown::blocks(feed.text);
+
+    for (const QString &line : lines) {
+        const QString flat = line.simplified();
+        if (flat.isEmpty())
+            continue;
+        feed.summary = flat.left(kToolSummaryLimit);
+        break;
+    }
+    return feed;
+}
 
 ChatController::ChatController(QObject *parent)
     : QAbstractListModel(parent)
@@ -50,6 +381,14 @@ ChatController::ChatController(QObject *parent)
     // запасной путь для тех, кто не хочет трогать настройки в окне.
     m_settings = AiSettings::load();
 
+    // Отдельный пул агента: файловые инструменты и подготовка ленты (обрезка,
+    // разбор markdown, подсветка кода) считаются здесь, а не в UI-потоке и не
+    // в глобальном пуле QtConcurrent, где их мог бы вытеснить кто-то ещё.
+    // Один поток: вызовы одного шага и так идут строго по очереди.
+    m_agentPool = new QThreadPool(this);
+    m_agentPool->setMaxThreadCount(1);
+    m_agentPool->setObjectName(QStringLiteral("agent-tools"));
+
     m_statusText = defaultStatus();
 }
 
@@ -57,6 +396,7 @@ ChatController::~ChatController()
 {
     if (m_reply)
         m_reply->abort();
+    abortCommand();
 }
 
 int ChatController::rowCount(const QModelIndex &parent) const
@@ -79,6 +419,22 @@ QVariant ChatController::data(const QModelIndex &index, int role) const
         return message.thinking;
     case PendingRole:
         return message.pending;
+    case BlocksRole:
+        return message.blocks;
+    case ToolNameRole:
+        return message.toolName;
+    case ToolMsRole:
+        return message.toolMs;
+    case ToolOkRole:
+        return message.toolOk;
+    case ToolExpandedRole:
+        return message.toolExpanded;
+    case ToolSummaryRole:
+        return message.toolSummary;
+    case ThinkingExpandedRole:
+        return message.thinkingExpanded;
+    case ThinkingMsRole:
+        return message.thinkingMs;
     default:
         return {};
     }
@@ -86,10 +442,20 @@ QVariant ChatController::data(const QModelIndex &index, int role) const
 
 QHash<int, QByteArray> ChatController::roleNames() const
 {
-    return {{KindRole, "kind"},
-            {TextRole, "text"},
-            {ThinkingRole, "thinking"},
-            {PendingRole, "pending"}};
+    return {
+        {KindRole, QByteArrayLiteral("kind")},
+        {TextRole, QByteArrayLiteral("text")},
+        {ThinkingRole, QByteArrayLiteral("thinking")},
+        {PendingRole, QByteArrayLiteral("pending")},
+        {BlocksRole, QByteArrayLiteral("blocks")},
+        {ToolNameRole, QByteArrayLiteral("toolName")},
+        {ToolMsRole, QByteArrayLiteral("toolMs")},
+        {ToolOkRole, QByteArrayLiteral("toolOk")},
+        {ToolExpandedRole, QByteArrayLiteral("toolExpanded")},
+        {ToolSummaryRole, QByteArrayLiteral("toolSummary")},
+        {ThinkingExpandedRole, QByteArrayLiteral("thinkingExpanded")},
+        {ThinkingMsRole, QByteArrayLiteral("thinkingMs")},
+    };
 }
 
 // Своя база без ключа — это локальный сервер (Ollama и подобные): он ключа
@@ -167,6 +533,62 @@ void ChatController::setEffort(const QString &effort)
     m_settings.effort = value;
     m_settings.save();
     emit settingsChanged();
+}
+
+// Плотность ленты — состояние модели: от неё зависит, раскрыты ли карточки
+// и размышления. «Подробная» раскрывает уже накопленное, не дожидаясь новых
+// записей, поэтому по строкам идёт один dataChanged.
+void ChatController::setDensity(const QString &density)
+{
+    const QString value = AiSettings::normalizeDensity(density);
+    if (value == m_settings.density)
+        return;
+    m_settings.density = value;
+    m_settings.save();
+
+    const bool detailed = value == QLatin1String("detailed");
+    for (int row = 0; row < m_messages.size(); ++row) {
+        Message &message = m_messages[row];
+        bool changed = false;
+        if (detailed && message.kind == QLatin1String("tool") && !message.toolExpanded) {
+            message.toolExpanded = true;
+            changed = true;
+        }
+        if (detailed && !message.thinking.isEmpty() && !message.thinkingExpanded) {
+            message.thinkingExpanded = true;
+            changed = true;
+        }
+        if (!changed)
+            continue;
+        const QModelIndex index_ = index(row);
+        emit dataChanged(index_, index_, {ToolExpandedRole, ThinkingExpandedRole});
+    }
+
+    emit settingsChanged();
+}
+
+void ChatController::toggleTool(int row)
+{
+    if (row < 0 || row >= m_messages.size())
+        return;
+    Message &message = m_messages[row];
+    if (message.kind != QLatin1String("tool"))
+        return;
+    message.toolExpanded = !message.toolExpanded;
+    const QModelIndex changed = index(row);
+    emit dataChanged(changed, changed, {ToolExpandedRole});
+}
+
+void ChatController::toggleThinking(int row)
+{
+    if (row < 0 || row >= m_messages.size())
+        return;
+    Message &message = m_messages[row];
+    if (message.thinking.isEmpty())
+        return;
+    message.thinkingExpanded = !message.thinkingExpanded;
+    const QModelIndex changed = index(row);
+    emit dataChanged(changed, changed, {ThinkingExpandedRole});
 }
 
 void ChatController::applySettings(const QString &apiKey, const QString &baseUrl,
@@ -292,12 +714,90 @@ void ChatController::send(const QString &text, const QString &contextName,
     m_contextName = contextName;
     m_contextText = contextText;
     m_stepMessages = QJsonArray();
+    m_calls = QJsonArray();
     m_step = 0;
 
-    m_answerRow = appendMessage(QStringLiteral("assistant"), QString(), true);
+    m_answerRow = beginAnswerRow();
     setBusy(true);
     setStatus(QStringLiteral("думает…"));
     postStep();
+}
+
+int ChatController::debugAppend(const QString &kind, const QString &text)
+{
+    return appendMessage(kind, text);
+}
+
+// Все виды записей ленты разом: нужны, чтобы проверить вёрстку скриншотом
+// (CHUI_DEBUG_AI_FEED=1 CHUI_DEBUG_SHOT=/tmp/feed.png), не тратя токены.
+void ChatController::debugSeedFeed()
+{
+    appendMessage(QStringLiteral("user"),
+                  QStringLiteral("Лента чата прыгает при скролле — почему и как поправить "
+                                 "автоскролл в ListView?"));
+
+    // "short" — только вопрос и ответ: так на снимке видно пузырь пользователя
+    // (иначе лента прокручена вниз и он уходит за верхний край).
+    if (qEnvironmentVariable("CHUI_DEBUG_AI_FEED") == QLatin1String("short"))
+        return;
+
+    const QString answer = QStringLiteral(
+        "## Причина\n"
+        "`positionViewAtEnd()` вызывается раньше, чем **contentHeight** успевает "
+        "пересчитаться после вставки строки.\n\n"
+        "```qml\n"
+        "ListView {\n"
+        "    onContentHeightChanged: stickToBottom()\n"
+        "}\n"
+        "```\n\n"
+        "- держите низ только пока `atYEnd`, иначе пользователь не прочтёт историю;\n"
+        "- после `Qt.callLater` проверяйте позицию ещё раз.");
+    const int row = appendMessage(QStringLiteral("assistant"), answer);
+    m_messages[row].thinking =
+        QStringLiteral("Смотрю делегат: positionViewAtEnd() двигает позицию раньше, "
+                       "чем contentHeight пересчитан по новым делегатам…");
+    m_messages[row].thinkingMs = 2400;
+    m_messages[row].thinkingExpanded = m_settings.density == QLatin1String("detailed");
+    const QModelIndex changed = index(row);
+    emit dataChanged(changed, changed, {ThinkingRole, ThinkingMsRole, ThinkingExpandedRole});
+
+    appendToolResult(QStringLiteral("search_text"),
+                     QStringLiteral("qml/ChatPanel.qml:547: model: messageBody.visible ? "
+                                    "messageRow.blocks : []\n"
+                                    "qml/ChatPanel.qml:799: visible: messageRow.pending"),
+                     180, true);
+    appendToolResult(QStringLiteral("read_file"),
+                     QStringLiteral("нет такого файла: qml/ChatPane.qml"), 8, false);
+    appendMessage(QStringLiteral("error"),
+                  QStringLiteral("HTTP 401 · Unauthorized — проверьте ключ в настройках AI."));
+}
+
+// Порядок ленты текстом: проверяется машинно, потому что глазами видно только
+// то, что попало в видимую область.
+QString ChatController::debugDumpFeed() const
+{
+    QString out;
+    int lastTool = -1;
+    int lastAssistant = -1;
+    for (int row = 0; row < m_messages.size(); ++row) {
+        const Message &message = m_messages.at(row);
+        if (message.kind == QLatin1String("tool"))
+            lastTool = row;
+        if (message.kind == QLatin1String("assistant") && !message.text.isEmpty())
+            lastAssistant = row;
+        out += QStringLiteral("%1|%2|pending=%3|tool=%4|%5\n")
+                   .arg(row)
+                   .arg(message.kind)
+                   .arg(int(message.pending))
+                   .arg(message.toolName.isEmpty() ? QStringLiteral("-") : message.toolName)
+                   .arg(message.text.simplified().left(60));
+    }
+    // Ответ хода должен оказаться под его карточками: это и есть проверка.
+    out += QStringLiteral("ORDER lastAssistant=%1 lastTool=%2 answerBelowTools=%3\n")
+               .arg(lastAssistant)
+               .arg(lastTool)
+               .arg(int(lastAssistant < 0 || lastTool < 0 || lastAssistant > lastTool));
+    return out;
 }
 
 void ChatController::clear()
@@ -321,6 +821,14 @@ void ChatController::cancel()
         reply->abort();
         reply->deleteLater();
     }
+    // Команда агента тоже должна умереть: иначе «стоп» оставлял бы дочерний
+    // процесс (и всех его потомков) работать в фоне.
+    abortCommand();
+    // Новое поколение хода: готовая карточка/ответ, посчитанные в потоке агента
+    // для отменённого шага, в ленту уже не попадут (см. applyAnswer,
+    // appendToolCardAsync, completeCallAsync).
+    ++m_toolSeq;
+    m_calls = QJsonArray();
     m_stepMessages = QJsonArray();
     setBusy(false);
 
@@ -328,21 +836,193 @@ void ChatController::cancel()
     for (int row = 0; row < m_messages.size(); ++row) {
         if (!m_messages.at(row).pending)
             continue;
-        if (m_messages.at(row).text.isEmpty())
-            m_messages[row].text = QStringLiteral("остановлено");
-        m_messages[row].pending = false;
-        const QModelIndex changed = index(row);
-        emit dataChanged(changed, changed, {TextRole, ThinkingRole, PendingRole});
+        const QString text = m_messages.at(row).text.isEmpty()
+                                 ? QStringLiteral("остановлено")
+                                 : m_messages.at(row).text;
+        setMessageText(row, text, m_messages.at(row).thinking, false);
     }
+    // Ход отменён: писать в эту строку больше некому.
+    m_answerRow = -1;
 }
 
 int ChatController::appendMessage(const QString &kind, const QString &text, bool pending)
 {
     const int row = m_messages.size();
     beginInsertRows(QModelIndex(), row, row);
-    m_messages.append(Message{kind, text, QString(), pending});
+    Message message;
+    message.kind = kind;
+    message.text = text;
+    message.pending = pending;
+    // Короткий текст (вопрос, служебная запись) разбираем сразу: это дёшево
+    // и лента не мигает «сырым» текстом. Длинный — в пуле агента.
+    if (text.size() <= kSyncMarkdownLimit)
+        message.blocks = Markdown::blocks(text);
+    m_messages.append(message);
     endInsertRows();
+    if (text.size() > kSyncMarkdownLimit)
+        updateBlocks(row, text);
     return row;
+}
+
+// Текст и его блоки markdown не должны разъезжаться: пишем их только здесь.
+// Параметры — по значению, чтобы вызов вида setMessageText(row, msg.text, …)
+// не присваивал строке её же саму.
+void ChatController::setMessageText(int row, const QString &text, const QString &thinking, bool pending,
+                                   int thinkingMs)
+{
+    if (row < 0 || row >= m_messages.size())
+        return;
+
+    Message &message = m_messages[row];
+    message.text = text;
+    message.thinking = thinking;
+    message.pending = pending;
+    // 0 — «неизвестно»: при отмене и правках текста длительность не сбрасываем.
+    if (thinkingMs > 0)
+        message.thinkingMs = thinkingMs;
+    // В «Подробной» плотности размышления раскрыты сразу — как и вывод
+    // инструментов (см. appendToolCard). Состояние всё равно в модели.
+    if (m_settings.density == QLatin1String("detailed") && !thinking.isEmpty())
+        message.thinkingExpanded = true;
+
+    // Блоки — через updateBlocks: короткий текст разбирается здесь же,
+    // длинный — в пуле агента (сигнал придёт отдельно, см. updateBlocks).
+    updateBlocks(row, text);
+
+    const QModelIndex changed = index(row);
+    emit dataChanged(changed, changed,
+                     {TextRole, ThinkingRole, PendingRole, BlocksRole, ThinkingMsRole,
+                      ThinkingExpandedRole});
+}
+
+// Markdown::blocks с подсветкой кода пробегает текст посимвольно. Для длинного
+// текста это заметный кусок работы, и делать его в UI-потоке значит морозить
+// ленту и редактор. Поэтому длинный текст разбирается в пуле агента, а в модель
+// приезжает одно dataChanged(BlocksRole). Лента при этом не пустует: пока блоков
+// нет, делегат показывает сырой текст (см. ChatPanel).
+void ChatController::updateBlocks(int row, const QString &text)
+{
+    if (row < 0 || row >= m_messages.size())
+        return;
+
+    if (text.size() <= kSyncMarkdownLimit) {
+        // Синхронная ветка сигнал не шлёт: вызывающий сообщает о смене строки
+        // одним dataChanged со всеми ролями (см. setMessageText).
+        m_messages[row].blocks = Markdown::blocks(text);
+        return;
+    }
+
+    // Старые блоки чужого текста не показываем: пусть делегат возьмёт сырой текст.
+    m_messages[row].blocks.clear();
+    const QModelIndex changed = index(row);
+    emit dataChanged(changed, changed, {BlocksRole});
+
+    auto *watcher = new QFutureWatcher<QVariantList>(this);
+    connect(watcher, &QFutureWatcher<QVariantList>::finished, this,
+            [this, watcher, row, text] {
+                const QVariantList blocks = watcher->result();
+                watcher->deleteLater();
+                // Строку могли убрать, переписать или сбросить ленту целиком:
+                // блоки от прежней версии текста её не перерисовывают.
+                if (row >= m_messages.size() || m_messages.at(row).text != text)
+                    return;
+                m_messages[row].blocks = blocks;
+                const QModelIndex done = index(row);
+                emit dataChanged(done, done, {BlocksRole});
+            });
+    watcher->setFuture(QtConcurrent::run(m_agentPool, [text] { return Markdown::blocks(text); }));
+}
+
+// Ответ модели — это текст целиком, а Markdown::blocks с подсветкой кода
+// пробегает по нему посимвольно. Для длинного ответа это заметный кусок работы,
+// и делать его в UI-потоке значит морозить ленту и редактор. Считаем в потоке
+// агента, а в модель пишем уже готовые блоки: одно dataChanged, без разбора.
+void ChatController::applyAnswer(int row, const QString &text, const QString &thinking,
+                                 int thinkingMs)
+{
+    if (row < 0 || row >= m_messages.size())
+        return;
+
+    const quint64 seq = m_toolSeq;
+    auto *watcher = new QFutureWatcher<QVariantList>(this);
+    connect(watcher, &QFutureWatcher<QVariantList>::finished, this,
+            [this, watcher, seq, row, text, thinking, thinkingMs] {
+                const QVariantList blocks = watcher->result();
+                watcher->deleteLater();
+                // Ход отменён или начался новый — строка уже закрыта (cancel()
+                // гасит pending) либо лента сброшена: писать некуда.
+                if (seq != m_toolSeq || row >= m_messages.size())
+                    return;
+                if (m_messages.at(row).kind != QLatin1String("assistant")
+                    || !m_messages.at(row).pending)
+                    return;
+
+                Message &message = m_messages[row];
+                message.text = text;
+                message.thinking = thinking;
+                message.pending = false;
+                message.blocks = blocks;
+                if (thinkingMs > 0)
+                    message.thinkingMs = thinkingMs;
+                if (m_settings.density == QLatin1String("detailed") && !thinking.isEmpty())
+                    message.thinkingExpanded = true;
+
+                const QModelIndex changed = index(row);
+                emit dataChanged(changed, changed,
+                                 {TextRole, ThinkingRole, PendingRole, BlocksRole,
+                                  ThinkingMsRole, ThinkingExpandedRole});
+            });
+    watcher->setFuture(QtConcurrent::run(m_agentPool, [text] { return Markdown::blocks(text); }));
+}
+
+// Строка ответа шага: всегда новая и всегда в конце ленты. Шаг агента — это
+// карточки инструментов, и текст ответа должен лечь под ними. Одна строка на
+// весь ход («создали в send(), дописали в конце») давала ровно тот симптом,
+// ради которого это переписано: карточки видны, ответа нет — он дописывался
+// в строку, оставшуюся выше карточек, а лента держится за низ.
+int ChatController::beginAnswerRow()
+{
+    removeEmptyAnswerRow();
+    m_answerRow = appendMessage(QStringLiteral("assistant"), QString(), true);
+    return m_answerRow;
+}
+
+// Незавершённая пустая заглушка («думает…» без текста) в ленте не нужна:
+// следующий шаг открывает свою. Непустую не трогаем — в ней уже ответ.
+void ChatController::removeEmptyAnswerRow()
+{
+    const int row = m_answerRow;
+    m_answerRow = -1;
+    if (row < 0 || row >= m_messages.size())
+        return;
+    const Message &message = m_messages.at(row);
+    if (message.kind != QLatin1String("assistant") || !message.pending || !message.text.isEmpty())
+        return;
+    beginRemoveRows(QModelIndex(), row, row);
+    m_messages.remove(row);
+    endRemoveRows();
+}
+
+// Закрыть шаг без нового текста (ошибка запроса, отмена): индикатор «…»
+// не должен крутиться вечно, а пустая строка — остаться в ленте.
+void ChatController::finishAnswerRow()
+{
+    const int row = m_answerRow;
+    if (row < 0 || row >= m_messages.size()) {
+        m_answerRow = -1;
+        return;
+    }
+    const Message message = m_messages.at(row); // копия: setMessageText меняет ту же строку
+    if (!message.pending) {
+        m_answerRow = -1;
+        return;
+    }
+    if (message.text.isEmpty()) {
+        removeEmptyAnswerRow();
+        return;
+    }
+    setMessageText(row, message.text, message.thinking, false);
+    m_answerRow = -1;
 }
 
 void ChatController::setBusy(bool busy)
@@ -395,6 +1075,9 @@ QByteArray ChatController::buildBody() const
             continue;
         if (message.text.isEmpty())
             continue;
+        // Преамбула шага с вызовами уже есть в m_stepMessages — не дублируем.
+        if (message.preamble)
+            continue;
         QString content = message.text;
         // Контекст файла прикладываем к последнему вопросу пользователя.
         // Сравнивать с m_messages.size()-1 нельзя: после вопроса уже добавлена
@@ -433,10 +1116,10 @@ QByteArray ChatController::buildBody() const
     return QJsonDocument(body).toJson(QJsonDocument::Compact);
 }
 
-void ChatController::handleReply(const QByteArray &payload, QNetworkReply *reply, int row)
+// Разбор ответа: handleStep отдаёт уже разобранный JSON, чтобы тело ответа
+// (оно бывает в сотни килобайт) не парсилось второй раз.
+void ChatController::handleReply(const QJsonObject &root, QNetworkReply *reply, int row)
 {
-    const QJsonObject root = QJsonDocument::fromJson(payload).object();
-
     QString answer;
     QString thinking;
     const QJsonArray choices = root.value(QStringLiteral("choices")).toArray();
@@ -476,14 +1159,15 @@ void ChatController::handleReply(const QByteArray &payload, QNetworkReply *reply
         setStatus(defaultStatus());
     }
 
-    if (row < 0 || row >= m_messages.size())
-        return;
-
-    m_messages[row].text = answer.trimmed();
-    m_messages[row].thinking = thinking.trimmed();
-    m_messages[row].pending = false;
-    const QModelIndex changed = index(row);
-    emit dataChanged(changed, changed, {TextRole, ThinkingRole, PendingRole});
+    // Текст, мысли и блоки markdown пишутся одной точкой (guard внутри).
+    // Размышления приезжают вместе с ответом (stream выключен), поэтому их
+    // длительность — это время всего запроса: модель сначала думает, потом пишет.
+    const int thinkingMs = thinking.trimmed().isEmpty() || !m_stepClock.isValid()
+                               ? 0
+                               : int(m_stepClock.elapsed());
+    // Блоки markdown для длинного ответа считаются в потоке агента: UI-поток
+    // в это время продолжает рисовать ленту и редактор.
+    applyAnswer(row, answer.trimmed(), thinking.trimmed(), thinkingMs);
 }
 
 void ChatController::setProjectRoot(const QString &root)
@@ -553,155 +1237,339 @@ QJsonArray ChatController::toolsSchema() const
                         {QStringLiteral("content"),
                          QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}}}},
             QJsonArray{QStringLiteral("path"), QStringLiteral("content")}));
+        // Запуск команд — только при полном доступе: это выполнение произвольного
+        // кода на машине пользователя, к тому же класс прав не меньше, чем у записи.
+        tools.append(makeTool(
+            QStringLiteral("run_command"),
+            QStringLiteral("Выполнить shell-команду в корне проекта и вернуть вывод "
+                           "(stdout+stderr). Для сборки, тестов, git. Таймаут — до 120 с "
+                           "(timeout_sec), вывод больше 256 КБ обрезается, "
+                           "повышение прав (sudo) запрещено."),
+            QJsonObject{{QStringLiteral("command"),
+                         QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}}},
+                        {QStringLiteral("timeout_sec"),
+                         QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")}}}},
+            QJsonArray{QStringLiteral("command")}));
     }
     return tools;
 }
 
-QString ChatController::resolveInProject(const QString &path, bool *ok) const
+// Карточка инструмента. Сводка и блоки приходят готовыми из ToolFeed: весь
+// разбор markdown живёт в потоке агента, а UI-поток только вставляет строку.
+int ChatController::appendToolCard(const QString &name, const ToolFeed &feed, int elapsedMs,
+                                   bool ok)
 {
-    const QString root = QDir(m_projectRoot).absolutePath();
-    QString relative = path.trimmed();
-    if (relative.startsWith(QLatin1Char('/')))
-        relative = QDir(root).relativeFilePath(relative);
-    const QString absolute = QDir::cleanPath(QDir(root).absoluteFilePath(relative));
-    const bool inside = absolute == root || absolute.startsWith(root + QLatin1Char('/'));
-    if (ok)
-        *ok = inside;
-    return inside ? absolute : QString();
+    const int row = m_messages.size();
+    beginInsertRows(QModelIndex(), row, row);
+    Message message;
+    message.kind = QStringLiteral("tool");
+    message.text = feed.text;
+    message.blocks = feed.blocks;
+    message.toolName = name;
+    message.toolSummary = feed.summary;
+    message.toolMs = elapsedMs;
+    message.toolOk = ok;
+    // В «Подробной» плотности карточки раскрыты сразу — состояние всё равно
+    // в модели, делегат его только читает (reuseItems).
+    message.toolExpanded = m_settings.density == QLatin1String("detailed");
+    m_messages.append(message);
+    endInsertRows();
+    return row;
 }
 
-namespace {
-
-// Обрезка длинных ответов инструмента: модель не должна получать мегабайты.
-QString clip(const QString &text, int limit)
+// Синхронный путь — только для отладочной ленты (CHUI_DEBUG_AI_FEED): в рабочем
+// цикле агента вывод всегда готовится в его потоке.
+int ChatController::appendToolResult(const QString &name, const QString &output, int elapsedMs,
+                                     bool ok)
 {
-    return text.size() > limit ? text.left(limit) + QStringLiteral("\n… ответ обрезан") : text;
+    return appendToolCard(name, prepareToolFeed(output), elapsedMs, ok);
 }
 
-bool isNoisyDir(const QString &dirPath)
+// Вывод готовится в потоке агента, карточка вставляется по его finished.
+// UI-поток за это время свободен: лента и редактор не замирают ни на шаге
+// «прочитай файл», ни на `run_command`, вернувшем мегабайт лога.
+void ChatController::appendToolCardAsync(const QString &name, const QString &output,
+                                         int elapsedMs, bool ok)
 {
-    static const QStringList skip{QStringLiteral("/.git"), QStringLiteral("/build"),
-                                  QStringLiteral("/.cache")};
-    for (const QString &part : skip) {
-        if (dirPath.contains(part))
-            return true;
-    }
-    return false;
+    const quint64 seq = ++m_toolSeq;
+    auto *watcher = new QFutureWatcher<ToolFeed>(this);
+    connect(watcher, &QFutureWatcher<ToolFeed>::finished, this,
+            [this, watcher, seq, name, elapsedMs, ok] {
+                const ToolFeed feed = watcher->result();
+                watcher->deleteLater();
+                if (seq != m_toolSeq)
+                    return; // ход отменён или начался новый — карточка устарела
+                appendToolCard(name, feed, elapsedMs, ok);
+            });
+    watcher->setFuture(QtConcurrent::run(m_agentPool, prepareToolFeed, output));
 }
 
-} // namespace
-
-QString ChatController::runTool(const QString &name, const QJsonObject &arguments) const
+// Файловые инструменты считаются в пуле потоков, а не в UI-потоке: search_text
+// обходит тысячи файлов, read_file читает мегабайты — синхронный вызов замирал
+// бы на всё это время. Шаговый цикл продолжается из finished, как и у run_command.
+void ChatController::startFileTool(const QJsonObject &call, const QString &name,
+                                   const QJsonObject &arguments)
 {
-    if (!toolsEnabled())
-        return QStringLiteral("инструменты недоступны: нужен режим «Агент» и открытый проект");
+    // Снимок контекста: рабочий поток не имеет права читать поля контроллера.
+    const ToolContext context{m_projectRoot, m_settings.access};
+    const quint64 seq = ++m_toolSeq;
 
-    const QString path = arguments.value(QStringLiteral("path")).toString();
-    bool inside = false;
+    auto *watcher = new QFutureWatcher<ToolOutcome>(this);
+    connect(watcher, &QFutureWatcher<ToolOutcome>::finished, this, [this, watcher, seq, call] {
+        const ToolOutcome outcome = watcher->result();
+        watcher->deleteLater();
 
-    if (name == QLatin1String("list_dir")) {
-        const QString dirPath = resolveInProject(path, &inside);
-        if (!inside)
-            return QStringLiteral("путь вне проекта: %1").arg(path);
-        const QDir dir(dirPath);
-        if (!dir.exists())
-            return QStringLiteral("нет такого каталога: %1").arg(path);
-        QStringList lines;
-        const QFileInfoList entries = dir.entryInfoList(QDir::AllEntries | QDir::NoDotAndDotDot,
-                                                       QDir::DirsFirst | QDir::Name);
-        for (const QFileInfo &info : entries) {
-            if (lines.size() >= 200) {
-                lines.append(QStringLiteral("… список обрезан"));
-                break;
-            }
-            lines.append(info.isDir() ? info.fileName() + QLatin1Char('/') : info.fileName());
+        // Пока задача считалась, мог наступить «стоп» или новый ход: результат
+        // устаревшего запуска в чужой шаг не пишем. Сравнение по номеру, а не по
+        // указателю — брошенные задачи доживают свой век в пуле потоков.
+        if (seq != m_toolSeq)
+            return;
+
+        const int elapsedMs = int(m_toolClock.elapsed());
+        const QString toolName = call.value(QStringLiteral("function"))
+                                     .toObject()
+                                     .value(QStringLiteral("name"))
+                                     .toString();
+        // Тот же журнал, что у SEQ: видно, что инструмент отработал в фоне и
+        // сколько занял, — без него асинхронную ветку не проверить из консоли.
+        qInfo("[INFO] TOOL %s ok=%d %dms", qUtf8Printable(toolName), int(outcome.ok), elapsedMs);
+        if (!m_busy) {
+            // Гонка с «стоп»: шаг уже не наш, но карточка остаётся — иначе в ленте
+            // был бы вызов без вывода (так же поступает убитая run_command).
+            ToolFeed stopped;
+            stopped.text = QStringLiteral("```\n[остановлено]\n```");
+            stopped.blocks = Markdown::blocks(stopped.text);
+            appendToolCard(toolName.isEmpty() ? QStringLiteral("tool") : toolName, stopped,
+                           elapsedMs, false);
+            return;
         }
-        return lines.isEmpty() ? QStringLiteral("каталог пуст") : lines.join(QLatin1Char('\n'));
+        completeCall(call, outcome.output, outcome.feed, elapsedMs, outcome.ok);
+        runNextCall();
+    });
+
+    // Свой пул агента, а не глобальный: долгий search_text не отнимает потоки
+    // у остального приложения и не встаёт в очередь за чужими задачами.
+    watcher->setFuture(QtConcurrent::run(m_agentPool, runFileTool, context, name, arguments));
+}
+
+// Один завершённый вызов: карточка в ленте + дословный ответ инструмента в
+// рабочий диалог шага (без этого следующий запрос упрётся в «tool_calls
+// missing»). Модели уходит обрезанный вывод — карточка живёт своей жизнью.
+void ChatController::completeCall(const QJsonObject &call, const QString &output,
+                                  const ToolFeed &feed, int elapsedMs, bool ok)
+{
+    const QString name = call.value(QStringLiteral("function"))
+                             .toObject()
+                             .value(QStringLiteral("name"))
+                             .toString();
+    m_stepMessages.append(QJsonObject{
+        {QStringLiteral("role"), QStringLiteral("tool")},
+        {QStringLiteral("tool_call_id"), call.value(QStringLiteral("id")).toString()},
+        {QStringLiteral("content"), clip(output, kToolClipLimit)},
+    });
+    appendToolCard(name.isEmpty() ? QStringLiteral("tool") : name, feed, elapsedMs, ok);
+}
+
+// run_command: вывод бывает в сотни килобайт — карточка готовится в фоне,
+// шаговый цикл продолжается из finished (порядок шага не меняется).
+void ChatController::completeCallAsync(const QJsonObject &call, const QString &output,
+                                       int elapsedMs, bool ok)
+{
+    const QString name = call.value(QStringLiteral("function"))
+                             .toObject()
+                             .value(QStringLiteral("name"))
+                             .toString();
+    m_stepMessages.append(QJsonObject{
+        {QStringLiteral("role"), QStringLiteral("tool")},
+        {QStringLiteral("tool_call_id"), call.value(QStringLiteral("id")).toString()},
+        {QStringLiteral("content"), clip(output, kToolClipLimit)},
+    });
+
+    const quint64 seq = ++m_toolSeq;
+    auto *watcher = new QFutureWatcher<ToolFeed>(this);
+    connect(watcher, &QFutureWatcher<ToolFeed>::finished, this,
+            [this, watcher, seq, name, elapsedMs, ok] {
+                const ToolFeed feed = watcher->result();
+                watcher->deleteLater();
+                if (seq == m_toolSeq)
+                    appendToolCard(name.isEmpty() ? QStringLiteral("tool") : name, feed,
+                                   elapsedMs, ok);
+                // Шаговый цикл продолжается только из finished: следующий вызов
+                // стартует после того, как карточка этого уже в ленте.
+                if (m_busy)
+                    runNextCall();
+                else if (seq == m_toolSeq)
+                    setBusy(false);
+            });
+    watcher->setFuture(QtConcurrent::run(m_agentPool, prepareToolFeed, output));
+}
+
+// Пустая строка — команду запускать можно, иначе причина отказа. Отказ уходит
+// модели текстом: она поправит вызов, а пользователь увидит, почему нельзя.
+QString ChatController::commandRefusal(const QString &command) const
+{
+    const QString trimmed = command.trimmed();
+    if (trimmed.isEmpty())
+        return QStringLiteral("пустая команда");
+    if (m_settings.access != QLatin1String("full"))
+        return QStringLiteral("запуск команд запрещён: доступ «Спрашивать». "
+                              "Предложи команду текстом.");
+    // Повышение прав — единственная проверка, которая не про политику доступа,
+    // а про безопасность машины: sudo в неинтерактивном процессе всё равно
+    // повиснет на запросе пароля.
+    static const QRegularExpression elevated(
+        QStringLiteral("(^|[\\s;&|])(sudo|su|doas|pkexec)([\\s;&|]|$)"));
+    if (elevated.match(trimmed).hasMatch())
+        return QStringLiteral("команды с повышением прав (sudo/su/doas/pkexec) агент не "
+                              "выполняет: покажи её текстом, пользователь запустит сам");
+    return {};
+}
+
+void ChatController::startCommand(const QString &command, const QJsonObject &call, int timeoutMs)
+{
+    const QString refusal = commandRefusal(command);
+    if (!refusal.isEmpty()) {
+        qInfo("[INFO] COMMAND refused: %s", qUtf8Printable(refusal.left(60)));
+        completeCallAsync(call, refusal, 0, false);
+        return;
     }
 
-    if (name == QLatin1String("read_file")) {
-        const QString filePath = resolveInProject(path, &inside);
-        if (!inside)
-            return QStringLiteral("путь вне проекта: %1").arg(path);
-        QFile file(filePath);
-        if (!file.open(QIODevice::ReadOnly | QIODevice::Text))
-            return QStringLiteral("не открылся %1: %2").arg(path, file.errorString());
-        const QStringList all = QString::fromUtf8(file.readAll()).split(QLatin1Char('\n'));
-        int first = arguments.value(QStringLiteral("start_line")).toInt(1);
-        int last = arguments.value(QStringLiteral("end_line")).toInt(0);
-        first = qBound(1, first, qMax(1, all.size()));
-        if (last <= 0 || last > all.size())
-            last = all.size();
-        if (first > last)
-            return QStringLiteral("пустой диапазон строк: %1-%2").arg(first).arg(last);
-        last = qMin(last, first + 399);
-        QStringList numbered;
-        for (int i = first; i <= last; ++i)
-            numbered.append(QStringLiteral("%1|%2").arg(i, 5).arg(all.at(i - 1)));
-        const QString head = QStringLiteral("%1 (строки %2-%3 из %4)")
-                                 .arg(path)
-                                 .arg(first)
-                                 .arg(last)
-                                 .arg(all.size());
-        return clip(head + QLatin1Char('\n') + numbered.join(QLatin1Char('\n')), 12000);
+    m_commandCall = call;
+    m_commandText = command;
+    m_commandOutput.clear();
+    m_commandTruncated = false;
+    m_commandTimedOut = false;
+    m_commandTimeoutMs = timeoutMs;
+
+    m_command = new QProcess(this);
+    m_command->setWorkingDirectory(m_projectRoot);
+    m_command->setProcessEnvironment(commandEnvironment());
+    // stdout и stderr в один поток: модели важен порядок, а не канал.
+    m_command->setProcessChannelMode(QProcess::MergedChannels);
+#ifdef Q_OS_UNIX
+    // Своя группа процессов: «стоп» и таймаут убивают и потомков — make → gcc
+    // не должны доживать до конца сборки после того, как пользователь ушёл.
+    m_command->setChildProcessModifier([] { ::setsid(); });
+#endif
+    connect(m_command, &QProcess::readyRead, this, &ChatController::drainCommand);
+    connect(m_command, &QProcess::finished, this,
+            [this](int exitCode, QProcess::ExitStatus status) {
+                // Вывод после finished дочитываем: хвост мог прийти вместе с ним.
+                drainCommand();
+                finishCommand(exitCode, status == QProcess::CrashExit, QString());
+            });
+    connect(m_command, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
+        if (error != QProcess::FailedToStart || !m_command)
+            return;
+        const QString reason = m_command->errorString();
+        finishCommand(-1, false, reason);
+    });
+
+    if (!m_commandTimeout) {
+        m_commandTimeout = new QTimer(this);
+        m_commandTimeout->setSingleShot(true);
+        connect(m_commandTimeout, &QTimer::timeout, this, [this] {
+            if (!m_command)
+                return;
+            qInfo("[INFO] COMMAND timeout %dms", m_commandTimeoutMs);
+            // Гасим процесс и закрываем вызов сами: после SIGKILL группе
+            // finished может уже не прийти, а карточка с «таймаут» нужна.
+            abortCommand();
+            finishCommand(-1, true, QString());
+        });
+    }
+    m_commandTimeout->start(timeoutMs);
+    m_command->start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), command});
+}
+
+// Чтение порциями: `yes` или `cat` мегабайтного лога не должны съесть память.
+// Потолок — kMaxCommandBytes, о срезе честно пишем в карточке.
+void ChatController::drainCommand()
+{
+    if (!m_command)
+        return;
+    m_commandOutput += m_command->readAllStandardOutput();
+    if (m_commandOutput.size() <= kMaxCommandBytes)
+        return;
+    m_commandOutput.truncate(kMaxCommandBytes);
+    m_commandTruncated = true;
+}
+
+void ChatController::finishCommand(int exitCode, bool timedOut, const QString &startError)
+{
+    if (m_commandTimeout)
+        m_commandTimeout->stop();
+    if (m_command) {
+        QProcess *process = m_command;
+        m_command = nullptr;
+        process->disconnect(this);
+        process->deleteLater();
     }
 
-    if (name == QLatin1String("search_text")) {
-        const QString query = arguments.value(QStringLiteral("query")).toString();
-        if (query.isEmpty())
-            return QStringLiteral("пустой запрос");
-        const QString dirPath = resolveInProject(path, &inside);
-        if (!inside)
-            return QStringLiteral("путь вне проекта: %1").arg(path);
-        static const QStringList filters{QStringLiteral("*.cpp"),  QStringLiteral("*.h"),
-                                         QStringLiteral("*.c"),    QStringLiteral("*.qml"),
-                                         QStringLiteral("*.md"),   QStringLiteral("*.txt"),
-                                         QStringLiteral("*.json"), QStringLiteral("*.ini"),
-                                         QStringLiteral("*.sh")};
-        const QDir base(dirPath);
-        QStringList hits;
-        int scanned = 0;
-        QDirIterator it(dirPath, filters, QDir::Files, QDirIterator::Subdirectories);
-        while (it.hasNext() && hits.size() < 60 && scanned < 3000) {
-            const QString filePath = it.next();
-            if (isNoisyDir(filePath))
-                continue;
-            QFile file(filePath);
-            if (!file.open(QIODevice::ReadOnly | QIODevice::Text))
-                continue;
-            ++scanned;
-            const QStringList lines = QString::fromUtf8(file.readAll()).split(QLatin1Char('\n'));
-            for (int i = 0; i < lines.size() && hits.size() < 60; ++i) {
-                if (!lines.at(i).contains(query, Qt::CaseInsensitive))
-                    continue;
-                hits.append(QStringLiteral("%1:%2: %3")
-                                .arg(base.relativeFilePath(filePath))
-                                .arg(i + 1)
-                                .arg(lines.at(i).trimmed().left(160)));
-            }
-        }
-        return hits.isEmpty() ? QStringLiteral("не найдено: %1").arg(query)
-                              : clip(hits.join(QLatin1Char('\n')), 12000);
+    const QJsonObject call = m_commandCall;
+    m_commandCall = QJsonObject();
+    const int elapsedMs = int(m_toolClock.elapsed());
+
+    QString output = QString::fromUtf8(m_commandOutput);
+    if (m_commandTruncated)
+        output += QStringLiteral("\n… вывод обрезан");
+    if (!startError.isEmpty())
+        output = QStringLiteral("не запустилось: %1").arg(startError);
+    else if (timedOut)
+        output = QStringLiteral("таймаут %1 с").arg(qMax(1, m_commandTimeoutMs / 1000));
+
+    const bool ok = startError.isEmpty() && !timedOut && exitCode == 0;
+    qInfo("[INFO] COMMAND exit=%d ok=%d %dms", exitCode, int(ok), elapsedMs);
+    completeCallAsync(call, output, elapsedMs, ok);
+}
+
+// Убивает команду вместе с её группой процессов (таймаут, «стоп», новый ход).
+void ChatController::abortCommand()
+{
+    if (m_commandTimeout)
+        m_commandTimeout->stop();
+    if (!m_command)
+        return;
+    QProcess *process = m_command;
+    m_command = nullptr;
+    process->disconnect(this);
+    process->kill();
+    process->deleteLater();
+}
+
+// Вызовы шага идут строго по очереди: следующий стартует из finished
+// предыдущего, поэтому порядок карточек совпадает с порядком calls.
+void ChatController::runNextCall()
+{
+    if (!m_busy)
+        return; // ход отменён: новый шаг начинать не для кого
+    if (m_callIndex >= m_calls.size()) {
+        postStep();
+        return;
     }
 
-    if (name == QLatin1String("write_file")) {
-        if (m_settings.access != QLatin1String("full"))
-            return QStringLiteral("запись запрещена: доступ «Спрашивать». Покажи правку текстом.");
-        const QString filePath = resolveInProject(path, &inside);
-        if (!inside)
-            return QStringLiteral("путь вне проекта: %1").arg(path);
-        if (!QDir().mkpath(QFileInfo(filePath).absolutePath()))
-            return QStringLiteral("не создался каталог для %1").arg(path);
-        QFile file(filePath);
-        if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate))
-            return QStringLiteral("не записался %1: %2").arg(path, file.errorString());
-        const QByteArray content = arguments.value(QStringLiteral("content")).toString().toUtf8();
-        if (file.write(content) != content.size())
-            return QStringLiteral("запись %1 прервалась").arg(path);
-        return QStringLiteral("записано: %1 (%2 байт)").arg(path).arg(content.size());
-    }
+    const QJsonObject call = m_calls.at(m_callIndex++).toObject();
+    const QJsonObject function = call.value(QStringLiteral("function")).toObject();
+    const QString name = function.value(QStringLiteral("name")).toString();
+    const QJsonObject arguments =
+        QJsonDocument::fromJson(function.value(QStringLiteral("arguments")).toString().toUtf8())
+            .object();
 
-    return QStringLiteral("неизвестный инструмент: %1").arg(name);
+    setStatus(QStringLiteral("шаг %1 · %2").arg(m_step).arg(name));
+    m_toolClock.start();
+
+    if (name == QLatin1String("run_command")) {
+        // Модель просит таймаут в секундах; больше потолка инструмента не даём.
+        const int seconds = arguments.value(QStringLiteral("timeout_sec")).toInt(0);
+        const int timeoutMs = seconds > 0
+                                  ? qBound(1000, seconds * 1000, kCommandMaxTimeoutMs)
+                                  : kCommandDefaultTimeoutMs;
+        startCommand(arguments.value(QStringLiteral("command")).toString(), call, timeoutMs);
+        return;
+    }
+    // Файловые инструменты считает пул агента: обход проекта и чтение файлов
+    // не должны занимать UI-поток.
+    startFileTool(call, name, arguments);
 }
 
 void ChatController::postStep()
@@ -711,6 +1579,8 @@ void ChatController::postStep()
     if (!m_settings.apiKey.isEmpty())
         request.setRawHeader("Authorization", "Bearer " + m_settings.apiKey.toUtf8());
 
+    // Часы шага: по ним считается длительность размышлений (см. handleReply).
+    m_stepClock.start();
     QNetworkReply *reply = m_network->post(request, buildBody());
     m_reply = reply;
     connect(reply, &QNetworkReply::finished, this, [this, reply] {
@@ -737,14 +1607,38 @@ void ChatController::handleStep(QNetworkReply *reply)
                                           .toObject();
     const QJsonArray calls = message.value(QStringLiteral("tool_calls")).toArray();
 
-    // Ошибки и обычный текст одинаково разбирает handleReply — здесь только цикл.
-    if (reply->error() != QNetworkReply::NoError || calls.isEmpty()) {
-        handleReply(payload, reply, m_answerRow);
+    // Ошибки сети/прокси разбираем ОТДЕЛЬНО от ответа: handleReply ожидает
+    // choices и на HTML-странице прокси выдаст пустой бабл вместо причины.
+    if (reply->error() != QNetworkReply::NoError) {
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const QString detail = QString::fromUtf8(payload).left(400).trimmed();
+        QString text = reply->errorString();
+        if (status > 0)
+            text = QStringLiteral("HTTP %1 · %2").arg(status).arg(text);
+        if (!detail.isEmpty() && !detail.startsWith(QLatin1Char('<')))
+            text += QStringLiteral("\n") + detail;
+        // «думает…» гасим: иначе на весь ход остаётся пустой пузырь со спиннером.
+        finishAnswerRow();
+        appendMessage(QStringLiteral("error"), text);
         setBusy(false);
         return;
     }
 
+    // Текстовый ответ или пустой stub — здесь же, обработчик один.
+    if (calls.isEmpty()) {
+        if (m_answerRow < 0)
+            beginAnswerRow();
+        handleReply(root, reply, m_answerRow);
+        // Строка закрыта: следующий ход откроет свою (см. beginAnswerRow).
+        m_answerRow = -1;
+        setBusy(false);
+        return;
+    }
+
+    // Предела шагов нет: цикл идёт, пока модель сама не отдаст текстовый ответ
+    // или пользователь не нажмёт «стоп». Счётчик нужен только для статуса.
     ++m_step;
+
     // Модели нужно вернуть её же вызов инструмента дословно, иначе следующий шаг
     // упрётся в «assistant message with tool_calls missing».
     m_stepMessages.append(QJsonObject{
@@ -753,20 +1647,28 @@ void ChatController::handleStep(QNetworkReply *reply)
         {QStringLiteral("tool_calls"), calls},
     });
 
-    for (const QJsonValue &value : calls) {
-        const QJsonObject call = value.toObject();
-        const QJsonObject function = call.value(QStringLiteral("function")).toObject();
-        const QString name = function.value(QStringLiteral("name")).toString();
-        const QJsonObject arguments =
-            QJsonDocument::fromJson(function.value(QStringLiteral("arguments")).toString().toUtf8())
-                .object();
-        setStatus(QStringLiteral("шаг %1 · %2").arg(m_step).arg(name));
-        m_stepMessages.append(QJsonObject{
-            {QStringLiteral("role"), QStringLiteral("tool")},
-            {QStringLiteral("tool_call_id"), call.value(QStringLiteral("id")).toString()},
-            {QStringLiteral("content"), runTool(name, arguments)},
-        });
+    // Модель иногда пишет текст и в шаге с вызовами («сейчас посмотрю…»).
+    // Показываем его над карточками, а не выбрасываем; пустую заглушку
+    // прошлого шага при этом убираем из ленты.
+    const QString preamble = message.value(QStringLiteral("content")).toString().trimmed();
+    if (preamble.isEmpty()) {
+        removeEmptyAnswerRow();
+    } else {
+        const QString thinking = message.value(QStringLiteral("reasoning_content")).toString().trimmed();
+        const int thinkingMs = thinking.isEmpty() || !m_stepClock.isValid()
+                                   ? 0
+                                   : int(m_stepClock.elapsed());
+        setMessageText(m_answerRow, preamble, thinking, false, thinkingMs);
+        if (m_answerRow >= 0)
+            m_messages[m_answerRow].preamble = true;
+        // Строка преамбулы закрыта: финальный текст шага обязан открыть новую
+        // ПОД карточками, иначе он допишется выше них (см. beginAnswerRow).
+        m_answerRow = -1;
     }
 
-    postStep();
+    // Вызовы шага идут строго по очереди: run_command асинхронный, поэтому
+    // следующий инструмент стартует уже из его finished (см. runNextCall).
+    m_calls = calls;
+    m_callIndex = 0;
+    runNextCall();
 }

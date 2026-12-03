@@ -59,6 +59,12 @@ public:
     // в QML избегаем трёх переходов через границу C++ на каждый ребинд.
     Q_INVOKABLE QVariantMap rowInfo(const QModelIndex &index) const;
 
+    // Плоский список файлов проекта для палитры (Ctrl+P). Дерево для неё не
+    // годится: TreeView отдаёт только раскрытые узлы, а искать надо по всему
+    // проекту. Обход синхронный — на больших репозиториях это заметно, поэтому
+    // есть потолок limit и пропуск каталогов сборки.
+    Q_INVOKABLE QVariantList listFiles(const QString &needle = QString(), int limit = 500) const;
+
 signals:
     void rootPathChanged();
     void filterTextChanged();

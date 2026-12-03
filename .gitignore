@@ -69,3 +69,6 @@ Testing/
 
 # chui_iDE local workspace state
 .chui_ide/
+
+# Screenshots at repo root (CHUI_DEBUG_SHOT accidents)
+/*.png

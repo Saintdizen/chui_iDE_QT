@@ -2,6 +2,7 @@
 
 #include <QFont>
 #include <QPointer>
+#include <QTextCursor>
 #include <QQmlEngine>
 #include <QQuickItem>
 
@@ -47,20 +48,55 @@ public:
     // только тогда есть куда отдать документ модели.
     Q_INVOKABLE void attachTextDocument(QObject *quickDocument);
 
+    // Правка через документ, а не через TextEdit: так корректно работает
+    // undo-стек QTextDocument и не теряется форматирование подсветки.
+    Q_INVOKABLE void insertPlainText(const QString &text);
+    Q_INVOKABLE void surroundSelection(const QString &prefix, const QString &suffix);
+    Q_INVOKABLE void toggleLineComment(const QString &prefix);
+    Q_INVOKABLE bool isUndoAvailable() const;
+    Q_INVOKABLE bool isRedoAvailable() const;
+    Q_INVOKABLE void undo();
+    Q_INVOKABLE void redo();
+    Q_INVOKABLE void beginUndoBlock();
+    Q_INVOKABLE void endUndoBlock();
+
     // Шрифт, которым TextEdit рисует текст. setTextDocument() НЕ переносит его
     // в документ модели: тот приходит со своим defaultFont ("Sans Serif"), и
     // редактор молча рисует системным шрифтом вместо JetBrains Mono.
     Q_INVOKABLE void setEditorFont(const QFont &font);
+
+    // Позиция каретки и выделения приходят из QML перед правкой: владеет
+    // кареткой TextEdit, а не документ. Без этого insertPlainText вставлял
+    // бы в начало документа.
+    Q_INVOKABLE void setSelection(int start, int end);
+
+    // Удаление выделения через документ, а не typeText в QML: только так
+    // правка попадает в undo-стек одной записью.
+    Q_INVOKABLE void deleteSelectedText();
+
+    // Поиск в файле. Возвращает список {start, length} — QML считает счётчик
+    // и переводит каретку, а подсветку рисует C++ через ExtraSelection.
+    Q_INVOKABLE QVariantList findMatches(const QString &needle, bool caseSensitive = false) const;
+    Q_INVOKABLE void highlightMatches(const QString &needle, const QVariantList &hits, int current);
+    Q_INVOKABLE void clearHighlights();
 
 signals:
     void documentChanged();
     void lineCountChanged();
     void contentWidthChanged();
     void contentHeightChanged();
+    // Курсор сдвинулся после правки через документ — QML должен вернуть
+    // каретку TextEdit на место, иначе она откатится на старую позицию.
+    void cursorMoved();
 
 private:
     void applyDocument();
     void applyDocumentFont();
+
+    // Курсор правки — от самого TextEdit: он один знает и позицию каретки,
+    // и якорь выделения. Возвращает null-курсор, если sink уже отвязан.
+    QTextCursor editCursor() const;
+    void pushCursor(const QTextCursor &cursor);
 
     // QPointer: документ модели и QQuickTextDocument живут на стороне C++/QML
     // и могут умереть раньше item (закрыли вкладку, TextEdit пересоздали).
@@ -70,4 +106,14 @@ private:
     // QTextDocument, который сейчас удалят (см. applyDocument).
     QTextDocument *m_park = nullptr;
     QFont m_editorFont;
+
+    // Зеркало выделения TextEdit на стороне C++. Ставится setSelection().
+    int m_selStart = 0;
+    int m_selEnd = 0;
+
+    // Открытый блок редактирования для beginUndoBlock()/endUndoBlock().
+    // Держим курсор на объекте: QTextCursor::beginEditBlock() группирует правки
+    // до парного endEditBlock(), и курсор должен ждать между вызовами.
+    QTextCursor m_undoBlock;
+    bool m_undoBlockOpen = false;
 };

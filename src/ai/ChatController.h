@@ -16,14 +16,20 @@
 #include "ai/AiSettings.h"
 
 #include <QAbstractListModel>
+#include <QByteArray>
+#include <QElapsedTimer>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QQmlEngine>
 #include <QString>
+#include <QVariantList>
 #include <QVector>
 
 class QNetworkAccessManager;
 class QNetworkReply;
+class QProcess;
+class QThreadPool;
+class QTimer;
 
 class ChatController : public QAbstractListModel
 {
@@ -44,6 +50,9 @@ class ChatController : public QAbstractListModel
     Q_PROPERTY(QString mode READ mode WRITE setMode NOTIFY settingsChanged)
     Q_PROPERTY(QString access READ access WRITE setAccess NOTIFY settingsChanged)
     Q_PROPERTY(QString effort READ effort WRITE setEffort NOTIFY settingsChanged)
+    // Плотность ленты чата: compact | balanced | detailed. Живёт в модели,
+    // а не в QML: от неё зависят и делегаты, и то, как раскрываются карточки.
+    Q_PROPERTY(QString density READ density WRITE setDensity NOTIFY settingsChanged)
     // Корень открытого проекта: инструменты агента работают только внутри него.
     // Пустая строка — проекта нет, режим «Агент» отвечает обычным текстом.
     Q_PROPERTY(QString projectRoot READ projectRoot WRITE setProjectRoot NOTIFY projectRootChanged)
@@ -57,7 +66,30 @@ public:
         TextRole,
         ThinkingRole, // reasoning_content у размышляющей модели (может быть пустым)
         PendingRole, // true, пока ответ на это сообщение ещё не пришёл
+        BlocksRole, // text, разобранный Markdown на блоки (см. ai/Markdown.h)
+        // Карточка инструмента: шапка живёт в модели, а не в делегате —
+        // ListView с reuseItems иначе перетащил бы «развёрнуто» на чужую строку.
+        ToolNameRole, // list_dir, read_file, …
+        ToolMsRole,   // сколько выполнялся вызов
+        ToolOkRole,   // false — инструмент вернул ошибку
+        ToolExpandedRole, // карточка раскрыта
+        ToolSummaryRole, // первая строка вывода: короткая сводка в шапке
+        ThinkingExpandedRole, // размышления раскрыты целиком
+        ThinkingMsRole, // сколько заняли размышления (0 — неизвестно)
     };
+
+    // Готовый к показу вывод инструмента. Собирается в потоке агента
+    // (prepareToolFeed: обрезка + разбор markdown + сводка), а в UI-поток
+    // приезжает уже готовым: главный поток только вставляет строку в модель.
+    struct ToolFeed
+    {
+        QString text;        // markdown-текст карточки, обрезанный для ленты
+        QVariantList blocks; // разобранные блоки (Markdown::blocks)
+        QString summary;     // первая строка вывода для шапки
+    };
+
+    // Чистая функция без состояния модели: вызывается и в потоке агента.
+    static ToolFeed prepareToolFeed(const QString &output);
 
     explicit ChatController(QObject *parent = nullptr);
     ~ChatController() override;
@@ -81,11 +113,16 @@ public:
     QString mode() const { return m_settings.mode; }
     QString access() const { return m_settings.access; }
     QString effort() const { return m_settings.effort; }
+    QString density() const { return m_settings.density; }
     QString projectRoot() const { return m_projectRoot; }
     void setProjectRoot(const QString &root);
     void setMode(const QString &mode);
     void setAccess(const QString &access);
     void setEffort(const QString &effort);
+    void setDensity(const QString &density);
+    // Разворот карточек — состояние модели, а не делегата (reuseItems).
+    Q_INVOKABLE void toggleTool(int row);
+    Q_INVOKABLE void toggleThinking(int row);
     Q_INVOKABLE void setSettingsNote(const QString &note);
     QString statusText() const { return m_statusText; }
 
@@ -104,6 +141,16 @@ public:
     Q_INVOKABLE void send(const QString &text,
                           const QString &contextName = QString(),
                           const QString &contextText = QString());
+    // Отладочный вход: вставить готовое сообщение без сети (CHUI_DEBUG_AI_TEXT).
+    Q_INVOKABLE int debugAppend(const QString &kind, const QString &text);
+    // Отладочная лента (CHUI_DEBUG_AI_FEED=1): все виды записей без сети —
+    // для пиксельных проверок вёрстки вместе с CHUI_DEBUG_SHOT.
+    Q_INVOKABLE void debugSeedFeed();
+    // Порядок ленты текстом: kind, pending, имя инструмента и начало текста.
+    // Нужен, чтобы проверять машинно то, что глазами видно только по скроллу:
+    // финальный ответ обязан идти ПОСЛЕ карточек инструментов своего хода.
+    Q_INVOKABLE QString debugDumpFeed() const;
+
     Q_INVOKABLE void clear();
     Q_INVOKABLE void cancel();
 
@@ -123,9 +170,40 @@ private:
         QString text;
         QString thinking;
         bool pending = false;
+        // Разобранный markdown. Считаем один раз при записи текста: делегат
+        // запрашивает роль на каждом пересчёте вёрстки, а ответ приходит целиком
+        // (stream выключен), так что кэш всегда актуален. Длинный текст
+        // разбирается в пуле агента (см. updateBlocks) — UI-поток не ждёт.
+        QVariantList blocks;
+        QString toolName;
+        // Сводка для шапки: первая строка вывода, обрезанная по длине.
+        // Считается один раз при записи — делегат не должен резать строки сам.
+        QString toolSummary;
+        int toolMs = 0;
+        bool toolOk = true;
+        bool toolExpanded = false;
+        bool thinkingExpanded = false;
+        // Текст, который модель написала в шаге с tool_calls. В ленте он нужен,
+        // а в историю запроса не идёт: те же слова уже едут в m_stepMessages
+        // вместе с вызовами, дублировать их модели незачем.
+        bool preamble = false;
+        // Длительность размышлений: stream выключен, reasoning_content приходит
+        // вместе с ответом, поэтому мерим по часам запроса — это честное
+        // «сколько модель думала перед тем, как ответить».
+        int thinkingMs = 0;
     };
 
     int appendMessage(const QString &kind, const QString &text, bool pending = false);
+    // Единая точка записи текста: текст и его блоки не должны разъезжаться.
+    void setMessageText(int row, const QString &text, const QString &thinking = QString(),
+                        bool pending = false, int thinkingMs = 0);
+    // Блоки markdown для строки: короткий текст разбирается сразу, длинный —
+    // в пуле агента, и тогда в модель прилетает отдельное dataChanged(BlocksRole).
+    // Синхронная ветка сама сигнал не шлёт — это делает вызывающий (setMessageText).
+    void updateBlocks(int row, const QString &text);
+    // Ответ модели: блоки markdown считаются в потоке агента, а не в UI-потоке
+    // (ответ приходит целиком и бывает длинным).
+    void applyAnswer(int row, const QString &text, const QString &thinking, int thinkingMs);
     void setBusy(bool busy);
     void setStatus(const QString &status);
     QString defaultStatus() const;
@@ -133,12 +211,49 @@ private:
     // Шаговый цикл агента: один запрос — либо tool_calls, либо финальный ответ.
     void postStep();
     void handleStep(QNetworkReply *reply);
-    void handleReply(const QByteArray &payload, QNetworkReply *reply, int row);
+    // Разбор уже разобранного ответа: handleStep отдаёт готовый JSON, чтобы
+    // тело ответа не парсилось второй раз (оно бывает в сотни килобайт).
+    void handleReply(const QJsonObject &root, QNetworkReply *reply, int row);
     bool toolsEnabled() const;
     QJsonArray toolsSchema() const;
-    QString runTool(const QString &name, const QJsonObject &arguments) const;
-    QString resolveInProject(const QString &path, bool *ok) const;
+    // ok выставляется в false на ошибке инструмента: карточка красит шапку.
+    // Файловые инструменты (list_dir/read_file/search_text/write_file) считаются
+    // в пуле потоков: результат приходит в finished QFutureWatcher, и только оттуда
+    // продолжается шаговый цикл (см. runNextCall). UI-поток не замирает.
+    void startFileTool(const QJsonObject &call, const QString &name,
+                       const QJsonObject &arguments);
+    // Вывод инструмента — отдельной записью в ленте (kind "tool"), чтобы шаг
+    // агента было видно, а не только в подсказке статуса. Вставка идёт только
+    // из готового ToolFeed: разбор markdown живёт в потоке агента.
+    int appendToolCard(const QString &name, const ToolFeed &feed, int elapsedMs, bool ok);
+    // Синхронный путь — для отладочной ленты (CHUI_DEBUG_AI_FEED).
+    int appendToolResult(const QString &name, const QString &output, int elapsedMs, bool ok);
+    // Асинхронный путь: вывод готовится в потоке агента, карточка — по finished.
+    void appendToolCardAsync(const QString &name, const QString &output, int elapsedMs, bool ok);
+    // Строка ответа текущего шага. «думает…» открывается заново ПОД карточками
+    // инструментов: иначе финальный текст дописывается в строку, созданную до
+    // первого вызова, и оказывается выше карточек — то есть вне видимой области,
+    // потому что лента держится за низ. Пустую заглушку прошлого шага убираем.
+    int beginAnswerRow();
+    void removeEmptyAnswerRow();
+    void finishAnswerRow();
     void handleProbe(QNetworkReply *reply);
+
+    // Вызовы инструментов одного шага идут по очереди: run_command асинхронный,
+    // поэтому следующий стартует уже из его finished, а UI-поток не блокируется.
+    void runNextCall();
+    void completeCall(const QJsonObject &call, const QString &output, const ToolFeed &feed,
+                      int elapsedMs, bool ok);
+    // run_command: вывод бывает в сотни килобайт — карточка готовится в фоне,
+    // шаговый цикл продолжается из finished (порядок шага не меняется).
+    void completeCallAsync(const QJsonObject &call, const QString &output, int elapsedMs, bool ok);
+    // Пустая строка — команду запускать можно, иначе причина отказа.
+    QString commandRefusal(const QString &command) const;
+    void startCommand(const QString &command, const QJsonObject &call, int timeoutMs);
+    void drainCommand();
+    void finishCommand(int exitCode, bool timedOut, const QString &startError);
+    // Убивает команду вместе с её группой процессов (таймаут, «стоп», новый ход).
+    void abortCommand();
 
     QString m_projectRoot;
     // Контекст активного файла на весь ход: шаги агента идут без аргументов из QML.
@@ -149,6 +264,33 @@ private:
     QJsonArray m_stepMessages;
     int m_step = 0;
     int m_answerRow = -1;
+
+    // Очередь вызовов текущего шага и позиция в ней.
+    QJsonArray m_calls;
+    int m_callIndex = 0;
+    QElapsedTimer m_toolClock;
+    // Часы шага: по ним считается длительность размышлений.
+    QElapsedTimer m_stepClock;
+
+    // Живая команда: указатель нужен, чтобы таймаут и cancel() могли убить
+    // процесс, а не только оборвать HTTP-ответ.
+    QProcess *m_command = nullptr;
+    QTimer *m_commandTimeout = nullptr;
+    QByteArray m_commandOutput;
+    QJsonObject m_commandCall;
+    QString m_commandText;
+    int m_commandTimeoutMs = 0;
+    bool m_commandTruncated = false;
+    bool m_commandTimedOut = false;
+    // Номер запуска файлового инструмента: по нему finished понимает, что его
+    // результат устарел (нажали «стоп» или начался новый ход). Указатель на
+    // задачу для этого не годится — брошенные задачи доживают в пуле потоков.
+    quint64 m_toolSeq = 0;
+
+    // Свой пул агента: файловые инструменты и подготовка ленты не занимают
+    // глобальный пул QtConcurrent (там же могут считаться чужие задачи) — и
+    // наоборот, чужое не тормозит агента. Один поток: вызовы шага идут по очереди.
+    QThreadPool *m_agentPool = nullptr;
 
     QNetworkAccessManager *m_network = nullptr;
     QNetworkReply *m_reply = nullptr;

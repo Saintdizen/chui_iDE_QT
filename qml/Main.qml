@@ -314,10 +314,182 @@ ApplicationWindow {
         onAccepted: if (ctrl) ctrl.saveAs(selectedFile)
     }
 
+    // Палитра файлов: плоский список из FileTreeModel::listFiles. Дерево для
+    // этого не годится — в нём только раскрытые узлы, и файл в свёрнутой папке
+    // ненайдётся.
+    Popup {
+        id: filePalette
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min(parent.width - 120, 620)
+        padding: 0
+        modal: true
+        focus: true
+        closePolicy: Popup.CloseOnEscape
+
+        property string needle: ""
+        property var rows: []
+        property int current: 0
+
+        function refresh() {
+            // Без запроса показываем меньше строк: полный обход проекта для
+            // списка, который сейчас всё равно прокрутят, — лишняя работа.
+            rows = (ctrl && ctrl.fileTree) ? ctrl.fileTree.listFiles(needle, needle.trimmed().length > 0 ? 200 : 50) : []
+            if (current >= rows.length)
+                current = rows.length > 0 ? rows.length - 1 : 0
+        }
+
+        onNeedleChanged: {
+            // Сбиваем фокус в начало только когда фильтр поменялся: иначе
+            // после стрелки вниз следующая буква отбрасывала бы выбор наверх.
+            current = 0
+            refresh()
+        }
+
+        function open() {
+            needle = ""
+            current = 0
+            field.text = ""
+            refresh()
+            visible = true
+            field.forceActiveFocus()
+        }
+
+        function accept() {
+            if (current < 0 || current >= rows.length)
+                return
+            const path = rows[current].path
+            visible = false
+            if (ctrl)
+                ctrl.openPath(path)
+        }
+
+        onOpened: field.forceActiveFocus()
+
+        background: Rectangle {
+            color: Theme.surfacePopup
+            border.color: Theme.border
+            radius: 8
+        }
+
+        contentItem: Column {
+            spacing: 0
+
+            TextField {
+                id: field
+                width: parent.width
+                placeholderText: qsTr("Имя файла или путь…")
+                selectByMouse: true
+                font.pixelSize: 15
+                leftPadding: 12
+                rightPadding: 12
+
+                onTextChanged: {
+                    filePalette.needle = text
+                    filePalette.refresh()
+                }
+
+                Keys.onPressed: (event) => {
+                    if (event.key === Qt.Key_Down) {
+                        filePalette.current = Math.min(filePalette.current + 1, filePalette.rows.length - 1)
+                        list.positionViewAtIndex(filePalette.current, ListView.Contain)
+                        event.accepted = true
+                    } else if (event.key === Qt.Key_Up) {
+                        filePalette.current = Math.max(filePalette.current - 1, 0)
+                        list.positionViewAtIndex(filePalette.current, ListView.Contain)
+                        event.accepted = true
+                    } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+                        filePalette.accept()
+                        event.accepted = true
+                    }
+                }
+            }
+
+            Rectangle {
+                width: parent.width
+                height: 1
+                color: Theme.border
+            }
+
+            ListView {
+                id: list
+                width: parent.width
+                // Высота по числу строк, но с потолком: иначе палитра
+                // растягивалась бы на весь экран на широком фильтре.
+                height: Math.min(contentHeight, 380)
+                clip: true
+                model: filePalette.rows
+                currentIndex: filePalette.current
+
+                delegate: Rectangle {
+                    required property int index
+                    required property var modelData
+
+                    width: list.width
+                    height: 40
+                    color: index === filePalette.current ? Theme.accentFill : "transparent"
+
+                    Column {
+                        anchors.left: parent.left
+                        anchors.leftMargin: 12
+                        anchors.right: parent.right
+                        anchors.rightMargin: 12
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: 1
+
+                        Text {
+                            text: modelData.name
+                            color: Theme.text
+                            font.pixelSize: 14
+                            elide: Text.ElideRight
+                            width: parent.width
+                        }
+
+                        Text {
+                            // Каталог — подписью: имена совпадают по всему
+                            // проекту, различает их только путь.
+                            text: modelData.dir
+                            color: Theme.textSecondary
+                            font.pixelSize: 11
+                            elide: Text.ElideLeft
+                            width: parent.width
+                        }
+                    }
+
+                    MouseArea {
+                        anchors.fill: parent
+                        onClicked: {
+                            filePalette.current = index
+                            filePalette.accept()
+                        }
+                    }
+                }
+            }
+
+            Text {
+                visible: filePalette.rows.length === 0
+                width: parent.width
+                height: visible ? 48 : 0
+                text: qsTr("Ничего не найдено")
+                color: Theme.textSecondary
+                horizontalAlignment: Text.AlignHCenter
+                verticalAlignment: Text.AlignVCenter
+            }
+        }
+    }
+
     Shortcut { sequences: ["Ctrl+Shift+A"]; onActivated: root.chatVisible = !root.chatVisible }
     Shortcut { sequences: ["Ctrl+S"]; onActivated: root.saveActive() }
     Shortcut { sequences: ["Ctrl+Shift+S"]; onActivated: saveDialog.open() }
     Shortcut { sequences: ["Ctrl+N"]; onActivated: if (root.ctrl) root.ctrl.newUntitled() }
+    // Поиск в файле. Само окно — внутри CodeEditorView; здесь только открытие.
+    Shortcut { sequences: ["Ctrl+F"]; onActivated: editorPane.openFind() }
+    // Палитра файлов — быстрый переход к файлу по части имени.
+    Shortcut { sequences: ["Ctrl+P"]; onActivated: filePalette.open() }
+    // Undo/Redo живут в QTextDocument: TextEdit ловит их только при фокусе
+    // целиком, а у нас фокус уходит внутрь (автодополнение, поле поиска).
+    Shortcut { sequences: ["Ctrl+Z"]; onActivated: editorPane.undo() }
+    Shortcut { sequences: ["Ctrl+Shift+Z", "Ctrl+Y"]; onActivated: editorPane.redo() }
 
     // ----------------------------------------------------------------
     // Края и углы для изменения размера окна
@@ -445,6 +617,7 @@ ApplicationWindow {
             }
 
             EditorPane {
+                id: editorPane
                 anchors.fill: parent
                 controller: root.ctrl
             }

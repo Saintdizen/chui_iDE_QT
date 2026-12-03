@@ -19,10 +19,14 @@ struct AiSettings
     QString mode = QStringLiteral("ask");     // ask | agent | plan
     QString access = QStringLiteral("ask");   // ask | full
     QString effort = QStringLiteral("auto");  // auto | low | medium | high
+    // Плотность ленты чата: compact | balanced | detailed. Живёт в модели,
+    // а не в QML: от неё зависят и делегаты, и то, как раскрываются карточки.
+    QString density = QStringLiteral("balanced");
 
     static QString normalizeMode(const QString &value);
     static QString normalizeAccess(const QString &value);
     static QString normalizeEffort(const QString &value);
+    static QString normalizeDensity(const QString &value);
     // Бюджет ответа под выбранную глубину; 0 — брать maxTokens из конфига.
     // Отдельного параметра «силы размышлений» у провайдеров нет.
     int effortTokens() const;

@@ -137,10 +137,11 @@ AppDialog {
                    ? ChatController.availableModels
                    : sheet.modelPresets
             currentIndex: Math.max(0, model.indexOf(sheet.draftModel))
-            Component.onCompleted: {
-                editText = sheet.draftModel;
-                contentItem.text = sheet.draftModel;
-            }
+            // Текст поля держим только через editText: contentItem у ComboBox
+            // создаётся позже (в этот момент он ещё null), и обращение к нему
+            // отсюда — мёртвый код; ComboBox сам подхватит editText при
+            // создании contentItem.
+            Component.onCompleted: editText = sheet.draftModel
             onEditTextChanged: {
                 // Только ручной ввод: внутренние сбросы ComboBox (смена model)
                 // пишут сюда первый пункт списка и без этого затирают черновик.
@@ -240,7 +241,6 @@ AppDialog {
                 if (modelBox.activeFocus)
                     return;
                 modelBox.editText = sheet.draftModel;
-                modelBox.contentItem.text = sheet.draftModel;
             }
 
             Connections {

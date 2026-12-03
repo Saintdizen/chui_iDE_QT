@@ -7,6 +7,7 @@
 #ifdef CHUI_HAVE_QTTEST
 #include <QtTest/QTest>
 #endif
+#include <QFile>
 #include <QFileInfo>
 #include <QFontDatabase>
 #include <QIcon>
@@ -177,6 +178,43 @@ int main(int argc, char *argv[])
         });
     }
 
+    // CHUI_DEBUG_AI_DUMP=<файл|->: дождаться ответа агента, распечатать ленту
+    // в порядке строк и выйти. Машинная проверка шагового цикла: карточки
+    // инструментов и текст ответа должны идти в том порядке, в каком их читают.
+    const QString debugAiDump = qEnvironmentVariable("CHUI_DEBUG_AI_DUMP");
+    if (!debugAiDump.isEmpty()) {
+        QTimer::singleShot(6000, &app, [&engine, &app, debugAiDump]() {
+            QString text;
+            if (auto *chat = engine.singletonInstance<ChatController *>(
+                    QStringLiteral("ChuiIde"), QStringLiteral("ChatController")))
+                text = chat->debugDumpFeed();
+            else
+                qWarning("AI dump: ChatController singleton not found");
+            qInfo("AI FEED\n%s", qUtf8Printable(text));
+            if (debugAiDump != QLatin1String("-")) {
+                QFile file(debugAiDump);
+                if (file.open(QIODevice::WriteOnly | QIODevice::Truncate))
+                    file.write(text.toUtf8());
+                else
+                    qWarning("AI dump: не открылся %s", qUtf8Printable(debugAiDump));
+            }
+            app.quit();
+        });
+    }
+
+    // CHUI_DEBUG_AI_FEED=1 — наполнить ленту чата всеми видами записей без сети
+    // (пузырь, размышления, карточки инструментов, ошибка): пиксельная проверка
+    // вёрстки вместе с CHUI_DEBUG_SHOT, без траты токенов.
+    if (qEnvironmentVariableIsSet("CHUI_DEBUG_AI_FEED")) {
+        QTimer::singleShot(700, &app, [&engine]() {
+            if (auto *chat = engine.singletonInstance<ChatController *>(
+                    QStringLiteral("ChuiIde"), QStringLiteral("ChatController")))
+                chat->debugSeedFeed();
+            else
+                qWarning("AI feed: ChatController singleton not found");
+        });
+    }
+
     // CHUI_DEBUG_AI_SETTINGS=1 — открыть шторку настроек AI перед снимком.
     // CHUI_DEBUG_AI_APPLY="ключ|база|модель|maxTokens|temperature" — заодно
     // применить значения, как будто их ввели руками (смоук сохранения).
@@ -209,6 +247,146 @@ int main(int argc, char *argv[])
                 }
             }
             qWarning("AI settings sheet not found");
+        });
+    }
+
+    // CHUI_DEBUG_CHAT_SCROLL=1 — смоук прокрутки ленты: наполняем её всеми
+    // видами записей, разворачиваем карточки инструментов (в выводе появляется
+    // блок кода со своим горизонтальным скроллом) и проходим ленту колесом
+    // сверху вниз. Печатаем точки, где колесо не двигает contentY: так ловится
+    // перехват колеса вложенным прокручиваемым элементом.
+    if (qEnvironmentVariableIsSet("CHUI_DEBUG_CHAT_SCROLL")) {
+        QTimer::singleShot(900, &app, [&engine, &app]() {
+            auto *chat = engine.singletonInstance<ChatController *>(
+                QStringLiteral("ChuiIde"), QStringLiteral("ChatController"));
+            QObject *root = engine.rootObjects().value(0);
+            auto *win = qobject_cast<QQuickWindow *>(root);
+            QObject *log = root ? root->findChild<QObject *>(QStringLiteral("chatLog")) : nullptr;
+            auto *logItem = qobject_cast<QQuickItem *>(win && log ? log : nullptr);
+            if (!chat || !win || !logItem) {
+                qWarning("SCROLL нет чата или ленты");
+                app.quit();
+                return;
+            }
+            chat->debugSeedFeed();
+            chat->debugAppend(QStringLiteral("assistant"),
+                              QStringLiteral("```cpp\n"
+                                             "void ChatPanel::stickToBottom() {\n"
+                                             "    log->positionViewAtEnd();\n"
+                                             "}\n"
+                                             "```\n"));
+            for (int row = 0; row < log->property("count").toInt(); ++row)
+                chat->toggleTool(row);
+            QTest::qWait(400);
+
+            const qreal mid = qMax<qreal>(0, (log->property("contentHeight").toReal()
+                                            - logItem->height()) / 2);
+            int dead = 0;
+            int probed = 0;
+            for (qreal y = 8; y < logItem->height() - 8; y += 24) {
+                log->setProperty("contentY", mid);
+                QTest::qWait(30);
+                const qreal before = log->property("contentY").toReal();
+                QTest::wheelEvent(win, logItem->mapToScene(QPointF(logItem->width() * 0.5, y)),
+                                  QPoint(0, -120));
+                QTest::qWait(200);
+                const qreal after = log->property("contentY").toReal();
+                ++probed;
+                if (after - before < 1.0) {
+                    ++dead;
+                    qInfo("SCROLL колесо не двигает ленту: y=%.0f (%.0f -> %.0f)", y, before,
+                          after);
+                }
+            }
+            qInfo("SCROLL лента %dx%d count=%d contentH=%.0f: проверено %d точек, мёртвых %d",
+                  int(logItem->width()), int(logItem->height()),
+                  log->property("count").toInt(),
+                  log->property("contentHeight").toReal(), probed, dead);
+            app.quit();
+        });
+    }
+
+    // CHUI_DEBUG_CHAT_STICK=1 — прокрутка во время работы агента: лента получает
+    // «шаги» (запись каждые 150 мс), а мы листаем её колесом. Проверяем, что
+    // автопрокрутка отлипает сразу и ленту не приклеивает обратно к низу, а
+    // возврат колесом к низу снова включает слежение за новыми записями.
+    if (qEnvironmentVariableIsSet("CHUI_DEBUG_CHAT_STICK")) {
+        QTimer::singleShot(900, &app, [&engine, &app]() {
+            auto *chat = engine.singletonInstance<ChatController *>(
+                QStringLiteral("ChuiIde"), QStringLiteral("ChatController"));
+            QObject *root = engine.rootObjects().value(0);
+            auto *win = qobject_cast<QQuickWindow *>(root);
+            QObject *log = root ? root->findChild<QObject *>(QStringLiteral("chatLog")) : nullptr;
+            auto *logItem = qobject_cast<QQuickItem *>(win && log ? log : nullptr);
+            if (!chat || !win || !logItem) {
+                qWarning("STICK нет чата или ленты");
+                app.quit();
+                return;
+            }
+            auto dist = [log, logItem]() {
+                return log->property("contentHeight").toReal() - logItem->height()
+                       - log->property("contentY").toReal();
+            };
+            auto report = [log, logItem, dist](const char *what) {
+                qInfo("STICK %-24s y=%.0f h=%.0f H=%.0f dist=%.0f atYEnd=%d auto=%d", what,
+                      log->property("contentY").toReal(), logItem->height(),
+                      log->property("contentHeight").toReal(), dist(),
+                      int(log->property("atYEnd").toBool()),
+                      int(log->property("autoScroll").toBool()));
+            };
+            auto wheelBy = [logItem, win](int dy) {
+                QTest::wheelEvent(win, logItem->mapToScene(QPointF(logItem->width() / 2,
+                                                                  logItem->height() / 2)),
+                                  QPoint(0, dy));
+            };
+
+            chat->debugAppend(QStringLiteral("user"), QStringLiteral("Прокрути ленту вверх"));
+
+            auto *step = new QTimer(&app);
+            step->setInterval(150);
+            int n = 0;
+            QObject::connect(step, &QTimer::timeout, &app, [chat, step, n]() mutable {
+                if (++n > 40) {
+                    step->stop();
+                    return;
+                }
+                chat->debugAppend(QStringLiteral("assistant"),
+                                  QStringLiteral("Шаг %1: разобрал файл и поправил участок "
+                                                 "кода, дальше проверяю соседние строки и "
+                                                 "сверяю разметку делегата ленты.").arg(n));
+            });
+            step->start();
+
+            auto *probe = new QTimer(&app);
+            probe->setInterval(120);
+            QObject::connect(probe, &QTimer::timeout, &app, [&app, probe, dist, report, wheelBy,
+                                                            log]() {
+                if (dist() <= 100)
+                    return;
+                probe->stop();
+                report("контент дорос");
+                wheelBy(120);
+                QTest::qWait(150);
+                report("колесо вверх при шагах");
+                wheelBy(120);
+                QTest::qWait(150);
+                report("второе колесо вверх");
+                for (int i = 0; i < 4; ++i) {
+                    QTest::qWait(200);
+                    report("пауза при шагах");
+                }
+                for (int i = 0; i < 150 && !log->property("atYEnd").toBool(); ++i) {
+                    wheelBy(-120);
+                    QTest::qWait(60);
+                }
+                report("колесо до низа");
+                QTest::qWait(700);
+                report("снова у низа");
+                QTest::qWait(1500);
+                report("ещё пауза у низа");
+                app.quit();
+            });
+            probe->start();
         });
     }
 

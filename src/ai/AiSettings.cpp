@@ -50,6 +50,7 @@ AiSettings AiSettings::load()
     settings.mode = normalizeMode(ini.value(QStringLiteral("mode")).toString());
     settings.access = normalizeAccess(ini.value(QStringLiteral("access")).toString());
     settings.effort = normalizeEffort(ini.value(QStringLiteral("effort")).toString());
+    settings.density = normalizeDensity(ini.value(QStringLiteral("density")).toString());
     ini.endGroup();
 
     while (settings.baseUrl.endsWith(QLatin1Char('/')))
@@ -75,6 +76,7 @@ void AiSettings::save() const
     ini.setValue(QStringLiteral("mode"), normalizeMode(mode));
     ini.setValue(QStringLiteral("access"), normalizeAccess(access));
     ini.setValue(QStringLiteral("effort"), normalizeEffort(effort));
+    ini.setValue(QStringLiteral("density"), normalizeDensity(density));
     ini.endGroup();
     ini.sync();
 
@@ -108,6 +110,7 @@ AiSettings AiSettings::fromEnvironment()
     settings.mode = normalizeMode(qEnvironmentVariable("CHUI_AI_MODE"));
     settings.access = normalizeAccess(qEnvironmentVariable("CHUI_AI_ACCESS"));
     settings.effort = normalizeEffort(qEnvironmentVariable("CHUI_AI_EFFORT"));
+    settings.density = normalizeDensity(qEnvironmentVariable("CHUI_AI_DENSITY"));
     return settings;
 }
 
@@ -178,6 +181,14 @@ QString AiSettings::normalizeEffort(const QString &value)
             || v == QStringLiteral("high"))
         return v;
     return QStringLiteral("auto");
+}
+
+QString AiSettings::normalizeDensity(const QString &value)
+{
+    const QString v = value.trimmed().toLower();
+    if (v == QStringLiteral("compact") || v == QStringLiteral("detailed"))
+        return v;
+    return QStringLiteral("balanced");
 }
 
 // Отдельного параметра «глубины размышлений» в API нет: усилие задаёт лишь

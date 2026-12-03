@@ -1,5 +1,4 @@
 import QtQuick
-import QtQuick.Controls
 import ChuiIde
 
 Rectangle {
@@ -8,6 +7,31 @@ Rectangle {
     color: "transparent"
 
     property var controller: null
+
+    // Публичный доступ для горячих клавиш Main.qml: редактор — вложенный
+    // элемент, снаружи до него через id не добраться.
+    function openFind() {
+        if (editor.visible)
+            editor.openFind()
+    }
+
+    function focusEditor() {
+        if (editor.visible)
+            editor.forceActiveFocus()
+    }
+
+    // Undo/redo через редактор, а не через TextEdit напрямую: правки идут в
+    // QTextDocument, и стек должен прокручиваться на том же объекте, что ловит
+    // Ctrl+Z в Main.qml.
+    function undo() {
+        if (editor.visible)
+            editor.undo()
+    }
+
+    function redo() {
+        if (editor.visible)
+            editor.redo()
+    }
 
     CodeEditorView {
         id: editor

@@ -3,6 +3,8 @@
 #include "document/CodeDocument.h"
 
 #include <QQuickTextDocument>
+#include <QTextBlock>
+#include <QTextCursor>
 #include <QTextDocument>
 
 CodeEditorItem::CodeEditorItem(QQuickItem *parent)
@@ -106,6 +108,292 @@ void CodeEditorItem::applyDocumentFont()
     // Только defaultFont: он задаёт шрифт там, где у текста нет собственного
     // QTextCharFormat. Существующие форматы (подсветка) не трогаем.
     document->setDefaultFont(m_editorFont);
+}
+
+// Курсор берём у самого QTextDocument: QQuickTextDocument — лишь обёртка
+// без доступа к курсору, а правка обязана попасть в тот же документ.
+// Позиция и выделение приходят из QML (selectionStart/selectionEnd) перед
+// вызовом — TextEdit владеет кареткой, а не документ.
+// Пустой документ → курсор-заглушка, вызывающий просто ничего не изменит.
+QTextCursor CodeEditorItem::editCursor() const
+{
+    QTextDocument *document = m_document ? m_document->textDocument() : nullptr;
+    if (!document)
+        return QTextCursor();
+
+    QTextCursor cursor(document);
+    const int from = qBound(0, m_selStart, document->characterCount() - 1);
+    const int to = qBound(from, m_selEnd, document->characterCount() - 1);
+    cursor.setPosition(from);
+    if (to > from)
+        cursor.setPosition(to, QTextCursor::KeepAnchor);
+    return cursor;
+}
+
+void CodeEditorItem::pushCursor(const QTextCursor &cursor)
+{
+    // Зеркалим позицию обратно в QML: после вставки TextEdit должен встать
+    // за вставленный текст, иначe каретка останется на старом месте и
+    // следующий символ уедет в середину вставки.
+    if (cursor.isNull())
+        return;
+    m_selStart = cursor.position();
+    m_selEnd = cursor.hasSelection() ? cursor.anchor() : m_selStart;
+    emit cursorMoved();
+}
+
+void CodeEditorItem::setSelection(int start, int end)
+{
+    m_selStart = qMax(0, start);
+    m_selEnd = qMax(m_selStart, end);
+}
+
+void CodeEditorItem::deleteSelectedText()
+{
+    QTextCursor cursor = editCursor();
+    if (cursor.isNull() || !cursor.hasSelection())
+        return;
+    cursor.beginEditBlock();
+    cursor.removeSelectedText();
+    cursor.endEditBlock();
+    pushCursor(cursor);
+}
+
+void CodeEditorItem::insertPlainText(const QString &text)
+{
+    if (text.isEmpty())
+        return;
+    QTextCursor cursor = editCursor();
+    if (cursor.isNull())
+        return;
+    // insertText, а не insertPlainText: последний на пустом документе
+    // всё равно создаёт блок, а insertText сохраняет текущий charFormat.
+    cursor.beginEditBlock();
+    cursor.insertText(text);
+    cursor.endEditBlock();
+    pushCursor(cursor);
+}
+
+void CodeEditorItem::surroundSelection(const QString &prefix, const QString &suffix)
+{
+    QTextCursor cursor = editCursor();
+    if (cursor.isNull())
+        return;
+    cursor.beginEditBlock();
+    if (!cursor.hasSelection()) {
+        // Пустое выделение — вставляем пару и ставим каретку между скобками.
+        const int at = cursor.position();
+        cursor.insertText(prefix + suffix);
+        cursor.setPosition(at + prefix.size());
+    } else {
+        // Сначала суффикс, потом префикс: после вставки суффикса позиции
+        // выделения смещаются, и вставка префикса «до» их не ломает.
+        const int from = cursor.selectionStart();
+        const int to = cursor.selectionEnd();
+        cursor.setPosition(to);
+        cursor.insertText(suffix);
+        cursor.setPosition(from);
+        cursor.insertText(prefix);
+        cursor.setPosition(from + prefix.size());
+        cursor.setPosition(to + prefix.size(), QTextCursor::KeepAnchor);
+    }
+    cursor.endEditBlock();
+    pushCursor(cursor);
+}
+
+void CodeEditorItem::toggleLineComment(const QString &prefix)
+{
+    if (prefix.isEmpty())
+        return;
+    QTextCursor cursor = editCursor();
+    if (cursor.isNull())
+        return;
+
+    // Границы блоков: выделение может кончаться в колонке 0 — тогда последняя
+    // строка не входит (иначе закомментируется лишняя).
+    int first = cursor.selectionStart();
+    int last = cursor.selectionEnd();
+    QTextDocument *document = cursor.document();
+    if (cursor.hasSelection() && last > first) {
+        QTextBlock endBlock = document->findBlock(last);
+        if (endBlock.position() == last && endBlock.position() != first) {
+            QTextBlock prev = endBlock.previous();
+            if (prev.isValid())
+                last = prev.position() + prev.length() - 1;
+        }
+    }
+
+    QVector<QTextBlock> blocks;
+    bool allCommented = true;
+    for (QTextBlock block = document->findBlock(first); block.isValid(); block = block.next()) {
+        if (block.position() > last)
+            break;
+        blocks.append(block);
+        const QString leading = block.text().trimmed();
+        if (!leading.isEmpty() && !leading.startsWith(prefix))
+            allCommented = false;
+    }
+    if (blocks.isEmpty())
+        return;
+
+    cursor.beginEditBlock();
+    // С конца: вставка в начале строки сдвигает позиции всех последующих блоков.
+    for (int i = blocks.size() - 1; i >= 0; --i) {
+        const QTextBlock block = blocks.at(i);
+        const QString text = block.text();
+        if (allCommented) {
+            // Снимаем: метка идёт после отступа, поэтому ищем её там же.
+            const int offset = text.indexOf(prefix);
+            if (offset >= 0 && text.left(offset).trimmed().isEmpty()) {
+                QTextCursor edit(document);
+                edit.setPosition(block.position() + offset);
+                edit.setPosition(block.position() + offset + prefix.size(),
+                                 QTextCursor::KeepAnchor);
+                // Съедаем и один пробел после метки, если он есть.
+                if (block.text().size() > offset + prefix.size()
+                    && block.text().at(offset + prefix.size()) == QLatin1Char(' ')) {
+                    edit.setPosition(block.position() + offset + prefix.size() + 1,
+                                     QTextCursor::KeepAnchor);
+                }
+                edit.removeSelectedText();
+            }
+        } else if (!text.trimmed().isEmpty()) {
+            int indent = 0;
+            while (indent < text.size() && text.at(indent) == QLatin1Char(' '))
+                ++indent;
+            QTextCursor edit(document);
+            edit.setPosition(block.position() + indent);
+            edit.insertText(prefix + QLatin1Char(' '));
+        }
+    }
+    cursor.endEditBlock();
+}
+
+QVariantList CodeEditorItem::findMatches(const QString &needle, bool caseSensitive) const
+{
+    QVariantList hits;
+    if (needle.isEmpty() || !m_document)
+        return hits;
+    const QTextDocument *document = m_document->textDocument();
+    if (!document)
+        return hits;
+
+    const QString haystack = document->toPlainText();
+    const auto flags = caseSensitive ? Qt::CaseSensitive : Qt::CaseInsensitive;
+
+    // Потолок: на файле в сотни тысяч строк по одному символу список станет
+    // бесполезен для UI, а построение ExtraSelection'ов — заметно тормозить.
+    static constexpr int kMaxHits = 2000;
+    int at = haystack.indexOf(needle, 0, flags);
+    while (at >= 0 && hits.size() < kMaxHits) {
+        QVariantMap hit;
+        hit.insert(QStringLiteral("start"), at);
+        hit.insert(QStringLiteral("length"), needle.size());
+        hits.append(hit);
+        at = haystack.indexOf(needle, at + qMax(1, needle.size()), flags);
+    }
+    return hits;
+}
+
+void CodeEditorItem::highlightMatches(const QString &needle, const QVariantList &hits, int current)
+{
+    QTextDocument *document = m_document ? m_document->textDocument() : nullptr;
+    if (!document || needle.isEmpty()) {
+        clearHighlights();
+        return;
+    }
+
+    // У QTextDocument нет ExtraSelection — он есть только у виджета QTextEdit.
+    // В QML-сцене подсветку делаем форматом самих символов: QSyntaxHighlighter
+    // ставит формат из своего highlightBlock, а мы отдаём документу готовые
+    // FormatRange-и, перерисовав нужные блоки вручную через setCharFormat.
+    const QColor dim(90, 140, 200, 70);
+    const QColor active(90, 140, 200, 170);
+
+    for (int i = 0; i < hits.size(); ++i) {
+        const QVariantMap hit = hits.at(i).toMap();
+        const int start = hit.value(QStringLiteral("start")).toInt();
+        const int length = hit.value(QStringLiteral("length")).toInt();
+        if (length <= 0)
+            continue;
+
+        QTextCursor cursor(document);
+        cursor.setPosition(start);
+        cursor.setPosition(start + length, QTextCursor::KeepAnchor);
+
+        QTextCharFormat format;
+        format.setBackground(i == current ? active : dim);
+        // KeepAnchor + mergeCharFormat: не затирает подсветку синтаксиса,
+        // только докидывает фон найденным символам.
+        cursor.mergeCharFormat(format);
+    }
+
+    // mergeCharFormat не сигналит изменения — без этого подсветка не появится до
+    // следующей правки текста.
+    for (QTextBlock block = document->begin(); block.isValid(); block = block.next())
+        document->markContentsDirty(block.position(), block.length());
+}
+
+void CodeEditorItem::clearHighlights()
+{
+    // Снять фон у всех вхождений, не трогая цвет букв от подсветки.
+    QTextDocument *document = m_document ? m_document->textDocument() : nullptr;
+    if (!document)
+        return;
+
+    QTextCursor cursor(document);
+    cursor.select(QTextCursor::Document);
+    QTextCharFormat format;
+    format.clearBackground();
+    cursor.mergeCharFormat(format);
+
+    // mergeCharFormat не сигналит изменения — просим перерисовать все блоки.
+    for (QTextBlock block = document->begin(); block.isValid(); block = block.next())
+        document->markContentsDirty(block.position(), block.length());
+}
+
+bool CodeEditorItem::isUndoAvailable() const
+{
+    QTextDocument *document = m_document ? m_document->textDocument() : nullptr;
+    return document && document->isUndoAvailable();
+}
+
+bool CodeEditorItem::isRedoAvailable() const
+{
+    QTextDocument *document = m_document ? m_document->textDocument() : nullptr;
+    return document && document->isRedoAvailable();
+}
+
+void CodeEditorItem::undo()
+{
+    if (QTextDocument *document = m_document ? m_document->textDocument() : nullptr)
+        document->undo();
+}
+
+void CodeEditorItem::redo()
+{
+    if (QTextDocument *document = m_document ? m_document->textDocument() : nullptr)
+        document->redo();
+}
+
+void CodeEditorItem::beginUndoBlock()
+{
+    // QTextDocument не умеет группировать правки через begin/endUndoBlock.
+    // Группировка делается на уровне курсора: beginEditBlock()/endEditBlock()
+    // схлопывает всё между ними в одну запись undo-стека. Поэтому блок держим
+    // открытым на объекте-члене, а не в локальной переменной.
+    if (m_undoBlock.isNull())
+        return;
+    m_undoBlock.beginEditBlock();
+    m_undoBlockOpen = true;
+}
+
+void CodeEditorItem::endUndoBlock()
+{
+    if (!m_undoBlockOpen || m_undoBlock.isNull())
+        return;
+    m_undoBlock.endEditBlock();
+    m_undoBlockOpen = false;
 }
 
 void CodeEditorItem::applyDocument()

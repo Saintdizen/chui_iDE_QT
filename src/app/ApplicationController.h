@@ -1,7 +1,6 @@
 #pragma once
 
 #include <QObject>
-#include <QQmlEngine>
 #include <QString>
 #include <QUrl>
 #include <QVariant>
@@ -13,11 +12,15 @@
 
 // ApplicationController — фасад приложения для QML: вкладки документов, модель
 // дерева проекта, активный документ.
+//
+// Сознательно без QML_ELEMENT/QML_SINGLETON: экземпляр один и создаётся в
+// main.cpp, в QML он попадает context property `controller` — единственный
+// способ передать уже настроенный объект с открытым проектом. Зарегистрированный
+// синглтон был бы вторым, независимым экземпляром со своей моделью дерева и
+// своими вкладками: QML-код, обратившись к типу, получил бы не тот контроллер.
 class ApplicationController : public QObject
 {
     Q_OBJECT
-    QML_ELEMENT
-    QML_SINGLETON
     Q_PROPERTY(FileTreeModel *fileTree READ fileTree CONSTANT)
     Q_PROPERTY(DocumentModel *documents READ documents CONSTANT)
     Q_PROPERTY(CodeDocument *activeDocument READ activeDocument NOTIFY activeDocumentChanged)
