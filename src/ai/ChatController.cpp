@@ -31,6 +31,55 @@ namespace {
 // Больше контекста модели всё равно не влезет в окно, а запрос станет дорогим.
 constexpr int kContextLimit = 20000;
 constexpr int kHistoryLimit = 20;
+// Потолок одного файла контекста (вложение, упоминание): мегабайтный лог
+// не должен превратить вопрос в дорогой запрос. Режем по байтам ДО декодирования.
+constexpr qsizetype kContextFileLimit = 256 * 1024;
+
+// Содержимое файла контекста. Ошибки чтения не всплывают в ленту: файл мог
+// исчезнуть между выбором в композере и отправкой — тогда он просто не едет.
+QString readContextFile(const QString &path)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly))
+        return QString();
+    return QString::fromUtf8(file.read(kContextFileLimit));
+}
+
+// Команды композера. Список — единственный источник правды: QML показывает
+// подсказку, C++ проверяет ключ и добавляет инструкцию к system.
+const QStringList &composerCommands()
+{
+    static const QStringList keys = {
+        QStringLiteral("/explain"), QStringLiteral("/fix"), QStringLiteral("/tests"),
+        QStringLiteral("/review"), QStringLiteral("/plan")
+    };
+    return keys;
+}
+
+QString normalizeCommand(const QString &command)
+{
+    const QString key = command.trimmed().toLower();
+    return composerCommands().contains(key) ? key : QString();
+}
+
+QString commandInstruction(const QString &command)
+{
+    if (command == QLatin1String("/explain"))
+        return QStringLiteral("Команда /explain: объясни запрошенный код — что делает, "
+                              "как устроен, где риски. Файлы не меняй.");
+    if (command == QLatin1String("/fix"))
+        return QStringLiteral("Команда /fix: найди причину ошибки, коротко назови её и "
+                              "покажи правку — в режиме агента внеси её инструментами.");
+    if (command == QLatin1String("/tests"))
+        return QStringLiteral("Команда /tests: предложи или добавь тесты, которые "
+                              "проверяют изменение; назови, что именно они ловят.");
+    if (command == QLatin1String("/review"))
+        return QStringLiteral("Команда /review: ревью кода — баги, краевые случаи, стиль. "
+                              "Правки не вноси.");
+    if (command == QLatin1String("/plan"))
+        return QStringLiteral("Команда /plan: сначала план шагами, без правок, и жди согласия.");
+    return QString();
+}
 constexpr auto kDefaultBaseUrl = "https://api.deepseek.com";
 // Потолок вывода команды в памяти: модели всё равно уйдёт не больше 12 КБ,
 // а `yes` или `cat` мегабайтного лога не должны съесть память IDE.
@@ -694,10 +743,29 @@ void ChatController::setSettingsNote(const QString &note)
 void ChatController::send(const QString &text, const QString &contextName,
                           const QString &contextText)
 {
-    const QString prompt = text.trimmed();
+    // Старый вход (смоук CHUI_DEBUG_CHAT) остаётся обёрткой над sendRequest:
+    // путь через композер и путь из отладки не должны расходиться.
+    QVariantMap payload{{QStringLiteral("text"), text}};
+    if (!contextName.isEmpty())
+        payload.insert(QStringLiteral("contextName"), contextName);
+    if (!contextText.isEmpty())
+        payload.insert(QStringLiteral("contextText"), contextText);
+    sendRequest(payload);
+}
+
+void ChatController::sendRequest(const QVariantMap &payload)
+{
+    const QString prompt = payload.value(QStringLiteral("text")).toString().trimmed();
     if (prompt.isEmpty() || m_busy)
         return;
 
+    m_commandHint = normalizeCommand(payload.value(QStringLiteral("command")).toString());
+    m_contextBlock = contextBlock(payload);
+    beginTurn(prompt);
+}
+
+void ChatController::beginTurn(const QString &prompt)
+{
     appendMessage(QStringLiteral("user"), prompt);
 
     if (!isConfigured()) {
@@ -709,10 +777,8 @@ void ChatController::send(const QString &text, const QString &contextName,
         return;
     }
 
-    // Контекст активного файла запоминаем на весь ход: следующие шаги агента
-    // идут без аргументов из QML, а в запросе контекст должен быть снова.
-    m_contextName = contextName;
-    m_contextText = contextText;
+    // Контекст хода запоминаем на весь ход: следующие шаги агента идут без
+    // аргументов из QML, а в запросе контекст должен быть снова.
     m_stepMessages = QJsonArray();
     m_calls = QJsonArray();
     m_step = 0;
@@ -721,6 +787,47 @@ void ChatController::send(const QString &text, const QString &contextName,
     setBusy(true);
     setStatus(QStringLiteral("думает…"));
     postStep();
+}
+
+// Контекст хода: активный файл редактора + вложения + упоминания @.
+// Целиком в один блок — в buildBody он приклеивается к последнему вопросу.
+QString ChatController::contextBlock(const QVariantMap &payload) const
+{
+    QString block;
+
+    const auto addFile = [&block](const QString &name, const QString &path) {
+        const QString content = readContextFile(path);
+        if (content.isEmpty())
+            return;
+        block += QStringLiteral("Файл %1:\n```\n%2\n```\n\n")
+                     .arg(name.isEmpty() ? QFileInfo(path).fileName() : name, content);
+    };
+
+    // Активный файл: текст приходит из документа, диск может отставать.
+    const QString activeText = payload.value(QStringLiteral("contextText")).toString();
+    if (!activeText.isEmpty()) {
+        const QString activeName = payload.value(QStringLiteral("contextName")).toString();
+        block += QStringLiteral("Файл %1:\n```\n%2\n```\n\n")
+                     .arg(activeName.isEmpty() ? QStringLiteral("без имени") : activeName,
+                          activeText);
+    }
+
+    const auto addFiles = [&addFile](const QString &key, const QVariantMap &source) {
+        const QVariantList files = source.value(key).toList();
+        for (const QVariant &value : files) {
+            const QVariantMap file = value.toMap();
+            const QString path = file.value(QStringLiteral("path")).toString();
+            if (path.isEmpty())
+                continue;
+            addFile(file.value(QStringLiteral("name")).toString(), path);
+        }
+    };
+    addFiles(QStringLiteral("attachments"), payload);
+    addFiles(QStringLiteral("mentions"), payload);
+
+    // Всё вместе не должно раздувать запрос: прежний предел действовал для
+    // одного активного файла, теперь — на весь контекст хода.
+    return block.left(kContextLimit);
 }
 
 int ChatController::debugAppend(const QString &kind, const QString &text)
@@ -1058,6 +1165,9 @@ QByteArray ChatController::buildBody() const
     system += m_settings.access == QLatin1String("full")
                   ? QStringLiteral(" Доступ полный: действуй без подтверждений.")
                   : QStringLiteral(" Доступ «Спрашивать»: перед правками перечисли шаги.");
+    // Команда композера уточняет задачу на весь ход, не меняя режим.
+    if (!m_commandHint.isEmpty())
+        system += QLatin1Char(' ') + commandInstruction(m_commandHint);
 
     QJsonArray history;
     history.append(QJsonObject{{"role", "system"}, {"content", system}});
@@ -1079,15 +1189,11 @@ QByteArray ChatController::buildBody() const
         if (message.preamble)
             continue;
         QString content = message.text;
-        // Контекст файла прикладываем к последнему вопросу пользователя.
-        // Сравнивать с m_messages.size()-1 нельзя: после вопроса уже добавлена
-        // строка «assistant» с признаком pending.
-        if (i == lastUser && !m_contextText.isEmpty()) {
-            content = QStringLiteral("Файл %1:\n```\n%2\n```\n\n%3")
-                          .arg(m_contextName.isEmpty() ? QStringLiteral("без имени")
-                                                       : m_contextName,
-                               m_contextText.left(kContextLimit), content);
-        }
+        // Контекст (активный файл, вложения, упоминания) прикладываем к
+        // последнему вопросу пользователя. Сравнивать с m_messages.size()-1
+        // нельзя: после вопроса уже добавлена строка «assistant» с pending.
+        if (i == lastUser && !m_contextBlock.isEmpty())
+            content = m_contextBlock + content;
         history.append(QJsonObject{{"role", message.kind}, {"content", content}});
     }
 

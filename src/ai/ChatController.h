@@ -23,6 +23,7 @@
 #include <QQmlEngine>
 #include <QString>
 #include <QVariantList>
+#include <QVariantMap>
 #include <QVector>
 
 class QNetworkAccessManager;
@@ -141,6 +142,12 @@ public:
     Q_INVOKABLE void send(const QString &text,
                           const QString &contextName = QString(),
                           const QString &contextText = QString());
+    // Композер собирает запрос одним словарём — QML не решает, что уйдёт
+    // модели. Ключи: text, command (/explain, /fix, /tests, /review, /plan),
+    // attachments [{ name, path }], mentions [{ name, path }],
+    // contextName/contextText (активный файл, текст уже прочитан документом).
+    // Файлы читает C++: путь из QML — не доверенный источник, размер режется.
+    Q_INVOKABLE void sendRequest(const QVariantMap &payload);
     // Отладочный вход: вставить готовое сообщение без сети (CHUI_DEBUG_AI_TEXT).
     Q_INVOKABLE int debugAppend(const QString &kind, const QString &text);
     // Отладочная лента (CHUI_DEBUG_AI_FEED=1): все виды записей без сети —
@@ -193,6 +200,11 @@ private:
         int thinkingMs = 0;
     };
 
+    // Общий хвост send/sendRequest: запись вопроса, проверка настроек, старт шага.
+    void beginTurn(const QString &prompt);
+    // Контекст хода одним блоком: активный файл, вложения, упоминания.
+    // Собирается здесь, а не в QML: существование и размер файла проверяет C++.
+    QString contextBlock(const QVariantMap &payload) const;
     int appendMessage(const QString &kind, const QString &text, bool pending = false);
     // Единая точка записи текста: текст и его блоки не должны разъезжаться.
     void setMessageText(int row, const QString &text, const QString &thinking = QString(),
@@ -256,9 +268,11 @@ private:
     void abortCommand();
 
     QString m_projectRoot;
-    // Контекст активного файла на весь ход: шаги агента идут без аргументов из QML.
-    QString m_contextName;
-    QString m_contextText;
+    // Контекст хода (активный файл, вложения, упоминания) — уже собранный блок:
+    // buildBody приклеивает его к последнему вопросу пользователя.
+    QString m_contextBlock;
+    // Команда композера (/explain, …): добавляет инструкцию к system на весь ход.
+    QString m_commandHint;
     // Рабочий диалог текущего хода: assistant(tool_calls) и tool-сообщения.
     // В m_messages такие роли не кладём — модель их не показывает.
     QJsonArray m_stepMessages;

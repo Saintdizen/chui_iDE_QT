@@ -634,6 +634,13 @@ ApplicationWindow {
             SplitView.maximumWidth: 560
             SplitView.fillHeight: true
             activeDocument: root.ctrl ? root.ctrl.activeDocument : null
+
+            // Отправили вопрос — клавиатура возвращается редактору: композер
+            // не держит фокус, пока в него снова не ткнут.
+            onSubmitted: editorPane.focusEditor()
+            // Скрыли панель с фокусом в композере — иначе клавиатура уходит
+            // в никуда вместе с невидимым полем.
+            onVisibleChanged: if (!visible) editorPane.focusEditor()
         }
     }
 

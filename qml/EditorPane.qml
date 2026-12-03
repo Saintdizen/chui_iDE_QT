@@ -16,8 +16,10 @@ Rectangle {
     }
 
     function focusEditor() {
+        // Фокус нужен внутреннему TextEdit: у корневого CodeEditorItem
+        // клавиатуру не перехватить, текст перестал бы набираться.
         if (editor.visible)
-            editor.forceActiveFocus()
+            editor.view.forceActiveFocus()
     }
 
     // Undo/redo через редактор, а не через TextEdit напрямую: правки идут в

@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Dialogs
 import ChuiIde
 import QtQuick.Layouts
 
@@ -21,18 +22,271 @@ Island {
         return parts[parts.length - 1];
     }
 
+    // Композер не держит клавиатуру: после вопроса фокус уходит наружу
+    // (в редактор), чтобы дальше работать горячими клавишами, не кликая.
+    signal submitted()
+
+    // ── Состояние композера ───────────────────────────────────────────
+    // Вложения и упоминания живут в массивах, а не в тексте поля: текст
+    // остаётся вопросом, файлы — отдельным payload (их читает C++).
+    property var attachments: []
+    property var mentions: []
+    // Подсказки «/» (команды) и «@» (файлы проекта).
+    property bool suggestOpen: false
+    property string suggestKind: ""
+    property int suggestIndex: 0
+    property var suggestItems: []
+    // Разовая подсказка композера: «не больше 8 файлов», «файл великоват»…
+    property string composerNotice: ""
+    // Секунды текущего хода — показываются рядом со статусом.
+    property int busySeconds: 0
+
+    readonly property var composerCommands: [
+        { key: "/explain", title: "Объяснить код", hint: "что делает, риски" },
+        { key: "/fix", title: "Найти и исправить ошибку", hint: "причина и правка" },
+        { key: "/tests", title: "Тесты на изменение", hint: "что и как проверять" },
+        { key: "/review", title: "Ревью кода", hint: "баги, краевые случаи" },
+        { key: "/plan", title: "План шагами", hint: "без правок" }
+    ]
+
+    // Команда — первое слово вопроса, если оно из списка. Проверяет и C++,
+    // здесь она нужна, чтобы подсветить и не отправить мусор.
+    function composerCommand(text) {
+        const first = String(text).split(/\s+/)[0].toLowerCase();
+        for (let i = 0; i < composerCommands.length; ++i) {
+            if (composerCommands[i].key === first)
+                return first;
+        }
+        return "";
+    }
+
+    function notice(text) {
+        composerNotice = text;
+        if (text.length > 0)
+            noticeTimer.restart();
+    }
+
+    function pathOfUrl(url) {
+        var text = String(url);
+        if (text.indexOf("file://") === 0)
+            text = decodeURIComponent(text.substring(7));
+        return text;
+    }
+
+    function baseName(path) {
+        const parts = String(path).split("/");
+        return parts[parts.length - 1] || String(path);
+    }
+
+    function addAttachment(url) {
+        if (attachments.length >= 8) {
+            notice("не больше 8 файлов на вопрос");
+            return;
+        }
+        const path = pathOfUrl(url);
+        for (let i = 0; i < attachments.length; ++i) {
+            if (attachments[i].path === path)
+                return;
+        }
+        const next = attachments.slice();
+        next.push({ name: baseName(path), path: path });
+        attachments = next;
+    }
+
+    function removeAttachment(index) {
+        const next = attachments.slice();
+        next.splice(index, 1);
+        attachments = next;
+    }
+
+    function addMention(item) {
+        for (let i = 0; i < mentions.length; ++i) {
+            if (mentions[i].path === item.path)
+                return;
+        }
+        const next = mentions.slice();
+        next.push({ name: item.name, path: item.path, relPath: item.relPath });
+        mentions = next;
+    }
+
+    function removeMention(index) {
+        const next = mentions.slice();
+        next.splice(index, 1);
+        mentions = next;
+    }
+
+    // Токен под курсором: «/…» в начале строки или «@…» после пробела.
+    function suggestionToken() {
+        const pos = input.cursorPosition;
+        const head = input.text.substring(0, pos);
+        const match = head.match(/(^|\s)([\/@])([^\s]*)$/);
+        if (!match)
+            return null;
+        if (match[2] === "/" && match.index !== 0)
+            return null;
+        return { trigger: match[2], query: match[3],
+                 start: match.index + match[1].length, end: pos };
+    }
+
+    function refreshSuggestions() {
+        const token = suggestionToken();
+        if (!token || !input.activeFocus) {
+            suggestOpen = false;
+            fileDebounce.stop();
+            return;
+        }
+        if (token.trigger === "@") {
+            // Поиск файлов обходит проект синхронно — ждём паузу в наборе,
+            // чтобы не сканировать дерево на каждую букву.
+            suggestKind = "file";
+            fileDebounce.restart();
+            return;
+        }
+        fileDebounce.stop();
+
+        const query = token.query.toLowerCase();
+        var items = [];
+        for (let i = 0; i < composerCommands.length; ++i) {
+            const command = composerCommands[i];
+            // Ключ команды хранится с «/», запрос — без него.
+            if (query.length === 0 || command.key.substring(1).indexOf(query) === 0)
+                items.push({ key: command.key, title: command.title, hint: command.hint });
+        }
+        suggestKind = "command";
+        suggestItems = items;
+        suggestIndex = 0;
+        suggestOpen = items.length > 0;
+    }
+
+    function loadFileSuggestions() {
+        const token = suggestionToken();
+        if (!token || token.trigger !== "@" || !input.activeFocus) {
+            suggestOpen = false;
+            return;
+        }
+        const query = token.query.toLowerCase();
+        var items = [];
+        // Файлы ищет дерево проекта: у него уже есть потолок и пропуск build/.
+        if (typeof controller !== "undefined" && controller && controller.fileTree) {
+            const files = controller.fileTree.listFiles(query, 8);
+            for (let i = 0; i < files.length; ++i) {
+                items.push({ path: files[i].path, relPath: files[i].relPath,
+                             name: files[i].name, title: files[i].name,
+                             hint: files[i].relPath });
+            }
+        }
+        suggestItems = items;
+        suggestIndex = 0;
+        suggestOpen = items.length > 0;
+    }
+
+    function applySuggestion(index) {
+        const token = suggestionToken();
+        if (!token || index < 0 || index >= suggestItems.length)
+            return;
+        const item = suggestItems[index];
+        var insert = "";
+        if (suggestKind === "command") {
+            insert = item.key + " ";
+        } else {
+            insert = "@" + item.relPath + " ";
+            addMention(item);
+        }
+        input.text = input.text.substring(0, token.start) + insert
+                     + input.text.substring(token.end);
+        input.cursorPosition = token.start + insert.length;
+        suggestOpen = false;
+        input.forceActiveFocus();
+    }
+
     function submit() {
         const text = input.text.trim();
         if (text.length === 0)
             return;
 
-        if (panel.useContext && panel.contextFile.length > 0 && panel.activeDocument)
-            ChatController.send(text, panel.contextFile, panel.activeDocument.text);
-        else
-            ChatController.send(text);
+        // Один словарь на весь запрос: вопрос, команда, вложения, упоминания
+        // и контекст активного файла. Что из этого уйдёт модели, решает C++.
+        var payload = {
+            text: text,
+            command: composerCommand(text),
+            attachments: attachments,
+            mentions: mentions
+        };
+        if (panel.useContext && panel.contextFile.length > 0 && panel.activeDocument) {
+            payload.contextName = panel.contextFile;
+            payload.contextText = panel.activeDocument.text;
+        }
+        ChatController.sendRequest(payload);
 
         input.text = "";
-        input.forceActiveFocus();
+        attachments = [];
+        mentions = [];
+        suggestOpen = false;
+        composerNotice = "";
+        // Снимаем фокус с поля: сначала он уходит на саму панель (рамка
+        // композера гаснет), а Main.qml при возможности отдаёт его редактору.
+        panel.forceActiveFocus();
+        panel.submitted();
+    }
+
+    // Чип файла в композере: вложение или упоминание. Крестик убирает файл
+    // из запроса, текст вопроса при этом не трогается.
+    component ComposerChip: Rectangle {
+        id: chip
+        property string label: ""
+        signal removed()
+
+        implicitWidth: chipRow.implicitWidth + 16
+        implicitHeight: 22
+        radius: 6
+        color: Theme.control
+
+        RowLayout {
+            id: chipRow
+            anchors.centerIn: parent
+            spacing: 6
+
+            Label {
+                text: chip.label
+                color: Theme.textSecondary
+                font.family: Theme.uiFont
+                font.pixelSize: 11
+                elide: Text.ElideMiddle
+                Layout.maximumWidth: 150
+            }
+
+            Label {
+                text: "×"
+                color: chipHover.hovered ? Theme.text : Theme.textTertiary
+                font.pixelSize: 12
+
+                HoverHandler { id: chipHover }
+                TapHandler { onTapped: chip.removed() }
+            }
+        }
+    }
+
+    Timer {
+        id: noticeTimer
+        interval: 4000
+        onTriggered: panel.composerNotice = ""
+    }
+
+    // Пауза в наборе перед поиском файлов для «@»: обход проекта не на каждую букву.
+    Timer {
+        id: fileDebounce
+        interval: 140
+        onTriggered: panel.loadFileSuggestions()
+    }
+
+    // Секунды хода: тикают, только пока агент работает.
+    Timer {
+        id: busyClock
+        interval: 1000
+        repeat: true
+        running: ChatController.busy
+        onRunningChanged: if (!running) panel.busySeconds = 0
+        onTriggered: panel.busySeconds += 1
     }
 
     // QML не даёт доступа к буферу обмена напрямую: невидимый TextEdit
@@ -90,13 +344,9 @@ Island {
         { key: "medium", title: "Средняя" },
         { key: "high", title: "Высокая" }
     ]
-    // Плотность ленты. Выбор живёт в ChatController (переживает перезапуск),
-    // здесь — только правила показа: что свёрнуто, а что раскрыто.
-    readonly property var densityOptions: [
-        { key: "compact", title: "Плотная" },
-        { key: "balanced", title: "Обычная" },
-        { key: "detailed", title: "Подробная" }
-    ]
+    // Плотность ленты. Выбор живёт в ChatController (переживает перезапуск)
+    // и настраивается в шторке AI: здесь — только правила показа, что
+    // свёрнуто, а что раскрыто.
     readonly property string density: ChatController.density
 
     title: "AI-чат"
@@ -887,32 +1137,119 @@ Island {
             }
         }
 
-        // Композер одной карточкой: поле, снизу чипы и акцентная отправка —
-        // в том же стиле, что панель настроек, без лишних рамок.
+        // ── Композер ──────────────────────────────────────────────────
+        // Плавающая карточка: строка состояния, вложения, поле, пилюли и
+        // отправка. Глубину даёт мягкая тень, рамка появляется только по
+        // фокусу — карточка не должна читаться как ещё одно поле формы.
         Rectangle {
             id: composerCard
             Layout.fillWidth: true
-            Layout.preferredHeight: composerColumn.implicitHeight + 24
-            radius: 12
+            Layout.preferredHeight: composerColumn.implicitHeight + 22
+            radius: 14
             color: Theme.surfacePopup
             border.width: 1
-            border.color: input.activeFocus ? Theme.focusRing : Theme.border
+            border.color: input.activeFocus ? Theme.focusRing : "transparent"
 
-            // Внутренние поля карточки — 14 по горизонтали, 12 по вертикали:
-            // поле ввода не должно липнуть к рамке.
+            // Тень: тёмный ореол на 2 px шире карточки. Отдельный слой, а не
+            // MultiEffect: тот держит сцену в FBO на каждый кадр.
+            Rectangle {
+                z: -1
+                anchors.fill: parent
+                anchors.margins: -2
+                anchors.topMargin: 0
+                radius: composerCard.radius + 2
+                color: "#33000000"
+            }
+
             ColumnLayout {
                 id: composerColumn
                 anchors.fill: parent
                 anchors.leftMargin: 14
                 anchors.rightMargin: 14
-                anchors.topMargin: 12
+                anchors.topMargin: 10
                 anchors.bottomMargin: 12
                 spacing: 8
 
-                // Поле растёт до четырёх строк, дальше — вертикальный скролл.
-                ScrollView {
+                // Строка состояния: что делает агент и сколько это длится.
+                // В покое её нет — место не занято.
+                RowLayout {
                     Layout.fillWidth: true
-                    Layout.preferredHeight: Math.min(Math.max(input.contentHeight, 17), 72)
+                    spacing: 6
+                    visible: ChatController.busy
+
+                    Item {
+                        Layout.alignment: Qt.AlignVCenter
+                        implicitWidth: 12
+                        implicitHeight: 12
+
+                        Canvas {
+                            anchors.fill: parent
+                            onPaint: {
+                                const ctx = getContext("2d");
+                                ctx.reset();
+                                ctx.strokeStyle = Theme.accent;
+                                ctx.lineWidth = 1.6;
+                                ctx.lineCap = "round";
+                                ctx.beginPath();
+                                ctx.arc(width / 2, height / 2, width / 2 - 1.4,
+                                        0, Math.PI * 1.4);
+                                ctx.stroke();
+                            }
+                        }
+
+                        RotationAnimator on rotation {
+                            from: 0
+                            to: 360
+                            duration: 900
+                            loops: Animation.Infinite
+                            running: ChatController.busy
+                        }
+                    }
+
+                    Label {
+                        Layout.fillWidth: true
+                        text: ChatController.statusText
+                              + (panel.busySeconds > 0 ? " · " + panel.busySeconds + " с" : "")
+                        elide: Text.ElideRight
+                        color: Theme.textTertiary
+                        font.family: Theme.uiFont
+                        font.pixelSize: 11
+                    }
+                }
+
+                // Вложения и упоминания — чипами над полем: видно, что уйдёт
+                // вместе с вопросом, и можно убрать до отправки.
+                Flow {
+                    Layout.fillWidth: true
+                    spacing: 5
+                    visible: panel.attachments.length > 0 || panel.mentions.length > 0
+
+                    Repeater {
+                        model: panel.attachments
+                        delegate: ComposerChip {
+                            label: modelData.name
+                            onRemoved: panel.removeAttachment(index)
+                        }
+                    }
+
+                    Repeater {
+                        model: panel.mentions
+                        delegate: ComposerChip {
+                            label: "@" + modelData.relPath
+                            onRemoved: panel.removeMention(index)
+                        }
+                    }
+                }
+
+                // Поле растёт от двух строк до десяти, дальше — вертикальный
+                // скролл: композер не должен съедать ленту.
+                ScrollView {
+                    id: inputScroll
+                    Layout.fillWidth: true
+                    readonly property int lineHeight: Math.ceil(input.font.pixelSize * 1.45)
+                    Layout.preferredHeight: Math.min(Math.max(input.contentHeight,
+                                                             lineHeight * 2),
+                                                     lineHeight * 10)
                     clip: true
                     ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
                     ScrollBar.vertical.policy: ScrollBar.AsNeeded
@@ -921,7 +1258,8 @@ Island {
                         id: input
                         objectName: "chatInput"
                         width: parent.width
-                        placeholderText: "Спросите про код…  Ctrl+Enter — отправить"
+                        placeholderText: "Спросите про код…  Enter — отправить, "
+                                         + "Shift+Enter — новая строка"
                         placeholderTextColor: Theme.placeholderText
                         color: Theme.text
                         font.family: Theme.uiFont
@@ -932,16 +1270,50 @@ Island {
                         selectByMouse: true
 
                         Keys.onPressed: function (event) {
-                            if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter)
-                                    && (event.modifiers & Qt.ControlModifier)) {
+                            // Открытые подсказки забирают стрелки, Enter и Esc.
+                            if (panel.suggestOpen) {
+                                if (event.key === Qt.Key_Down) {
+                                    panel.suggestIndex = Math.min(panel.suggestIndex + 1,
+                                                                  panel.suggestItems.length - 1);
+                                    event.accepted = true;
+                                    return;
+                                }
+                                if (event.key === Qt.Key_Up) {
+                                    panel.suggestIndex = Math.max(panel.suggestIndex - 1, 0);
+                                    event.accepted = true;
+                                    return;
+                                }
+                                if (event.key === Qt.Key_Escape) {
+                                    panel.suggestOpen = false;
+                                    event.accepted = true;
+                                    return;
+                                }
+                                if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter
+                                        || event.key === Qt.Key_Tab) {
+                                    if (!(event.modifiers & Qt.ShiftModifier)) {
+                                        panel.applySuggestion(panel.suggestIndex);
+                                        event.accepted = true;
+                                        return;
+                                    }
+                                }
+                            }
+
+                            if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+                                // Enter — отправить, Shift+Enter — новая строка.
+                                if (event.modifiers & Qt.ShiftModifier)
+                                    return;
                                 panel.submit();
                                 event.accepted = true;
                             }
                         }
+
+                        onTextChanged: if (activeFocus) panel.refreshSuggestions()
+                        onCursorPositionChanged: if (activeFocus) panel.refreshSuggestions()
                     }
                 }
 
                 // Пилюли: режим, доступ, модель, степень размышлений.
+                // Плотность ленты переехала в шторку настроек.
                 Flow {
                     Layout.fillWidth: true
                     spacing: 5
@@ -970,17 +1342,36 @@ Island {
                         currentKey: ChatController.effort
                         onPicked: function (key) { ChatController.effort = key; }
                     }
-                    Pill {
-                        objectName: "pillDensity"
-                        caption: "Плотность"
-                        options: panel.densityOptions
-                        currentKey: ChatController.density
-                        onPicked: function (key) { ChatController.density = key; }
-                    }
                 }
+
                 RowLayout {
                     Layout.fillWidth: true
                     spacing: 5
+
+                    // «+» — прикрепить файл. Перетаскивание работает на всю панель.
+                    Rectangle {
+                        id: attachButton
+                        implicitWidth: 22
+                        implicitHeight: 22
+                        radius: 6
+                        color: attachHover.hovered ? Theme.controlHover : "transparent"
+                        border.width: 1
+                        border.color: Theme.border
+
+                        Label {
+                            anchors.centerIn: parent
+                            text: "+"
+                            color: Theme.textSecondary
+                            font.pixelSize: 15
+                        }
+
+                        HoverHandler {
+                            id: attachHover
+                            cursorShape: Qt.PointingHandCursor
+                        }
+
+                        TapHandler { onTapped: attachDialog.open() }
+                    }
 
                     // Чип контекста: активный файл уходит вместе с вопросом.
                     Rectangle {
@@ -1009,28 +1400,18 @@ Island {
                         }
                     }
 
-                    // Состояние вместо чипа модели: модель выбирается пилюлей выше.
-                    Row {
-                        id: stateRow
-                        spacing: 5
-                        Rectangle {
-                            width: 5
-                            height: 5
-                            radius: 2.5
-                            anchors.verticalCenter: parent.verticalCenter
-                            color: ChatController.busy ? Theme.accent : Theme.green
-                        }
-
-                        Label {
-                            anchors.verticalCenter: parent.verticalCenter
-                            width: Math.min(implicitWidth, 220)
-                            height: implicitHeight
-                            text: ChatController.statusText
-                            elide: Text.ElideRight
-                            color: ChatController.configured ? Theme.textSecondary : Theme.warning
-                            font.family: Theme.uiFont
-                            font.pixelSize: 11
-                        }
+                    // Разовая подсказка композера и предупреждение о настройках.
+                    Label {
+                        Layout.fillWidth: true
+                        visible: text.length > 0
+                        text: panel.composerNotice.length > 0
+                              ? panel.composerNotice
+                              : (ChatController.configured ? "" : "ключ не задан")
+                        elide: Text.ElideRight
+                        color: panel.composerNotice.length > 0 ? Theme.textTertiary
+                                                               : Theme.warning
+                        font.family: Theme.uiFont
+                        font.pixelSize: 11
                     }
 
                     Item { Layout.fillWidth: true }
@@ -1066,6 +1447,107 @@ Island {
                     }
                 }
             }
+
+            // Подсказки «/» и «@»: всплывают над карточкой, не отнимая места
+            // у поля. Enter/Tab или клик — выбрать, Esc — закрыть.
+            Rectangle {
+                id: suggestPopup
+                visible: panel.suggestOpen && panel.suggestItems.length > 0
+                x: 12
+                y: -height - 6
+                width: composerCard.width - 24
+                height: Math.min(panel.suggestItems.length, 6) * 26 + 8
+                radius: 8
+                color: Theme.surfacePopup
+                border.width: 1
+                border.color: Theme.border
+                z: 10
+
+                ListView {
+                    id: suggestList
+                    anchors.fill: parent
+                    anchors.margins: 4
+                    clip: true
+                    model: panel.suggestItems
+                    currentIndex: panel.suggestIndex
+                    boundsBehavior: Flickable.StopAtBounds
+                    onCurrentIndexChanged: positionViewAtIndex(currentIndex, ListView.Contain)
+
+                    delegate: Rectangle {
+                        required property var modelData
+                        required property int index
+
+                        width: suggestList.width
+                        height: 26
+                        radius: 4
+                        color: index === panel.suggestIndex ? Theme.control
+                               : (rowHover.hovered ? Theme.hover : "transparent")
+
+                        HoverHandler { id: rowHover }
+
+                        TapHandler {
+                            onTapped: panel.applySuggestion(index)
+                        }
+
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: 8
+                            anchors.rightMargin: 8
+                            spacing: 8
+
+                            Label {
+                                text: modelData.title
+                                elide: Text.ElideRight
+                                color: Theme.text
+                                font.family: Theme.uiFont
+                                font.pixelSize: 12
+                            }
+
+                            Label {
+                                Layout.fillWidth: true
+                                text: modelData.hint
+                                elide: Text.ElideMiddle
+                                horizontalAlignment: Text.AlignRight
+                                color: Theme.textTertiary
+                                font.family: Theme.uiFont
+                                font.pixelSize: 10
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Файлы можно перетащить в панель — они станут вложениями вопроса.
+    // DropArea прозрачен для кликов: мышь и клавиатура работают как раньше.
+    DropArea {
+        id: dropZone
+        anchors.fill: parent
+        onEntered: (drag) => drag.accept(Qt.CopyAction)
+        onDropped: (drop) => {
+            drop.accept(Qt.CopyAction);
+            for (let i = 0; i < drop.urls.length; ++i)
+                panel.addAttachment(drop.urls[i]);
+        }
+    }
+
+    Rectangle {
+        anchors.fill: parent
+        visible: dropZone.containsDrag
+        enabled: false
+        color: Theme.accent
+        opacity: 0.10
+        radius: Theme.islandRadius
+    }
+
+    FileDialog {
+        id: attachDialog
+        title: "Прикрепить файлы"
+        fileMode: FileDialog.OpenFiles
+        onAccepted: {
+            for (let i = 0; i < selectedFiles.length; ++i)
+                panel.addAttachment(selectedFiles[i]);
         }
     }
 

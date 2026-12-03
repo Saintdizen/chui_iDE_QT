@@ -43,6 +43,14 @@ AppDialog {
 
     readonly property bool reasoningAvailable: reasoningCandidate().length > 0
 
+    // Плотность ленты: раньше была пилюлей композера, теперь — редкая
+    // настройка вида. Сохраняется сразу: черновик тут ни к чему.
+    readonly property var densityOptions: [
+        { key: "compact", title: "Плотная" },
+        { key: "balanced", title: "Обычная" },
+        { key: "detailed", title: "Подробная" }
+    ]
+
     function reload() {
         draftKey = ChatController.apiKey;
         draftBase = ChatController.baseUrl;
@@ -495,6 +503,34 @@ AppDialog {
             color: Theme.textTertiary
             font.pixelSize: 10
             wrapMode: Text.Wrap
+        }
+
+        // —— Плотность ленты ——
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 8
+
+            ColumnLayout {
+                spacing: 2
+                Label {
+                    text: "Плотность ленты"
+                    color: Theme.textTertiary
+                    font.pixelSize: 11
+                }
+                Label {
+                    text: "Плотная — только ответы, Подробная — карточки раскрыты сразу"
+                    color: Theme.textTertiary
+                    font.pixelSize: 10
+                }
+            }
+
+            Item { Layout.fillWidth: true }
+
+            Pill {
+                options: sheet.densityOptions
+                currentKey: ChatController.density
+                onPicked: function (key) { ChatController.density = key; }
+            }
         }
 
         // —— Проверка связи и результат ——
