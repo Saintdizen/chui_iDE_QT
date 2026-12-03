@@ -1,0 +1,194 @@
+#include "ai/AiSettings.h"
+
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QSettings>
+#include <QStandardPaths>
+#include <QStringList>
+
+#ifndef Q_OS_WIN
+#include <sys/stat.h>
+#endif
+
+QString AiSettings::filePath()
+{
+    // CHUI_AI_INI — отдельный файл настроек: смоук-тесты и портативный запуск
+    // не должны трогать боевой ~/.config/.../ai.ini.
+    const QString override = qEnvironmentVariable("CHUI_AI_INI");
+    if (!override.isEmpty())
+        return override;
+
+    const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
+    return dir + QStringLiteral("/ai.ini");
+}
+
+AiSettings AiSettings::load()
+{
+    AiSettings settings = fromEnvironment();
+
+        const QString path = filePath();
+    if (!QFile::exists(path))
+        return settings;
+
+    QSettings ini(path, QSettings::IniFormat);
+    ini.beginGroup(QStringLiteral("ai"));
+    const QString key = ini.value(QStringLiteral("apiKey")).toString();
+    const QString base = ini.value(QStringLiteral("baseUrl")).toString();
+    const QString model = ini.value(QStringLiteral("model")).toString();
+
+    if (!key.isEmpty())
+        settings.apiKey = key;
+    if (!base.isEmpty())
+        settings.baseUrl = base;
+    if (!model.isEmpty())
+        settings.model = model;
+    if (ini.contains(QStringLiteral("maxTokens")))
+        settings.maxTokens = ini.value(QStringLiteral("maxTokens")).toInt();
+    if (ini.contains(QStringLiteral("temperature")))
+        settings.temperature = ini.value(QStringLiteral("temperature")).toDouble();
+    settings.mode = normalizeMode(ini.value(QStringLiteral("mode")).toString());
+    settings.access = normalizeAccess(ini.value(QStringLiteral("access")).toString());
+    settings.effort = normalizeEffort(ini.value(QStringLiteral("effort")).toString());
+    ini.endGroup();
+
+    while (settings.baseUrl.endsWith(QLatin1Char('/')))
+        settings.baseUrl.chop(1);
+    return settings;
+}
+
+void AiSettings::save() const
+{
+        const QString path = filePath();
+    QDir().mkpath(QFileInfo(path).absolutePath());
+
+    QSettings ini(path, QSettings::IniFormat);
+    ini.beginGroup(QStringLiteral("ai"));
+    ini.setValue(QStringLiteral("apiKey"), apiKey);
+    ini.setValue(QStringLiteral("baseUrl"), baseUrl);
+    ini.setValue(QStringLiteral("model"), model);
+    ini.setValue(QStringLiteral("maxTokens"), maxTokens);
+    if (temperature >= 0)
+        ini.setValue(QStringLiteral("temperature"), temperature);
+    else
+        ini.remove(QStringLiteral("temperature"));
+    ini.setValue(QStringLiteral("mode"), normalizeMode(mode));
+    ini.setValue(QStringLiteral("access"), normalizeAccess(access));
+    ini.setValue(QStringLiteral("effort"), normalizeEffort(effort));
+    ini.endGroup();
+    ini.sync();
+
+#ifndef Q_OS_WIN
+    // Ключ доступа — секрет: чужим читать файл незачем.
+    ::chmod(QFile::encodeName(path).constData(), S_IRUSR | S_IWUSR);
+#endif
+}
+
+AiSettings AiSettings::fromEnvironment()
+{
+    AiSettings settings;
+    settings.apiKey = qEnvironmentVariable("DEEPSEEK_API_KEY");
+    if (settings.apiKey.isEmpty())
+        settings.apiKey = qEnvironmentVariable("CHUI_AI_API_KEY");
+    if (settings.apiKey.isEmpty())
+        settings.apiKey = qEnvironmentVariable("OPENAI_API_KEY");
+
+    settings.baseUrl = qEnvironmentVariable("CHUI_AI_BASE_URL",
+                                            QString::fromLatin1(kDefaultBaseUrl));
+    while (settings.baseUrl.endsWith(QLatin1Char('/')))
+        settings.baseUrl.chop(1);
+
+    settings.model = qEnvironmentVariable("CHUI_AI_MODEL", QString::fromLatin1(kChatModel));
+    settings.maxTokens = qEnvironmentVariableIntValue("CHUI_AI_MAX_TOKENS");
+
+    const QString temperature = qEnvironmentVariable("CHUI_AI_TEMPERATURE");
+    if (!temperature.isEmpty())
+        settings.temperature = temperature.toDouble();
+
+    settings.mode = normalizeMode(qEnvironmentVariable("CHUI_AI_MODE"));
+    settings.access = normalizeAccess(qEnvironmentVariable("CHUI_AI_ACCESS"));
+    settings.effort = normalizeEffort(qEnvironmentVariable("CHUI_AI_EFFORT"));
+    return settings;
+}
+
+QStringList AiSettings::knownModels()
+{
+    // Живой GET /models у api.deepseek.com отдаёт именно эти два id.
+    // Список запасной: как только /models ответит, UI берёт его оттуда.
+    return {QStringLiteral("deepseek-flash"), QStringLiteral("deepseek-v4-pro")};
+}
+
+bool AiSettings::isReasoningModel(const QString &name)
+{
+    // reasoning-модели опознаются по токену в id: reason*/think*/pro
+    // (у DeepSeek это deepseek-v4-pro; deepseek-flash — быстрая, без размышлений).
+    const QString lower = name.toLower();
+    if (lower.contains(QLatin1String("reason")) || lower.contains(QLatin1String("think")))
+        return true;
+    return lower.endsWith(QLatin1String("-pro")) || lower.endsWith(QLatin1String("/pro"))
+        || lower == QLatin1String("pro");
+}
+
+bool AiSettings::supportsReasoning(const QStringList &known)
+{
+    for (const QString &id : known) {
+        if (isReasoningModel(id))
+            return true;
+    }
+    return false;
+}
+
+bool AiSettings::setReasoning(bool on, const QStringList &known)
+{
+    if (on == reasoning())
+        return true;
+
+    for (const QString &id : known) {
+        if (isReasoningModel(id) != on)
+            continue;
+        model = id;
+        return true;
+    }
+
+    // Менять не на что: у провайдера нет модели с нужным режимом в имени.
+    return false;
+}
+
+// Значения пилюль — канонические строки: неизвестное или пустое -> дефолт.
+QString AiSettings::normalizeMode(const QString &value)
+{
+    const QString v = value.trimmed().toLower();
+    if (v == QStringLiteral("agent") || v == QStringLiteral("plan"))
+        return v;
+    return QStringLiteral("ask");
+}
+
+QString AiSettings::normalizeAccess(const QString &value)
+{
+    const QString v = value.trimmed().toLower();
+    if (v == QStringLiteral("full"))
+        return v;
+    return QStringLiteral("ask");
+}
+
+QString AiSettings::normalizeEffort(const QString &value)
+{
+    const QString v = value.trimmed().toLower();
+    if (v == QStringLiteral("low") || v == QStringLiteral("medium")
+            || v == QStringLiteral("high"))
+        return v;
+    return QStringLiteral("auto");
+}
+
+// Отдельного параметра «глубины размышлений» в API нет: усилие задаёт лишь
+// потолок ответа. auto — не навязывать ничего, берём maxTokens из конфига.
+int AiSettings::effortTokens() const
+{
+    if (effort == QStringLiteral("low"))
+        return 1024;
+    if (effort == QStringLiteral("medium"))
+        return 4096;
+    if (effort == QStringLiteral("high"))
+        return 8192;
+    return 0;
+}

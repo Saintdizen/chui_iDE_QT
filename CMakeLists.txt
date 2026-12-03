@@ -40,6 +40,10 @@ qt_add_executable(chui_ide
     src/editor/CppHighlighter.cpp
     src/project/FileTreeModel.h
     src/project/FileTreeModel.cpp
+    src/ai/AiSettings.h
+    src/ai/AiSettings.cpp
+    src/ai/ChatController.h
+    src/ai/ChatController.cpp
 )
 
 target_include_directories(chui_ide PRIVATE
@@ -48,6 +52,7 @@ target_include_directories(chui_ide PRIVATE
     src/document
     src/editor
     src/project
+    src/ai
     ${CMAKE_CURRENT_BINARY_DIR}
 )
 
@@ -77,6 +82,8 @@ qt_add_qml_module(chui_ide
         qml/CodeEditorView.qml
         qml/EditorPane.qml
         qml/ProjectPanel.qml
+        qml/ChatPanel.qml
+        qml/AiSettingsSheet.qml
         qml/Island.qml
         qml/TabStrip.qml
         qml/StatusBar.qml
@@ -84,6 +91,10 @@ qt_add_qml_module(chui_ide
         qml/AppButton.qml
         qml/AppTextField.qml
         qml/AppDialog.qml
+        qml/AppMenu.qml
+        qml/AppMenuItem.qml
+        qml/AppMenuSeparator.qml
+        qml/Pill.qml
         qml/Theme.qml
     RESOURCES
         qml/assets/icons.qrc

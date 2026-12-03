@@ -25,6 +25,8 @@ class CodeDocument : public QObject
     Q_PROPERTY(bool readOnly READ isReadOnly CONSTANT)
     Q_PROPERTY(QUrl fileUrl READ fileUrl NOTIFY filePathChanged)
     Q_PROPERTY(int lineCount READ lineCount NOTIFY contentsChanged)
+    // Полный текст документа для QML (контекст AI-чата).
+    Q_PROPERTY(QString text READ contents NOTIFY contentsChanged)
 public:
     explicit CodeDocument(QObject *parent = nullptr);
     explicit CodeDocument(const QString &filePath, QObject *parent = nullptr);

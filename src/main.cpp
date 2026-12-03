@@ -12,6 +12,8 @@
 #include <QIcon>
 #include <QTimer>
 
+#include "ai/AiSettings.h"
+#include "ai/ChatController.h"
 #include "app/ApplicationController.h"
 
 #include <cstdio>
@@ -68,6 +70,12 @@ int main(int argc, char *argv[])
                                                    : startInfo.absoluteFilePath();
     controller.setProjectPath(projectPath);
 
+    // Смоук настроек: чтобы тестовые ключ/база не перетёрли боевой
+    // ~/.config/Saintdizen/chui_iDE/ai.ini, пишем в отдельный файл.
+    // Ставим до engine.load: ChatController читает путь при создании.
+    if (qEnvironmentVariableIsSet("CHUI_DEBUG_AI_APPLY") && !qEnvironmentVariableIsSet("CHUI_AI_INI"))
+        qputenv("CHUI_AI_INI", "/tmp/chui_ide_debug/ai.ini");
+
     QQmlApplicationEngine engine;
     engine.rootContext()->setContextProperty(QStringLiteral("controller"), &controller);
 
@@ -104,10 +112,12 @@ int main(int argc, char *argv[])
 
     // CHUI_DEBUG_MENU=1 — перед снимком открыть меню-гамбургер (проверка попапа).
     const bool debugMenu = qEnvironmentVariableIsSet("CHUI_DEBUG_MENU");
+    // CHUI_DEBUG_CTX=1 — перед снимком открыть контекстное меню дерева проекта.
+    const bool debugCtx = qEnvironmentVariableIsSet("CHUI_DEBUG_CTX");
 
     // CHUI_DEBUG_SHOT=<файл.png>: снять окно после отрисовки и выйти — для
     // пиксельных проверок верстки без ручного скриншота.
-    if (qEnvironmentVariableIsSet("CHUI_DEBUG_SHOT") || debugMenu) {
+    if (qEnvironmentVariableIsSet("CHUI_DEBUG_SHOT") || debugMenu || debugCtx) {
         QString shotPath = qEnvironmentVariable("CHUI_DEBUG_SHOT");
         if (shotPath.isEmpty())
             shotPath = QStringLiteral("/tmp/chui_menu.png");
@@ -116,6 +126,14 @@ int main(int argc, char *argv[])
                 for (QObject *root : engine.rootObjects()) {
                     if (root->metaObject()->indexOfMethod("openMenu()") >= 0)
                         QMetaObject::invokeMethod(root, "openMenu");
+                }
+            });
+        }
+        if (debugCtx) {
+            QTimer::singleShot(900, &app, [&engine]() {
+                for (QObject *root : engine.rootObjects()) {
+                    if (root->metaObject()->indexOfMethod("openProjectMenu()") >= 0)
+                        QMetaObject::invokeMethod(root, "openProjectMenu");
                 }
             });
         }
@@ -129,6 +147,68 @@ int main(int argc, char *argv[])
                 }
             }
             app.quit();
+        });
+    }
+
+    // CHUI_DEBUG_CHAT="вопрос" — смоук AI-панели: печатаем вопрос в поле чата и жмём
+    // submit() самой панели, то есть тем же путём, что и пользователь (с контекстом файла).
+    const QString debugChat = qEnvironmentVariable("CHUI_DEBUG_CHAT");
+    if (!debugChat.isEmpty()) {
+        QTimer::singleShot(900, &app, [&engine, debugChat]() {
+            for (QObject *root : engine.rootObjects()) {
+                QObject *input = root->findChild<QObject *>(QStringLiteral("chatInput"));
+                if (!input)
+                    continue;
+                input->setProperty("text", debugChat);
+                for (QObject *o = input->parent(); o; o = o->parent()) {
+                    if (o->metaObject()->indexOfMethod("submit()") < 0)
+                        continue;
+                    QObject *doc = o->property("activeDocument").value<QObject *>();
+                    qInfo("CHAT useContext=%d file=%s doclen=%d",
+                          int(o->property("useContext").toBool()),
+                          qUtf8Printable(o->property("contextFile").toString()),
+                          doc ? int(doc->property("text").toString().size()) : -1);
+                    if (!QMetaObject::invokeMethod(o, "submit"))
+                        qWarning("CHAT submit() failed");
+                    return;
+                }
+                qWarning("CHAT panel with submit() not found");
+            }
+        });
+    }
+
+    // CHUI_DEBUG_AI_SETTINGS=1 — открыть шторку настроек AI перед снимком.
+    // CHUI_DEBUG_AI_APPLY="ключ|база|модель|maxTokens|temperature" — заодно
+    // применить значения, как будто их ввели руками (смоук сохранения).
+    if (qEnvironmentVariableIsSet("CHUI_DEBUG_AI_SETTINGS")) {
+        const QStringList applySpec = qEnvironmentVariableIsSet("CHUI_DEBUG_AI_APPLY")
+            ? qEnvironmentVariable("CHUI_DEBUG_AI_APPLY").split(QLatin1Char('|'))
+            : QStringList();
+        QTimer::singleShot(700, &app, [&engine, applySpec]() {
+            if (!applySpec.isEmpty()) {
+                // ChatController — QML_SINGLETON, поэтому ищем его у движка, а не у окна.
+                if (auto *chat = engine.singletonInstance<ChatController *>
+                        (QStringLiteral("ChuiIde"), QStringLiteral("ChatController"))) {
+                    chat->applySettings(applySpec.value(0), applySpec.value(1),
+                                        applySpec.value(2, AiSettings::kChatModel),
+                                        applySpec.value(3).toInt(), applySpec.value(4).toDouble());
+                    if (qEnvironmentVariableIsSet("CHUI_DEBUG_AI_TEST"))
+                        chat->testConnection();
+                    qInfo("AI settings applied keylen=%d model=%s",
+                          int(applySpec.value(0).size()),
+                          qUtf8Printable(applySpec.value(2)));
+                } else {
+                    qWarning("AI settings: ChatController singleton not found");
+                }
+            }
+            for (QObject *root : engine.rootObjects()) {
+                if (QObject *sheet = root->findChild<QObject *>(QStringLiteral("aiSettingsSheet"))) {
+                    if (!QMetaObject::invokeMethod(sheet, "open"))
+                        qWarning("AI settings: open() failed");
+                    return;
+                }
+            }
+            qWarning("AI settings sheet not found");
         });
     }
 

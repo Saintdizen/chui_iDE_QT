@@ -307,11 +307,11 @@ Rectangle {
         }
     }
 
-    // Контекстное меню
-    Menu {
+    // Контекстное меню — компоненты AppMenu* держат вид в стиле приложения
+    AppMenu {
         id: contextMenu
 
-        MenuItem {
+        AppMenuItem {
             text: qsTr("Открыть")
             enabled: !!panel.selectedPath && !panel.selectedIsDir
             onTriggered: {
@@ -320,7 +320,7 @@ Rectangle {
                     panel.treeModel.activatePath(panel.selectedPath)
             }
         }
-        MenuItem {
+        AppMenuItem {
             text: qsTr("Показать в системе")
             enabled: !!panel.selectedPath
             onTriggered: {
@@ -330,8 +330,8 @@ Rectangle {
                     panel.treeModel.openPathInSystem(panel.selectedPath)
             }
         }
-        MenuSeparator {}
-        MenuItem {
+        AppMenuSeparator {}
+        AppMenuItem {
             text: qsTr("Новая папка…")
             onTriggered: {
                 newItemDialog.mode = "folder"
@@ -339,7 +339,7 @@ Rectangle {
                 newItemDialog.open()
             }
         }
-        MenuItem {
+        AppMenuItem {
             text: qsTr("Новый файл…")
             onTriggered: {
                 newItemDialog.mode = "file"
@@ -347,8 +347,8 @@ Rectangle {
                 newItemDialog.open()
             }
         }
-        MenuSeparator {}
-        MenuItem {
+        AppMenuSeparator {}
+        AppMenuItem {
             text: qsTr("Переименовать…")
             enabled: !!panel.selectedPath
             onTriggered: {
@@ -360,7 +360,7 @@ Rectangle {
                 renameDialog.open()
             }
         }
-        MenuItem {
+        AppMenuItem {
             text: qsTr("Удалить")
             enabled: !!panel.selectedPath
             onTriggered: {
@@ -370,6 +370,12 @@ Rectangle {
                 deleteDialog.open()
             }
         }
+    }
+
+    // Отладочный хук: CHUI_DEBUG_CTX=1 показывает контекстное меню на старте
+    // (скриншот-тест стиля, мышью в offscreen-режиме не кликнуть).
+    function openContextMenu() {
+        contextMenu.popup()
     }
 
     // Диалоги

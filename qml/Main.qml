@@ -26,6 +26,10 @@ ApplicationWindow {
 
     property string statusText: ""
 
+    // Правая третья панель: переписка с AI. Скрывается из меню «Вид»
+    // и с Ctrl+Shift+A; SplitView просто выкидывает невидимый островок.
+    property bool chatVisible: true
+
     // Имя проекта для шапки: последний сегмент projectPath.
     readonly property string projectName: {
         const p = root.ctrl ? root.ctrl.projectPath : "";
@@ -127,7 +131,12 @@ ApplicationWindow {
                     { t: qsTr("Выход"), k: "", a: "quit" },
                     { sep: true },
                     { header: true, t: qsTr("Вид") },
-                    { t: qsTr("Развернуть"), k: "", a: "maximize" }
+                    { t: qsTr("AI-чат"), k: "Ctrl+Shift+A", a: "chat" },
+                    { t: qsTr("Развернуть"), k: "", a: "maximize" },
+                    { sep: true },
+                    { header: true, t: qsTr("AI") },
+                    { t: qsTr("Настройки AI…"), k: "", a: "aiSettings" },
+                    { t: qsTr("Очистить переписку"), k: "", a: "aiClear" }
                 ]
 
                 Rectangle {
@@ -268,6 +277,9 @@ ApplicationWindow {
                                 case "saveAs":   saveDialog.open(); break;
                                 case "quit":     Qt.quit(); break;
                                 case "maximize": root.toggleMaximize(); break;
+                                case "chat":     root.chatVisible = !root.chatVisible; break;
+                                case "aiSettings": chatIsland.openSettings(); break;
+                                case "aiClear":    chatIsland.clearChat(); break;
                                 }
                             }
                         }
@@ -281,6 +293,11 @@ ApplicationWindow {
     // Сохранение и горячие клавиши
     // ----------------------------------------------------------------
     // Ctrl+S у несохранённого буфера иначе некуда писать — открываем диалог.
+    // Хук для скриншот-тестов: открыть контекстное меню проекта (main.cpp, CHUI_DEBUG_CTX).
+    function openProjectMenu() {
+        projectPanel.openContextMenu()
+    }
+
     function saveActive() {
         if (!ctrl || !ctrl.activeDocument)
             return false
@@ -297,6 +314,7 @@ ApplicationWindow {
         onAccepted: if (ctrl) ctrl.saveAs(selectedFile)
     }
 
+    Shortcut { sequences: ["Ctrl+Shift+A"]; onActivated: root.chatVisible = !root.chatVisible }
     Shortcut { sequences: ["Ctrl+S"]; onActivated: root.saveActive() }
     Shortcut { sequences: ["Ctrl+Shift+S"]; onActivated: saveDialog.open() }
     Shortcut { sequences: ["Ctrl+N"]; onActivated: if (root.ctrl) root.ctrl.newUntitled() }
@@ -399,6 +417,7 @@ ApplicationWindow {
             backgroundColor: Theme.islandBg
 
             ProjectPanel {
+                id: projectPanel
                 anchors.fill: parent
                 controller: root.ctrl
             }
@@ -429,6 +448,19 @@ ApplicationWindow {
                 anchors.fill: parent
                 controller: root.ctrl
             }
+        }
+
+        // Правая третья панель — AI-чат. Скрывается из меню «Вид» и Ctrl+Shift+A:
+        // SplitView не раскладывает невидимые элементы, поэтому островок уступает
+        // место редактору без ручной арифметики.
+        ChatPanel {
+            id: chatIsland
+            visible: root.chatVisible
+            SplitView.preferredWidth: 340
+            SplitView.minimumWidth: 260
+            SplitView.maximumWidth: 560
+            SplitView.fillHeight: true
+            activeDocument: root.ctrl ? root.ctrl.activeDocument : null
         }
     }
 
