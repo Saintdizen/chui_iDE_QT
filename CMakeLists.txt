@@ -30,6 +30,8 @@ qt_add_executable(chui_ide
     src/main.cpp
     src/app/ApplicationController.h
     src/app/ApplicationController.cpp
+    src/app/ClipboardHelper.h
+    src/app/ClipboardHelper.cpp
     src/document/CodeDocument.h
     src/document/CodeDocument.cpp
     src/document/DocumentModel.h

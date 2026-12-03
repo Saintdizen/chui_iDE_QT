@@ -78,19 +78,73 @@ Island {
         return parts[parts.length - 1] || String(path);
     }
 
-    function addAttachment(url) {
+    // Одно вложение по пути: диалог, перетаскивание и буфер обмена идут сюда,
+    // поэтому путь — единственный общий вид у всех источников.
+    function addAttachmentPath(path) {
         if (attachments.length >= 8) {
             notice("не больше 8 файлов на вопрос");
-            return;
+            return false;
         }
-        const path = pathOfUrl(url);
+        const text = String(path);
         for (let i = 0; i < attachments.length; ++i) {
-            if (attachments[i].path === path)
-                return;
+            if (attachments[i].path === text)
+                return false;
         }
         const next = attachments.slice();
-        next.push({ name: baseName(path), path: path });
+        next.push({ name: baseName(text), path: text });
         attachments = next;
+        return true;
+    }
+
+    function addAttachment(url) {
+        addAttachmentPath(pathOfUrl(url));
+    }
+
+    // Файлы, скопированные в файловом менеджере: QClipboard живёт в C++,
+    // QML его не видит. Фокус при этом не трогаем — вложение можно добавить,
+    // не забирая клавиатуру у редактора.
+    function attachFromClipboard() {
+        const files = ClipboardHelper.files();
+        if (files.length === 0) {
+            notice("в буфере нет файлов");
+            return 0;
+        }
+        var added = 0;
+        for (let i = 0; i < files.length; ++i) {
+            if (attachments.length >= 8) {
+                notice("не больше 8 файлов на вопрос");
+                return added;
+            }
+            if (addAttachmentPath(files[i].path))
+                ++added;
+        }
+        if (added > 0)
+            notice("вложено из буфера: " + filesCountText(added));
+        return added;
+    }
+
+    // «1 файл / 2 файла / 5 файлов» — подсказка в меню «+» и в извещении
+    // композера; в QML нет ни plural, ни tr с числом.
+    function filesCountText(n) {
+        if (n === 0)
+            return "нет файлов";
+        const tail = n % 100;
+        if (tail >= 11 && tail <= 14)
+            return n + " файлов";
+        if (n % 10 === 1)
+            return n + " файл";
+        if (n % 10 === 2 || n % 10 === 3 || n % 10 === 4)
+            return n + " файла";
+        return n + " файлов";
+    }
+
+    // Сколько файлов лежит в буфере — читаем при открытии меню «+», а не на
+    // каждом кадре: обращение к QClipboard дёргает систему.
+    property var clipboardFiles: []
+
+    function refreshClipboardFiles() {
+        clipboardFiles = ClipboardHelper.files();
+        return clipboardFiles;
     }
 
     function removeAttachment(index) {
@@ -223,9 +277,9 @@ Island {
         mentions = [];
         suggestOpen = false;
         composerNotice = "";
-        // Снимаем фокус с поля: сначала он уходит на саму панель (рамка
-        // композера гаснет), а Main.qml при возможности отдаёт его редактору.
-        panel.forceActiveFocus();
+        // Композер клавиатуру не держит: гасим фокус поля, а Main.qml отдаёт
+        // его редактору — дальше работают горячие клавиши, без лишнего клика.
+        input.focus = false;
         panel.submitted();
     }
 
@@ -264,6 +318,62 @@ Island {
                 TapHandler { onTapped: chip.removed() }
             }
         }
+    }
+
+    // Пункт меню композера: 24 px, подпись слева, подсказка справа.
+    // Недоступный пункт гаснет, но остаётся на месте — меню не прыгает.
+    component ComposerMenuItem: Rectangle {
+        id: menuItem
+        property string label: ""
+        property string hint: ""
+        property bool available: true
+        signal tapped()
+
+        height: 24
+        radius: Theme.radius
+        color: (menuItemHover.hovered && available) ? Theme.control : "transparent"
+
+        Text {
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.left: parent.left
+            anchors.leftMargin: 8
+            anchors.right: hintItem.left
+            anchors.rightMargin: 8
+            text: menuItem.label
+            elide: Text.ElideRight
+            color: menuItem.available ? Theme.textSecondary : Theme.textDisabled
+            font.family: Theme.uiFont
+            font.pixelSize: 12
+        }
+
+        Text {
+            id: hintItem
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.right: parent.right
+            anchors.rightMargin: 8
+            text: menuItem.hint
+            color: Theme.textTertiary
+            font.family: Theme.uiFont
+            font.pixelSize: 10
+        }
+
+        HoverHandler {
+            id: menuItemHover
+            cursorShape: menuItem.available ? Qt.PointingHandCursor : Qt.ArrowCursor
+        }
+
+        TapHandler {
+            onTapped: if (menuItem.available) menuItem.tapped()
+        }
+    }
+
+    // Ctrl+Shift+V — вложить файлы из буфера, не трогая поле ввода: обычный
+    // Ctrl+V остаётся за полем, он вставляет текст. В редакторе это сочетание
+    // ничего не делает, поэтому конфликта нет.
+    Shortcut {
+        sequences: ["Ctrl+Shift+V"]
+        enabled: panel.visible
+        onActivated: panel.attachFromClipboard()
     }
 
     Timer {
@@ -478,6 +588,11 @@ Island {
                     required property bool toolExpanded
                     required property bool thinkingExpanded
                     required property int thinkingMs
+                    // Карточка вопроса ask_user: варианты ответа, признак
+                    // закрытия и сам ответ — тоже в модели (reuseItems).
+                    required property var promptOptions
+                    required property bool promptAnswered
+                    required property string promptAnswer
                     required property int index
 
                     readonly property bool mine: kind === "user"
@@ -488,12 +603,15 @@ Island {
                     // Вывод инструмента — служебная запись: свёрнута по умолчанию,
                     // разворачивается кликом по шапке.
                     readonly property bool isTool: kind === "tool"
+                    // Вопрос пользователю — не инструмент: своя карточка
+                    // с кнопками вариантов и полем своего ответа.
+                    readonly property bool isPrompt: kind === "prompt"
                     // «Плотная» прячет удачные вызовы инструментов: остаются
                     // ошибки и сам ответ. Ошибки не прячем никогда.
                     readonly property bool folded: isTool && panel.density === "compact" && toolOk
                     // Гибридная вёрстка: пузырь — только у реплики пользователя,
                     // ответ агента — плоское полотно во всю ширину ленты.
-                    readonly property bool plain: !mine && !notice && !isError
+                    readonly property bool plain: !mine && !notice && !isError && !isPrompt
                     readonly property bool showThinking: thinking.length > 0
                                                          && panel.density !== "compact"
 
@@ -502,7 +620,7 @@ Island {
                     // добавляем в начале новой «смысловой» реплики — итого 16
                     // между вопросом и ответом, но 12 внутри одной реплики.
                     readonly property int topGap: index === 0 ? 0
-                                                 : (mine || notice || isError) ? 4 : 0
+                                                 : (mine || notice || isError || isPrompt) ? 4 : 0
                     height: visible ? topGap + bubble.height : 0
                     visible: !folded
 
@@ -542,14 +660,14 @@ Island {
                         // Внутренние поля пузыря: 14 по горизонтали и 12 по
                         // вертикали. У плоского полотна полей нет — воздух
                         // даёт отступ самого ListView.
-                        readonly property int padH: messageRow.plain ? 0 : 14
-                        readonly property int padV: messageRow.plain ? 0 : 12
+                        readonly property int padH: messageRow.plain || messageRow.isPrompt ? 0 : 14
+                        readonly property int padV: messageRow.plain || messageRow.isPrompt ? 0 : 12
 
                         // Плоское полотно и карточка ошибки — во всю ленту,
                         // «обнимающие» — по измеренному тексту, но не шире
                         // 82% (иначе пузырь съедает воздух и лента читается
                         // как простыня).
-                        width: messageRow.plain || messageRow.isError
+                        width: messageRow.plain || messageRow.isError || messageRow.isPrompt
                                ? messageRow.width
                                : Math.min(Math.ceil(messageRow.hugWidth) + 2 + 2 * padH,
                                           Math.round(messageRow.width * 0.82))
@@ -769,6 +887,119 @@ Island {
                                 }
                             }
 
+                            // Карточка вопроса ask_user: агент остановил шаг
+                            // и ждёт решения. Пока ответа нет — варианты
+                            // кнопками и поле своего ответа; после — карточка
+                            // просто показывает, что выбрал пользователь.
+                            Rectangle {
+                                id: promptCard
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                visible: messageRow.isPrompt
+                                height: promptColumn.implicitHeight + 20
+                                color: Theme.chatCard
+                                topLeftRadius: Theme.chatCardRadius
+                                topRightRadius: Theme.chatCardRadius
+                                bottomLeftRadius: Theme.chatCardRadius
+                                bottomRightRadius: Theme.chatCardRadius
+                                border.width: 1
+                                border.color: messageRow.promptAnswered ? Theme.border
+                                                                        : Theme.accent
+
+                                ColumnLayout {
+                                    id: promptColumn
+                                    anchors.fill: parent
+                                    anchors.margins: 10
+                                    spacing: 8
+
+                                    // Шапка: вопрос — это пауза хода, и пока
+                                    // ответа нет, об этом стоит сказать прямо.
+                                    Label {
+                                        Layout.fillWidth: true
+                                        text: messageRow.promptAnswered
+                                              ? "вопрос агента"
+                                              : "вопрос агента · ждёт ответа"
+                                        color: messageRow.promptAnswered ? Theme.textTertiary
+                                                                         : Theme.accent
+                                        font.family: Theme.uiFont
+                                        font.pixelSize: Theme.chatMetaFontSize
+                                    }
+
+                                    Label {
+                                        Layout.fillWidth: true
+                                        text: messageRow.text
+                                        textFormat: Text.PlainText
+                                        wrapMode: Text.Wrap
+                                        color: Theme.text
+                                        font.family: Theme.uiFont
+                                        font.pixelSize: Theme.chatFontSize
+                                        lineHeight: 1.35
+                                    }
+
+                                    // Варианты: клик отвечает и продолжает шаг.
+                                    Flow {
+                                        Layout.fillWidth: true
+                                        spacing: 6
+                                        visible: !messageRow.promptAnswered
+
+                                        Repeater {
+                                            model: messageRow.promptOptions
+                                            delegate: AppButton {
+                                                required property var modelData
+                                                text: String(modelData)
+                                                onClicked: ChatController.answerPrompt(
+                                                               messageRow.index, String(modelData))
+                                            }
+                                        }
+                                    }
+
+                                    // Свой ответ: Enter отправляет, пустое
+                                    // поле — «пропустить», как и кнопка рядом.
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 6
+                                        visible: !messageRow.promptAnswered
+
+                                        AppTextField {
+                                            id: promptAnswerField
+                                            Layout.fillWidth: true
+                                            placeholderText: "свой ответ…"
+                                            onAccepted: {
+                                                ChatController.answerPrompt(messageRow.index, text);
+                                                text = "";
+                                            }
+                                        }
+
+                                        AppButton {
+                                            text: "Ответить"
+                                            primary: true
+                                            enabled: promptAnswerField.text.trim().length > 0
+                                            onClicked: {
+                                                ChatController.answerPrompt(messageRow.index,
+                                                                            promptAnswerField.text);
+                                                promptAnswerField.text = "";
+                                            }
+                                        }
+
+                                        AppButton {
+                                            text: "Пропустить"
+                                            onClicked: ChatController.answerPrompt(messageRow.index, "")
+                                        }
+                                    }
+
+                                    Label {
+                                        Layout.fillWidth: true
+                                        visible: messageRow.promptAnswered
+                                        text: "→ " + (messageRow.promptAnswer.length > 0
+                                                      ? messageRow.promptAnswer : "без ответа")
+                                        wrapMode: Text.Wrap
+                                        color: Theme.textSecondary
+                                        font.family: Theme.uiFont
+                                        font.pixelSize: Theme.chatSecondaryFontSize
+                                    }
+                                }
+                            }
+
                             // Тело вывода инструмента: свёрнутое — прячем целиком
                             // (в списке файлов шапка и есть весь ответ), развёрнутое —
                             // показываем блоки как есть, без обрезки по строкам.
@@ -780,7 +1011,10 @@ Island {
                                 // агента просто не рисовался.
                                 anchors.left: parent.left
                                 anchors.right: parent.right
-                                visible: !messageRow.isTool || messageRow.toolExpanded
+                                // Карточка вопроса рисует текст сама: второй
+                                // раз (блоками markdown) он не нужен.
+                                visible: (!messageRow.isTool || messageRow.toolExpanded)
+                                         && !messageRow.isPrompt
                                 topPadding: messageRow.isTool ? 6 : 0
                                 // Воздух между блоками зависит от пары соседей:
                                 // перед заголовком — больше, вокруг кода — больше.
@@ -1217,6 +1451,18 @@ Island {
                     }
                 }
 
+                // Агент ждёт ответа на ask_user: вопрос живёт в ленте, а не
+                // в композере, поэтому подсказываем, где именно ответить.
+                Label {
+                    Layout.fillWidth: true
+                    visible: ChatController.promptPending
+                    text: "агент ждёт ответа — ответьте в карточке вопроса в ленте"
+                    color: Theme.warning
+                    font.family: Theme.uiFont
+                    font.pixelSize: 11
+                    elide: Text.ElideRight
+                }
+
                 // Вложения и упоминания — чипами над полем: видно, что уйдёт
                 // вместе с вопросом, и можно убрать до отправки.
                 Flow {
@@ -1257,6 +1503,9 @@ Island {
                     TextArea {
                         id: input
                         objectName: "chatInput"
+                        // Tab из редактора не должен уводить клавиатуру в чат:
+                        // в композер попадают только кликом.
+                        activeFocusOnTab: false
                         width: parent.width
                         placeholderText: "Спросите про код…  Enter — отправить, "
                                          + "Shift+Enter — новая строка"
@@ -1312,45 +1561,63 @@ Island {
                     }
                 }
 
-                // Пилюли: режим, доступ, модель, степень размышлений.
-                // Плотность ленты переехала в шторку настроек.
-                Flow {
+                // Разовая подсказка композера и предупреждение о настройках.
+                // Отдельной строкой: полосу с пилюлями и отправкой не сдвигает.
+                Label {
                     Layout.fillWidth: true
-                    spacing: 5
-                    Pill {
-                        objectName: "pillMode"
-                        options: panel.modeOptions
-                        currentKey: ChatController.mode
-                        onPicked: function (key) { ChatController.mode = key; }
-                    }
-                    Pill {
-                        objectName: "pillAccess"
-                        options: panel.accessOptions
-                        currentKey: ChatController.access
-                        onPicked: function (key) { ChatController.access = key; }
-                    }
-                    Pill {
-                        objectName: "pillModel"
-                        options: panel.modelOptions
-                        currentKey: ChatController.modelName
-                        onPicked: function (key) { ChatController.modelName = key; }
-                    }
-                    Pill {
-                        objectName: "pillEffort"
-                        caption: "Размышления"
-                        options: panel.effortOptions
-                        currentKey: ChatController.effort
-                        onPicked: function (key) { ChatController.effort = key; }
-                    }
+                    visible: text.length > 0
+                    text: panel.composerNotice.length > 0
+                          ? panel.composerNotice
+                          : (ChatController.configured ? "" : "ключ не задан")
+                    elide: Text.ElideRight
+                    color: panel.composerNotice.length > 0 ? Theme.textTertiary
+                                                           : Theme.warning
+                    font.family: Theme.uiFont
+                    font.pixelSize: 11
                 }
 
+                // Нижняя полоса: пилюли режима, доступа, модели и размышлений
+                // слева, «+» и отправка справа — всё на одной линии.
                 RowLayout {
                     Layout.fillWidth: true
                     spacing: 5
 
+                    Flow {
+                        Layout.fillWidth: true
+                        Layout.alignment: Qt.AlignVCenter
+                        spacing: 5
+
+                        Pill {
+                            objectName: "pillMode"
+                            options: panel.modeOptions
+                            currentKey: ChatController.mode
+                            onPicked: function (key) { ChatController.mode = key; }
+                        }
+                        Pill {
+                            objectName: "pillAccess"
+                            options: panel.accessOptions
+                            currentKey: ChatController.access
+                            onPicked: function (key) { ChatController.access = key; }
+                        }
+                        Pill {
+                            objectName: "pillModel"
+                            options: panel.modelOptions
+                            currentKey: ChatController.modelName
+                            onPicked: function (key) { ChatController.modelName = key; }
+                        }
+                        Pill {
+                            objectName: "pillEffort"
+                            caption: "Размышления"
+                            options: panel.effortOptions
+                            currentKey: ChatController.effort
+                            onPicked: function (key) { ChatController.effort = key; }
+                        }
+                    }
+
                     // «+» — прикрепить файл. Перетаскивание работает на всю панель.
                     Rectangle {
                         id: attachButton
+                        Layout.alignment: Qt.AlignVCenter
                         implicitWidth: 22
                         implicitHeight: 22
                         radius: 6
@@ -1370,55 +1637,18 @@ Island {
                             cursorShape: Qt.PointingHandCursor
                         }
 
-                        TapHandler { onTapped: attachDialog.open() }
-                    }
-
-                    // Чип контекста: активный файл уходит вместе с вопросом.
-                    Rectangle {
-                        implicitWidth: contextLabel.implicitWidth + 16
-                        implicitHeight: 22
-                        radius: 6
-                        color: panel.useContext && panel.contextFile.length > 0
-                               ? Theme.control : "transparent"
-                        border.width: 1
-                        border.color: panel.useContext && panel.contextFile.length > 0
-                                      ? Theme.accent : Theme.border
-                        opacity: panel.contextFile.length > 0 ? 1 : 0.45
-
-                        Label {
-                            id: contextLabel
-                            anchors.centerIn: parent
-                            text: panel.contextFile.length > 0
-                                  ? "файл: " + panel.contextFile : "без контекста"
-                            color: panel.useContext ? Theme.text : Theme.textTertiary
-                            font.family: Theme.uiFont
-                            font.pixelSize: 11
-                        }
-
                         TapHandler {
-                            onTapped: panel.useContext = !panel.useContext
+                            onTapped: {
+                                panel.refreshClipboardFiles();
+                                attachMenu.visible ? attachMenu.close() : attachMenu.open();
+                            }
                         }
                     }
-
-                    // Разовая подсказка композера и предупреждение о настройках.
-                    Label {
-                        Layout.fillWidth: true
-                        visible: text.length > 0
-                        text: panel.composerNotice.length > 0
-                              ? panel.composerNotice
-                              : (ChatController.configured ? "" : "ключ не задан")
-                        elide: Text.ElideRight
-                        color: panel.composerNotice.length > 0 ? Theme.textTertiary
-                                                               : Theme.warning
-                        font.family: Theme.uiFont
-                        font.pixelSize: 11
-                    }
-
-                    Item { Layout.fillWidth: true }
 
                     // Акцентная отправка: стрелка вверх / стоп.
                     Rectangle {
                         id: sendButton
+                        Layout.alignment: Qt.AlignVCenter
                         implicitWidth: 26
                         implicitHeight: 26
                         radius: 7
@@ -1443,6 +1673,49 @@ Island {
                             hoverEnabled: true
                             cursorShape: Qt.PointingHandCursor
                             onClicked: ChatController.busy ? ChatController.cancel() : panel.submit()
+                        }
+                    }
+                }
+            }
+
+            // Меню «+»: у вложения два источника — диск и буфер обмена.
+            // Пункт про буфер гаснет, если файлов там нет: молчащий клик хуже.
+            Popup {
+                id: attachMenu
+                parent: composerCard
+                x: composerCard.width - width - 14
+                y: -height - 6
+                width: 216
+                padding: 4
+                z: 11
+
+                background: Rectangle {
+                    color: Theme.popup
+                    radius: Theme.radius
+                    border.width: 1
+                    border.color: Theme.border
+                }
+
+                contentItem: Column {
+                    spacing: 1
+
+                    ComposerMenuItem {
+                        width: attachMenu.width - 8
+                        label: "Файлы на диске…"
+                        onTapped: {
+                            attachMenu.close();
+                            attachDialog.open();
+                        }
+                    }
+
+                    ComposerMenuItem {
+                        width: attachMenu.width - 8
+                        label: "Из буфера обмена"
+                        hint: panel.filesCountText(panel.clipboardFiles.length)
+                        available: panel.clipboardFiles.length > 0
+                        onTapped: {
+                            attachMenu.close();
+                            panel.attachFromClipboard();
                         }
                     }
                 }

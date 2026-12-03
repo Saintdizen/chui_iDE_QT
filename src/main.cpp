@@ -202,6 +202,29 @@ int main(int argc, char *argv[])
         });
     }
 
+    // CHUI_DEBUG_AI_ANSWER=<текст> — ответить на ask_user без клика по карточке:
+    // смоук паузы шага и продолжения цикла (вместе с CHUI_DEBUG_AI_DUMP и
+    // локальной заглушкой API). Ждём вопрос, а не спим фиксированно.
+    const QString debugAnswer = qEnvironmentVariable("CHUI_DEBUG_AI_ANSWER");
+    if (!debugAnswer.isEmpty()) {
+        auto *attempts = new int(0);
+        auto *timer = new QTimer(&app);
+        timer->setInterval(250);
+        QObject::connect(timer, &QTimer::timeout, &app,
+                         [&engine, timer, attempts, debugAnswer]() {
+                             auto *chat = engine.singletonInstance<ChatController *>(
+                                 QStringLiteral("ChuiIde"), QStringLiteral("ChatController"));
+                             if (chat && chat->debugAnswerPrompt(debugAnswer)) {
+                                 qInfo("AI ask_user: ответ «%s»", qUtf8Printable(debugAnswer));
+                                 timer->stop();
+                                 return;
+                             }
+                             if (++*attempts >= 60)
+                                 timer->stop(); // 15 с — вопроса так и не было
+                         });
+        timer->start();
+    }
+
     // CHUI_DEBUG_AI_FEED=1 — наполнить ленту чата всеми видами записей без сети
     // (пузырь, размышления, карточки инструментов, ошибка): пиксельная проверка
     // вёрстки вместе с CHUI_DEBUG_SHOT, без траты токенов.

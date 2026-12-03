@@ -22,6 +22,7 @@
 #include <QJsonObject>
 #include <QQmlEngine>
 #include <QString>
+#include <QStringList>
 #include <QVariantList>
 #include <QVariantMap>
 #include <QVector>
@@ -60,10 +61,13 @@ class ChatController : public QAbstractListModel
     // Id моделей, которые реально ответил {base}/models — заполняется проверкой связи.
     Q_PROPERTY(QStringList availableModels READ availableModels NOTIFY availableModelsChanged)
     Q_PROPERTY(QString statusText READ statusText NOTIFY statusTextChanged)
+    // true, пока агент ждёт ответа на ask_user: ход приостановлен, busy = false,
+    // а композер подсказывает, что ответ можно дать в карточке вопроса.
+    Q_PROPERTY(bool promptPending READ promptPending NOTIFY promptPendingChanged)
 
 public:
     enum Roles {
-        KindRole = Qt::UserRole + 1, // user | assistant | notice
+        KindRole = Qt::UserRole + 1, // user | assistant | notice | tool | prompt | error
         TextRole,
         ThinkingRole, // reasoning_content у размышляющей модели (может быть пустым)
         PendingRole, // true, пока ответ на это сообщение ещё не пришёл
@@ -77,6 +81,11 @@ public:
         ToolSummaryRole, // первая строка вывода: короткая сводка в шапке
         ThinkingExpandedRole, // размышления раскрыты целиком
         ThinkingMsRole, // сколько заняли размышления (0 — неизвестно)
+        // Карточка вопроса ask_user: варианты и ответ тоже в модели, чтобы
+        // reuseItems не перетащил чужой выбор на соседнюю строку.
+        PromptOptionsRole,  // готовые варианты ответа (кнопки)
+        PromptAnsweredRole, // вопрос уже закрыт (ответили, пропустили, отменили)
+        PromptAnswerRole,   // что выбрал/написал пользователь
     };
 
     // Готовый к показу вывод инструмента. Собирается в потоке агента
@@ -109,6 +118,7 @@ public:
     double temperature() const { return m_settings.temperature; }
     QString settingsNote() const { return m_settingsNote; }
     QStringList availableModels() const { return m_availableModels; }
+    bool promptPending() const { return m_promptRow >= 0; }
     void setModelName(const QString &model);
     void setReasoning(bool on);
     QString mode() const { return m_settings.mode; }
@@ -148,8 +158,16 @@ public:
     // contextName/contextText (активный файл, текст уже прочитан документом).
     // Файлы читает C++: путь из QML — не доверенный источник, размер режется.
     Q_INVOKABLE void sendRequest(const QVariantMap &payload);
+    // Ответ на ask_user: закрывает карточку вопроса и продолжает шаговый цикл
+    // с того же вызова. Пустая строка — «пропустить»: модели уходит честное
+    // «пользователь не ответил», иначе следующий шаг упрётся в tool_calls
+    // без ответа. Строка проверяется: клик по чужой/закрытой карточке — no-op.
+    Q_INVOKABLE void answerPrompt(int row, const QString &answer);
     // Отладочный вход: вставить готовое сообщение без сети (CHUI_DEBUG_AI_TEXT).
     Q_INVOKABLE int debugAppend(const QString &kind, const QString &text);
+    // Отладочный вход: ответить на висящий ask_user, не кликая карточку
+    // (CHUI_DEBUG_AI_ANSWER). false — вопроса сейчас нет.
+    Q_INVOKABLE bool debugAnswerPrompt(const QString &answer);
     // Отладочная лента (CHUI_DEBUG_AI_FEED=1): все виды записей без сети —
     // для пиксельных проверок вёрстки вместе с CHUI_DEBUG_SHOT.
     Q_INVOKABLE void debugSeedFeed();
@@ -169,6 +187,7 @@ signals:
     void availableModelsChanged();
     void statusTextChanged();
     void projectRootChanged();
+    void promptPendingChanged();
 
 private:
     struct Message
@@ -190,6 +209,10 @@ private:
         bool toolOk = true;
         bool toolExpanded = false;
         bool thinkingExpanded = false;
+        // Карточка вопроса ask_user: варианты — кнопками, ответ — текстом.
+        QStringList promptOptions;
+        bool promptAnswered = false;
+        QString promptAnswer;
         // Текст, который модель написала в шаге с tool_calls. В ленте он нужен,
         // а в историю запроса не идёт: те же слова уже едут в m_stepMessages
         // вместе с вызовами, дублировать их модели незачем.
@@ -206,6 +229,13 @@ private:
     // Собирается здесь, а не в QML: существование и размер файла проверяет C++.
     QString contextBlock(const QVariantMap &payload) const;
     int appendMessage(const QString &kind, const QString &text, bool pending = false);
+    // Карточка вопроса: вид "prompt", варианты ответа и отметка «ждёт ответа».
+    int appendPrompt(const QString &question, const QStringList &options);
+    // ask_user: цикл останавливается до ответа пользователя (busy = false),
+    // а вызов запоминается — с него же продолжится шаг (см. answerPrompt).
+    void startAskUser(const QJsonObject &call, const QJsonObject &arguments);
+    // Закрыть висящий вопрос: ответ, «пропустить» или отмену хода.
+    void closePrompt(const QString &answer);
     // Единая точка записи текста: текст и его блоки не должны разъезжаться.
     void setMessageText(int row, const QString &text, const QString &thinking = QString(),
                         bool pending = false, int thinkingMs = 0);
@@ -285,6 +315,11 @@ private:
     QElapsedTimer m_toolClock;
     // Часы шага: по ним считается длительность размышлений.
     QElapsedTimer m_stepClock;
+
+    // Висящий ask_user: строка карточки и сам вызов. Пока вопрос не закрыт,
+    // шаг не продолжается: ответ пользователя и есть вывод инструмента.
+    int m_promptRow = -1;
+    QJsonObject m_pendingCall;
 
     // Живая команда: указатель нужен, чтобы таймаут и cancel() могли убить
     // процесс, а не только оборвать HTTP-ответ.
