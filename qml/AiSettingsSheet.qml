@@ -18,6 +18,9 @@ AppDialog {
     property string draftModel: ""
     property int draftMaxTokens: 0
     property real draftTemperature: -1
+    // Понимает ли модель картинки. Черновик, как и остальные поля: уходит
+    // в ChatController только по «Сохранить».
+    property bool draftVision: false
 
     // Список моделей меняется: живой /models отдаёт deepseek-flash и
     // deepseek-v4-pro — эти два запасных, настоящие
@@ -57,6 +60,7 @@ AppDialog {
         draftModel = ChatController.modelName;
         draftMaxTokens = ChatController.maxTokens;
         draftTemperature = ChatController.temperature;
+        draftVision = ChatController.vision;
         ChatController.setSettingsNote("");
 
         // Список моделей ещё не знаем — спрашиваем /models, чтобы не показывать
@@ -69,6 +73,9 @@ AppDialog {
     function commit() {
         ChatController.applySettings(draftKey, draftBase, draftModel,
                                      draftMaxTokens, draftTemperature);
+        // Vision — отдельный флаг, а не поле модели: applySettings пишет
+        // настройки целиком, поэтому порядок важен (сначала он, потом флаг).
+        ChatController.vision = draftVision;
     }
 
     ColumnLayout {
@@ -306,6 +313,42 @@ AppDialog {
                     else if (sheet.reasoner)
                         sheet.draftModel = sheet.modelPresets[0];
                 }
+            }
+        }
+
+        // —— Изображения (vision) ——
+        // По имени модели это не угадывается: OpenAI-совместимый сервер без
+        // vision отвечает 400 на часть image_url, а локальная llava картинки
+        // понимает. Пока флаг выключен, вложения-картинки в запрос не уходят.
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 8
+
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 2
+
+                Label {
+                    text: "Модель понимает изображения"
+                    color: Theme.text
+                    font.pixelSize: 12
+                }
+
+                Label {
+                    Layout.fillWidth: true
+                    text: sheet.draftVision
+                          ? "Картинки из композера уходят в запрос отдельными частями vision."
+                          : "Картинки из композера в запрос не уходят — модель без vision ответит 400."
+                    color: Theme.textTertiary
+                    font.pixelSize: 10
+                    wrapMode: Text.Wrap
+                }
+            }
+
+            CheckBox {
+                text: sheet.draftVision ? "включено" : "выключено"
+                checked: sheet.draftVision
+                onToggled: sheet.draftVision = checked
             }
         }
 

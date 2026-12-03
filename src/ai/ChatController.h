@@ -55,6 +55,11 @@ class ChatController : public QAbstractListModel
     // Плотность ленты чата: compact | balanced | detailed. Живёт в модели,
     // а не в QML: от неё зависят и делегаты, и то, как раскрываются карточки.
     Q_PROPERTY(QString density READ density WRITE setDensity NOTIFY settingsChanged)
+
+    // Понимает ли выбранная модель картинки (vision). По имени id не угадать:
+    // OpenAI-совместимый сервер без vision отвечает 400 на часть image_url,
+    // а локальная llava — понимает. Поэтому ручной флаг, по умолчанию выкл.
+    Q_PROPERTY(bool vision READ vision WRITE setVision NOTIFY settingsChanged)
     // Корень открытого проекта: инструменты агента работают только внутри него.
     // Пустая строка — проекта нет, режим «Агент» отвечает обычным текстом.
     Q_PROPERTY(QString projectRoot READ projectRoot WRITE setProjectRoot NOTIFY projectRootChanged)
@@ -64,6 +69,12 @@ class ChatController : public QAbstractListModel
     // true, пока агент ждёт ответа на ask_user: ход приостановлен, busy = false,
     // а композер подсказывает, что ответ можно дать в карточке вопроса.
     Q_PROPERTY(bool promptPending READ promptPending NOTIFY promptPendingChanged)
+    // Токены текущего хода: после первого ответа — usage сервера, до него —
+    // оценка вложений (картинки). Живёт по ходу и сбрасывается новым вопросом.
+    Q_PROPERTY(int turnTokens READ turnTokens NOTIFY turnUsageChanged)
+    // Готовая строка для UI: «ход: 1234 ток. (900 → 334) · вложения ≈ 170».
+    // Считается здесь, а не в QML: формат должен совпадать с логом.
+    Q_PROPERTY(QString turnUsageText READ turnUsageText NOTIFY turnUsageChanged)
 
 public:
     enum Roles {
@@ -119,18 +130,22 @@ public:
     QString settingsNote() const { return m_settingsNote; }
     QStringList availableModels() const { return m_availableModels; }
     bool promptPending() const { return m_promptRow >= 0; }
+    int turnTokens() const;
+    QString turnUsageText() const;
     void setModelName(const QString &model);
     void setReasoning(bool on);
     QString mode() const { return m_settings.mode; }
     QString access() const { return m_settings.access; }
     QString effort() const { return m_settings.effort; }
     QString density() const { return m_settings.density; }
+    bool vision() const { return m_settings.vision; }
     QString projectRoot() const { return m_projectRoot; }
     void setProjectRoot(const QString &root);
     void setMode(const QString &mode);
     void setAccess(const QString &access);
     void setEffort(const QString &effort);
     void setDensity(const QString &density);
+    void setVision(bool on);
     // Разворот карточек — состояние модели, а не делегата (reuseItems).
     Q_INVOKABLE void toggleTool(int row);
     Q_INVOKABLE void toggleThinking(int row);
@@ -188,6 +203,7 @@ signals:
     void statusTextChanged();
     void projectRootChanged();
     void promptPendingChanged();
+    void turnUsageChanged();
 
 private:
     struct Message
@@ -228,6 +244,10 @@ private:
     // Контекст хода одним блоком: активный файл, вложения, упоминания.
     // Собирается здесь, а не в QML: существование и размер файла проверяет C++.
     QString contextBlock(const QVariantMap &payload) const;
+    // Картинки-вложения отдельными частями content (image_url + data URL):
+    // текстом их не прочитать, а в контекст-блок они попасть не должны.
+    // Формат — OpenAI-совместимый; сервер без vision вернёт 400 на таком шаге.
+    QJsonArray contextImageParts(const QVariantMap &payload) const;
     int appendMessage(const QString &kind, const QString &text, bool pending = false);
     // Карточка вопроса: вид "prompt", варианты ответа и отметка «ждёт ответа».
     int appendPrompt(const QString &question, const QStringList &options);
@@ -249,6 +269,8 @@ private:
     void setBusy(bool busy);
     void setStatus(const QString &status);
     QString defaultStatus() const;
+    // usage из ответа сервера: копится по шагам хода, сбрасывается в beginTurn.
+    void addUsage(const QJsonObject &root);
     QByteArray buildBody() const;
     // Шаговый цикл агента: один запрос — либо tool_calls, либо финальный ответ.
     void postStep();
@@ -301,6 +323,9 @@ private:
     // Контекст хода (активный файл, вложения, упоминания) — уже собранный блок:
     // buildBody приклеивает его к последнему вопросу пользователя.
     QString m_contextBlock;
+    // Картинки того же хода: готовые части content. Живут весь ход, потому что
+    // контекст приклеивается к последнему вопросу на каждом шаге агента.
+    QJsonArray m_contextImages;
     // Команда композера (/explain, …): добавляет инструкцию к system на весь ход.
     QString m_commandHint;
     // Рабочий диалог текущего хода: assistant(tool_calls) и tool-сообщения.
@@ -320,6 +345,13 @@ private:
     // шаг не продолжается: ответ пользователя и есть вывод инструмента.
     int m_promptRow = -1;
     QJsonObject m_pendingCall;
+
+    // Токены хода: usage сервера по шагам (prompt/completion) плюс оценка
+    // вложений — она нужна, пока ответа ещё нет. Оценка не суммируется с usage:
+    // серверный prompt_tokens картинки уже включает.
+    int m_promptTokens = 0;
+    int m_completionTokens = 0;
+    int m_attachmentTokens = 0;
 
     // Живая команда: указатель нужен, чтобы таймаут и cancel() могли убить
     // процесс, а не только оборвать HTTP-ответ.

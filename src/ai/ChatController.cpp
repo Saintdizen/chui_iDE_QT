@@ -1,6 +1,9 @@
 #include "ai/ChatController.h"
 
+#include "ai/ChatImages.h"
+#include "ai/FileTools.h"
 #include "ai/Markdown.h"
+#include "ai/PromptOptions.h"
 
 #include <QDir>
 #include <QDirIterator>
@@ -17,6 +20,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QMimeDatabase>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
@@ -34,7 +38,6 @@ constexpr int kHistoryLimit = 20;
 // Потолок одного файла контекста (вложение, упоминание): мегабайтный лог
 // не должен превратить вопрос в дорогой запрос. Режем по байтам ДО декодирования.
 constexpr qsizetype kContextFileLimit = 256 * 1024;
-
 // Содержимое файла контекста. Ошибки чтения не всплывают в ленту: файл мог
 // исчезнуть между выбором в композере и отправкой — тогда он просто не едет.
 QString readContextFile(const QString &path)
@@ -89,17 +92,17 @@ constexpr int kToolClipLimit = 12000;
 constexpr int kToolFeedLimit = 4000;
 constexpr int kToolFeedLines = 120;
 constexpr int kToolSummaryLimit = 72;
-// Частичное чтение — правило, а не пожелание: без start_line/end_line файл
-// читается целиком только до этого порога, иначе инструмент просит диапазон.
-constexpr int kReadWholeFileLimit = 600;
-// Скелет файла: сколько сигнатур максимум уходит модели и какой длины строка.
-constexpr int kSkeletonMaxLines = 150;
-constexpr int kSkeletonLineLimit = 160;
-// Карточка ask_user: сколько вариантов показываем кнопками, какой длины
-// может быть вариант и ответ. Модель иногда присылает «целый абзац» — это
-// уже не кнопка, поэтому режем.
-constexpr int kPromptOptionCount = 6;
-constexpr int kPromptOptionLimit = 80;
+
+// Сколько вывода инструмента уходит модели. В карточке он может быть короче
+// (её режет prepareToolFeed), но модель получает дословный ответ с этим
+// потолком — иначе шаг агента стоит как мегабайтный лог.
+QString clipForModel(const QString &text)
+{
+    return text.size() > kToolClipLimit ? text.left(kToolClipLimit) + QStringLiteral("\n… ответ обрезан")
+                                        : text;
+}
+// Карточка ask_user: какой длины может быть ответ. Варианты и их потолки —
+// в PromptOptions (проверяются тестами), здесь только ответ пользователя.
 constexpr int kPromptAnswerLimit = 2000;
 // Порог «дёшево разобрать на месте». Markdown::blocks пробегает текст
 // посимвольно и с подсветкой кода, для короткой строки это микросекунды —
@@ -162,516 +165,21 @@ QProcessEnvironment commandEnvironment()
     return env;
 }
 
-// Обрезка длинных ответов инструмента: модель не должна получать мегабайты.
-QString clip(const QString &text, int limit)
+// Файловый инструмент + готовый к показу вывод. Разбор markdown делается здесь,
+// в рабочем потоке: UI-поток только вставляет готовую карточку.
+struct FileToolOutcome
 {
-    return text.size() > limit ? text.left(limit) + QStringLiteral("\n… ответ обрезан") : text;
-}
-
-bool isNoisyDir(const QString &dirPath)
-{
-    static const QStringList skip{QStringLiteral("/.git"), QStringLiteral("/build"),
-                                  QStringLiteral("/.cache")};
-    for (const QString &part : skip) {
-        if (dirPath.contains(part))
-            return true;
-    }
-    return false;
-}
-
-// Путь внутри корня проекта или пустая строка: агент не выходит за корень,
-// даже если модель попросит «../../etc/passwd» или абсолютный путь.
-QString resolveInProject(const QString &root, const QString &path, bool *ok)
-{
-    const QString cleanRoot = QDir(root).absolutePath();
-    QString relative = path.trimmed();
-    if (relative.startsWith(QLatin1Char('/')))
-        relative = QDir(cleanRoot).relativeFilePath(relative);
-    const QString absolute = QDir::cleanPath(QDir(cleanRoot).absoluteFilePath(relative));
-    const bool inside = absolute == cleanRoot || absolute.startsWith(cleanRoot + QLatin1Char('/'));
-    if (ok)
-        *ok = inside;
-    return inside ? absolute : QString();
-}
-
-// Вывод инструмента, который считается ошибкой: карточка красит шапку,
-// а модель получает текст, чтобы поправить аргументы следующего вызова.
-bool looksLikeToolError(const QString &output)
-{
-    static const QStringList prefixes{
-        QStringLiteral("инструменты недоступны"), QStringLiteral("путь вне проекта"),
-        QStringLiteral("нет такого"),             QStringLiteral("не открылся"),
-        QStringLiteral("не найдено"),             QStringLiteral("неизвестный инструмент"),
-        QStringLiteral("фрагмент встречается"),
-        QStringLiteral("запись запрещена"),       QStringLiteral("не создался каталог"),
-        QStringLiteral("не записался"),           QStringLiteral("запись "),
-        QStringLiteral("пустой "),                QStringLiteral("пустая команда"),
-        QStringLiteral("запуск команд запрещён"),
-        QStringLiteral("команды с повышением прав")};
-    for (const QString &prefix : prefixes) {
-        if (output.startsWith(prefix))
-            return true;
-    }
-    return false;
-}
-
-// Снимок состояния для рабочего потока: сама задача не имеет права читать
-// поля контроллера, пока UI-поток их меняет.
-struct ToolContext
-{
-    QString root;
-    QString access;
-};
-
-struct ToolOutcome
-{
-    QString output;    // сырой вывод — уйдёт модели (обрезанный)
-    ChatController::ToolFeed feed; // готовый к показу вывод
+    QString output;
+    ChatController::ToolFeed feed;
     bool ok = true;
 };
 
-int indentWidth(const QString &line)
+FileToolOutcome runFileTool(const FileTools::Context &context, const QString &name,
+                            const QJsonObject &arguments)
 {
-    int width = 0;
-    for (const QChar c : line) {
-        if (c == QLatin1Char(' '))
-            ++width;
-        else if (c == QLatin1Char('\t'))
-            width += 4;
-        else
-            break;
-    }
-    return width;
-}
-
-bool startsWithOneOf(const QString &text, const QStringList &prefixes)
-{
-    for (const QString &prefix : prefixes) {
-        if (text.startsWith(prefix))
-            return true;
-    }
-    return false;
-}
-
-// Ветки и вызовы внутри тел функций: в скелет они не нужны, хотя тоже
-// заканчиваются на «{» и содержат «(».
-bool isControlFlow(const QString &trimmed)
-{
-    static const QStringList words{QStringLiteral("if "),      QStringLiteral("if("),
-                                   QStringLiteral("for "),     QStringLiteral("for("),
-                                   QStringLiteral("while "),   QStringLiteral("while("),
-                                   QStringLiteral("switch "),  QStringLiteral("switch("),
-                                   QStringLiteral("catch "),   QStringLiteral("catch("),
-                                   QStringLiteral("else"),     QStringLiteral("do "),
-                                   QStringLiteral("return "),  QStringLiteral("case "),
-                                   QStringLiteral("throw "),   QStringLiteral("new "),
-                                   QStringLiteral("delete "),  QStringLiteral("emit "),
-                                   QStringLiteral("using namespace")};
-    return startsWithOneOf(trimmed, words);
-}
-
-// Строка-сигнатура для скелета. Язык берётся по расширению: полноценный
-// разбор требует tree-sitter (см. TASKS.md), а эвристики хватает, чтобы агент
-// увидел структуру файла и прочитал только нужный диапазон.
-bool isSkeletonLine(const QString &ext, const QString &line)
-{
-    const QString trimmed = line.trimmed();
-    if (trimmed.isEmpty() || trimmed.startsWith(QLatin1String("//"))
-        || trimmed.startsWith(QLatin1String("*")) || trimmed.startsWith(QLatin1String("/*")))
-        return false;
-
-    const int indent = indentWidth(line);
-
-    if (ext == QLatin1String("md") || ext == QLatin1String("markdown"))
-        return trimmed.startsWith(QLatin1Char('#'));
-
-    if (ext == QLatin1String("py"))
-        return trimmed.startsWith(QLatin1String("def "))
-               || trimmed.startsWith(QLatin1String("class "))
-               || trimmed.startsWith(QLatin1String("async def "));
-
-    if (ext == QLatin1String("qml")) {
-        if (startsWithOneOf(trimmed, QStringList{QStringLiteral("property "),
-                                                QStringLiteral("readonly "),
-                                                QStringLiteral("function "),
-                                                QStringLiteral("signal "),
-                                                QStringLiteral("pragma "),
-                                                QStringLiteral("enum ")}))
-            return true;
-        // Открытие компонента: `Item {`, `Rectangle {` — но не обработчик на глубине.
-        return indent <= 8 && trimmed.endsWith(QLatin1Char('{')) && trimmed.at(0).isUpper();
-    }
-
-    if (ext == QLatin1String("js") || ext == QLatin1String("mjs") || ext == QLatin1String("ts")) {
-        const bool declaration = indent <= 4
-                                 && startsWithOneOf(trimmed, QStringList{
-                                                                QStringLiteral("function "),
-                                                                QStringLiteral("class "),
-                                                                QStringLiteral("export "),
-                                                                QStringLiteral("async function ")});
-        return declaration || trimmed.contains(QLatin1String("=>"));
-    }
-
-    // C/C++ и заголовки: объявления типов, функций и свойств. В заголовке
-    // члены класса живут на отступе 4, в .cpp тела функций начинаются сразу
-    // с 4 — поэтому там смотрим только нулевой отступ, иначе в скелет полезут
-    // локальные переменные вроде `QFile file(path);`.
-    const bool header = ext == QLatin1String("h") || ext == QLatin1String("hpp")
-                        || ext == QLatin1String("hxx") || ext == QLatin1String("hh");
-    const int declarationIndent = header ? 4 : 0;
-    if (isControlFlow(trimmed) || trimmed.startsWith(QLatin1Char('}'))
-        || trimmed.startsWith(QLatin1Char('#'))
-        || trimmed.startsWith(QLatin1String("template")))
-        return false;
-    if (startsWithOneOf(trimmed, QStringList{QStringLiteral("class "),
-                                             QStringLiteral("struct "),
-                                             QStringLiteral("enum "),
-                                             QStringLiteral("union "),
-                                             QStringLiteral("namespace "),
-                                             QStringLiteral("typedef "),
-                                             QStringLiteral("using "),
-                                             QStringLiteral("Q_"),
-                                             QStringLiteral("virtual "),
-                                             QStringLiteral("explicit ")}))
-        return true;
-    // `void f(int x) {` / `void f(int x);` — только на «верхних» отступах,
-    // иначе в скелет попадут вызовы из тел функций.
-    // `void f(int x)` без фигурной скобки на той же строке — тоже объявление:
-    // стиль проекта переносит `{` на следующую строку.
-    const int paren = trimmed.indexOf(QLatin1Char('('));
-    const bool hasReturnType = paren > 0 && trimmed.left(paren).contains(QLatin1Char(' '));
-    return indent <= declarationIndent && hasReturnType
-           && (trimmed.endsWith(QLatin1Char('{')) || trimmed.endsWith(QLatin1Char(';'))
-               || trimmed.endsWith(QLatin1Char(')')));
-}
-
-QString fileSkeleton(const QString &path, const QString &text)
-{
-    static const QStringList known{QStringLiteral("h"),    QStringLiteral("hpp"),
-                                   QStringLiteral("hxx"),  QStringLiteral("hh"),
-                                   QStringLiteral("c"),    QStringLiteral("cc"),
-                                   QStringLiteral("cpp"),  QStringLiteral("cxx"),
-                                   QStringLiteral("mm"),   QStringLiteral("qml"),
-                                   QStringLiteral("py"),   QStringLiteral("js"),
-                                   QStringLiteral("mjs"),  QStringLiteral("ts"),
-                                   QStringLiteral("md"),   QStringLiteral("markdown")};
-    const QString ext = QFileInfo(path).suffix().toLower();
-    const QStringList lines = text.split(QLatin1Char('\n'));
-    if (!known.contains(ext)) {
-        return QStringLiteral("%1 — скелет не поддерживается для .%2 (%3 строк): "
-                              "читай read_file по диапазону или ищи search_text")
-            .arg(path, ext.isEmpty() ? QStringLiteral("txt") : ext)
-            .arg(lines.size());
-    }
-
-    QStringList found;
-    for (int i = 0; i < lines.size(); ++i) {
-        const QString &line = lines.at(i);
-        if (!isSkeletonLine(ext, line))
-            continue;
-        if (found.size() >= kSkeletonMaxLines) {
-            found.append(QStringLiteral("… скелет обрезан: первые %1 сигнатур")
-                             .arg(kSkeletonMaxLines));
-            break;
-        }
-        found.append(QStringLiteral("%1|%2")
-                         .arg(i + 1, 5)
-                         .arg(line.trimmed().left(kSkeletonLineLimit)));
-    }
-    if (found.isEmpty()) {
-        return QStringLiteral("%1 — определений не найдено (%2 строк): "
-                              "читай read_file по диапазону")
-            .arg(path)
-            .arg(lines.size());
-    }
-    return QStringLiteral("%1 — %2 строк, скелет:\n%3")
-        .arg(path)
-        .arg(lines.size())
-        .arg(found.join(QLatin1Char('\n')));
-}
-
-// Файловые инструменты без сети и без QProcess: считаются в пуле агента.
-// run_command сюда не попадает — у него свой асинхронный путь (см. runNextCall).
-ToolOutcome runFileTool(const ToolContext &context, const QString &name,
-                        const QJsonObject &arguments)
-{
-    ToolOutcome outcome;
-    const QString path = arguments.value(QStringLiteral("path")).toString();
-    bool inside = false;
-
-    if (name == QLatin1String("list_dir")) {
-        const QString dirPath = resolveInProject(context.root, path, &inside);
-        if (!inside) {
-            outcome.output = QStringLiteral("путь вне проекта: %1").arg(path);
-            outcome.feed = ChatController::prepareToolFeed(outcome.output);
-            outcome.ok = false;
-            return outcome;
-        }
-        const QDir dir(dirPath);
-        if (!dir.exists()) {
-            outcome.output = QStringLiteral("нет такого каталога: %1").arg(path);
-            outcome.feed = ChatController::prepareToolFeed(outcome.output);
-            outcome.ok = false;
-            return outcome;
-        }
-        QStringList lines;
-        const QFileInfoList entries = dir.entryInfoList(QDir::AllEntries | QDir::NoDotAndDotDot,
-                                                       QDir::DirsFirst | QDir::Name);
-        for (const QFileInfo &info : entries) {
-            if (lines.size() >= 200) {
-                lines.append(QStringLiteral("… список обрезан"));
-                break;
-            }
-            lines.append(info.isDir() ? info.fileName() + QLatin1Char('/') : info.fileName());
-        }
-        outcome.output = lines.isEmpty() ? QStringLiteral("каталог пуст")
-                                         : lines.join(QLatin1Char('\n'));
-    } else if (name == QLatin1String("read_file")) {
-        const QString filePath = resolveInProject(context.root, path, &inside);
-        if (!inside) {
-            outcome.output = QStringLiteral("путь вне проекта: %1").arg(path);
-            outcome.feed = ChatController::prepareToolFeed(outcome.output);
-            outcome.ok = false;
-            return outcome;
-        }
-        QFile file(filePath);
-        if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
-            outcome.output = QStringLiteral("не открылся %1: %2").arg(path, file.errorString());
-            outcome.feed = ChatController::prepareToolFeed(outcome.output);
-            outcome.ok = false;
-            return outcome;
-        }
-        const QStringList all = QString::fromUtf8(file.readAll()).split(QLatin1Char('\n'));
-        // Частичное чтение — правило: модель читает 500-строчный файл ради одной
-        // функции в 15 строк, а платит за это весь контекст.
-        // Ноль/пустое значение диапазоном не считаем: иначе `start_line: 0`
-        // открывал бы дверь к полному чтению в обход правила.
-        const int rangeFirst = arguments.value(QStringLiteral("start_line")).toInt(0);
-        const int rangeLast = arguments.value(QStringLiteral("end_line")).toInt(0);
-        const bool hasRange = rangeFirst > 0 || rangeLast > 0;
-        if (!hasRange && all.size() > kReadWholeFileLimit) {
-            outcome.output =
-                QStringLiteral("файл %1 — %2 строк: укажи start_line/end_line "
-                               "(или сначала file_skeleton)")
-                    .arg(path)
-                    .arg(all.size());
-            outcome.feed = ChatController::prepareToolFeed(outcome.output);
-            outcome.ok = false;
-            return outcome;
-        }
-        int first = arguments.value(QStringLiteral("start_line")).toInt(1);
-        int last = arguments.value(QStringLiteral("end_line")).toInt(0);
-        first = qBound(1, first, qMax(1, all.size()));
-        if (last <= 0 || last > all.size())
-            last = all.size();
-        if (first > last) {
-            outcome.output = QStringLiteral("пустой диапазон строк: %1-%2").arg(first).arg(last);
-            outcome.feed = ChatController::prepareToolFeed(outcome.output);
-            outcome.ok = false;
-            return outcome;
-        }
-        last = qMin(last, first + 399);
-        QStringList numbered;
-        for (int i = first; i <= last; ++i)
-            numbered.append(QStringLiteral("%1|%2").arg(i, 5).arg(all.at(i - 1)));
-        const QString head = QStringLiteral("%1 (строки %2-%3 из %4)")
-                                 .arg(path)
-                                 .arg(first)
-                                 .arg(last)
-                                 .arg(all.size());
-        outcome.output = clip(head + QLatin1Char('\n') + numbered.join(QLatin1Char('\n')),
-                              kToolClipLimit);
-    } else if (name == QLatin1String("file_skeleton")) {
-        const QString filePath = resolveInProject(context.root, path, &inside);
-        if (!inside) {
-            outcome.output = QStringLiteral("путь вне проекта: %1").arg(path);
-            outcome.feed = ChatController::prepareToolFeed(outcome.output);
-            outcome.ok = false;
-            return outcome;
-        }
-        QFile file(filePath);
-        if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
-            outcome.output = QStringLiteral("не открылся %1: %2").arg(path, file.errorString());
-            outcome.feed = ChatController::prepareToolFeed(outcome.output);
-            outcome.ok = false;
-            return outcome;
-        }
-        outcome.output = fileSkeleton(path, QString::fromUtf8(file.readAll()));
-    } else if (name == QLatin1String("edit_file")) {
-        if (context.access != QLatin1String("full")) {
-            outcome.output =
-                QStringLiteral("запись запрещена: доступ «Спрашивать». Покажи правку текстом.");
-            outcome.feed = ChatController::prepareToolFeed(outcome.output);
-            outcome.ok = false;
-            return outcome;
-        }
-        const QString filePath = resolveInProject(context.root, path, &inside);
-        if (!inside) {
-            outcome.output = QStringLiteral("путь вне проекта: %1").arg(path);
-            outcome.feed = ChatController::prepareToolFeed(outcome.output);
-            outcome.ok = false;
-            return outcome;
-        }
-        const QString find = arguments.value(QStringLiteral("find")).toString();
-        const QString replace = arguments.value(QStringLiteral("replace")).toString();
-        if (find.isEmpty()) {
-            outcome.output = QStringLiteral("пустой фрагмент find: нужен точный текст из файла");
-            outcome.feed = ChatController::prepareToolFeed(outcome.output);
-            outcome.ok = false;
-            return outcome;
-        }
-        QFile file(filePath);
-        if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
-            outcome.output = QStringLiteral("не открылся %1: %2").arg(path, file.errorString());
-            outcome.feed = ChatController::prepareToolFeed(outcome.output);
-            outcome.ok = false;
-            return outcome;
-        }
-        const QString text = QString::fromUtf8(file.readAll());
-        file.close();
-
-        const int count = int(text.count(find));
-        const bool replaceAll = arguments.value(QStringLiteral("all")).toBool(false);
-        if (count == 0) {
-            outcome.output = QStringLiteral("не найдено в файле: %1. Фрагмент должен совпадать "
-                                            "дословно, вместе с отступами — сверься с read_file")
-                                 .arg(path);
-            outcome.feed = ChatController::prepareToolFeed(outcome.output);
-            outcome.ok = false;
-            return outcome;
-        }
-        if (count > 1 && !replaceAll) {
-            outcome.output = QStringLiteral("фрагмент встречается %1 раз в %2: добавь соседние "
-                                            "строки для однозначности или all=true")
-                                 .arg(count)
-                                 .arg(path);
-            outcome.feed = ChatController::prepareToolFeed(outcome.output);
-            outcome.ok = false;
-            return outcome;
-        }
-        QString updated = text;
-        updated.replace(find, replace);
-        if (updated == text) {
-            outcome.output = QStringLiteral("правка не изменила %1: find и replace совпадают")
-                                 .arg(path);
-            outcome.feed = ChatController::prepareToolFeed(outcome.output);
-            outcome.ok = false;
-            return outcome;
-        }
-        if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-            outcome.output = QStringLiteral("не записался %1: %2").arg(path, file.errorString());
-            outcome.feed = ChatController::prepareToolFeed(outcome.output);
-            outcome.ok = false;
-            return outcome;
-        }
-        const QByteArray bytes = updated.toUtf8();
-        if (file.write(bytes) != bytes.size()) {
-            outcome.output = QStringLiteral("запись %1 прервалась").arg(path);
-            outcome.feed = ChatController::prepareToolFeed(outcome.output);
-            outcome.ok = false;
-            return outcome;
-        }
-        outcome.output = QStringLiteral("правка %1: вхождений %2, строк %3 → %4")
-                             .arg(path)
-                             .arg(count)
-                             .arg(text.count(QLatin1Char('\n')) + 1)
-                             .arg(updated.count(QLatin1Char('\n')) + 1);
-    } else if (name == QLatin1String("search_text")) {
-        const QString query = arguments.value(QStringLiteral("query")).toString();
-        if (query.isEmpty()) {
-            outcome.output = QStringLiteral("пустой запрос");
-            outcome.feed = ChatController::prepareToolFeed(outcome.output);
-            outcome.ok = false;
-            return outcome;
-        }
-        const QString dirPath = resolveInProject(context.root, path, &inside);
-        if (!inside) {
-            outcome.output = QStringLiteral("путь вне проекта: %1").arg(path);
-            outcome.feed = ChatController::prepareToolFeed(outcome.output);
-            outcome.ok = false;
-            return outcome;
-        }
-        static const QStringList filters{QStringLiteral("*.cpp"),  QStringLiteral("*.h"),
-                                         QStringLiteral("*.c"),    QStringLiteral("*.qml"),
-                                         QStringLiteral("*.md"),   QStringLiteral("*.txt"),
-                                         QStringLiteral("*.json"), QStringLiteral("*.ini"),
-                                         QStringLiteral("*.sh")};
-        const QDir base(dirPath);
-        QStringList hits;
-        int scanned = 0;
-        QDirIterator it(dirPath, filters, QDir::Files, QDirIterator::Subdirectories);
-        while (it.hasNext() && hits.size() < 60 && scanned < 3000) {
-            const QString filePath = it.next();
-            if (isNoisyDir(filePath))
-                continue;
-            QFile file(filePath);
-            if (!file.open(QIODevice::ReadOnly | QIODevice::Text))
-                continue;
-            ++scanned;
-            const QStringList lines = QString::fromUtf8(file.readAll()).split(QLatin1Char('\n'));
-            for (int i = 0; i < lines.size() && hits.size() < 60; ++i) {
-                if (!lines.at(i).contains(query, Qt::CaseInsensitive))
-                    continue;
-                hits.append(QStringLiteral("%1:%2: %3")
-                                .arg(base.relativeFilePath(filePath))
-                                .arg(i + 1)
-                                .arg(lines.at(i).trimmed().left(160)));
-            }
-        }
-        outcome.output = hits.isEmpty() ? QStringLiteral("не найдено: %1").arg(query)
-                                        : clip(hits.join(QLatin1Char('\n')), kToolClipLimit);
-    } else if (name == QLatin1String("write_file")) {
-        if (context.access != QLatin1String("full")) {
-            outcome.output =
-                QStringLiteral("запись запрещена: доступ «Спрашивать». Покажи правку текстом.");
-            outcome.feed = ChatController::prepareToolFeed(outcome.output);
-            outcome.ok = false;
-            return outcome;
-        }
-        const QString filePath = resolveInProject(context.root, path, &inside);
-        if (!inside) {
-            outcome.output = QStringLiteral("путь вне проекта: %1").arg(path);
-            outcome.feed = ChatController::prepareToolFeed(outcome.output);
-            outcome.ok = false;
-            return outcome;
-        }
-        if (!QDir().mkpath(QFileInfo(filePath).absolutePath())) {
-            outcome.output = QStringLiteral("не создался каталог для %1").arg(path);
-            outcome.feed = ChatController::prepareToolFeed(outcome.output);
-            outcome.ok = false;
-            return outcome;
-        }
-        QFile file(filePath);
-        if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-            outcome.output = QStringLiteral("не записался %1: %2").arg(path, file.errorString());
-            outcome.feed = ChatController::prepareToolFeed(outcome.output);
-            outcome.ok = false;
-            return outcome;
-        }
-        const QByteArray content = arguments.value(QStringLiteral("content")).toString().toUtf8();
-        if (file.write(content) != content.size()) {
-            outcome.output = QStringLiteral("запись %1 прервалась").arg(path);
-            outcome.feed = ChatController::prepareToolFeed(outcome.output);
-            outcome.ok = false;
-            return outcome;
-        }
-        outcome.output = QStringLiteral("записано: %1 (%2 байт)").arg(path).arg(content.size());
-    } else if (name == QLatin1String("run_command")) {
-        // Здесь только страховка: run_command уходит своим путём ещё в runNextCall.
-        outcome.output = QStringLiteral("run_command запускается отдельным путём (см. runNextCall)");
-        outcome.feed = ChatController::prepareToolFeed(outcome.output);
-        outcome.ok = false;
-        return outcome;
-    } else {
-        outcome.output = QStringLiteral("неизвестный инструмент: %1").arg(name);
-        outcome.feed = ChatController::prepareToolFeed(outcome.output);
-        outcome.ok = false;
-        return outcome;
-    }
-
-    outcome.feed = ChatController::prepareToolFeed(outcome.output);
-    outcome.ok = !looksLikeToolError(outcome.output);
-    return outcome;
+    const FileTools::Result result = FileTools::run(context, name, arguments);
+    return FileToolOutcome{result.output, ChatController::prepareToolFeed(result.output),
+                           result.ok && !FileTools::looksLikeError(result.output)};
 }
 
 } // namespace
@@ -878,6 +386,18 @@ void ChatController::setEffort(const QString &effort)
     emit settingsChanged();
 }
 
+// Флаг vision: сервер без поддержки картинок отвечает 400 на часть image_url,
+// и по имени модели этого не видно (llava понимает, deepseek — нет). Пока
+// флаг выключен, картинки в запрос не идут вовсе — см. contextImageParts.
+void ChatController::setVision(bool on)
+{
+    if (on == m_settings.vision)
+        return;
+    m_settings.vision = on;
+    m_settings.save();
+    emit settingsChanged();
+}
+
 // Плотность ленты — состояние модели: от неё зависит, раскрыты ли карточки
 // и размышления. «Подробная» раскрывает уже накопленное, не дожидаясь новых
 // записей, поэтому по строкам идёт один dataChanged.
@@ -1055,6 +575,14 @@ void ChatController::sendRequest(const QVariantMap &payload)
 
     m_commandHint = normalizeCommand(payload.value(QStringLiteral("command")).toString());
     m_contextBlock = contextBlock(payload);
+    m_contextImages = contextImageParts(payload);
+    // Оценка «сколько стоит картинка»: пока сервер не ответил usage, индикатор
+    // хода показывает её. Тот же отбор, что и у contextImageParts.
+    m_attachmentTokens = m_settings.vision
+                             ? ChatImages::estimateTokens(
+                                   payload.value(QStringLiteral("attachments")).toList())
+                             : 0;
+    emit turnUsageChanged();
     beginTurn(prompt);
 }
 
@@ -1082,6 +610,11 @@ void ChatController::beginTurn(const QString &prompt)
     m_stepMessages = QJsonArray();
     m_calls = QJsonArray();
     m_step = 0;
+
+    // Токены считаются по ходу: новый вопрос — новый счётчик.
+    m_promptTokens = 0;
+    m_completionTokens = 0;
+    emit turnUsageChanged();
 
     m_answerRow = beginAnswerRow();
     setBusy(true);
@@ -1112,14 +645,31 @@ QString ChatController::contextBlock(const QVariantMap &payload) const
                           activeText);
     }
 
-    const auto addFiles = [&addFile](const QString &key, const QVariantMap &source) {
+    // Картинка — не текст: читать PNG как UTF-8 нельзя (в блок попал бы мусор),
+    // она едет отдельной частью content (см. contextImageParts), а здесь только
+    // говорим модели, что изображение приложено.
+    const auto addFiles = [this, &addFile, &block](const QString &key, const QVariantMap &source) {
         const QVariantList files = source.value(key).toList();
         for (const QVariant &value : files) {
             const QVariantMap file = value.toMap();
             const QString path = file.value(QStringLiteral("path")).toString();
             if (path.isEmpty())
                 continue;
-            addFile(file.value(QStringLiteral("name")).toString(), path);
+            const QString name = file.value(QStringLiteral("name")).toString();
+            if (file.value(QStringLiteral("type")).toString() == QLatin1String("image")) {
+                const QString label = name.isEmpty() ? QFileInfo(path).fileName() : name;
+                // Флаг «модель понимает изображения» выключен — картинка не едет
+                // (сервер без vision ответил бы 400). Молчать нельзя: человек
+                // приложил файл и ждёт, что модель его видит.
+                block += m_settings.vision
+                             ? QStringLiteral("Изображение %1 приложено к вопросу.\n\n").arg(label)
+                             : QStringLiteral("Изображение %1 приложено, но не отправлено: "
+                                              "в настройках AI у модели выключены "
+                                              "изображения.\n\n")
+                                   .arg(label);
+                continue;
+            }
+            addFile(name, path);
         }
     };
     addFiles(QStringLiteral("attachments"), payload);
@@ -1128,6 +678,19 @@ QString ChatController::contextBlock(const QVariantMap &payload) const
     // Всё вместе не должно раздувать запрос: прежний предел действовал для
     // одного активного файла, теперь — на весь контекст хода.
     return block.left(kContextLimit);
+}
+
+// Картинки идут не в текст, а отдельными частями content последнего вопроса:
+// {"type":"image_url","image_url":{"url":"data:image/png;base64,…"}}. Так их
+// понимает любой OpenAI-совместимый сервер с vision; сервер без него ответит
+// 400 — поэтому у модели есть флаг «понимает изображения» в настройках, и при
+// выключенном флаге картинки не отправляются вовсе (см. contextBlock).
+// Правила потолков (число картинок, байты, токены) — в ChatImages.
+QJsonArray ChatController::contextImageParts(const QVariantMap &payload) const
+{
+    if (!m_settings.vision)
+        return QJsonArray();
+    return ChatImages::parts(payload.value(QStringLiteral("attachments")).toList());
 }
 
 int ChatController::debugAppend(const QString &kind, const QString &text)
@@ -1157,6 +720,18 @@ void ChatController::debugSeedFeed()
     // (иначе лента прокручена вниз и он уходит за верхний край).
     if (qEnvironmentVariable("CHUI_DEBUG_AI_FEED") == QLatin1String("short"))
         return;
+
+    // "prompt" — открытая карточка вопроса: проверка вёрстки поля ответа,
+    // нумерации вариантов и автофокуса без живой модели.
+    if (qEnvironmentVariable("CHUI_DEBUG_AI_FEED") == QLatin1String("prompt")) {
+        m_promptRow = appendPrompt(
+            QStringLiteral("Переписать `appendMessage` на общий буфер или оставить как есть?"),
+            {QStringLiteral("Переписать"), QStringLiteral("Оставить"),
+             QStringLiteral("Сначала покажи план")});
+        emit promptPendingChanged();
+        setStatus(QStringLiteral("ждёт ответа"));
+        return;
+    }
 
     const QString answer = QStringLiteral(
         "## Причина\n"
@@ -1238,6 +813,11 @@ void ChatController::clear()
     beginResetModel();
     m_messages.clear();
     endResetModel();
+    // Чистим и счётчики хода: лента пустая — индикатору токенов считаться не по чему.
+    m_promptTokens = 0;
+    m_completionTokens = 0;
+    m_attachmentTokens = 0;
+    emit turnUsageChanged();
     setStatus(defaultStatus());
 }
 
@@ -1263,6 +843,8 @@ void ChatController::cancel()
     ++m_toolSeq;
     m_calls = QJsonArray();
     m_stepMessages = QJsonArray();
+    // Картинки хода — это base64 на мегабайты: после отмены держать их незачем.
+    m_contextImages = QJsonArray();
     setBusy(false);
 
     // Индикатор у недописанного ответа гасим, иначе он крутится вечно.
@@ -1326,16 +908,9 @@ void ChatController::startAskUser(const QJsonObject &call, const QJsonObject &ar
     if (question.isEmpty())
         question = QStringLiteral("Уточните, пожалуйста, что делать дальше.");
 
-    QStringList options;
-    const QJsonArray raw = arguments.value(QStringLiteral("options")).toArray();
-    for (const QJsonValue &value : raw) {
-        const QString option = value.toString().trimmed();
-        if (option.isEmpty() || options.contains(option))
-            continue;
-        options.append(option.left(kPromptOptionLimit));
-        if (options.size() >= kPromptOptionCount)
-            break;
-    }
+    // Массив — обычный путь, но модель присылает и строку «да | нет»: без
+    // мягкого разбора кнопок не было бы вовсе (см. PromptOptions::parse).
+    const QStringList options = PromptOptions::parse(arguments.value(QStringLiteral("options")));
 
     // Пустая заглушка «думает…» перед карточкой вопроса не нужна: она висела
     // бы над вопросом до самого ответа пользователя.
@@ -1574,6 +1149,50 @@ void ChatController::setStatus(const QString &status)
     emit statusTextChanged();
 }
 
+// Токены хода: после ответа — сумма usage по шагам, до ответа — оценка
+// вложений. Складывать оценку с usage нельзя: серверный prompt_tokens
+// картинки уже посчитал, иначе «стоимость» удвоилась бы.
+int ChatController::turnTokens() const
+{
+    if (m_promptTokens + m_completionTokens > 0)
+        return m_promptTokens + m_completionTokens;
+    return m_attachmentTokens;
+}
+
+QString ChatController::turnUsageText() const
+{
+    if (m_promptTokens + m_completionTokens > 0) {
+        QString text = QStringLiteral("ход: %1 ток. (%2 → %3)")
+                           .arg(m_promptTokens + m_completionTokens)
+                           .arg(m_promptTokens)
+                           .arg(m_completionTokens);
+        if (m_attachmentTokens > 0)
+            text += QStringLiteral(" · вложения ≈ %1").arg(m_attachmentTokens);
+        return text;
+    }
+    if (m_attachmentTokens > 0)
+        return QStringLiteral("вложения ≈ %1 ток.").arg(m_attachmentTokens);
+    return QString();
+}
+
+// usage приезжает и в шаге с tool_calls, и в финальном ответе — копим по ходу.
+// Разбирается один раз здесь: handleStep уже держит разобранный root.
+void ChatController::addUsage(const QJsonObject &root)
+{
+    const QJsonObject usage = root.value(QStringLiteral("usage")).toObject();
+    if (usage.isEmpty())
+        return;
+    // Поля у OpenAI-совместимых серверов называются так; отсутствие — ноль.
+    const int prompt = usage.value(QStringLiteral("prompt_tokens")).toInt();
+    const int completion = usage.value(QStringLiteral("completion_tokens")).toInt();
+    if (prompt == 0 && completion == 0)
+        return;
+    m_promptTokens += prompt;
+    m_completionTokens += completion;
+    qInfo("[INFO] USAGE prompt=%d completion=%d total=%d", prompt, completion, turnTokens());
+    emit turnUsageChanged();
+}
+
 QByteArray ChatController::buildBody() const
 {
     // Пилюли композера (режим/доступ) влияют и на текст инструкции, и на набор
@@ -1584,8 +1203,10 @@ QByteArray ChatController::buildBody() const
         system += QStringLiteral(" Режим «План»: сначала план шагами, код — после согласования.");
     else if (m_settings.mode == QLatin1String("agent"))
         system += QStringLiteral(" Режим «Агент»: разбирайся в проекте инструментами "
-                                 "(list_dir, read_file, search_text), правки делай через write_file, "
-                                 "но только когда доступ полный. Если задача допускает разные "
+                                 "(list_dir, read_file, search_text), правки делай через edit_file "
+                                 "(точечно) или write_file — поверх существующего файла только "
+                                 "с base_sha1 из read_file, — но только когда доступ полный. "
+                                 "Если задача допускает разные "
                                  "толкования — спроси пользователя инструментом ask_user и дождись "
                                  "ответа, а не угадывай.");
     else
@@ -1622,6 +1243,17 @@ QByteArray ChatController::buildBody() const
         // нельзя: после вопроса уже добавлена строка «assistant» с pending.
         if (i == lastUser && !m_contextBlock.isEmpty())
             content = m_contextBlock + content;
+        // Картинки — только у последнего вопроса: строка их не выражает, поэтому
+        // content становится массивом частей [текст, image_url, …].
+        if (i == lastUser && !m_contextImages.isEmpty()) {
+            QJsonArray parts;
+            parts.append(QJsonObject{{QStringLiteral("type"), QStringLiteral("text")},
+                                     {QStringLiteral("text"), content}});
+            for (const QJsonValue &image : m_contextImages)
+                parts.append(image);
+            history.append(QJsonObject{{"role", message.kind}, {"content", parts}});
+            continue;
+        }
         history.append(QJsonObject{{"role", message.kind}, {"content", content}});
     }
 
@@ -1675,6 +1307,14 @@ void ChatController::handleReply(const QJsonObject &root, QNetworkReply *reply, 
                              .toString();
         if (reason.isEmpty())
             reason = reply->errorString();
+        // 400 при картинках в запросе — чаще всего сервер без vision: он видит
+        // неизвестную часть content. Говорим это прямо, а не «неверный формат»,
+        // и подсказываем, где лечится (флаг в настройках AI).
+        if (status == 400 && !m_contextImages.isEmpty()) {
+            reason += QStringLiteral(" (в вопросе были изображения: похоже, эта модель их "
+                                     "не понимает — выключите «Модель понимает "
+                                     "изображения» в настройках AI)");
+        }
         // Подсказка статуса уже начинается со сло́ва «ошибка» — не двоим.
         const QString hint = statusHint(status);
         answer = QStringLiteral("%1%2%3")
@@ -1750,7 +1390,8 @@ QJsonArray ChatController::toolsSchema() const
         QStringLiteral("Прочитать ДИАПАЗОН строк файла (нумерация с 1, максимум 400 строк "
                        "за раз). Всегда указывай start_line и end_line: файл длиннее 600 "
                        "строк без диапазона не читается — сначала file_skeleton, потом "
-                       "нужный кусок."),
+                       "нужный кусок. В шапке ответа есть sha1 — передай его в "
+                       "edit_file.base_sha1, чтобы правка не легла поверх устаревшего чтения."),
         QJsonObject{{QStringLiteral("path"), pathProperty},
                     {QStringLiteral("start_line"),
                      QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")}}},
@@ -1798,8 +1439,17 @@ QJsonArray ChatController::toolsSchema() const
             QStringLiteral("edit_file"),
             QStringLiteral("Точечная правка: заменить фрагмент find на replace, не переписывая "
                            "файл. find должен встречаться ровно один раз — бери его из "
-                           "read_file дословно, с отступами и парой соседних строк."),
+                           "read_file дословно, с отступами и парой соседних строк. "
+                           "Несколько правок одного файла — одним вызовом через edits. "
+                           "base_sha1 — отпечаток из шапки read_file: если файл менялся "
+                           "после чтения, правка не применится."),
             QJsonObject{{QStringLiteral("path"), pathProperty},
+                        {QStringLiteral("base_sha1"),
+                         QJsonObject{{QStringLiteral("type"), QStringLiteral("string")},
+                                     {QStringLiteral("description"),
+                                      QStringLiteral("значение sha1=… из read_file этого файла; "
+                                                     "защита от правки поверх устаревшего "
+                                                     "чтения")}}},
                         {QStringLiteral("find"),
                          QJsonObject{{QStringLiteral("type"), QStringLiteral("string")},
                                      {QStringLiteral("description"),
@@ -1811,16 +1461,49 @@ QJsonArray ChatController::toolsSchema() const
                          QJsonObject{{QStringLiteral("type"), QStringLiteral("boolean")},
                                      {QStringLiteral("description"),
                                       QStringLiteral("заменить все вхождения "
-                                                     "(по умолчанию — только однозначное)")}}}},
-            QJsonArray{QStringLiteral("path"), QStringLiteral("find"),
-                       QStringLiteral("replace")}));
+                                                     "(по умолчанию — только однозначное)")}}},
+                        {QStringLiteral("edits"),
+                         QJsonObject{{QStringLiteral("type"), QStringLiteral("array")},
+                                     {QStringLiteral("description"),
+                                      QStringLiteral("пакет правок по порядку: [{find, replace, "
+                                                     "all}]. Если хоть одна не применилась, "
+                                                     "файл не меняется вовсе")},
+                                     {QStringLiteral("items"),
+                                      QJsonObject{
+                                          {QStringLiteral("type"), QStringLiteral("object")},
+                                          {QStringLiteral("properties"),
+                                           QJsonObject{
+                                               {QStringLiteral("find"),
+                                                QJsonObject{{QStringLiteral("type"),
+                                                             QStringLiteral("string")}}},
+                                               {QStringLiteral("replace"),
+                                                QJsonObject{{QStringLiteral("type"),
+                                                             QStringLiteral("string")}}},
+                                               {QStringLiteral("all"),
+                                                QJsonObject{{QStringLiteral("type"),
+                                                             QStringLiteral("boolean")}}}}}}}}}},
+            QJsonArray{QStringLiteral("path")}));
         tools.append(makeTool(
             QStringLiteral("write_file"),
-            QStringLiteral("Записать файл целиком (создаёт каталоги). Перезаписывает без "
-                           "вопросов. Для правки нескольких строк используй edit_file."),
+            QStringLiteral("Записать файл целиком (создаёт каталоги). Новый файл пишется "
+                           "сразу; существующий — только с base_sha1 из read_file или с "
+                           "overwrite=true, иначе чужое изменение будет затёрто. "
+                           "Для правки нескольких строк используй edit_file."),
             QJsonObject{{QStringLiteral("path"), pathProperty},
                         {QStringLiteral("content"),
-                         QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}}}},
+                         QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}}},
+                        {QStringLiteral("base_sha1"),
+                         QJsonObject{{QStringLiteral("type"), QStringLiteral("string")},
+                                     {QStringLiteral("description"),
+                                      QStringLiteral("значение sha1=… из read_file этого файла; "
+                                                     "обязательно при перезаписи существующего "
+                                                     "файла, если нет overwrite")}}},
+                        {QStringLiteral("overwrite"),
+                         QJsonObject{{QStringLiteral("type"), QStringLiteral("boolean")},
+                                     {QStringLiteral("description"),
+                                      QStringLiteral("писать заново поверх существующего файла "
+                                                     "без base_sha1 — только когда файл "
+                                                     "действительно создаётся с нуля")}}}},
             QJsonArray{QStringLiteral("path"), QStringLiteral("content")}));
         // Запуск команд — только при полном доступе: это выполнение произвольного
         // кода на машине пользователя, к тому же класс прав не меньше, чем у записи.
@@ -1896,12 +1579,12 @@ void ChatController::startFileTool(const QJsonObject &call, const QString &name,
                                    const QJsonObject &arguments)
 {
     // Снимок контекста: рабочий поток не имеет права читать поля контроллера.
-    const ToolContext context{m_projectRoot, m_settings.access};
+    const FileTools::Context context{m_projectRoot, m_settings.access};
     const quint64 seq = ++m_toolSeq;
 
-    auto *watcher = new QFutureWatcher<ToolOutcome>(this);
-    connect(watcher, &QFutureWatcher<ToolOutcome>::finished, this, [this, watcher, seq, call] {
-        const ToolOutcome outcome = watcher->result();
+    auto *watcher = new QFutureWatcher<FileToolOutcome>(this);
+    connect(watcher, &QFutureWatcher<FileToolOutcome>::finished, this, [this, watcher, seq, call] {
+        const FileToolOutcome outcome = watcher->result();
         watcher->deleteLater();
 
         // Пока задача считалась, мог наступить «стоп» или новый ход: результат
@@ -1950,7 +1633,7 @@ void ChatController::completeCall(const QJsonObject &call, const QString &output
     m_stepMessages.append(QJsonObject{
         {QStringLiteral("role"), QStringLiteral("tool")},
         {QStringLiteral("tool_call_id"), call.value(QStringLiteral("id")).toString()},
-        {QStringLiteral("content"), clip(output, kToolClipLimit)},
+        {QStringLiteral("content"), clipForModel(output)},
     });
     appendToolCard(name.isEmpty() ? QStringLiteral("tool") : name, feed, elapsedMs, ok);
 }
@@ -1967,7 +1650,7 @@ void ChatController::completeCallAsync(const QJsonObject &call, const QString &o
     m_stepMessages.append(QJsonObject{
         {QStringLiteral("role"), QStringLiteral("tool")},
         {QStringLiteral("tool_call_id"), call.value(QStringLiteral("id")).toString()},
-        {QStringLiteral("content"), clip(output, kToolClipLimit)},
+        {QStringLiteral("content"), clipForModel(output)},
     });
 
     const quint64 seq = ++m_toolSeq;
@@ -2197,6 +1880,9 @@ void ChatController::handleStep(QNetworkReply *reply)
                                           .value(QStringLiteral("message"))
                                           .toObject();
     const QJsonArray calls = message.value(QStringLiteral("tool_calls")).toArray();
+
+    // Токены шага — из usage ответа. Ошибок сети это не касается: там usage нет.
+    addUsage(root);
 
     // Ошибки сети/прокси разбираем ОТДЕЛЬНО от ответа: handleReply ожидает
     // choices и на HTML-странице прокси выдаст пустой бабл вместо причины.

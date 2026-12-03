@@ -51,6 +51,8 @@ AiSettings AiSettings::load()
     settings.access = normalizeAccess(ini.value(QStringLiteral("access")).toString());
     settings.effort = normalizeEffort(ini.value(QStringLiteral("effort")).toString());
     settings.density = normalizeDensity(ini.value(QStringLiteral("density")).toString());
+    if (ini.contains(QStringLiteral("vision")))
+        settings.vision = ini.value(QStringLiteral("vision")).toBool();
     ini.endGroup();
 
     while (settings.baseUrl.endsWith(QLatin1Char('/')))
@@ -77,6 +79,7 @@ void AiSettings::save() const
     ini.setValue(QStringLiteral("access"), normalizeAccess(access));
     ini.setValue(QStringLiteral("effort"), normalizeEffort(effort));
     ini.setValue(QStringLiteral("density"), normalizeDensity(density));
+    ini.setValue(QStringLiteral("vision"), vision);
     ini.endGroup();
     ini.sync();
 
@@ -111,6 +114,12 @@ AiSettings AiSettings::fromEnvironment()
     settings.access = normalizeAccess(qEnvironmentVariable("CHUI_AI_ACCESS"));
     settings.effort = normalizeEffort(qEnvironmentVariable("CHUI_AI_EFFORT"));
     settings.density = normalizeDensity(qEnvironmentVariable("CHUI_AI_DENSITY"));
+
+    const QString vision = qEnvironmentVariable("CHUI_AI_VISION").trimmed().toLower();
+    if (!vision.isEmpty()) {
+        settings.vision = vision == QLatin1String("1") || vision == QLatin1String("true")
+                          || vision == QLatin1String("yes") || vision == QLatin1String("on");
+    }
     return settings;
 }
 

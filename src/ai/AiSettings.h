@@ -22,6 +22,10 @@ struct AiSettings
     // Плотность ленты чата: compact | balanced | detailed. Живёт в модели,
     // а не в QML: от неё зависят и делегаты, и то, как раскрываются карточки.
     QString density = QStringLiteral("balanced");
+    // Понимает ли модель картинки (vision). По id не угадывается: сервер без
+    // поддержки изображений отвечает 400 на часть image_url, а локальная
+    // llava — понимает. Поэтому ручной флаг, по умолчанию выключен.
+    bool vision = false;
 
     static QString normalizeMode(const QString &value);
     static QString normalizeAccess(const QString &value);

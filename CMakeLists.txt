@@ -44,6 +44,12 @@ qt_add_executable(chui_ide
     src/project/FileTreeModel.cpp
     src/ai/AiSettings.h
     src/ai/AiSettings.cpp
+    src/ai/ChatImages.h
+    src/ai/ChatImages.cpp
+    src/ai/FileTools.h
+    src/ai/FileTools.cpp
+    src/ai/PromptOptions.h
+    src/ai/PromptOptions.cpp
     src/ai/Markdown.h
     src/ai/Markdown.cpp
     src/ai/ChatController.h
@@ -115,3 +121,13 @@ install(TARGETS chui_ide
     BUNDLE DESTINATION .
     RUNTIME DESTINATION bin
 )
+
+# Тесты: машинная проверка того, что раньше смотрели глазами — разбор буфера
+# обмена, ужатие картинок, потолки и части content для vision. Собираются,
+# только если есть Qt6::Test и включён BUILD_TESTING (по умолчанию включён:
+# ctest в каталоге сборки). Обычной сборке приложения они не мешают.
+include(CTest)
+if(BUILD_TESTING AND TARGET Qt6::Test)
+    enable_testing()
+    add_subdirectory(tests)
+endif()

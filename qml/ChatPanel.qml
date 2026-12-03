@@ -38,6 +38,29 @@ Island {
     property var suggestItems: []
     // Разовая подсказка композера: «не больше 8 файлов», «файл великоват»…
     property string composerNotice: ""
+
+    // Есть ли среди вложений картинка: от этого зависит предупреждение
+    // «модель не понимает изображения» — такие вложения в запрос не уходят.
+    readonly property bool hasImageAttachment: {
+        for (let i = 0; i < attachments.length; ++i) {
+            if (attachments[i].type === "image")
+                return true;
+        }
+        return false;
+    }
+
+    // Подсказка под полем ввода. Разовая новость важнее постоянных
+    // предупреждений: иначе ответ на Ctrl+V («вложено из буфера») затрёт
+    // предупреждение о выключенном vision.
+    readonly property string composerHint: {
+        if (composerNotice.length > 0)
+            return composerNotice;
+        if (!ChatController.configured)
+            return "ключ не задан";
+        if (hasImageAttachment && !ChatController.vision)
+            return "картинка не уйдёт: включите «Модель понимает изображения» в настройках AI";
+        return "";
+    }
     // Секунды текущего хода — показываются рядом со статусом.
     property int busySeconds: 0
 
@@ -79,7 +102,9 @@ Island {
     }
 
     // Одно вложение по пути: диалог, перетаскивание и буфер обмена идут сюда,
-    // поэтому путь — единственный общий вид у всех источников.
+    // поэтому путь — единственный общий вид у всех источников. Тип, размер и
+    // превью спрашиваем у ClipboardHelper: картинка из буфера уже сохранена
+    // во временный PNG, поэтому её видно миниатюрой, а не именем.
     function addAttachmentPath(path) {
         if (attachments.length >= 8) {
             notice("не больше 8 файлов на вопрос");
@@ -90,8 +115,19 @@ Island {
             if (attachments[i].path === text)
                 return false;
         }
+        const info = ClipboardHelper.validateFile(text);
+        if (!info.ok) {
+            notice(info.error.length > 0 ? info.error
+                                         : "файл не подходит: " + baseName(text));
+            return false;
+        }
         const next = attachments.slice();
-        next.push({ name: baseName(text), path: text });
+        // width/height/tokens нужны ChatImages: по ним считается бюджет хода
+        // и не приходится ещё раз читать файл ради двух чисел.
+        next.push({ name: info.name, path: info.path, type: info.type,
+                    previewUrl: info.previewUrl, sizeBytes: info.sizeBytes,
+                    width: info.width || 0, height: info.height || 0,
+                    tokens: info.tokens || 0 });
         attachments = next;
         return true;
     }
@@ -100,27 +136,48 @@ Island {
         addAttachmentPath(pathOfUrl(url));
     }
 
-    // Файлы, скопированные в файловом менеджере: QClipboard живёт в C++,
-    // QML его не видит. Фокус при этом не трогаем — вложение можно добавить,
-    // не забирая клавиатуру у редактора.
+    // Файлы и картинки из буфера: QClipboard живёт в C++, QML его не видит.
+    // Разбор один на все входы (Ctrl+V, «+», Ctrl+Shift+V) — classify().
+    // Фокус при этом не трогаем: вложение можно добавить, не забирая
+    // клавиатуру у редактора.
     function attachFromClipboard() {
-        const files = ClipboardHelper.files();
-        if (files.length === 0) {
-            notice("в буфере нет файлов");
-            return 0;
-        }
+        const found = ClipboardHelper.classify();
+        const list = found.attachments || [];
         var added = 0;
-        for (let i = 0; i < files.length; ++i) {
+        for (let i = 0; i < list.length; ++i) {
             if (attachments.length >= 8) {
                 notice("не больше 8 файлов на вопрос");
                 return added;
             }
-            if (addAttachmentPath(files[i].path))
+            if (addAttachmentPath(list[i].path))
                 ++added;
         }
-        if (added > 0)
-            notice("вложено из буфера: " + filesCountText(added));
-        return added;
+        if (added > 0) {
+            // Браузерное «копировать картинку» кладёт в буфер ещё и текст:
+            // без подсказки человек не догадается, что текст вставляется
+            // обходным путём — Ctrl+Alt+V (см. Keys.onPressed ниже).
+            notice("вложено из буфера: " + filesCountText(added)
+                   + ((found.hasText || false) ? " · Ctrl+Alt+V — вставить текст" : ""));
+            return added;
+        }
+        // Ничего не добавили — объясняем, что в буфере: молчащий Ctrl+V
+        // выглядит как поломка.
+        if (found.error && found.error.length > 0)
+            notice(found.error);
+        else if (found.type === "text")
+            notice("в буфере текст, а не файл или картинка");
+        else if (found.type === "none")
+            notice("буфер пуст");
+        else
+            notice("эти вложения уже добавлены");
+        return 0;
+    }
+
+    // Вложение из буфера — это файл или картинка? Нужно и Ctrl+V (перехватывать
+    // ли вставку), и меню «+» (гасить ли пункт).
+    function clipboardHasAttachment() {
+        const found = ClipboardHelper.classify();
+        return found.type === "file" || found.type === "image";
     }
 
     // «1 файл / 2 файла / 5 файлов» — подсказка в меню «+» и в извещении
@@ -138,13 +195,24 @@ Island {
         return n + " файлов";
     }
 
-    // Сколько файлов лежит в буфере — читаем при открытии меню «+», а не на
-    // каждом кадре: обращение к QClipboard дёргает систему.
-    property var clipboardFiles: []
+    // Что лежит в буфере — читаем при открытии меню «+», а не на каждом кадре:
+    // обращение к QClipboard дёргает систему, а картинка ещё и кодируется в PNG.
+    property var clipboardInfo: ({ type: "none", attachments: [], error: "" })
 
     function refreshClipboardFiles() {
-        clipboardFiles = ClipboardHelper.files();
-        return clipboardFiles;
+        clipboardInfo = ClipboardHelper.classify();
+        return clipboardInfo.attachments || [];
+    }
+
+    // Подсказка пункта «Из буфера обмена»: у картинки нет числа файлов.
+    function clipboardHint() {
+        if (clipboardInfo.type === "image")
+            return "изображение";
+        if (clipboardInfo.type === "file")
+            return filesCountText((clipboardInfo.attachments || []).length);
+        if (clipboardInfo.type === "text")
+            return "текст";
+        return "пусто";
     }
 
     function removeAttachment(index) {
@@ -277,6 +345,7 @@ Island {
         mentions = [];
         suggestOpen = false;
         composerNotice = "";
+        imagePreview.close();
         // Композер клавиатуру не держит: гасим фокус поля, а Main.qml отдаёт
         // его редактору — дальше работают горячие клавиши, без лишнего клика.
         input.focus = false;
@@ -284,21 +353,73 @@ Island {
     }
 
     // Чип файла в композере: вложение или упоминание. Крестик убирает файл
-    // из запроса, текст вопроса при этом не трогается.
+    // из запроса, текст вопроса при этом не трогается. У картинки чип —
+    // миниатюра 64×64 с тем же крестиком и кликом на превью.
     component ComposerChip: Rectangle {
         id: chip
         property string label: ""
+        property string previewUrl: ""
+        readonly property bool image: previewUrl.length > 0
         signal removed()
+        signal previewed()
 
-        implicitWidth: chipRow.implicitWidth + 16
-        implicitHeight: 22
+        implicitWidth: chip.image ? 64 : chipRow.implicitWidth + 16
+        implicitHeight: chip.image ? 64 : 22
         radius: 6
         color: Theme.control
+        border.width: chip.image ? 1 : 0
+        border.color: Theme.border
+
+        // Миниатюра: PreserveAspectCrop заполняет квадрат без полей, а
+        // кладём её только для картинок — у файла остаётся текстовый чип.
+        Image {
+            id: thumb
+            anchors.fill: parent
+            source: chip.previewUrl
+            fillMode: Image.PreserveAspectCrop
+            asynchronous: true
+            cache: false
+            visible: chip.image
+            // Скругление углов не обрезает Image, но рамка чипа закрывает
+            // разницу: миниатюра утоплена на пиксель.
+            anchors.margins: 1
+        }
+
+        HoverHandler { id: chipHover }
+
+        TapHandler {
+            enabled: chip.image
+            onTapped: chip.previewed()
+        }
+
+        // Крестик поверх миниатюры: у картинки нет строки, куда его поставить.
+        Rectangle {
+            visible: chip.image
+            width: 14
+            height: 14
+            radius: 7
+            anchors.top: parent.top
+            anchors.right: parent.right
+            anchors.margins: 2
+            color: Theme.popup
+            opacity: removeHover.hovered ? 1 : 0.85
+
+            Label {
+                anchors.centerIn: parent
+                text: "×"
+                color: removeHover.hovered ? Theme.text : Theme.textSecondary
+                font.pixelSize: 10
+            }
+
+            HoverHandler { id: removeHover }
+            TapHandler { onTapped: chip.removed() }
+        }
 
         RowLayout {
             id: chipRow
             anchors.centerIn: parent
             spacing: 6
+            visible: !chip.image
 
             Label {
                 text: chip.label
@@ -314,7 +435,6 @@ Island {
                 color: chipHover.hovered ? Theme.text : Theme.textTertiary
                 font.pixelSize: 12
 
-                HoverHandler { id: chipHover }
                 TapHandler { onTapped: chip.removed() }
             }
         }
@@ -562,6 +682,23 @@ Island {
                 // Вернулся к низу — снова следим за новыми записями.
                 onAtYEndChanged: if (atYEnd) autoScroll = true
 
+                // Вопрос агента — пауза хода: прокручиваем к карточке даже
+                // если пользователь листал ленту. Иначе карточка появляется
+                // вне вида, а подсказка в композере одна — отвечать не на что.
+                Connections {
+                    target: ChatController
+                    function onPromptPendingChanged() {
+                        if (!ChatController.promptPending)
+                            return;
+                        log.autoScroll = true;
+                        log.positionViewAtEnd();
+                        // Высота карточки доезжает после вёрстки — догоняем.
+                        Qt.callLater(function() {
+                            log.positionViewAtEnd();
+                        });
+                    }
+                }
+
                 // Внизу — только «воздух», чтобы плавающая кнопка «к новым»
                 // не закрывала последнее сообщение. Сама кнопка лежит поверх
                 // ленты: footer уезжает вместе с контентом и был бы виден
@@ -606,6 +743,15 @@ Island {
                     // Вопрос пользователю — не инструмент: своя карточка
                     // с кнопками вариантов и полем своего ответа.
                     readonly property bool isPrompt: kind === "prompt"
+
+                    // Ответ на карточку вопроса: Enter в поле — новая строка,
+                    // Ctrl+Enter и кнопка «Ответить» — отправка.
+                    function submitPromptAnswer() {
+                        if (!isPrompt || promptAnswered)
+                            return;
+                        ChatController.answerPrompt(index, promptAnswerField.text);
+                        promptAnswerField.text = "";
+                    }
                     // «Плотная» прячет удачные вызовы инструментов: остаются
                     // ошибки и сам ответ. Ошибки не прячем никогда.
                     readonly property bool folded: isTool && panel.density === "compact" && toolOk
@@ -905,6 +1051,10 @@ Island {
                                 border.width: 1
                                 border.color: messageRow.promptAnswered ? Theme.border
                                                                         : Theme.accent
+                                // Карточка появилась (или делегат достался
+                                // новому вопросу из reuseItems) — фокус в поле.
+                                onVisibleChanged: if (visible && !messageRow.promptAnswered)
+                                                       Qt.callLater(promptAnswerField.forceActiveFocus)
 
                                 ColumnLayout {
                                     id: promptColumn
@@ -945,45 +1095,102 @@ Island {
                                         Repeater {
                                             model: messageRow.promptOptions
                                             delegate: AppButton {
+                                                required property int index
                                                 required property var modelData
-                                                text: String(modelData)
+                                                // Номер на кнопке — подсказка к
+                                                // Alt+1…6: ответ с клавиатуры,
+                                                // не целясь мышью в карточку.
+                                                text: (index + 1) + ". " + String(modelData)
                                                 onClicked: ChatController.answerPrompt(
                                                                messageRow.index, String(modelData))
+
+                                                Shortcut {
+                                                    sequence: "Alt+" + (index + 1)
+                                                    enabled: !messageRow.promptAnswered
+                                                    onActivated: ChatController.answerPrompt(
+                                                                     messageRow.index,
+                                                                     String(modelData))
+                                                }
                                             }
                                         }
                                     }
 
-                                    // Свой ответ: Enter отправляет, пустое
-                                    // поле — «пропустить», как и кнопка рядом.
-                                    RowLayout {
+                                    // Свой ответ: многострочный — в ответе
+                                    // бывает список пунктов или кусок кода.
+                                    // Enter — новая строка, Ctrl+Enter —
+                                    // отправить. Пустое поле с «Ответить» не
+                                    // отправляется: для этого есть «Пропустить».
+                                    ColumnLayout {
                                         Layout.fillWidth: true
                                         spacing: 6
                                         visible: !messageRow.promptAnswered
 
-                                        AppTextField {
-                                            id: promptAnswerField
+                                        Rectangle {
                                             Layout.fillWidth: true
-                                            placeholderText: "свой ответ…"
-                                            onAccepted: {
-                                                ChatController.answerPrompt(messageRow.index, text);
-                                                text = "";
+                                            Layout.preferredHeight: Math.min(
+                                                Math.max(promptAnswerField.contentHeight + 12,
+                                                         promptAnswerField.font.pixelSize * 2),
+                                                promptAnswerField.font.pixelSize * 9)
+                                            radius: Theme.radius
+                                            color: Theme.surface
+                                            border.width: 1
+                                            border.color: promptAnswerField.activeFocus
+                                                          ? Theme.accent : Theme.border
+
+                                            ScrollView {
+                                                anchors.fill: parent
+                                                anchors.margins: 6
+                                                clip: true
+                                                ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+
+                                                TextArea {
+                                                    id: promptAnswerField
+                                                    objectName: "promptAnswer"
+                                                    width: parent.width
+                                                    placeholderText: "свой ответ…  Ctrl+Enter — ответить"
+                                                    placeholderTextColor: Theme.placeholderText
+                                                    color: Theme.text
+                                                    font.family: Theme.uiFont
+                                                    font.pixelSize: Theme.chatFontSize
+                                                    wrapMode: TextEdit.Wrap
+                                                    padding: 0
+                                                    background: null
+                                                    selectByMouse: true
+                                                    activeFocusOnTab: false
+
+                                                    // Карточка вопроса появляется
+                                                    // в ленте — фокус сразу в поле:
+                                                    // ответ пишется с клавиатуры.
+                                                    Component.onCompleted: if (!messageRow.promptAnswered)
+                                                                               Qt.callLater(forceActiveFocus)
+
+                                                    Keys.onPressed: function (event) {
+                                                        if ((event.key === Qt.Key_Return
+                                                                || event.key === Qt.Key_Enter)
+                                                                && (event.modifiers & Qt.ControlModifier)) {
+                                                            messageRow.submitPromptAnswer();
+                                                            event.accepted = true;
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
 
-                                        AppButton {
-                                            text: "Ответить"
-                                            primary: true
-                                            enabled: promptAnswerField.text.trim().length > 0
-                                            onClicked: {
-                                                ChatController.answerPrompt(messageRow.index,
-                                                                            promptAnswerField.text);
-                                                promptAnswerField.text = "";
-                                            }
-                                        }
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 6
 
-                                        AppButton {
-                                            text: "Пропустить"
-                                            onClicked: ChatController.answerPrompt(messageRow.index, "")
+                                            AppButton {
+                                                text: "Ответить"
+                                                primary: true
+                                                enabled: promptAnswerField.text.trim().length > 0
+                                                onClicked: messageRow.submitPromptAnswer()
+                                            }
+
+                                            AppButton {
+                                                text: "Пропустить"
+                                                onClicked: ChatController.answerPrompt(messageRow.index, "")
+                                            }
                                         }
                                     }
 
@@ -1451,6 +1658,18 @@ Island {
                     }
                 }
 
+                // Токены хода: usage сервера после ответа, до него — оценка
+                // вложений (см. ChatController::turnUsageText). Пусто — места нет.
+                Label {
+                    Layout.fillWidth: true
+                    visible: ChatController.turnUsageText.length > 0
+                    text: ChatController.turnUsageText
+                    color: Theme.textTertiary
+                    font.family: Theme.uiFont
+                    font.pixelSize: 11
+                    elide: Text.ElideRight
+                }
+
                 // Агент ждёт ответа на ask_user: вопрос живёт в ленте, а не
                 // в композере, поэтому подсказываем, где именно ответить.
                 Label {
@@ -1474,7 +1693,12 @@ Island {
                         model: panel.attachments
                         delegate: ComposerChip {
                             label: modelData.name
+                            previewUrl: modelData.previewUrl || ""
                             onRemoved: panel.removeAttachment(index)
+                            onPreviewed: {
+                                imagePreview.source = modelData.previewUrl;
+                                imagePreview.open();
+                            }
                         }
                     }
 
@@ -1508,7 +1732,8 @@ Island {
                         activeFocusOnTab: false
                         width: parent.width
                         placeholderText: "Спросите про код…  Enter — отправить, "
-                                         + "Shift+Enter — новая строка"
+                                         + "Shift+Enter или Ctrl+Enter — новая строка, "
+                                         + "Ctrl+V — вложить, Ctrl+Alt+V — текст"
                         placeholderTextColor: Theme.placeholderText
                         color: Theme.text
                         font.family: Theme.uiFont
@@ -1547,10 +1772,43 @@ Island {
                                 }
                             }
 
+                            // Ctrl+V, когда в буфере файл или картинка, — это
+                            // вложение, а не текст: картинку вставить в поле
+                            // нечем, а путь файла — не вопрос. Текстовую
+                            // вставку не трогаем, она остаётся за TextArea.
+                            //
+                            // Alt — признак «нужен текст»: браузерное
+                            // «копировать картинку» кладёт в буфер и текст, и
+                            // без обходного пути (Ctrl+Alt+V) его не вставить.
+                            // QML сам такую комбинацию не обрабатывает, поэтому
+                            // вставляем вручную, а не пропускаем событие дальше.
+                            if (event.key === Qt.Key_V
+                                    && (event.modifiers & Qt.ControlModifier)) {
+                                if (event.modifiers & Qt.AltModifier) {
+                                    input.paste();
+                                    event.accepted = true;
+                                    return;
+                                }
+                                if (!(event.modifiers & Qt.ShiftModifier)
+                                        && panel.clipboardHasAttachment()) {
+                                    panel.attachFromClipboard();
+                                    event.accepted = true;
+                                    return;
+                                }
+                            }
+
                             if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
                                 // Enter — отправить, Shift+Enter — новая строка.
                                 if (event.modifiers & Qt.ShiftModifier)
                                     return;
+                                // Ctrl+Enter — тоже новая строка: привычка из
+                                // чатов, где Enter отправляет. TextArea такую
+                                // комбинацию сам не обрабатывает — вставляем.
+                                if (event.modifiers & Qt.ControlModifier) {
+                                    input.insert(input.cursorPosition, "\n");
+                                    event.accepted = true;
+                                    return;
+                                }
                                 panel.submit();
                                 event.accepted = true;
                             }
@@ -1566,9 +1824,7 @@ Island {
                 Label {
                     Layout.fillWidth: true
                     visible: text.length > 0
-                    text: panel.composerNotice.length > 0
-                          ? panel.composerNotice
-                          : (ChatController.configured ? "" : "ключ не задан")
+                    text: panel.composerHint
                     elide: Text.ElideRight
                     color: panel.composerNotice.length > 0 ? Theme.textTertiary
                                                            : Theme.warning
@@ -1711,13 +1967,43 @@ Island {
                     ComposerMenuItem {
                         width: attachMenu.width - 8
                         label: "Из буфера обмена"
-                        hint: panel.filesCountText(panel.clipboardFiles.length)
-                        available: panel.clipboardFiles.length > 0
+                        hint: panel.clipboardHint()
+                        available: panel.clipboardInfo.type === "file"
+                                   || panel.clipboardInfo.type === "image"
                         onTapped: {
                             attachMenu.close();
                             panel.attachFromClipboard();
                         }
                     }
+                }
+            }
+
+            // Превью картинки-вложения: в миниатюре 64×64 текст со скриншота
+            // не разобрать. Открывается кликом по чипу, по центру панели —
+            // над композером ему места не хватит.
+            Popup {
+                id: imagePreview
+                parent: panel
+                property string source: ""
+                width: Math.min(panel.width - 48, 560)
+                height: Math.min(panel.height - 96, 420)
+                x: (panel.width - width) / 2
+                y: (panel.height - height) / 2
+                padding: 6
+                z: 12
+
+                background: Rectangle {
+                    color: Theme.surfacePopup
+                    radius: Theme.radius
+                    border.width: 1
+                    border.color: Theme.border
+                }
+
+                contentItem: Image {
+                    source: imagePreview.source
+                    fillMode: Image.PreserveAspectFit
+                    asynchronous: true
+                    cache: false
                 }
             }
 
