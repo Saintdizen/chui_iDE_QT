@@ -1611,6 +1611,87 @@ Island {
                 anchors.bottomMargin: 12
                 spacing: 8
 
+                // Стадия агентского хода: думает → инструмент → ответ.
+                // statusText — свободный текст («шаг 3 · edit_file»), а здесь
+                // структура: видно, где ход сейчас, а не только что он жив.
+                // Ставит её контроллер в тех же местах, где busy (turnPhase),
+                // поэтому QML ничего не выводит из текста статуса.
+                RowLayout {
+                    id: phaseStrip
+                    Layout.fillWidth: true
+                    spacing: 4
+                    readonly property int phase: ChatController.turnPhase === "thinking" ? 0
+                                                : ChatController.turnPhase === "tool" ? 1
+                                                : ChatController.turnPhase === "answer" ? 2
+                                                : -1
+                    // Пауза ask_user ставит busy = false, но ход жив: пока вопрос
+                    // висит, подсвечен «инструмент». Стадию «ответ» busy гасит
+                    // в том же обработчике, поэтому её держит таймер: иначе
+                    // третья фаза не показалась бы никогда.
+                    visible: phase >= 0
+                             && (ChatController.busy || ChatController.promptPending
+                                 || answerFlash.running)
+
+                    Timer {
+                        id: answerFlash
+                        interval: 1500
+                    }
+
+                    Connections {
+                        target: ChatController
+                        function onTurnPhaseChanged() {
+                            if (ChatController.turnPhase === "answer")
+                                answerFlash.restart();
+                        }
+                    }
+
+                    Repeater {
+                        model: ["думает", "инструмент", "ответ"]
+
+                        delegate: RowLayout {
+                            id: phaseStep
+                            required property int index
+                            required property string modelData
+                            spacing: 4
+
+                            // Без стрелки ряд читается как три тега, а не как ход.
+                            Label {
+                                visible: phaseStep.index > 0
+                                text: "→"
+                                color: Theme.textDisabled
+                                font.family: Theme.uiFont
+                                font.pixelSize: 10
+                                Layout.alignment: Qt.AlignVCenter
+                            }
+
+                            Rectangle {
+                                readonly property bool current: phaseStep.index === phaseStrip.phase
+                                readonly property bool passed: phaseStep.index < phaseStrip.phase
+                                radius: 5
+                                implicitWidth: phaseLabel.implicitWidth + 12
+                                implicitHeight: 18
+                                color: current ? Theme.accentFill
+                                               : passed ? Theme.control : "transparent"
+                                border.width: current ? 0 : 1
+                                border.color: Theme.border
+
+                                Label {
+                                    id: phaseLabel
+                                    anchors.centerIn: parent
+                                    text: phaseStep.modelData
+                                    color: parent.current ? Theme.accentText
+                                                          : parent.passed ? Theme.textSecondary
+                                                                          : Theme.textDisabled
+                                    font.family: Theme.uiFont
+                                    font.pixelSize: 10
+                                }
+                            }
+                        }
+                    }
+
+                    Item { Layout.fillWidth: true }
+                }
+
                 // Строка состояния: что делает агент и сколько это длится.
                 // В покое её нет — место не занято.
                 RowLayout {

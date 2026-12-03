@@ -66,6 +66,12 @@ class ChatController : public QAbstractListModel
     // Id моделей, которые реально ответил {base}/models — заполняется проверкой связи.
     Q_PROPERTY(QStringList availableModels READ availableModels NOTIFY availableModelsChanged)
     Q_PROPERTY(QString statusText READ statusText NOTIFY statusTextChanged)
+    // Стадия агентского хода для селектора в композере: idle | thinking |
+    // tool | answer. statusText — свободный текст («шаг 3 · edit_file»),
+    // а стадия нужна структурой: по ней видно, чем ход занят сейчас, и не
+    // встал ли он на паузе ask_user. Живёт в модели, а не в QML: стадию
+    // ставят те же места, что и busy, иначе они бы разъезжались.
+    Q_PROPERTY(QString turnPhase READ turnPhase NOTIFY turnPhaseChanged)
     // true, пока агент ждёт ответа на ask_user: ход приостановлен, busy = false,
     // а композер подсказывает, что ответ можно дать в карточке вопроса.
     Q_PROPERTY(bool promptPending READ promptPending NOTIFY promptPendingChanged)
@@ -151,6 +157,7 @@ public:
     Q_INVOKABLE void toggleThinking(int row);
     Q_INVOKABLE void setSettingsNote(const QString &note);
     QString statusText() const { return m_statusText; }
+    QString turnPhase() const { return m_turnPhase; }
 
     // Одна точка сохранения: диалог настроек собирает поля и отдаёт разом,
     // чтобы ключ не писался на диск на каждый символ.
@@ -201,6 +208,7 @@ signals:
     void settingsNoteChanged();
     void availableModelsChanged();
     void statusTextChanged();
+    void turnPhaseChanged();
     void projectRootChanged();
     void promptPendingChanged();
     void turnUsageChanged();
@@ -268,6 +276,8 @@ private:
     void applyAnswer(int row, const QString &text, const QString &thinking, int thinkingMs);
     void setBusy(bool busy);
     void setStatus(const QString &status);
+    // Стадия хода: одна точка записи, чтобы QML не собирал её из statusText.
+    void setTurnPhase(const QString &phase);
     QString defaultStatus() const;
     // usage из ответа сервера: копится по шагам хода, сбрасывается в beginTurn.
     void addUsage(const QJsonObject &root);
@@ -379,6 +389,9 @@ private:
     QVector<Message> m_messages;
     AiSettings m_settings;
     QString m_statusText;
+    // idle | thinking | tool | answer. Не сохраняется на диск: это состояние
+    // текущего хода, а не настройка.
+    QString m_turnPhase = QStringLiteral("idle");
     QString m_settingsNote;
     QStringList m_availableModels;
     bool m_busy = false;

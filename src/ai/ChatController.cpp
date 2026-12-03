@@ -729,6 +729,9 @@ void ChatController::debugSeedFeed()
             {QStringLiteral("Переписать"), QStringLiteral("Оставить"),
              QStringLiteral("Сначала покажи план")});
         emit promptPendingChanged();
+        // Стадия — как в живом ходу (см. startAskUser): на снимке видно
+        // селектор с подсвеченным «инструмент» и подсказку про карточку.
+        setTurnPhase(QStringLiteral("tool"));
         setStatus(QStringLiteral("ждёт ответа"));
         return;
     }
@@ -796,6 +799,9 @@ QString ChatController::debugDumpFeed() const
                    .arg(message.toolName.isEmpty() ? QStringLiteral("-") : message.toolName)
                    .arg(message.text.simplified().left(60));
     }
+    // Стадия хода — тоже в дампе: селектор в композере проверяется этим,
+    // а не глазами по цвету чипа.
+    out += QStringLiteral("PHASE %1\n").arg(m_turnPhase);
     // Ответ хода должен оказаться под его карточками: это и есть проверка.
     out += QStringLiteral("ORDER lastAssistant=%1 lastTool=%2 answerBelowTools=%3\n")
                .arg(lastAssistant)
@@ -818,6 +824,8 @@ void ChatController::clear()
     m_completionTokens = 0;
     m_attachmentTokens = 0;
     emit turnUsageChanged();
+    // Лента пустая — и хода нет: селектор стадии не должен показывать вчерашнюю.
+    setTurnPhase(QStringLiteral("idle"));
     setStatus(defaultStatus());
 }
 
@@ -845,6 +853,8 @@ void ChatController::cancel()
     m_stepMessages = QJsonArray();
     // Картинки хода — это base64 на мегабайты: после отмены держать их незачем.
     m_contextImages = QJsonArray();
+    // Отменённый ход ни на какой стадии не находится: селектор в покое.
+    setTurnPhase(QStringLiteral("idle"));
     setBusy(false);
 
     // Индикатор у недописанного ответа гасим, иначе он крутится вечно.
@@ -1147,6 +1157,17 @@ void ChatController::setStatus(const QString &status)
         return;
     m_statusText = status;
     emit statusTextChanged();
+}
+
+// Ставится в тех же местах, что и busy: отправка запроса — «думает»,
+// запуск вызова — «инструмент», финальный ответ — «ответ», конец хода — idle.
+// Значение строкой, как и пилюли композера: QML только сравнивает и рисует.
+void ChatController::setTurnPhase(const QString &phase)
+{
+    if (m_turnPhase == phase)
+        return;
+    m_turnPhase = phase;
+    emit turnPhaseChanged();
 }
 
 // Токены хода: после ответа — сумма usage по шагам, до ответа — оценка
@@ -1816,6 +1837,10 @@ void ChatController::runNextCall()
         return;
     }
 
+    // Вызовы шага выполняются очередью: пока очередь не пуста, стадия —
+    // «инструмент», даже если сам вызов уже считает чужой поток.
+    setTurnPhase(QStringLiteral("tool"));
+
     const QJsonObject call = m_calls.at(m_callIndex++).toObject();
     const QJsonObject function = call.value(QStringLiteral("function")).toObject();
     const QString name = function.value(QStringLiteral("name")).toString();
@@ -1852,6 +1877,10 @@ void ChatController::postStep()
     request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
     if (!m_settings.apiKey.isEmpty())
         request.setRawHeader("Authorization", "Bearer " + m_settings.apiKey.toUtf8());
+
+    // Запрос ушёл — до ответа сервера ход именно «думает», сколько бы
+    // инструментов ни было на предыдущих шагах.
+    setTurnPhase(QStringLiteral("thinking"));
 
     // Часы шага: по ним считается длительность размышлений (см. handleReply).
     m_stepClock.start();
@@ -1897,12 +1926,18 @@ void ChatController::handleStep(QNetworkReply *reply)
         // «думает…» гасим: иначе на весь ход остаётся пустой пузырь со спиннером.
         finishAnswerRow();
         appendMessage(QStringLiteral("error"), text);
+        // Ошибка — не ответ и не работа: стадия возвращается в покой, иначе
+        // селектор показывал бы завершённый ход, которого не было.
+        setTurnPhase(QStringLiteral("idle"));
         setBusy(false);
         return;
     }
 
     // Текстовый ответ или пустой stub — здесь же, обработчик один.
     if (calls.isEmpty()) {
+        // Финальный текст — стадия «ответ»: busy гаснет сразу после разбора,
+        // поэтому композер ловит её отдельным коротким показом (см. ChatPanel).
+        setTurnPhase(QStringLiteral("answer"));
         if (m_answerRow < 0)
             beginAnswerRow();
         handleReply(root, reply, m_answerRow);
