@@ -468,6 +468,11 @@ void LspClient::sendInitialize()
     params.insert(QStringLiteral("rootUri"), m_rootUri);
     params.insert(QStringLiteral("capabilities"), capabilities);
     params.insert(QStringLiteral("workspaceFolders"), folders);
+    // Настройки сервера из lsp.ini. Пустое значение — параметр не шлём: часть
+    // серверов строго проверяет тип и отказывает на null.
+    if (!m_config.initializationOptions.isNull()
+        && !m_config.initializationOptions.isUndefined())
+        params.insert(QStringLiteral("initializationOptions"), m_config.initializationOptions);
 
     const int id = m_nextId++;
     m_requests.insert(id, QStringLiteral("initialize"));

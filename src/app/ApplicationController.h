@@ -73,6 +73,16 @@ public:
     // Автодополнение для каретки на position. Ответ — сигналом completionReady.
     Q_INVOKABLE void requestCompletion(int position);
 
+    // Лист «Языковые серверы»: строка на каждый язык из реестра — заголовок,
+    // включённость, программа, аргументы, initializationOptions, корень, что
+    // предлагает реестр и найден ли сервер в системе.
+    Q_INVOKABLE QVariantList lspServers() const;
+    // Сохранить правки листа в lsp.ini и применить: языки, у которых изменился
+    // запуск, перезапускаются на ходу. false — файл не записался (причина
+    // уходит в статусбар) или initializationOptions — не JSON.
+    Q_INVOKABLE bool saveLspServers(const QVariantList &rows);
+    Q_INVOKABLE QString lspSettingsPath() const;
+
 signals:
     void activeDocumentChanged();
     void activeIndexChanged();

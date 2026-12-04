@@ -22,6 +22,8 @@ add_executable(chui_tests
     # перезапускает с CHUI_LSP_STUB=1).
     ${CMAKE_SOURCE_DIR}/src/lsp/LspClient.cpp
     ${CMAKE_SOURCE_DIR}/src/lsp/LspManager.cpp
+    # Настройки серверов (lsp.ini): реестр языков, чтение и запись файла.
+    ${CMAKE_SOURCE_DIR}/src/lsp/LspSettings.cpp
     ${CMAKE_SOURCE_DIR}/src/lsp/DiagnosticsModel.cpp
     # Семантические токены ложатся в подсветку документа — проверяется по
     # форматам QTextLayout, а не глазами.

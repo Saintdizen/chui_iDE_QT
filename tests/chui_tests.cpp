@@ -25,6 +25,7 @@
 #include "lsp/DiagnosticsModel.h"
 #include "lsp/LspClient.h"
 #include "lsp/LspManager.h"
+#include "lsp/LspSettings.h"
 #include "project/ProjectSearchModel.h"
 #include "terminal/TerminalProcess.h"
 #include "terminal/TerminalSession.h"
@@ -47,6 +48,8 @@
 #include <QNetworkRequest>
 #include <QTextBlock>
 #include <QTextDocument>
+
+#include <utility>
 #include <QTextLayout>
 #include <QQmlComponent>
 #include <QQmlEngine>
@@ -3311,6 +3314,28 @@ int runStubLspServer()
     }
 }
 
+// Настройки серверов — во временном файле: боевой lsp.ini машины (если он
+// есть) не должен решать, поднимается ли сервер в тесте.
+void useTempLspSettings(const QTemporaryDir &dir)
+{
+    qputenv("CHUI_LSP_INI", QFile::encodeName(dir.filePath(QStringLiteral("lsp.ini"))));
+}
+
+// Настройки с одним изменённым языком: остальные — как в реестре.
+LspSettings settingsWith(const QString &language, const QString &program,
+                         const QStringList &arguments, bool enabled)
+{
+    LspSettings settings = LspSettings::load();
+    for (LspServerSettings &server : settings.servers) {
+        if (server.language != language)
+            continue;
+        server.program = program;
+        server.arguments = arguments;
+        server.enabled = enabled;
+    }
+    return settings;
+}
+
 } // namespace
 
 // Языковой сервер: рамки, рукопожатие, ответы на запросы сервера, разбор
@@ -3328,6 +3353,7 @@ private slots:
     void semanticTokensDeltaApplied();
     void managerBatchesIncrementalChanges();
     void managerRoutesByExtension();
+    void managerAppliesSettings();
 };
 
 void TestLsp::handshakeAnswersServerRequests()
@@ -3614,6 +3640,7 @@ void TestLsp::managerBatchesIncrementalChanges()
     const QString path = writeFile(dir, QStringLiteral("n.qml"),
                                    QByteArrayLiteral("One\n"));
     QVERIFY(!path.isEmpty());
+    useTempLspSettings(dir);
 
     qputenv("CHUI_LSP_STUB", QByteArrayLiteral("1"));
     qputenv("CHUI_LSP_QML", QCoreApplication::applicationFilePath().toUtf8());
@@ -3642,6 +3669,7 @@ void TestLsp::managerBatchesIncrementalChanges()
     manager.stopAll();
     qunsetenv("CHUI_LSP_STUB");
     qunsetenv("CHUI_LSP_QML");
+    qunsetenv("CHUI_LSP_INI");
 }
 
 void TestLsp::managerRoutesByExtension()
@@ -3656,6 +3684,7 @@ void TestLsp::managerRoutesByExtension()
     const QString path = writeFile(dir, QStringLiteral("c.qml"),
                                    QByteArrayLiteral("BAD text\n"));
     QVERIFY(!path.isEmpty());
+    useTempLspSettings(dir);
 
     qputenv("CHUI_LSP_STUB", QByteArrayLiteral("1"));
     qputenv("CHUI_LSP_QML", QCoreApplication::applicationFilePath().toUtf8());
@@ -3676,6 +3705,148 @@ void TestLsp::managerRoutesByExtension()
     QCOMPARE(manager.runningCount(), 0);
     qunsetenv("CHUI_LSP_STUB");
     qunsetenv("CHUI_LSP_QML");
+    qunsetenv("CHUI_LSP_INI");
+}
+
+void TestLsp::managerAppliesSettings()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    useTempLspSettings(dir);
+    const QString path = writeFile(dir, QStringLiteral("s.qml"),
+                                   QByteArrayLiteral("One\n"));
+    QVERIFY(!path.isEmpty());
+
+    // Программу задаёт файл настроек, а не окружение: проверяется именно он.
+    qputenv("CHUI_LSP_STUB", QByteArrayLiteral("1"));
+    qunsetenv("CHUI_LSP_QML");
+    const QString self = QCoreApplication::applicationFilePath();
+
+    {
+        // Выключен в настройках: сервер не поднимается и «не найден» не пишет.
+        LspSettings off = settingsWith(QStringLiteral("qml"), self, {}, false);
+        QString error;
+        QVERIFY2(off.save(&error), qPrintable(error));
+
+        LspManager manager;
+        QSignalSpy statusSpy(&manager, &LspManager::statusChanged);
+        manager.setProjectRoot(dir.path());
+        manager.openDocument(path, QStringLiteral("One\n"));
+        QCOMPARE(manager.runningCount(), 0);
+        bool disabled = false;
+        for (const QList<QVariant> &args : std::as_const(statusSpy))
+            disabled = disabled || args.at(0).toString().contains(QStringLiteral("выключен"));
+        QVERIFY(disabled);
+    }
+
+    {
+        // Включили и задали программу файлом — сервер поднимается.
+        LspSettings on =
+            settingsWith(QStringLiteral("qml"), self, {QStringLiteral("--first")}, true);
+        QString error;
+        QVERIFY2(on.save(&error), qPrintable(error));
+
+        LspManager manager;
+        manager.setProjectRoot(dir.path());
+        QSignalSpy diagnosticsSpy(&manager, &LspManager::diagnostics);
+        manager.openDocument(path, QStringLiteral("One\n"));
+        QTRY_COMPARE_WITH_TIMEOUT(diagnosticsSpy.count(), 1, 10000);
+
+        // Смена аргументов на ходу — перезапуск: новый процесс заново шлёт
+        // didOpen, и диагностика по тому же файлу приходит второй раз.
+        manager.setSettings(
+            settingsWith(QStringLiteral("qml"), self, {QStringLiteral("--second")}, true));
+        QTRY_COMPARE_WITH_TIMEOUT(diagnosticsSpy.count(), 2, 10000);
+        manager.stopAll();
+    }
+
+    qunsetenv("CHUI_LSP_STUB");
+    qunsetenv("CHUI_LSP_INI");
+}
+
+// Настройки серверов: реестр языков и файл lsp.ini — без процессов и сети.
+class TestLspSettings : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void registryCoversLanguages();
+    void roundTripKeepsValues();
+    void programAvailability();
+};
+
+void TestLspSettings::registryCoversLanguages()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    useTempLspSettings(dir);
+
+    const QVector<LspLanguageDefaults> &languages = lspDefaultLanguages();
+    QCOMPARE(languages.size(), 5);
+    QCOMPARE(lspLanguageForPath(QStringLiteral("a.cpp")), QStringLiteral("cpp"));
+    QCOMPARE(lspLanguageForPath(QStringLiteral("Main.qml")), QStringLiteral("qml"));
+    QCOMPARE(lspLanguageForPath(QStringLiteral("tool.py")), QStringLiteral("python"));
+    QCOMPARE(lspLanguageForPath(QStringLiteral("notes.md")), QString());
+
+    // Без файла настроек — по записи на язык, с подставленными значениями:
+    // лист показывает полную картину, а не пустые поля.
+    const LspSettings settings = LspSettings::load();
+    QCOMPARE(settings.servers.size(), languages.size());
+    for (const LspServerSettings &server : settings.servers) {
+        QVERIFY(!server.language.isEmpty());
+        QVERIFY(server.enabled);
+    }
+    qunsetenv("CHUI_LSP_INI");
+}
+
+void TestLspSettings::roundTripKeepsValues()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    useTempLspSettings(dir);
+
+    LspSettings settings = LspSettings::load();
+    for (LspServerSettings &server : settings.servers) {
+        if (server.language != QLatin1String("qml"))
+            continue;
+        server.enabled = false;
+        // Путь с пробелами и кириллицей: проверяется и запись UTF-8 в ini.
+        server.program = QStringLiteral("/opt/свой сервер/qmlls");
+        server.arguments = {QStringLiteral("--no-cmake-calls"), QStringLiteral("--build dir")};
+        server.initializationOptions = QStringLiteral("{\"qml\":{\"extendedCompletion\":true}}");
+        server.root = QStringLiteral("/tmp/root");
+    }
+    QString error;
+    QVERIFY2(settings.save(&error), qPrintable(error));
+
+    const LspSettings loaded = LspSettings::load();
+    const LspServerSettings *qml = loaded.serverFor(QStringLiteral("qml"));
+    QVERIFY(qml);
+    QVERIFY(!qml->enabled);
+    QCOMPARE(qml->program, QStringLiteral("/opt/свой сервер/qmlls"));
+    QCOMPARE(qml->arguments,
+             QStringList({QStringLiteral("--no-cmake-calls"), QStringLiteral("--build dir")}));
+    QCOMPARE(qml->initializationOptions,
+             QStringLiteral("{\"qml\":{\"extendedCompletion\":true}}"));
+    QCOMPARE(qml->root, QStringLiteral("/tmp/root"));
+
+    // Остальные языки файл не трогал — они остались из реестра.
+    const LspServerSettings *cpp = loaded.serverFor(QStringLiteral("cpp"));
+    QVERIFY(cpp);
+    QVERIFY(cpp->enabled);
+    QCOMPARE(cpp->program, QStringLiteral("clangd"));
+    qunsetenv("CHUI_LSP_INI");
+}
+
+void TestLspSettings::programAvailability()
+{
+    QVERIFY(!lspProgramAvailable(QString()));
+    QVERIFY(!lspProgramAvailable(QStringLiteral("/nonexistent/clangd")));
+    QVERIFY(lspProgramAvailable(QCoreApplication::applicationFilePath()));
+#if defined(Q_OS_UNIX)
+    // Имя без пути ищется в PATH — так же, как его ищет менеджер.
+    QVERIFY(lspProgramAvailable(QStringLiteral("sh")));
+#endif
 }
 
 // Семантические токены сервера ложатся поверх подсветки по регуляркам:
@@ -4191,6 +4362,10 @@ int main(int argc, char **argv)
     {
         TestLsp lsp;
         failed += QTest::qExec(&lsp, argc, argv);
+    }
+    {
+        TestLspSettings lspSettings;
+        failed += QTest::qExec(&lspSettings, argc, argv);
     }
     {
         TestSemanticHighlight highlight;

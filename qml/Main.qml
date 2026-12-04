@@ -172,6 +172,7 @@ ApplicationWindow {
                     { t: qsTr("Терминал"), k: "Ctrl+`", a: "terminal" },
                     { t: qsTr("Поиск по проекту"), k: "Ctrl+Shift+F", a: "projectSearch" },
                     { t: qsTr("Проблемы"), k: "Ctrl+Shift+M", a: "problems" },
+                    { t: qsTr("Языковые серверы…"), k: "", a: "lspSettings" },
                     { t: qsTr("Развернуть"), k: "", a: "maximize" },
                     { sep: true },
                     { header: true, t: qsTr("AI") },
@@ -321,6 +322,7 @@ ApplicationWindow {
                                 case "terminal": root.toggleTerminal(); break;
                                 case "projectSearch": root.toggleProjectSearch(); break;
                                 case "problems": root.toggleProblems(); break;
+                                case "lspSettings": lspSheet.open(); break;
                                 case "aiSettings": chatIsland.openSettings(); break;
                                 case "aiClear":    chatIsland.clearChat(); break;
                                 }
@@ -339,6 +341,12 @@ ApplicationWindow {
     // Хук для скриншот-тестов: открыть контекстное меню проекта (main.cpp, CHUI_DEBUG_CTX).
     function openProjectMenu() {
         projectPanel.openContextMenu()
+    }
+
+    // Хук для скриншот-тестов (main.cpp, CHUI_DEBUG_LSP): открыть лист
+    // «Языковые серверы» — в offscreen пункт меню не нажать.
+    function openLspSettings() {
+        lspSheet.open()
     }
 
     // Хук для скриншот-тестов (main.cpp, CHUI_DEBUG_SEARCH): открыть панель
@@ -416,6 +424,11 @@ ApplicationWindow {
             root.quitConfirmed = true
             root.close()
         }
+    }
+
+    // Настройки языковых серверов (lsp.ini): путь, аргументы, корень, включённость.
+    LspSettingsSheet {
+        id: lspSheet
     }
 
     FileDialog {

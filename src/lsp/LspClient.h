@@ -4,6 +4,7 @@
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QJsonValue>
 #include <QObject>
 #include <QProcess>
 #include <QSet>
@@ -38,6 +39,10 @@ public:
         QStringList arguments;
         // languageId для didOpen: cpp, qml, python, javascript…
         QString languageId;
+        // initialize.initializationOptions: у части серверов без него не
+        // включается нужное (проверки clangd, настройки pylsp). Пустой
+        // QJsonValue — параметр не отправляется вовсе.
+        QJsonValue initializationOptions;
     };
 
     // Одна правка в координатах документа «на момент её применения»: именно в

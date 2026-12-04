@@ -1,6 +1,7 @@
 #pragma once
 
 #include "lsp/LspClient.h"
+#include "lsp/LspSettings.h"
 
 #include <QHash>
 #include <QObject>
@@ -59,6 +60,12 @@ public:
 
     void stopAll();
 
+    // Настройки серверов из lsp.ini: путь, аргументы, initializationOptions,
+    // корень, включённость. Перезапускаются только языки, у которых изменился
+    // итоговый запуск, — остальные серверы со своими индексами живут дальше.
+    void setSettings(const LspSettings &settings);
+    const LspSettings &settings() const { return m_settings; }
+
     // Язык сервера для файла ("" — сервера нет). static: нужно тестам и
     // логу, чтобы объяснить, почему для .md ничего не запустилось.
     static QString languageForPath(const QString &path);
@@ -92,9 +99,20 @@ private:
         QStringList programs;   // кандидаты в PATH, первый найденный побеждает
         QStringList arguments;
         QString languageId;
+        // Всё ниже — из lsp.ini: пустые значения означают «как в реестре».
+        bool enabled = true;
+        QString initializationOptions; // текст JSON для initialize
+        QString root;                  // пусто — корень проекта
     };
 
-    static ServerSpec specForLanguage(const QString &language);
+    ServerSpec specForLanguage(const QString &language) const;
+    // Что именно меняет запуск сервера: по этой строке setSettings решает,
+    // кого перезапускать.
+    QString signatureFor(const QString &language) const;
+    void restartLanguage(const QString &language);
+    // Правки, ещё не ушедшие серверу, — в m_openText: перезапуск не должен
+    // терять последние 120 мс набора.
+    void foldPendingChanges(const QString &path);
     // Переопределение из окружения: CHUI_LSP_<ЯЗЫК> = «программа аргументы».
     static QStringList programOverride(const QString &language);
 
@@ -105,6 +123,7 @@ private:
     LspClient *sessionForPath(const QString &path);
 
     QString m_root;
+    LspSettings m_settings;
     QHash<QString, LspClient *> m_sessions;      // languageId → клиент
     QSet<QString> m_failed;                      // язык, сервер которого не поднялся
     QHash<QString, QString> m_openText;          // путь → текст, который знает сервер

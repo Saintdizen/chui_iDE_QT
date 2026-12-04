@@ -3,12 +3,15 @@
 #include "document/CodeDocument.h"
 #include "editor/CppHighlighter.h"
 #include "lsp/LspManager.h"
+#include "lsp/LspSettings.h"
 #include "project/FileTreeModel.h"
 
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonDocument>
+#include <QProcess>
 #include <QTextBlock>
 #include <QTextDocument>
 
@@ -222,6 +225,100 @@ void ApplicationController::requestCompletion(int position)
     m_lsp->requestCompletion(at.value(QStringLiteral("path")).toString(),
                              at.value(QStringLiteral("line")).toInt(),
                              at.value(QStringLiteral("character")).toInt());
+}
+
+QVariantList ApplicationController::lspServers() const
+{
+    const LspSettings settings = m_lsp->settings();
+    QVariantList rows;
+    rows.reserve(settings.servers.size());
+    for (const LspServerSettings &server : settings.servers) {
+        QString title = server.language;
+        QString defaultProgram;
+        QString defaultArguments;
+        QStringList candidates = {server.program};
+        for (const LspLanguageDefaults &defaults : lspDefaultLanguages()) {
+            if (defaults.language != server.language)
+                continue;
+            title = defaults.title;
+            defaultProgram = defaults.programs.value(0);
+            defaultArguments = defaults.arguments.join(QLatin1Char(' '));
+            // Пустая программа — «искать по реестру»: тогда проверяем список.
+            candidates = server.program.isEmpty() ? defaults.programs
+                                                  : QStringList{server.program};
+            break;
+        }
+        bool found = false;
+        for (const QString &candidate : std::as_const(candidates))
+            found = found || lspProgramAvailable(candidate);
+
+        QVariantMap row;
+        row.insert(QStringLiteral("language"), server.language);
+        row.insert(QStringLiteral("title"), title);
+        row.insert(QStringLiteral("enabled"), server.enabled);
+        row.insert(QStringLiteral("program"), server.program);
+        // Аргументы — одной строкой, как их вводят в командной строке.
+        row.insert(QStringLiteral("arguments"), server.arguments.join(QLatin1Char(' ')));
+        row.insert(QStringLiteral("initializationOptions"), server.initializationOptions);
+        row.insert(QStringLiteral("root"), server.root);
+        row.insert(QStringLiteral("found"), found);
+        // Что было бы без настроек: по этой паре кнопка «Сбросить» возвращает
+        // сервер к реестру.
+        row.insert(QStringLiteral("defaultProgram"), defaultProgram);
+        row.insert(QStringLiteral("defaultArguments"), defaultArguments);
+        rows.append(row);
+    }
+    return rows;
+}
+
+bool ApplicationController::saveLspServers(const QVariantList &rows)
+{
+    LspSettings settings = m_lsp->settings();
+    for (const QVariant &value : rows) {
+        const QVariantMap row = value.toMap();
+        const QString language = row.value(QStringLiteral("language")).toString();
+        for (LspServerSettings &server : settings.servers) {
+            if (server.language != language)
+                continue;
+            server.enabled = row.value(QStringLiteral("enabled"), true).toBool();
+            server.program = row.value(QStringLiteral("program")).toString().trimmed();
+            server.arguments =
+                QProcess::splitCommand(row.value(QStringLiteral("arguments")).toString());
+            server.initializationOptions =
+                row.value(QStringLiteral("initializationOptions")).toString().trimmed();
+            server.root = row.value(QStringLiteral("root")).toString().trimmed();
+            break;
+        }
+    }
+
+    // Битый JSON лучше поймать здесь: сервер на строку вместо объекта отвечает
+    // отказом initialize, и разбираться пришлось бы по логу stderr.
+    for (const LspServerSettings &server : std::as_const(settings.servers)) {
+        if (server.initializationOptions.isEmpty())
+            continue;
+        QJsonParseError parseError{};
+        const QJsonDocument doc =
+            QJsonDocument::fromJson(server.initializationOptions.toUtf8(), &parseError);
+        if (parseError.error != QJsonParseError::NoError || !(doc.isObject() || doc.isArray())) {
+            postStatus(QStringLiteral("LSP %1: initializationOptions — не JSON")
+                           .arg(server.language));
+            return false;
+        }
+    }
+
+    QString error;
+    if (!settings.save(&error)) {
+        postStatus(error);
+        return false;
+    }
+    m_lsp->setSettings(settings);
+    postStatus(QStringLiteral("LSP: настройки сохранены"));
+    return true;
+}
+
+QString ApplicationController::lspSettingsPath() const
+{
+    return LspSettings::filePath();
 }
 
 ApplicationController::~ApplicationController() = default;

@@ -175,6 +175,8 @@ qt_add_executable(chui_ide
     src/lsp/LspClient.cpp
     src/lsp/LspManager.h
     src/lsp/LspManager.cpp
+    src/lsp/LspSettings.h
+    src/lsp/LspSettings.cpp
     src/lsp/DiagnosticsModel.h
     src/lsp/DiagnosticsModel.cpp
     src/ai/AiSettings.h
@@ -251,6 +253,7 @@ qt_add_qml_module(chui_ide
         qml/DiagnosticsPanel.qml
         qml/ChatPanel.qml
         qml/TerminalPanel.qml
+        qml/LspSettingsSheet.qml
         qml/PromptCard.qml
         qml/AiSettingsSheet.qml
         qml/Island.qml

@@ -129,11 +129,14 @@ int main(int argc, char *argv[])
     // CHUI_DEBUG_PROBLEMS=1 — открыть нижнюю панель «Проблемы» перед снимком:
     // диагностику языкового сервера в offscreen мышью не увидеть.
     const bool debugProblems = qEnvironmentVariableIsSet("CHUI_DEBUG_PROBLEMS");
+    // CHUI_DEBUG_LSP=1 — открыть лист «Языковые серверы»: строки листа
+    // строятся из lsp.ini, и вёрстку в offscreen мышью не проверить.
+    const bool debugLsp = qEnvironmentVariableIsSet("CHUI_DEBUG_LSP");
 
     // CHUI_DEBUG_SHOT=<файл.png>: снять окно после отрисовки и выйти — для
     // пиксельных проверок верстки без ручного скриншота.
     if (qEnvironmentVariableIsSet("CHUI_DEBUG_SHOT") || debugMenu || debugCtx || debugQuit
-        || debugTerminal || !debugSearch.isEmpty() || debugProblems) {
+        || debugTerminal || !debugSearch.isEmpty() || debugProblems || debugLsp) {
         QString shotPath = qEnvironmentVariable("CHUI_DEBUG_SHOT");
         if (shotPath.isEmpty())
             shotPath = QStringLiteral("/tmp/chui_menu.png");
@@ -166,6 +169,14 @@ int main(int argc, char *argv[])
                 for (QObject *root : engine.rootObjects()) {
                     if (root->metaObject()->indexOfMethod("toggleProblems()") >= 0)
                         QMetaObject::invokeMethod(root, "toggleProblems");
+                }
+            });
+        }
+        if (debugLsp) {
+            QTimer::singleShot(700, &app, [&engine]() {
+                for (QObject *root : engine.rootObjects()) {
+                    if (root->metaObject()->indexOfMethod("openLspSettings()") >= 0)
+                        QMetaObject::invokeMethod(root, "openLspSettings");
                 }
             });
         }
