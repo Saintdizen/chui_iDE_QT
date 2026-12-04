@@ -44,6 +44,18 @@ public:
     int contentWidth() const;
     int contentHeight() const;
 
+    // Позиция каретки для статусбара (строка и столбец — с единицы) и начало
+    // строки для перехода из панели поиска по проекту. Считает документ:
+    // прежний QML-вариант брал view.text (копия всего файла) и бежал по нему
+    // циклом в JS на каждое движение каретки и на каждый переход к строке.
+    Q_INVOKABLE int lineAt(int position) const;
+    Q_INVOKABLE int columnAt(int position) const;
+    Q_INVOKABLE int positionAtLine(int line) const;
+    // Начало слова под позицией — граница для замены набранного префикса при
+    // автодополнении. Прежний QML-вариант брал view.text (копия всего файла)
+    // на каждый запрос вариантов; здесь достаточно одной строки блока.
+    Q_INVOKABLE int wordStartAt(int position) const;
+
     // Вызывается QML-обёрткой, когда TextEdit создал свой QQuickTextDocument:
     // только тогда есть куда отдать документ модели.
     Q_INVOKABLE void attachTextDocument(QObject *quickDocument);
@@ -51,6 +63,10 @@ public:
     // Правка через документ, а не через TextEdit: так корректно работает
     // undo-стек QTextDocument и не теряется форматирование подсветки.
     Q_INVOKABLE void insertPlainText(const QString &text);
+    // Enter: перевод строки с отступом текущей, на шаг глубже после открывающей
+    // скобки и на шаг наружу перед закрывающей. Считает документ, а не копия
+    // текста в QML (прежний typeNewline брал view.text на каждое нажатие).
+    Q_INVOKABLE void insertNewline();
     Q_INVOKABLE void surroundSelection(const QString &prefix, const QString &suffix);
     Q_INVOKABLE void toggleLineComment(const QString &prefix);
     Q_INVOKABLE bool isUndoAvailable() const;

@@ -39,6 +39,83 @@ int CodeEditorItem::contentHeight() const
     return qCeil(document->size().height());
 }
 
+// Позиция в документе, приведённая к допустимой: QML-каретка может оказаться
+// на единицу за концом (characterCount включает завершающий разделитель блока).
+static int clampPosition(const QTextDocument *document, int position)
+{
+    return qBound(0, position, document->characterCount() - 1);
+}
+
+// Границы слова — те же, что у идентификатора в LSP: [A-Za-z0-9_]. Unicode-буквы
+// сюда не входят намеренно: прежний QML-вариант считал так же, а смена границы
+// поехала бы по уже набранному префиксу автодополнения.
+static bool isWordChar(QChar c)
+{
+    const ushort u = c.unicode();
+    return (u >= '0' && u <= '9') || (u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z')
+           || u == '_';
+}
+
+static bool isOpeningBracket(QChar c)
+{
+    return c == QLatin1Char('{') || c == QLatin1Char('[') || c == QLatin1Char('(');
+}
+
+static bool isClosingBracket(QChar c)
+{
+    return c == QLatin1Char('}') || c == QLatin1Char(']') || c == QLatin1Char(')');
+}
+
+int CodeEditorItem::lineAt(int position) const
+{
+    QTextDocument *document = m_document ? m_document->textDocument() : nullptr;
+    if (!document)
+        return 1;
+    const QTextBlock block = document->findBlock(clampPosition(document, position));
+    return block.isValid() ? block.blockNumber() + 1 : 1;
+}
+
+int CodeEditorItem::columnAt(int position) const
+{
+    QTextDocument *document = m_document ? m_document->textDocument() : nullptr;
+    if (!document)
+        return 1;
+    const int pos = clampPosition(document, position);
+    const QTextBlock block = document->findBlock(pos);
+    return block.isValid() ? pos - block.position() + 1 : 1;
+}
+
+// Начало строки (с единицы). Строка за концом документа — конец текста:
+// так же вёл себя прежний цикл по view.text в QML.
+int CodeEditorItem::positionAtLine(int line) const
+{
+    QTextDocument *document = m_document ? m_document->textDocument() : nullptr;
+    if (!document || line <= 0)
+        return 0;
+    const QTextBlock block = document->findBlockByNumber(line - 1);
+    if (!block.isValid())
+        return document->characterCount() - 1;
+    return block.position();
+}
+
+int CodeEditorItem::wordStartAt(int position) const
+{
+    QTextDocument *document = m_document ? m_document->textDocument() : nullptr;
+    if (!document)
+        return 0;
+    const int pos = clampPosition(document, position);
+    const QTextBlock block = document->findBlock(pos);
+    if (!block.isValid())
+        return pos;
+    const QString line = block.text();
+    // Перевод строки в слово не входит, поэтому за границу блока не выходим:
+    // одной строки блока достаточно.
+    int inBlock = qBound(0, pos - block.position(), line.size());
+    while (inBlock > 0 && isWordChar(line.at(inBlock - 1)))
+        --inBlock;
+    return block.position() + inBlock;
+}
+
 void CodeEditorItem::setDocument(CodeDocument *document)
 {
     // Ранний выход только если документ тот же И мост уже привязан к живому
@@ -170,6 +247,65 @@ void CodeEditorItem::insertPlainText(const QString &text)
     // всё равно создаёт блок, а insertText сохраняет текущий charFormat.
     cursor.beginEditBlock();
     cursor.insertText(text);
+    cursor.endEditBlock();
+    pushCursor(cursor);
+}
+
+void CodeEditorItem::insertNewline()
+{
+    QTextCursor cursor = editCursor();
+    if (cursor.isNull())
+        return;
+
+    // Всё считается по блоку каретки: отступ текущей строки, скобка перед
+    // кареткой, скобка сразу после неё. Копии всего текста здесь нет.
+    const QTextBlock block = cursor.block();
+    const QString line = block.text();
+    const int inBlock = qBound(0, cursor.position() - block.position(), line.size());
+
+    int indent = 0;
+    while (indent < inBlock
+           && (line.at(indent) == QLatin1Char(' ') || line.at(indent) == QLatin1Char('\t'))) {
+        ++indent;
+    }
+    const QString base = line.left(indent);
+    const QString before = line.mid(indent, inBlock - indent);
+
+    // После '{' углубляемся на шаг.
+    const bool opens = !before.isEmpty() && isOpeningBracket(before.at(before.size() - 1));
+    // Первый непробельный символ после каретки — закрывающая скобка: строку
+    // надо ещё и развести на две, чтобы скобка осталась на своём уровне.
+    bool closesAhead = false;
+    for (int i = inBlock; i < line.size(); ++i) {
+        const QChar c = line.at(i);
+        if (c == QLatin1Char(' ') || c == QLatin1Char('\t'))
+            continue;
+        closesAhead = isClosingBracket(c);
+        break;
+    }
+    // Строка до каретки — это только отступ и закрывающая скобка: новая строка
+    // выходит на уровень наружу (но не из отступа короче шага).
+    bool closesLine = indent >= 4 && !before.isEmpty() && isClosingBracket(before.at(0));
+    for (int i = 1; closesLine && i < before.size(); ++i) {
+        if (before.at(i) != QLatin1Char(' ') && before.at(i) != QLatin1Char('\t'))
+            closesLine = false;
+    }
+
+    const QString inner = (opens || closesAhead) ? base + QStringLiteral("    ")
+                          : (closesLine          ? base.mid(4)
+                                                 : base);
+
+    QString text = QLatin1Char('\n') + inner;
+    if (opens && closesAhead)
+        text += QLatin1Char('\n') + base;
+
+    // Одна правка — одна запись в undo-стеке.
+    cursor.beginEditBlock();
+    cursor.insertText(text);
+    if (opens && closesAhead) {
+        // Каретку — на «внутреннюю» строку, между скобками.
+        cursor.setPosition(cursor.position() - (1 + base.size()));
+    }
     cursor.endEditBlock();
     pushCursor(cursor);
 }

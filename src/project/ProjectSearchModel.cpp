@@ -3,6 +3,7 @@
 #include <QDir>
 #include <QFutureWatcher>
 #include <QRegularExpression>
+#include <QSet>
 #include <QtConcurrent/QtConcurrentRun>
 
 ProjectSearchModel::ProjectSearchModel(QObject *parent)
@@ -66,9 +67,13 @@ QStringList ProjectSearchModel::resultPaths() const
     // Один файл — один путь: совпадений в нём обычно несколько, а замена
     // идёт по файлу целиком, не по строке.
     QStringList paths;
+    QSet<QString> seen;
+    paths.reserve(qMin(m_paths.size(), 512));
     for (const QString &path : m_paths) {
-        if (!paths.contains(path))
-            paths.append(path);
+        if (seen.contains(path))
+            continue;
+        seen.insert(path);
+        paths.append(path);
     }
     return paths;
 }

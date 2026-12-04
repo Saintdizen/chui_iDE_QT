@@ -2243,20 +2243,33 @@ void TestProjectIndex::segmentSurvivesIndexReset()
     qunsetenv("CHUI_INDEX_CACHE");
 }
 
-// Оценка токенов — грубая, но монотонная: по ней меряется цена вывода
-// инструментов, когда живого usage ещё нет (TASKS.md, пороги чтения).
+// Оценка токенов — без токенизатора, но по его арифметике: считается по
+// сериям символов, веса откалиброваны по cl100k_base и o200k_base на текстах
+// проекта (как — в ChatUsage.cpp). Здесь живые замеры этих токенизаторов:
+// если правка эвристики уведёт её от них, тест это покажет.
 void TestUsage::estimateRoughly()
 {
     QCOMPARE(ChatUsage::estimateTokens(QString()), 0);
-    // ≈4 символа латиницы на токен, кириллица вдвое тяжелее.
     QCOMPARE(ChatUsage::estimateTokens(QStringLiteral("abcd")), 1);
     QCOMPARE(ChatUsage::estimateTokens(QStringLiteral("абвг")), 2);
+
+    // Строка кода: cl100k и o200k дают одинаковые 15 токенов.
+    QCOMPARE(ChatUsage::estimateTokens(QStringLiteral("if (a && b) { x[i] = 42; } ")), 13);
+    // Смесь кода и русского комментария: 38 токенов у cl100k, 31 у o200k —
+    // разброс между токенизаторами сам по себе ±15% (кириллица у них разной
+    // длины), поэтому здесь проверяется порядок, а не точность до токена.
+    const QString mixed = QStringLiteral(
+        "// Пересобрать дерево подсветки от правки, а не с нуля\n"
+        "void Ast::Tokens::rebuild(const Edit &edit);\n");
+    const int mixedTokens = ChatUsage::estimateTokens(mixed);
+    QVERIFY2(mixedTokens >= 28 && mixedTokens <= 36, qPrintable(QString::number(mixedTokens)));
+
+    // Длинная неразрывная серия (base64, хеш) не должна схлопываться: на
+    // 4000 'x' токенизатор тратит ≈500 токенов, на 4000 'я' — 4000 и 2000.
     const int ascii = ChatUsage::estimateTokens(QString(4000, QLatin1Char('x')));
+    QVERIFY2(ascii > 400 && ascii < 1200, qPrintable(QString::number(ascii)));
     const int cyrillic = ChatUsage::estimateTokens(QString(4000, QChar(0x044F)));
-    QCOMPARE(ascii, 1000);
     QVERIFY(cyrillic > ascii);
-    // Оценка снизу, а не сверху: 4 КБ ASCII — это тысячи токенов, а не 4000.
-    QVERIFY(ascii < 4000);
 }
 
 void TestUsage::turnAddsUpBySteps()
@@ -2385,6 +2398,66 @@ bool runGit(const QString &dir, const QStringList &arguments)
 }
 
 } // namespace
+
+// Палитра файлов (Ctrl+P и подсказка «@» в чате): список берётся у индекса
+// проекта — один обход на проект, а не обход дерева на каждое нажатие.
+class TestFileTree : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void listFilesFromIndex();
+};
+
+void TestFileTree::listFilesFromIndex()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = dir.path();
+    QVERIFY(QDir(root).mkpath(QStringLiteral("src/editor")));
+    QVERIFY(QDir(root).mkpath(QStringLiteral("qml")));
+    QVERIFY(QDir(root).mkpath(QStringLiteral("build/CMakeFiles")));
+    const auto write = [](const QString &path, const QByteArray &bytes) {
+        QFile file(path);
+        if (!file.open(QIODevice::WriteOnly))
+            return false;
+        file.write(bytes);
+        return true;
+    };
+    QVERIFY(write(root + QStringLiteral("/src/editor/CodeEditorItem.cpp"), "// код\n"));
+    QVERIFY(write(root + QStringLiteral("/src/main.cpp"), "int main() {}\n"));
+    // Двоичный или не текстовый по расширению файл: индексу он не нужен,
+    // а палитре — нужен (человек вправе его открыть).
+    QVERIFY(write(root + QStringLiteral("/qml/icon.svg"), "<svg/>\n"));
+    QVERIFY(write(root + QStringLiteral("/build/CMakeFiles/generated.cpp"), "int x;\n"));
+
+    FileTreeModel model;
+    model.setRootPath(root);
+
+    // Потолок списка соблюдается.
+    QCOMPARE(model.listFiles(QString(), 2).size(), 2);
+
+    // Подстрока без учёта регистра: «editoritem» находит CodeEditorItem.cpp.
+    const QVariantList rows = model.listFiles(QStringLiteral("editoritem"), 10);
+    QCOMPARE(rows.size(), 1);
+    const QVariantMap row = rows.value(0).toMap();
+    QCOMPARE(row.value(QStringLiteral("relPath")).toString(),
+             QStringLiteral("src/editor/CodeEditorItem.cpp"));
+    QCOMPARE(row.value(QStringLiteral("name")).toString(),
+             QStringLiteral("CodeEditorItem.cpp"));
+    QCOMPARE(row.value(QStringLiteral("dir")).toString(), QStringLiteral("src/editor"));
+    QCOMPARE(row.value(QStringLiteral("path")).toString(),
+             root + QStringLiteral("/src/editor/CodeEditorItem.cpp"));
+
+    // build/ в палитру не попадает, а .svg — попадает: индекс хранит только
+    // текст, список для палитры снимается тем же обходом без отбора.
+    QStringList relPaths;
+    const QVariantList all = model.listFiles(QString(), 100);
+    for (const QVariant &value : all)
+        relPaths.append(value.toMap().value(QStringLiteral("relPath")).toString());
+    QVERIFY(relPaths.contains(QStringLiteral("qml/icon.svg")));
+    QVERIFY(!relPaths.contains(QStringLiteral("build/CMakeFiles/generated.cpp")));
+}
 
 class TestGitStatus : public QObject
 {
@@ -2975,7 +3048,7 @@ void TestContextBudget::messageTokensCountsCalls()
 {
     const QJsonObject user{{QStringLiteral("role"), QStringLiteral("user")},
                            {QStringLiteral("content"), QString(400, QLatin1Char('a'))}};
-    // Текст по оценке ChatUsage (4 символа на токен) плюс запас на роль.
+    // Текст по оценке ChatUsage плюс запас на роль: роль и запятые тоже стоят.
     QCOMPARE(ContextBudget::messageTokens(user), ContextBudget::textTokens(user.value("content").toString()) + 4);
 
     // Вызов инструмента — тоже вход: имя и аргументы сервер считает.
@@ -3292,8 +3365,9 @@ void TestToolSchema::everyToolHasNameArgsAndOneLine()
     }
 }
 
-// Потолки из замера: схема 11 инструментов — 1247 токенов, правила — 224.
-// До выноса правил одна схема стоила ≈ 2195 токенов на каждом шаге цикла.
+// Потолки из замера: схема 11 инструментов — 1007 токенов, правила — 199
+// (оценка откалибрована по cl100k/o200k — см. ChatUsage.cpp). Правила едут
+// в system на каждом шаге цикла, поэтому их цена и мерится отдельно.
 // Запас у потолков небольшой намеренно: рост описаний — повод пересмотреть
 // текст, а не повод поднять цифру в тесте.
 void TestToolSchema::schemaAndRulesFitBudget()
@@ -3306,9 +3380,9 @@ void TestToolSchema::schemaAndRulesFitBudget()
           ruleTokens, tokens + ruleTokens);
     QVERIFY(!rules.isEmpty());
     QVERIFY(tokens > 0);
-    QVERIFY2(tokens <= 1400, qPrintable(QStringLiteral("схема %1 токенов").arg(tokens)));
-    QVERIFY2(ruleTokens <= 280, qPrintable(QStringLiteral("правила %1 токенов").arg(ruleTokens)));
-    QVERIFY2(tokens + ruleTokens <= 1600,
+    QVERIFY2(tokens <= 1100, qPrintable(QStringLiteral("схема %1 токенов").arg(tokens)));
+    QVERIFY2(ruleTokens <= 220, qPrintable(QStringLiteral("правила %1 токенов").arg(ruleTokens)));
+    QVERIFY2(tokens + ruleTokens <= 1300,
              qPrintable(QStringLiteral("вместе %1 токенов").arg(tokens + ruleTokens)));
 
     // Доступ без правки — схема короче: описаний записи в ней нет.
@@ -5657,18 +5731,6 @@ void TestLspSettings::programAvailability()
 #endif
 }
 
-// Семантические токены сервера ложатся поверх подсветки по регуляркам:
-// проверяется цвет конкретного диапазона в QTextLayout, то есть то, что
-// реально увидит человек в редакторе.
-class TestSemanticHighlight : public QObject
-{
-    Q_OBJECT
-
-private slots:
-    void tokensOverrideRules();
-    void clearRestoresRules();
-};
-
 namespace {
 QColor colorAt(const QTextBlock &block, int position)
 {
@@ -5681,6 +5743,68 @@ QColor colorAt(const QTextBlock &block, int position)
     return color;
 }
 } // namespace
+
+// Базовый слой без AST: слова классифицирует словарь в CppHighlighter, а не
+// десятки правил-регексов на строку. Тест держит то, что видно человеку:
+// цвета ключевого слова, типа, вызова, числа и неприкосновенность литералов.
+class TestRuleHighlight : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void wordsAndNumbersByOnePass();
+    void keywordBeatsCallForm();
+    void literalsAndCommentsStayUntouched();
+};
+
+void TestRuleHighlight::wordsAndNumbersByOnePass()
+{
+    QTextDocument document;
+    document.setPlainText(QStringLiteral("int f(int a) { return 42; }\n"));
+    CppHighlighter highlighter(&document);
+    // Текст появился раньше хайлайтера: первый проход надо попросить явно.
+    highlighter.rehighlight();
+    const QTextBlock block = document.firstBlock();
+
+    QCOMPARE(colorAt(block, 0).name(), QStringLiteral("#569cd6"));  // int — ключевое слово
+    QCOMPARE(colorAt(block, 4).name(), QStringLiteral("#dcdcaa"));  // f( — вызов
+    QCOMPARE(colorAt(block, 22).name(), QStringLiteral("#b5cea8")); // 42 — число
+}
+
+void TestRuleHighlight::keywordBeatsCallForm()
+{
+    QTextDocument document;
+    document.setPlainText(QStringLiteral("if (x) { }\n"));
+    CppHighlighter highlighter(&document);
+    highlighter.rehighlight();
+    // «if (» — всё-таки ключевое слово: словарь важнее формы вызова.
+    QCOMPARE(colorAt(document.firstBlock(), 0).name(), QStringLiteral("#569cd6"));
+}
+
+void TestRuleHighlight::literalsAndCommentsStayUntouched()
+{
+    QTextDocument document;
+    document.setPlainText(QStringLiteral("a = \"int f(x)\"; // int g(1)\n"));
+    CppHighlighter highlighter(&document);
+    highlighter.rehighlight();
+    const QTextBlock block = document.firstBlock();
+    // Внутри строки и комментария правило не работает: цвет — литерала/комментария.
+    QCOMPARE(colorAt(block, 5).name(), QStringLiteral("#ce9178"));
+    QCOMPARE(colorAt(block, 16).name(), QStringLiteral("#6a9955"));
+    QCOMPARE(colorAt(block, 21).name(), QStringLiteral("#6a9955"));
+}
+
+// Семантические токены сервера ложатся поверх подсветки по регуляркам:
+// проверяется цвет конкретного диапазона в QTextLayout, то есть то, что
+// реально увидит человек в редакторе.
+class TestSemanticHighlight : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void tokensOverrideRules();
+    void clearRestoresRules();
+};
 
 void TestSemanticHighlight::tokensOverrideRules()
 {
@@ -6572,6 +6696,10 @@ int main(int argc, char **argv)
         failed += QTest::qExec(&balance, argc, argv);
     }
     {
+        TestFileTree fileTree;
+        failed += QTest::qExec(&fileTree, argc, argv);
+    }
+    {
         TestGitStatus gitStatus;
         failed += QTest::qExec(&gitStatus, argc, argv);
     }
@@ -6590,6 +6718,10 @@ int main(int argc, char **argv)
     {
         TestLspSettings lspSettings;
         failed += QTest::qExec(&lspSettings, argc, argv);
+    }
+    {
+        TestRuleHighlight rules;
+        failed += QTest::qExec(&rules, argc, argv);
     }
     {
         TestSemanticHighlight highlight;

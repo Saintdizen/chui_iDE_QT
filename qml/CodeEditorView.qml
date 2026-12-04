@@ -84,14 +84,8 @@ CodeEditorItem {
     property int completionIndex: 0
     readonly property bool completionOpen: completionPopup.visible
 
-    // Начало слова под кареткой: граница для замены набранного префикса.
-    function wordStartAt(position) {
-        const text = view.text
-        let start = Math.min(position, text.length)
-        while (start > 0 && /[A-Za-z0-9_]/.test(text.charAt(start - 1)))
-            --start
-        return start
-    }
+    // Начало слова под кареткой (wordStartAt) считает документ в C++: прежний
+    // вариант брал view.text — копию всего файла на каждый запрос вариантов.
 
     // Набранное после позиции запроса — это префикс, только если там нет
     // пробелов и переводов строки: иначе каретка уже в другом месте и варианты
@@ -412,8 +406,9 @@ CodeEditorItem {
 
     // ── Переход к строке ────────────────────────────────────────────────
     // Из панели поиска по проекту: файл открывает контроллер, редактор только
-    // ставит каретку. Строка считается по text самого TextEdit — так же, как
-    // cursorLine, и не зависит от того, чем QTextDocument считает переводы строк.
+    // ставит каретку. Начало строки считает документ (positionAtLine):
+    // прежний вариант копировал весь текст редактора через view.text и искал
+    // переводы строк в JS.
     function gotoLine(line) {
         if (line <= 0)
             return
@@ -424,16 +419,7 @@ CodeEditorItem {
     function applyPendingLine() {
         if (pendingLine <= 0 || view.length === 0)
             return
-        const text = view.text
-        let pos = 0
-        for (let l = 1; l < pendingLine; ++l) {
-            const nl = text.indexOf("\n", pos)
-            if (nl < 0) {
-                pos = text.length
-                break
-            }
-            pos = nl + 1
-        }
+        const pos = positionAtLine(pendingLine)
         pendingLine = -1
         setSelection(pos, pos)
         view.cursorPosition = pos
@@ -559,33 +545,6 @@ CodeEditorItem {
         deleteSelectedText()
     }
 
-    function typeNewline() {
-        syncSelection()
-        const pos = view.cursorPosition
-        const text = view.text
-        const lineStart = text.lastIndexOf("\n", pos - 1) + 1
-        const current = text.substring(lineStart, pos)
-        const base = current.match(/^[ \t]*/)[0]
-        const trimmed = current.substring(base.length)
-
-        // После '{' углубляемся на шаг; если каретка стоит перед закрывающей
-        // скобкой — сначала уводим её вниз на уровень наружу, потом углубляемся.
-        const opens = /[\{\[\(]$/.test(trimmed)
-        const closesAhead = /^[ \t]*[\]\}\)]/.test(text.substring(pos))
-        const closesLine = /^[ \t]*[\]\}\)][ \t]*$/.test(current) && base.length >= 4
-
-        const inner = (opens || closesAhead) ? base + "    " : (closesLine ? base.substring(4) : base)
-
-        // Одна правка — одна запись в undo-стеке: C++ пишет блоком.
-        if (opens && closesAhead) {
-            insertPlainText("\n" + inner + "\n" + base)
-            // Возвращаем каретку на «внутреннюю» строку, между скобками.
-            view.cursorPosition = pos + 1 + inner.length
-        } else {
-            insertPlainText("\n" + inner)
-            view.cursorPosition = pos + 1 + inner.length
-        }
-    }
     // TextEdit создаётся раньше, чем приходит document из панели: в
     // onCompleted привязка ещё null. Перепривязываемся на изменение document.
     onDocumentChanged: {
@@ -602,24 +561,11 @@ CodeEditorItem {
     }
 
     // Текущая позиция каретки — строкой и столбцом (1-based), как в статусбаре IDE.
-    readonly property int cursorLine: {
-        void view.cursorPosition
-        const s = view.text
-        let line = 1
-        const upto = Math.min(view.cursorPosition, s.length)
-        for (let i = 0; i < upto; ++i)
-            if (s.charCodeAt(i) === 10)
-                ++line
-        return line
-    }
-
-    readonly property int cursorColumn: {
-        void view.cursorPosition
-        const s = view.text
-        const upto = Math.min(view.cursorPosition, s.length)
-        const nl = s.lastIndexOf("\n", upto - 1)
-        return upto - nl
-    }
+    // Считает документ в C++, а не QML: прежняя версия брала view.text (копия
+    // всего файла на каждое чтение) и бежала по нему циклом в JS — на файле
+    // в несколько тысяч строк это была заметная работа на каждое движение каретки.
+    readonly property int cursorLine: lineAt(view.cursorPosition)
+    readonly property int cursorColumn: columnAt(view.cursorPosition)
 
     Flickable {
         id: fl
@@ -805,8 +751,10 @@ CodeEditorItem {
                 } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
                     // Отступ новой строки — либо глубже текущего (после '{'),
                     // либо как у текущего, но при закрывающей скобке — на уровень
-                    // наружу. Логика в C++, здесь только вызов.
-                    root.typeNewline()
+                    // наружу. Логика в C++ (insertNewline), здесь только вызов;
+                    // каретка и выделение TextEdit — зеркало для C++.
+                    root.syncSelection()
+                    root.insertNewline()
                     event.accepted = true
                 }
             }

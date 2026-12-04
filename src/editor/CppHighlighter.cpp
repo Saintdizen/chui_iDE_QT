@@ -126,6 +126,23 @@ QSet<int> changedLines(const QVector<Ast::Token> &before, const QVector<Ast::Tok
 
 // Цвет волны по важности LSP: ошибка, предупреждение, всё остальное —
 // информация и подсказка. Оттенки те же, что у панели «Проблемы».
+// Границы слова — те же, что у \b в прежних правилах: [A-Za-z0-9_].
+bool isWordChar(QChar c)
+{
+    const ushort u = c.unicode();
+    return (u >= '0' && u <= '9') || (u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z')
+           || u == '_';
+}
+
+// Слово может начинаться не с цифры: токен из одних цифр — это число.
+bool isWordStartChar(QChar c)
+{
+    const ushort u = c.unicode();
+    return (u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z') || u == '_';
+}
+
+// Цвет волны по важности LSP: ошибка, предупреждение, всё остальное —
+// информация и подсказка. Оттенки те же, что у панели «Проблемы».
 QColor diagnosticColor(int severity)
 {
     switch (severity) {
@@ -178,9 +195,9 @@ CppHighlighter::CppHighlighter(QTextDocument *parent)
         QStringLiteral("volatile"), QStringLiteral("wchar_t"), QStringLiteral("while"),
     };
     const QTextCharFormat keywordFormat = makeFormat(keywordColor, true);
-    for (const QString &kw : keywords) {
-        m_rules.append({QRegularExpression(QStringLiteral("\\b%1\\b").arg(kw)), keywordFormat});
-    }
+    m_words.reserve(keywords.size() + 16);
+    for (const QString &kw : keywords)
+        m_words.insert(kw, keywordFormat);
 
     // Типы Qt и стандартной библиотеки — эвристика по «заглавной» первой букве
     // вынесена в отдельное правило ниже, здесь явные частые типы.
@@ -192,14 +209,12 @@ CppHighlighter::CppHighlighter(QTextDocument *parent)
         QStringLiteral("set"), QStringLiteral("shared_ptr"), QStringLiteral("unique_ptr"),
     };
     const QTextCharFormat typeFormat = makeFormat(typeColor);
-    for (const QString &t : types) {
-        m_rules.append({QRegularExpression(QStringLiteral("\\b%1\\b").arg(t)), typeFormat});
-    }
+    for (const QString &t : types)
+        m_words.insert(t, typeFormat);
 
-    m_rules.append({QRegularExpression(QStringLiteral("\\b[0-9]+(?:\\.[0-9]+)?[fFuUlL]*\\b")),
-                    makeFormat(numberColor)});
-    m_rules.append({QRegularExpression(QStringLiteral("\\b[A-Za-z_]\\w*(?=\\s*\\()")),
-                    makeFormat(functionColor)});
+    m_numberFormat = makeFormat(numberColor);
+    m_numberRule = QRegularExpression(QStringLiteral("\\b[0-9]+(?:\\.[0-9]+)?[fFuUlL]*\\b"));
+    m_functionFormat = makeFormat(functionColor);
     // Строки и символьные литералы разбирает highlightBlock целиком — иначе
     // правила не отличают кавычки внутри комментариев и наоборот.
     m_stringFormat = makeFormat(stringColor);
@@ -353,22 +368,62 @@ void CppHighlighter::applyRules(const QString &text, QVector<QTextLayout::Format
         ++i;
     }
 
-    for (const Rule &rule : m_rules) {
-        auto it = rule.pattern.globalMatch(text);
-        while (it.hasNext()) {
-            const auto match = it.next();
-            const int start = match.capturedStart();
-            const int end = start + match.capturedLength();
-            bool overlaps = false;
-            for (const auto &range : protectedRanges) {
-                if (start < range.second && range.first < end) {
-                    overlaps = true;
-                    break;
-                }
-            }
-            if (!overlaps)
-                putFormat(start, end - start, rule.format);
+    // Участок под литералом или комментарием правилами не красится.
+    const auto overlapsProtected = [&protectedRanges](int start, int end) {
+        for (const auto &range : protectedRanges) {
+            if (start < range.second && range.first < end)
+                return true;
         }
+        return false;
+    };
+
+    // ── слова ─────────────────────────────────────────────────────────────────
+    // Один проход по строке: ключевое слово или тип — точное совпадение со
+    // словарём, вызов функции — следующая за словом '('. Приоритет задан явно:
+    // слово из словаря важнее формы (прежний порядок правил отдавал «if (»
+    // цвет вызова, потому что правило функции шло последним).
+    for (int i = 0; i < len;) {
+        if (!isWordChar(text.at(i))) {
+            ++i;
+            continue;
+        }
+        int end = i;
+        while (end < len && isWordChar(text.at(end)))
+            ++end;
+        const int start = i;
+        i = end;
+        // Токен с цифры — число, его разбирает правило ниже.
+        if (!isWordStartChar(text.at(start)))
+            continue;
+        if (overlapsProtected(start, end))
+            continue;
+
+        const QString word = text.mid(start, end - start);
+        const auto known = m_words.constFind(word);
+        if (known != m_words.constEnd()) {
+            putFormat(start, end - start, known.value());
+            continue;
+        }
+        int next = end;
+        while (next < len
+               && (text.at(next) == QLatin1Char(' ') || text.at(next) == QLatin1Char('\t'))) {
+            ++next;
+        }
+        if (next < len && text.at(next) == QLatin1Char('('))
+            putFormat(start, end - start, m_functionFormat);
+    }
+
+    // ── числа ─────────────────────────────────────────────────────────────────
+    // Единственное регулярное правило: граница слова, дробная часть и суффикс
+    // [fFuUlL] — три условия, которые проще оставить движку, а не проверять
+    // вручную в общем проходе.
+    auto numbers = m_numberRule.globalMatch(text);
+    while (numbers.hasNext()) {
+        const auto match = numbers.next();
+        const int start = match.capturedStart();
+        const int end = start + match.capturedLength();
+        if (!overlapsProtected(start, end))
+            putFormat(start, end - start, m_numberFormat);
     }
 }
 

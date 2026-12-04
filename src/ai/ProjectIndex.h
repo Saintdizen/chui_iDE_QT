@@ -50,6 +50,12 @@ constexpr int kMatchLineLimit = 160;
 // Пути относительно корня. truncated — упёрлись в kMaxFiles.
 QStringList files(const QString &root, bool *truncated = nullptr);
 
+// То же, но без отбора по расширению и размеру: индексу нужны только файлы
+// с текстом, а палитре файлов — все (иначе из неё пропадут .svg, .ttf и
+// прочее, что человек вправе открыть). Оба списка снимаются ОДНИМ обходом
+// дерева и живут в одном кэше, так что второй вызов бесплатен.
+QStringList allFiles(const QString &root, bool *truncated = nullptr);
+
 // Одно совпадение: файл от корня, номер строки с 1 и сама строка (trimmed и
 // обрезанная до kMatchLineLimit).
 struct Match

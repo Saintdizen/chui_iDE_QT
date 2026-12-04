@@ -272,6 +272,8 @@ struct IndexedText
 struct Cached
 {
     QStringList files;
+    // Тот же обход без отбора по расширению — для палитры файлов.
+    QStringList allFiles;
     bool truncated = false;
     // Список путей устарел: в дереве что-то появилось или исчезло.
     bool listStale = false;
@@ -797,6 +799,7 @@ void reindexLocked(const QString &key, Cached &entry)
 void scanLocked(const QString &key, Cached &entry)
 {
     entry.files.clear();
+    entry.allFiles.clear();
     entry.truncated = false;
     entry.taken.start();
     // Обход под мьютексом: два search_text в пуле потоков не должны устраивать
@@ -807,13 +810,16 @@ void scanLocked(const QString &key, Cached &entry)
         const QString path = walk.next();
         if (isNoisyPath(path))
             continue;
-        if (!isIndexable(walk.fileInfo()))
-            continue;
-        if (entry.files.size() >= kMaxFiles) {
+        if (entry.allFiles.size() >= kMaxFiles) {
             entry.truncated = true;
             break;
         }
-        entry.files.append(base.relativeFilePath(path));
+        const QString relative = base.relativeFilePath(path);
+        entry.allFiles.append(relative);
+        // Индексу нужен только текст: двоичные и слишком большие файлы в его
+        // список не попадают, а в allFiles — попадают.
+        if (isIndexable(walk.fileInfo()))
+            entry.files.append(relative);
     }
     entry.listStale = false;
     ++scans();
@@ -1130,7 +1136,10 @@ bool appendRegexMatches(const QString &relative, const QString &text,
 
 } // namespace
 
-QStringList files(const QString &root, bool *truncated)
+namespace {
+
+// Общая часть files()/allFiles(): свежесть снимка и выбор списка из кэша.
+QStringList cachedList(const QString &root, bool all, bool *truncated)
 {
     if (truncated)
         *truncated = false;
@@ -1147,7 +1156,19 @@ QStringList files(const QString &root, bool *truncated)
 
     if (truncated)
         *truncated = entry.truncated;
-    return entry.files;
+    return all ? entry.allFiles : entry.files;
+}
+
+} // namespace
+
+QStringList files(const QString &root, bool *truncated)
+{
+    return cachedList(root, false, truncated);
+}
+
+QStringList allFiles(const QString &root, bool *truncated)
+{
+    return cachedList(root, true, truncated);
 }
 
 Search search(const QString &root, const QString &query, const QString &subdir, int limit)
@@ -1158,12 +1179,22 @@ Search search(const QString &root, const QString &query, const QString &subdir, 
 
     const QString key = QDir(root).absolutePath();
     const QDir base(key);
-    QMutexLocker lock(&mutex());
-    Cached &entry = cache()[key];
-    if (!snapshotFresh(entry))
-        scanLocked(key, entry);
-    else if (entry.rebuild)
-        reindexLocked(key, entry);
+    // Снимок под блокировкой, сопоставление — уже без неё. Копия Cached не
+    // копирует текст: QString/QVector/QHash разделяемые (copy-on-write), а
+    // сегмент на диске — shared_ptr на открытый файл. Поэтому два поиска больше
+    // не стоят в очереди друг за другом, а вызов из UI-потока не ждёт чужой
+    // проход с чтением диска. Запись в кэш (rebuild) — отдельно и снова под
+    // мьютексом, см. ниже.
+    Cached entry;
+    {
+        QMutexLocker lock(&mutex());
+        Cached &cached = cache()[key];
+        if (!snapshotFresh(cached))
+            scanLocked(key, cached);
+        else if (cached.rebuild)
+            reindexLocked(key, cached);
+        entry = cached;
+    }
     result.listTruncated = entry.truncated;
 
     QElapsedTimer clock;
@@ -1239,6 +1270,9 @@ Search search(const QString &root, const QString &query, const QString &subdir, 
                                                                    : subdir + QLatin1Char('/'));
     int candidatePos = 0;
     int diskPos = 0;
+    // Нашли файл, изменённый в обход индекса: снимок этого не меняет —
+    // отметим кэш после сопоставления, под мьютексом.
+    bool stale = false;
     for (int index = 0; index < entry.files.size(); ++index) {
         const QString &relative = entry.files.at(index);
         if (!prefix.isEmpty() && !relative.startsWith(prefix))
@@ -1265,7 +1299,7 @@ Search search(const QString &root, const QString &query, const QString &subdir, 
             } else {
                 // Файл изменили в обход инструментов: отвечаем по диску, а
                 // индекс просим пересобрать — его триграммы по этому файлу врут.
-                entry.rebuild = true;
+                stale = true;
                 QFile file(absolute);
                 if (!file.open(QIODevice::ReadOnly))
                     continue;
@@ -1292,6 +1326,15 @@ Search search(const QString &root, const QString &query, const QString &subdir, 
             break;
     }
 
+    // Пересборка — под мьютексом и только если запись кэша всё ещё та же:
+    // пока шёл поиск, другой поток мог уже заменить её новым снимком.
+    if (stale) {
+        QMutexLocker lock(&mutex());
+        const auto it = cache().find(key);
+        if (it != cache().end())
+            it->rebuild = true;
+    }
+
     qInfo("[INFO] INDEX search hits=%d indexed=%d disk=%d ms=%lld query=\"%s\"",
           int(result.matches.size()), result.indexed, result.fromDisk,
           qlonglong(clock.elapsed()), qUtf8Printable(query));
@@ -1313,12 +1356,22 @@ Search searchRegex(const QString &root, const QRegularExpression &pattern, const
 
     const QString key = QDir(root).absolutePath();
     const QDir base(key);
-    QMutexLocker lock(&mutex());
-    Cached &entry = cache()[key];
-    if (!snapshotFresh(entry))
-        scanLocked(key, entry);
-    else if (entry.rebuild)
-        reindexLocked(key, entry);
+    // Снимок под блокировкой, сопоставление — уже без неё. Копия Cached не
+    // копирует текст: QString/QVector/QHash разделяемые (copy-on-write), а
+    // сегмент на диске — shared_ptr на открытый файл. Поэтому два поиска больше
+    // не стоят в очереди друг за другом, а вызов из UI-потока не ждёт чужой
+    // проход с чтением диска. Запись в кэш (rebuild) — отдельно и снова под
+    // мьютексом, см. ниже.
+    Cached entry;
+    {
+        QMutexLocker lock(&mutex());
+        Cached &cached = cache()[key];
+        if (!snapshotFresh(cached))
+            scanLocked(key, cached);
+        else if (cached.rebuild)
+            reindexLocked(key, cached);
+        entry = cached;
+    }
     result.listTruncated = entry.truncated;
 
     QElapsedTimer clock;
@@ -1358,6 +1411,9 @@ Search searchRegex(const QString &root, const QRegularExpression &pattern, const
                                : (subdir.endsWith(QLatin1Char('/')) ? subdir
                                                                    : subdir + QLatin1Char('/'));
     int diskPos = 0;
+    // Как и у подстрочного поиска: изменённый в обход файл просит пересборку,
+    // но снимок не трогаем — отметим кэш после сопоставления, под мьютексом.
+    bool stale = false;
     for (int index = 0; index < entry.files.size(); ++index) {
         const QString &relative = entry.files.at(index);
         if (!prefix.isEmpty() && !relative.startsWith(prefix))
@@ -1377,7 +1433,7 @@ Search searchRegex(const QString &root, const QRegularExpression &pattern, const
                 text = cached.text;
                 ++result.indexed;
             } else {
-                entry.rebuild = true;
+                stale = true;
                 QFile file(absolute);
                 if (!file.open(QIODevice::ReadOnly))
                     continue;
@@ -1407,6 +1463,13 @@ Search searchRegex(const QString &root, const QRegularExpression &pattern, const
         }
         if (appendRegexMatches(relative, text, pattern, limit, &result))
             break;
+    }
+
+    if (stale) {
+        QMutexLocker lock(&mutex());
+        const auto it = cache().find(key);
+        if (it != cache().end())
+            it->rebuild = true;
     }
 
     qInfo("[INFO] INDEX search hits=%d indexed=%d disk=%d filtered=%d ms=%lld pattern=\"%s\"",

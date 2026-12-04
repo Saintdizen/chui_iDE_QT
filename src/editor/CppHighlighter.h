@@ -2,7 +2,8 @@
 //
 // Слоёв три, снизу вверх:
 //  * базовый — роли слов: либо из дерева разбора tree-sitter (Ast::tokens),
-//    либо, если грамматики для языка нет, правила-регексы с проходом по строке;
+//    либо, если грамматики для языка нет, один проход по строке с
+//    классификацией слов по словарю и одним регексом для чисел;
 //  * семантический — textDocument/semanticTokens языкового сервера: он уточняет
 //    то, что разбор знает только по форме (тип переменной);
 //  * диагностика — волнистое подчёркивание, цвет букв не трогает.
@@ -12,6 +13,7 @@
 
 #include "ast/AstTokens.h"
 
+#include <QHash>
 #include <QRegularExpression>
 #include <QSyntaxHighlighter>
 #include <QString>
@@ -88,13 +90,15 @@ private:
     // подчёркивание его не стёрло.
     void applyDiagnostics(int textLength, const QVector<QTextLayout::FormatRange> &applied);
 
-    struct Rule
-    {
-        QRegularExpression pattern;
-        QTextCharFormat format;
-    };
-
-    QVector<Rule> m_rules;
+    // Словарь базового слоя: ключевые слова и известные типы. Раньше на каждое
+    // слово словаря было своё QRegularExpression, и на строку приходилось ~80
+    // проходов движка; теперь слово ищется одним сравнением в хеше.
+    QHash<QString, QTextCharFormat> m_words;
+    // Вызов функции узнаётся по '(' после слова; число — единственное, что
+    // остаётся регулярным выражением (там важна граница слова и суффикс).
+    QTextCharFormat m_functionFormat;
+    QTextCharFormat m_numberFormat;
+    QRegularExpression m_numberRule;
     // Токены дерева разбора, отсортированные по строке и колонке (тот же
     // двоичный поиск, что и у семантических). m_astActive отделён от пустоты
     // списка: пустой список — это «язык разобран, ролей нет», и тогда правила

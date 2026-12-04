@@ -1,5 +1,6 @@
 #include "project/FileTreeModel.h"
 
+#include "ai/ProjectIndex.h"
 #include "project/GitStatus.h"
 
 #include <QDir>
@@ -378,41 +379,34 @@ QVariantMap FileTreeModel::rowInfoByPath(const QString &path) const
 QVariantList FileTreeModel::listFiles(const QString &needle, int limit) const
 {
     QVariantList out;
-    if (m_rootPath.isEmpty())
+    if (m_rootPath.isEmpty() || limit <= 0)
         return out;
 
-    const QDir root(m_rootPath);
-    QDirIterator it(m_rootPath, QDir::Files | QDir::NoDotAndDotDot,
-                    QDirIterator::Subdirectories);
-
-    // Каталоги сборки и зависимости не показываем: в них тысячи файлов, и
-    // один заход в build/ вытесняет весь проект из потолка limit.
-    static const QStringList skipped = {
-        QStringLiteral("build"), QStringLiteral(".git"), QStringLiteral("node_modules"),
-        QStringLiteral("__pycache__"), QStringLiteral(".cache")
-    };
+    // Список файлов берём у индекса проекта: он уже обошёл дерево и помнит
+    // результат (до TTL), пропускает build/.git и прочие шумные каталоги и
+    // держит свой потолок числа файлов. Прежний QDirIterator обходил дерево
+    // заново на КАЖДОЕ нажатие в палитре и в подсказке «@» чата, да ещё и
+    // спускался внутрь build/: пропуск проверялся уже после выдачи файла,
+    // отсекая результат, но не сам обход.
+    // allFiles, а не files: индексу нужен только текст, а палитра показывает
+    // все файлы проекта — иначе из неё пропали бы .svg, .ttf и прочее.
+    const QStringList files = ProjectIndex::allFiles(m_rootPath);
     const QString lower = needle.trimmed().toLower();
+    const QDir root(m_rootPath);
 
-    while (it.hasNext() && out.size() < limit) {
-        it.next();
-        const QString rel = root.relativeFilePath(it.filePath());
-
-        bool skip = false;
-        const QStringList parts = rel.split(QLatin1Char('/'));
-        for (const QString &part : parts) {
-            if (skipped.contains(part)) { skip = true; break; }
-        }
-        if (skip)
-            continue;
+    for (const QString &rel : files) {
+        if (out.size() >= limit)
+            break;
 
         // Подстрока, а не префикс: набирающий «editoritem» должен найти
-        // src/editor/CodeEditorItem.cpp.
-        if (!lower.isEmpty() && !rel.toLower().contains(lower))
+        // src/editor/CodeEditorItem.cpp. Сравнение сразу без учёта регистра:
+        // копия toLower() на каждый файл дерева была бы лишней работой.
+        if (!lower.isEmpty() && !rel.contains(lower, Qt::CaseInsensitive))
             continue;
 
         QVariantMap row;
-        row.insert(QStringLiteral("path"), it.filePath());
-        row.insert(QStringLiteral("name"), it.fileName());
+        row.insert(QStringLiteral("path"), root.filePath(rel));
+        row.insert(QStringLiteral("name"), QFileInfo(rel).fileName());
         row.insert(QStringLiteral("relPath"), rel);
         // dir — только для серой подписи под именем, поиск по нему уже идёт
         // через relPath.
@@ -460,7 +454,10 @@ QString FileTreeModel::sizeText(const QModelIndex &index) const
     const QModelIndex src = sourceOf(index);
     if (!src.isValid() || m_fs->isDir(src))
         return {};
-    const qint64 bytes = QFileInfo(m_fs->filePath(src)).size();
+    // Размер берём у QFileSystemModel: он уже снят при обходе каталога и лежит
+    // в узле модели. Прежний QFileInfo(filePath).size() — это ещё один stat
+    // на каждую перерисовку строки делегатом.
+    const qint64 bytes = m_fs->size(src);
     return QLocale().formattedDataSize(bytes, 1, QLocale::DataSizeTraditionalFormat);
 }
 
