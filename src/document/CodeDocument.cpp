@@ -96,10 +96,15 @@ void CodeDocument::reparseSyntax()
     if (!Ast::supports(ext)) {
         // Грамматики нет (Markdown, TypeScript, «Безымянный») — остаются
         // правила-регексы.
+        m_astSession.reset();
         m_highlighter->clearAstTokens();
         return;
     }
-    m_highlighter->setAstTokens(Ast::tokens(ext, textFrom(m_textDocument)));
+    // Через Session документа, а не разовым Ast::tokens: прошлое дерево
+    // позволяет пересобрать только затронутые правкой поддеревья.
+    if (!m_astSession)
+        m_astSession = std::make_unique<Ast::Session>();
+    m_highlighter->setAstTokens(m_astSession->tokens(ext, textFrom(m_textDocument)));
 }
 
 void CodeDocument::onTextChanged()

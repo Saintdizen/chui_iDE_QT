@@ -338,9 +338,127 @@ bool compiledIn()
 
 QVector<Token> tokens(const QString &ext, const QString &text)
 {
+    // Разовый разбор: тот же путь, что у Session, но без прошлого дерева
+    // (тесты, file_skeleton, любой вызов без своего состояния).
+    Session session;
+    return session.tokens(ext, text);
+}
+
+struct Session::Impl
+{
+#if defined(CHUI_HAVE_TREE_SITTER)
+    TSParser *parser = nullptr;
+    TSTree *tree = nullptr; // прошлое дерево
+    QByteArray bytes;       // текст, к которому относится tree
+    Lang lang = Lang::None;
+
+    ~Impl()
+    {
+        if (tree)
+            ts_tree_delete(tree);
+        if (parser)
+            ts_parser_delete(parser);
+    }
+
+    // Забыть дерево и текст, но оставить парсер: у него та же грамматика, что
+    // у документа, а ts_parser_new + set_language на каждый разбор — лишняя
+    // работа.
+    void clear()
+    {
+        if (tree)
+            ts_tree_delete(tree);
+        tree = nullptr;
+        bytes.clear();
+    }
+#endif
+};
+
+Session::Session() : m_impl(std::make_unique<Impl>()) {}
+
+Session::~Session() = default;
+
+void Session::reset()
+{
+#if defined(CHUI_HAVE_TREE_SITTER)
+    m_impl->clear();
+    if (m_impl->parser) {
+        ts_parser_delete(m_impl->parser);
+        m_impl->parser = nullptr;
+    }
+    m_impl->lang = Lang::None;
+#endif
+}
+
+#if defined(CHUI_HAVE_TREE_SITTER)
+namespace {
+
+// Начало ли это символа UTF-8: у продолжения старшие биты — 10.
+bool atCharStart(const QByteArray &bytes, int offset)
+{
+    return offset >= bytes.size() || (bytes.at(offset) & 0xC0) != 0x80;
+}
+
+// Точка (строка, колонка в БАЙТАХ) на смещении — так их ждёт tree-sitter.
+TSPoint pointAt(const QByteArray &bytes, int offset)
+{
+    TSPoint point{0, 0};
+    const int limit = qMin(offset, int(bytes.size()));
+    for (int i = 0; i < limit; ++i) {
+        if (bytes.at(i) == '\n') {
+            ++point.row;
+            point.column = 0;
+        } else {
+            ++point.column;
+        }
+    }
+    return point;
+}
+
+// Правка между двумя версиями текста: общий префикс и общий хвост. Одна
+// сплошная правка покрывает и вставку символа, и замену строки, и вставку
+// блока — набранный текст меняется именно так.
+void applyEdit(TSTree *tree, const QByteArray &before, const QByteArray &after)
+{
+    const int oldSize = int(before.size());
+    const int newSize = int(after.size());
+    const int limit = qMin(oldSize, newSize);
+    int prefix = 0;
+    while (prefix < limit && before.at(prefix) == after.at(prefix))
+        ++prefix;
+    // Границы правки — по границам символов UTF-8: смещение внутри
+    // многобайтного символа tree-sitter не переживёт.
+    while (!atCharStart(before, prefix))
+        --prefix;
+    int suffix = 0;
+    while (suffix < limit - prefix
+           && before.at(oldSize - 1 - suffix) == after.at(newSize - 1 - suffix))
+        ++suffix;
+    while (!atCharStart(before, oldSize - suffix))
+        --suffix;
+
+    if (prefix == oldSize && prefix == newSize)
+        return; // текст тот же — править нечего
+
+    TSInputEdit edit;
+    edit.start_byte = uint32_t(prefix);
+    edit.old_end_byte = uint32_t(oldSize - suffix);
+    edit.new_end_byte = uint32_t(newSize - suffix);
+    edit.start_point = pointAt(before, prefix);
+    edit.old_end_point = pointAt(before, oldSize - suffix);
+    edit.new_end_point = pointAt(after, newSize - suffix);
+    ts_tree_edit(tree, &edit);
+}
+
+} // namespace
+#endif
+
+QVector<Token> Session::tokens(const QString &ext, const QString &text)
+{
     const Lang lang = langForExt(ext);
-    if (lang == Lang::None)
+    if (lang == Lang::None) {
+        reset();
         return {};
+    }
 
 #if !defined(CHUI_HAVE_TREE_SITTER)
     Q_UNUSED(text)
@@ -350,21 +468,35 @@ QVector<Token> tokens(const QString &ext, const QString &text)
     if (language == nullptr)
         return {};
 
-    // Парсер на вызов, как и в Skeleton: TSParser не потокобезопасен, а
-    // создаётся он дешевле мьютекса.
-    TSParser *parser = ts_parser_new();
-    if (parser == nullptr)
-        return {};
-    if (!ts_parser_set_language(parser, language)) {
-        ts_parser_delete(parser);
-        return {};
+    if (m_impl->parser == nullptr || m_impl->lang != lang) {
+        // Другая грамматика (или первая): прошлое дерево к новому языку не
+        // относится, парсер подменяется целиком.
+        m_impl->clear();
+        if (m_impl->parser) {
+            ts_parser_delete(m_impl->parser);
+            m_impl->parser = nullptr;
+        }
+        m_impl->parser = ts_parser_new();
+        if (m_impl->parser == nullptr)
+            return {};
+        if (!ts_parser_set_language(m_impl->parser, language)) {
+            ts_parser_delete(m_impl->parser);
+            m_impl->parser = nullptr;
+            return {};
+        }
+        m_impl->lang = lang;
     }
 
-    const QByteArray bytes = text.toUtf8();
-    TSTree *tree =
-        ts_parser_parse_string(parser, nullptr, bytes.constData(), uint32_t(bytes.size()));
+    QByteArray bytes = text.toUtf8();
+    TSTree *previous = m_impl->tree;
+    if (previous)
+        applyEdit(previous, m_impl->bytes, bytes);
+
+    TSTree *tree = ts_parser_parse_string(m_impl->parser, previous, bytes.constData(),
+                                          uint32_t(bytes.size()));
     if (tree == nullptr) {
-        ts_parser_delete(parser);
+        // Разбор сорвался: прошлое дерево больше не продолжение этого текста.
+        m_impl->clear();
         return {};
     }
 
@@ -372,8 +504,12 @@ QVector<Token> tokens(const QString &ext, const QString &text)
     Writer writer(bytes, locator);
     visit(ts_tree_root_node(tree), SV(), SV(), &writer);
 
-    ts_tree_delete(tree);
-    ts_parser_delete(parser);
+    // Прошлое дерево живёт до конца разбора: parse вернул новое, а это
+    // поддеревьями уже не делится.
+    if (m_impl->tree)
+        ts_tree_delete(m_impl->tree);
+    m_impl->tree = tree;
+    m_impl->bytes = std::move(bytes);
     return writer.taken();
 #endif
 }

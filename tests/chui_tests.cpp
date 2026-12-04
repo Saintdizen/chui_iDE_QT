@@ -5328,9 +5328,26 @@ private slots:
     void semanticWinsOverAst();
     void pythonRoles();
     void documentReparsesOnEdit();
+    void incrementalParseMatchesFull();
 };
 
 namespace {
+// Совпадают ли два разбора: у Ast::Token нет operator==, а печатать
+// QVector<Token> в отчёте нечего — важнее номера строк и колонок.
+bool sameTokens(const QVector<Ast::Token> &left, const QVector<Ast::Token> &right)
+{
+    if (left.size() != right.size())
+        return false;
+    for (int i = 0; i < left.size(); ++i) {
+        if (left.at(i).line != right.at(i).line
+            || left.at(i).character != right.at(i).character
+            || left.at(i).length != right.at(i).length
+            || left.at(i).kind != right.at(i).kind)
+            return false;
+    }
+    return true;
+}
+
 // Роль, накрывающая позицию (строка, колонка).
 bool astKindAt(const QVector<Ast::Token> &tokens, int line, int character, Ast::Kind *kind)
 {
@@ -5538,6 +5555,70 @@ void TestAstHighlight::documentReparsesOnEdit()
         colorAt(document.textDocument()->findBlockByNumber(1), 5).name()
             == QStringLiteral("#9cdcfe"),
         2000);
+}
+
+// Инкрементальный разбор: дерево пересобирается от прошлого, но роли, строки
+// и колонки обязаны совпасть с полным разбором — иначе подсветка поехала бы
+// тихо, без единой ошибки. Проверяются все виды правки сразу: вставка,
+// удаление, замена, правка в самом начале, в середине слова и в хвосте.
+void TestAstHighlight::incrementalParseMatchesFull()
+{
+    if (!Ast::compiledIn())
+        QSKIP("сборка без tree-sitter: роли слов берутся из правил");
+
+    const QString base = QStringLiteral(
+        "#include <QString>\n"
+        "// комментарий с кириллицей\n"
+        "int value = 1;\n"
+        "void f() { int b = 2; }\n"
+        "struct Point { int x; int y; };\n");
+    const QVector<QString> edits{
+        // вставка строки в середину
+        QStringLiteral("#include <QString>\n// комментарий с кириллицей\nQString s = \"привет\";\n"
+                       "int value = 1;\nvoid f() { int b = 2; }\nstruct Point { int x; int y; };\n"),
+        // удаление строки
+        QStringLiteral("#include <QString>\n// комментарий с кириллицей\nint value = 1;\n"
+                       "struct Point { int x; int y; };\n"),
+        // замена в самом начале (смещение 0)
+        QStringLiteral("# import <QString>\n// комментарий с кириллицей\nint value = 1;\n"
+                       "void f() { int b = 2; }\nstruct Point { int x; int y; };\n"),
+        // правка внутри многобайтного слова: границы UTF-8 держат смещения
+        QStringLiteral("#include <QString>\n// комментарии с кириллицей\nint value = 1;\n"
+                       "void f() { int b = 2; }\nstruct Point { int x; int y; };\n"),
+        // правка в хвосте
+        QStringLiteral("#include <QString>\n// комментарий с кириллицей\nint value = 1;\n"
+                       "void f() { int b = 2; }\nstruct Point { int x; int y; int z; };\n"),
+        // тот же текст — править нечего
+        base,
+    };
+
+    Ast::Session session;
+    QVERIFY(sameTokens(session.tokens(QStringLiteral("cpp"), base),
+                       Ast::tokens(QStringLiteral("cpp"), base)));
+    QString current = base;
+    for (const QString &next : edits) {
+        const QVector<Ast::Token> incremental = session.tokens(QStringLiteral("cpp"), next);
+        const QVector<Ast::Token> full = Ast::tokens(QStringLiteral("cpp"), next);
+        QCOMPARE(incremental.size(), full.size());
+        for (int i = 0; i < full.size(); ++i) {
+            QCOMPARE(incremental.at(i).line, full.at(i).line);
+            QCOMPARE(incremental.at(i).character, full.at(i).character);
+            QCOMPARE(incremental.at(i).length, full.at(i).length);
+            QCOMPARE(roleOf(incremental.at(i).kind), roleOf(full.at(i).kind));
+        }
+        current = next;
+    }
+
+    // Смена языка (файл переименовали) начинает с нуля, а не тянет чужое
+    // дерево: роли питона обязаны быть питоновскими.
+    const QString py = QStringLiteral("def f(x):\n    return x + 1\n");
+    QVERIFY(sameTokens(session.tokens(QStringLiteral("py"), py),
+                       Ast::tokens(QStringLiteral("py"), py)));
+    // И обратно на C++: после смены языка дерево собирается заново, роли
+    // ключевых слов снова плюсовые, а не питоновские.
+    Ast::Kind kind = Ast::Kind::Comment;
+    QVERIFY(astKindAt(session.tokens(QStringLiteral("cpp"), current), 2, 0, &kind));
+    QCOMPARE(roleOf(kind), roleOf(Ast::Kind::Keyword));
 }
 
 // Модель панели «Проблемы»: приход по файлу заменяет его строки, счётчики и

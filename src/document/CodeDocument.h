@@ -11,7 +11,10 @@
 #include <QString>
 #include <QUrl>
 
+#include <memory>
+
 class CppHighlighter;
+namespace Ast { class Session; }
 class QTextDocument;
 class QTimer;
 
@@ -102,6 +105,10 @@ private:
     CppHighlighter *m_highlighter = nullptr;
     // Пауза перед разбором дерева; владелец — документ (parent = this).
     QTimer *m_syntaxTimer = nullptr;
+    // Состояние разбора дерева: прошлое дерево и текст, к которому оно
+    // относится. Без него каждый разбор шёл бы с нуля (378 мс на 22 тыс.
+    // строк), с ним — пересобираются только затронутые правкой поддеревья.
+    std::unique_ptr<Ast::Session> m_astSession;
     bool m_applyingContents = false;
     bool m_modified = false;
     bool m_readOnly = false;
