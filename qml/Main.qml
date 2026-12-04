@@ -26,9 +26,20 @@ ApplicationWindow {
 
     property string statusText: ""
 
+    // Выход подтверждён в диалоге-предупреждении: второй раз onClosing вопрос
+    // не задаёт, иначе «Выйти» в диалоге открывало бы его заново.
+    property bool quitConfirmed: false
+
     // Правая третья панель: переписка с AI. Скрывается из меню «Вид»
     // и с Ctrl+Shift+A; SplitView просто выкидывает невидимый островок.
     property bool chatVisible: true
+
+    // Нижняя панель терминала: скрывается из меню «Вид» и по Ctrl+`.
+    property bool terminalVisible: false
+
+    // Панель поиска по проекту занимает место проводника: две панели на
+    // одном островке, видимая решает, что показывать — дерево или результаты.
+    property bool projectSearchVisible: false
 
     // Имя проекта для шапки: последний сегмент projectPath.
     readonly property string projectName: {
@@ -46,6 +57,29 @@ ApplicationWindow {
             root.showNormal();
         else
             root.showMaximized();
+    }
+
+    // Одна точка выхода — и для пункта меню, и для крестика/WM (см. onClosing).
+    // Висящий ask_user иначе теряется молча: шаг заморожен, busy = false,
+    // ответ уже никто не получит. Возвращает true, если выход отложен
+    // до ответа в диалоге (нужно отладочному хуку CHUI_DEBUG_QUIT).
+    function requestQuit() {
+        if (ChatController.promptPending) {
+            closeWarnDialog.open()
+            return true
+        }
+        root.quitConfirmed = true
+        root.close()
+        return false
+    }
+
+    // Окно закрывают крестиком, из WM или композитором — спрашиваем так же,
+    // как пункт меню «Выход».
+    onClosing: function(close) {
+        if (root.quitConfirmed || !ChatController.promptPending)
+            return
+        close.accepted = false
+        closeWarnDialog.open()
     }
 
     // Фон окна: заливка со скруглением и обводка по краю.
@@ -132,6 +166,8 @@ ApplicationWindow {
                     { sep: true },
                     { header: true, t: qsTr("Вид") },
                     { t: qsTr("AI-чат"), k: "Ctrl+Shift+A", a: "chat" },
+                    { t: qsTr("Терминал"), k: "Ctrl+`", a: "terminal" },
+                    { t: qsTr("Поиск по проекту"), k: "Ctrl+Shift+F", a: "projectSearch" },
                     { t: qsTr("Развернуть"), k: "", a: "maximize" },
                     { sep: true },
                     { header: true, t: qsTr("AI") },
@@ -275,9 +311,11 @@ ApplicationWindow {
                                 case "new":      if (root.ctrl) root.ctrl.newUntitled(); break;
                                 case "save":     root.saveActive(); break;
                                 case "saveAs":   saveDialog.open(); break;
-                                case "quit":     Qt.quit(); break;
+                                case "quit":     root.requestQuit(); break;
                                 case "maximize": root.toggleMaximize(); break;
                                 case "chat":     root.chatVisible = !root.chatVisible; break;
+                                case "terminal": root.toggleTerminal(); break;
+                                case "projectSearch": root.toggleProjectSearch(); break;
                                 case "aiSettings": chatIsland.openSettings(); break;
                                 case "aiClear":    chatIsland.clearChat(); break;
                                 }
@@ -298,12 +336,74 @@ ApplicationWindow {
         projectPanel.openContextMenu()
     }
 
+    // Хук для скриншот-тестов (main.cpp, CHUI_DEBUG_SEARCH): открыть панель
+    // поиска по проекту с готовым запросом — в offscreen мышью его не набрать.
+    function openProjectSearchWith(query) {
+        if (root.ctrl && root.ctrl.projectSearch)
+            root.ctrl.projectSearch.query = query
+        root.projectSearchVisible = true
+        projectSearchPanel.openPanel()
+    }
+
+    // Хук (main.cpp, CHUI_DEBUG_SEARCH_OPEN): открыть первое совпадение панели
+    // поиска — так проверяется переход к строке без клика мышью.
+    function activateFirstSearchResult() {
+        projectSearchPanel.activateRow(0)
+    }
+
+    // Показать/скрыть терминал. Первый показ сразу поднимает оболочку,
+    // иначе панель выглядела бы пустой рамкой без объяснений.
+    function toggleTerminal() {
+        root.terminalVisible = !root.terminalVisible
+        if (root.terminalVisible) {
+            terminalIsland.ensureStarted()
+            Qt.callLater(terminalIsland.focusTerminal)
+        }
+    }
+
+    // Поиск по проекту: Ctrl+Shift+F и пункт меню «Вид». Открытая панель
+    // забирает фокус в поле запроса, а закрытая возвращает дерево.
+    function toggleProjectSearch() {
+        root.projectSearchVisible = !root.projectSearchVisible
+        if (root.projectSearchVisible)
+            projectSearchPanel.openPanel()
+    }
+
     function saveActive() {
         if (!ctrl || !ctrl.activeDocument)
             return false
         if (ctrl.activeDocument.filePath === "")
             return saveDialog.open()
         return ctrl.save()
+    }
+
+    // Предупреждение перед выходом: агент ждёт ответа на ask_user, и без
+    // подтверждения шаг пропадёт вместе с окном.
+    AppDialog {
+        id: closeWarnDialog
+        title: qsTr("Выйти из chui_iDE?")
+        width: 420
+        acceptText: qsTr("Выйти")
+        cancelText: qsTr("Остаться")
+        danger: true
+
+        contentItem: Label {
+            leftPadding: 16
+            rightPadding: 16
+            bottomPadding: 8
+            text: qsTr("Агент ждёт ответа на вопрос в карточке. Если выйти сейчас, "
+                       + "шаг не продолжится и вопрос потеряется.")
+            color: Theme.textSecondary
+            font.pixelSize: Theme.fontSize - 1
+            wrapMode: Text.WordWrap
+        }
+
+        // Выходим только после подтверждения: флаг снимает повторный вопрос
+        // в onClosing.
+        onAccepted: {
+            root.quitConfirmed = true
+            root.close()
+        }
     }
 
     FileDialog {
@@ -479,11 +579,15 @@ ApplicationWindow {
     }
 
     Shortcut { sequences: ["Ctrl+Shift+A"]; onActivated: root.chatVisible = !root.chatVisible }
+    // Терминал: Ctrl+` (как в VS Code) — показать/скрыть нижнюю панель.
+    Shortcut { sequences: ["Ctrl+`"]; onActivated: root.toggleTerminal() }
     Shortcut { sequences: ["Ctrl+S"]; onActivated: root.saveActive() }
     Shortcut { sequences: ["Ctrl+Shift+S"]; onActivated: saveDialog.open() }
     Shortcut { sequences: ["Ctrl+N"]; onActivated: if (root.ctrl) root.ctrl.newUntitled() }
     // Поиск в файле. Само окно — внутри CodeEditorView; здесь только открытие.
     Shortcut { sequences: ["Ctrl+F"]; onActivated: editorPane.openFind() }
+    // Поиск по проекту — в отличие от Ctrl+F ищет по всем файлам (ProjectIndex).
+    Shortcut { sequences: ["Ctrl+Shift+F"]; onActivated: root.toggleProjectSearch() }
     // Палитра файлов — быстрый переход к файлу по части имени.
     Shortcut { sequences: ["Ctrl+P"]; onActivated: filePalette.open() }
     // Undo/Redo живут в QTextDocument: TextEdit ловит их только при фокусе
@@ -548,30 +652,28 @@ ApplicationWindow {
     // справа, между ними перетаскиваемый сплиттер. Островки вплотную к шапке
     // и статусбару, но с боковыми отступами от краёв окна: слева от проводника
     // и справа от редактора видна фоновая щель (Theme.islandGap).
+    //
+    // Сверху — прежний горизонтальный ряд, снизу — терминал: невидимый
+    // островок SplitView не раскладывает, и редактор забирает всё место.
     // ----------------------------------------------------------------
     SplitView {
-        id: workspace
+        id: workspaceSplit
         anchors.fill: parent
         anchors.leftMargin: Theme.islandGap
         anchors.rightMargin: Theme.islandGap
         padding: 0
-        // spacing = 0: щель между островками даёт сама ручка-сплиттер (её
-        // implicitWidth), а не отступы SplitView — иначе сверху/снизу тоже
-        // появились бы внешние поля, а островки должны касаться шапки/статусбара.
         spacing: 0
-        orientation: Qt.Horizontal
+        orientation: Qt.Vertical
 
         handle: Rectangle {
-            implicitWidth: Theme.islandGap
-            implicitHeight: 0
+            implicitWidth: 0
+            implicitHeight: Theme.islandGap
             color: "transparent"
 
-            // Полоска-ручка появляется только под курсором, иначе между
-            // островами остаётся чистая фоновая щель.
             Rectangle {
                 anchors.centerIn: parent
-                width: 2
-                height: parent.height * 0.25
+                width: parent.width * 0.25
+                height: 2
                 radius: 1
                 color: Theme.accent
                 opacity: SplitHandle.hovered || SplitHandle.pressed ? 0.9 : 0
@@ -579,68 +681,139 @@ ApplicationWindow {
             }
         }
 
-        Island {
-            id: explorerIsland
-            SplitView.preferredWidth: 260
-            SplitView.minimumWidth: 160
-            SplitView.fillHeight: true
-            // Заголовок «Проводник» не нужен: фильтр и так первая строка.
-            headerVisible: false
-            backgroundColor: Theme.islandBg
-
-            ProjectPanel {
-                id: projectPanel
-                anchors.fill: parent
-                controller: root.ctrl
-            }
-        }
-
-        Island {
-            id: editorIsland
+        Item {
+            id: workspaceHost
             SplitView.fillWidth: true
-            SplitView.minimumWidth: 240
             SplitView.fillHeight: true
-            backgroundColor: Theme.islandBg
+            SplitView.minimumHeight: 200
 
-            // Шапка редактора — полоса табов активных документов.
-            headerVisible: root.ctrl && root.ctrl.tabCount > 0
-            // Полоса табов цветом редактора — линия под ней не нужна.
-            headerSeparator: false
-            titleBar: tabHeader
+            SplitView {
+                id: workspace
+                anchors.fill: parent
+                padding: 0
+                // spacing = 0: щель между островками даёт сама ручка-сплиттер (её
+                // implicitWidth), а не отступы SplitView — иначе сверху/снизу тоже
+                // появились бы внешние поля, а островки должны касаться шапки/статусбара.
+                spacing: 0
+                orientation: Qt.Horizontal
 
-            Component {
-                id: tabHeader
-                TabStrip {
-                    anchors.fill: parent
-                    controller: root.ctrl
+                handle: Rectangle {
+                    implicitWidth: Theme.islandGap
+                    implicitHeight: 0
+                    color: "transparent"
+
+                    // Полоска-ручка появляется только под курсором, иначе между
+                    // островами остаётся чистая фоновая щель.
+                    Rectangle {
+                        anchors.centerIn: parent
+                        width: 2
+                        height: parent.height * 0.25
+                        radius: 1
+                        color: Theme.accent
+                        opacity: SplitHandle.hovered || SplitHandle.pressed ? 0.9 : 0
+                        Behavior on opacity { NumberAnimation { duration: 120 } }
+                    }
+                }
+
+                Island {
+                    id: explorerIsland
+                    SplitView.preferredWidth: 260
+                    SplitView.minimumWidth: 160
+                    SplitView.fillHeight: true
+                    // Заголовок «Проводник» не нужен: фильтр и так первая строка.
+                    headerVisible: false
+                    backgroundColor: Theme.islandBg
+
+                    ProjectPanel {
+                        id: projectPanel
+                        anchors.fill: parent
+                        controller: root.ctrl
+                        visible: !root.projectSearchVisible
+                    }
+
+                    // Результаты поиска по проекту — на месте дерева: островок
+                    // не делится на две узкие панели, а показывает выбранное.
+                    ProjectSearchPanel {
+                        id: projectSearchPanel
+                        anchors.fill: parent
+                        objectName: "projectSearch"
+                        controller: root.ctrl
+                        visible: root.projectSearchVisible
+                        // Закрыли — клавиатура возвращается редактору, а не
+                        // остаётся у невидимого поля.
+                        onClosed: {
+                            root.projectSearchVisible = false
+                            editorPane.focusEditor()
+                        }
+                        onActivated: (path, line) => {
+                            if (root.ctrl)
+                                root.ctrl.openPath(path)
+                            editorPane.gotoLine(line)
+                        }
+                    }
+                }
+
+                Island {
+                    id: editorIsland
+                    SplitView.fillWidth: true
+                    SplitView.minimumWidth: 240
+                    SplitView.fillHeight: true
+                    backgroundColor: Theme.islandBg
+
+                    // Шапка редактора — полоса табов активных документов.
+                    headerVisible: root.ctrl && root.ctrl.tabCount > 0
+                    // Полоса табов цветом редактора — линия под ней не нужна.
+                    headerSeparator: false
+                    titleBar: tabHeader
+
+                    Component {
+                        id: tabHeader
+                        TabStrip {
+                            anchors.fill: parent
+                            controller: root.ctrl
+                        }
+                    }
+
+                    EditorPane {
+                        id: editorPane
+                        anchors.fill: parent
+                        controller: root.ctrl
+                    }
+                }
+
+                // Правая третья панель — AI-чат. Скрывается из меню «Вид» и Ctrl+Shift+A:
+                // SplitView не раскладывает невидимые элементы, поэтому островок уступает
+                // место редактору без ручной арифметики.
+                ChatPanel {
+                    id: chatIsland
+                    visible: root.chatVisible
+                    SplitView.preferredWidth: 340
+                    SplitView.minimumWidth: 260
+                    SplitView.maximumWidth: 560
+                    SplitView.fillHeight: true
+                    activeDocument: root.ctrl ? root.ctrl.activeDocument : null
+
+                    // Отправили вопрос — клавиатура возвращается редактору: композер
+                    // не держит фокус, пока в него снова не ткнут.
+                    onSubmitted: editorPane.focusEditor()
+                    // Скрыли панель с фокусом в композере — иначе клавиатура уходит
+                    // в никуда вместе с невидимым полем.
+                    onVisibleChanged: if (!visible) editorPane.focusEditor()
                 }
             }
-
-            EditorPane {
-                id: editorPane
-                anchors.fill: parent
-                controller: root.ctrl
-            }
         }
 
-        // Правая третья панель — AI-чат. Скрывается из меню «Вид» и Ctrl+Shift+A:
-        // SplitView не раскладывает невидимые элементы, поэтому островок уступает
-        // место редактору без ручной арифметики.
-        ChatPanel {
-            id: chatIsland
-            visible: root.chatVisible
-            SplitView.preferredWidth: 340
-            SplitView.minimumWidth: 260
-            SplitView.maximumWidth: 560
-            SplitView.fillHeight: true
-            activeDocument: root.ctrl ? root.ctrl.activeDocument : null
-
-            // Отправили вопрос — клавиатура возвращается редактору: композер
-            // не держит фокус, пока в него снова не ткнут.
-            onSubmitted: editorPane.focusEditor()
-            // Скрыли панель с фокусом в композере — иначе клавиатура уходит
-            // в никуда вместе с невидимым полем.
-            onVisibleChanged: if (!visible) editorPane.focusEditor()
+        // Нижняя панель — терминал проекта. Рабочий каталог совпадает с
+        // корнем проекта: команды сборки запускаются там же, где файлы.
+        TerminalPanel {
+            id: terminalIsland
+            visible: root.terminalVisible
+            SplitView.fillWidth: true
+            SplitView.preferredHeight: 240
+            SplitView.minimumHeight: 100
+            workingDirectory: root.ctrl ? root.ctrl.projectPath : ""
+            active: visible
+            onCloseRequested: root.terminalVisible = false
         }
     }
 

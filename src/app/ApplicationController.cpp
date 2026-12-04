@@ -1,4 +1,5 @@
 #include "app/ApplicationController.h"
+#include "ai/ProjectIndex.h"
 #include "document/CodeDocument.h"
 #include "project/FileTreeModel.h"
 
@@ -10,12 +11,18 @@
 ApplicationController::ApplicationController(QObject *parent)
     : QObject(parent)
     , m_fileTree(new FileTreeModel(this))
+    , m_projectSearch(new ProjectSearchModel(this))
     , m_documents(new DocumentModel(this))
 {
     connect(m_fileTree, &FileTreeModel::fileActivated, this, [this](const QString &path) {
         openPath(path);
     });
     connect(m_fileTree, &FileTreeModel::rootPathChanged, this, [this]() {
+        // Панель поиска смотрит в тот же корень, что и дерево: путь живёт в
+        // контроллере, а модель результатов получает его здесь — тогда смена
+        // проекта не оставляет в панели совпадения прежнего.
+        if (m_projectSearch)
+            m_projectSearch->setRootPath(m_projectPath);
         emit projectPathChanged();
     });
     connect(m_documents, &DocumentModel::countChanged, this, &ApplicationController::tabsChanged);
@@ -92,6 +99,10 @@ void ApplicationController::setProjectPath(const QString &path)
         return;
     m_projectPath = abs;
     m_fileTree->setRootPath(abs);
+    // Наблюдение за деревом нужно не только агенту: без него панель поиска
+    // узнаёт о новых файлах только по запасному TTL (3 с). Зовётся из UI-потока
+    // (контроллер живёт в нём), поэтому QFileSystemWatcher создать можно.
+    ProjectIndex::attachWatcher();
     emit projectPathChanged();
 }
 

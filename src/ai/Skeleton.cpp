@@ -1,0 +1,440 @@
+#include "ai/Skeleton.h"
+
+#include <QByteArray>
+#include <QtGlobal>
+
+#include <cstring>
+#include <string_view>
+
+#if defined(CHUI_HAVE_TREE_SITTER)
+#include <tree_sitter/api.h>
+
+extern "C" {
+const TSLanguage *tree_sitter_c(void);
+const TSLanguage *tree_sitter_cpp(void);
+const TSLanguage *tree_sitter_javascript(void);
+const TSLanguage *tree_sitter_python(void);
+const TSLanguage *tree_sitter_qmljs(void);
+}
+#endif
+
+namespace Skeleton {
+namespace {
+
+enum class Lang { None, Cpp, C, Qml, Js, Py };
+
+Lang langForExt(const QString &ext)
+{
+    // .h в проекте на C++ (Qt/QML) — разбираем грамматикой C++: она понимает
+    // и заголовки, и объявления C.
+    if (ext == QLatin1String("cpp") || ext == QLatin1String("cc")
+        || ext == QLatin1String("cxx") || ext == QLatin1String("h")
+        || ext == QLatin1String("hpp") || ext == QLatin1String("hxx")
+        || ext == QLatin1String("hh") || ext == QLatin1String("mm"))
+        return Lang::Cpp;
+    if (ext == QLatin1String("c"))
+        return Lang::C;
+    if (ext == QLatin1String("qml"))
+        return Lang::Qml;
+    if (ext == QLatin1String("js") || ext == QLatin1String("mjs"))
+        return Lang::Js;
+    if (ext == QLatin1String("py"))
+        return Lang::Py;
+    return Lang::None;
+}
+
+#if defined(CHUI_HAVE_TREE_SITTER)
+const TSLanguage *languageFor(Lang lang)
+{
+    switch (lang) {
+    case Lang::Cpp:
+        return tree_sitter_cpp();
+    case Lang::C:
+        return tree_sitter_c();
+    case Lang::Qml:
+        return tree_sitter_qmljs();
+    case Lang::Js:
+        return tree_sitter_javascript();
+    case Lang::Py:
+        return tree_sitter_python();
+    case Lang::None:
+        break;
+    }
+    return nullptr;
+}
+
+using SV = std::string_view;
+
+bool is(SV type, const char *name)
+{
+    return type == name;
+}
+
+// Что делать с узлом при обходе дерева.
+enum class Act {
+    Skip,        // не показывать и не заглядывать внутрь (тела, импорты, биндинги)
+    Descend,     // не показывать, но заглянуть внутрь
+    Show,        // показать объявление целиком (тело обрежется по «{»/«;»)
+    ShowHead,    // показать всё до тела и дописать «{»
+    ShowDescend, // показать и заглянуть внутрь (класс, namespace, объект QML)
+    Wrap,        // обёртка (export, декоратор): показать префикс и заглянуть внутрь
+};
+
+struct Rule
+{
+    Act act = Act::Descend;
+    const char *body = nullptr;
+};
+
+// Правила по типу узла грамматики. parentType нужен там, где один и тот же
+// узел значит разное: declaration в теле функции — локальная переменная,
+// а на верхнем уровне — глобальная или прототип.
+Rule ruleFor(Lang lang, SV type, SV parent)
+{
+    switch (lang) {
+    case Lang::Cpp:
+    case Lang::C:
+        if (is(type, "namespace_definition"))
+            return {Act::ShowDescend, "body"};
+        if (is(type, "class_specifier") || is(type, "struct_specifier")
+            || is(type, "union_specifier") || is(type, "enum_specifier"))
+            return {Act::ShowDescend, "body"};
+        if (is(type, "function_definition"))
+            return {Act::ShowHead, "body"};
+        if (is(type, "field_declaration"))
+            // Поле класса или члена struct; инициализатор с лямбдой обрежется
+            // по «{», тело лямбды в скелет не попадёт.
+            return is(parent, "field_declaration_list") ? Rule{Act::Show, nullptr}
+                                                        : Rule{Act::Descend, nullptr};
+        if (is(type, "declaration")) {
+            const bool topLevel = is(parent, "translation_unit") || is(parent, "declaration_list")
+                                  || is(parent, "linkage_specification");
+            return topLevel ? Rule{Act::Show, nullptr} : Rule{Act::Skip, nullptr};
+        }
+        if (is(type, "type_definition") || is(type, "alias_declaration")
+            || is(type, "using_declaration"))
+            return {Act::Show, nullptr};
+        if (is(type, "template_declaration") || is(type, "linkage_specification"))
+            return {Act::Descend, nullptr};
+        if (is(type, "preproc_include") || is(type, "preproc_def")
+            || is(type, "preproc_function_def"))
+            return {Act::Skip, nullptr};
+        break;
+
+    case Lang::Qml:
+        if (is(type, "ui_object_definition"))
+            return {Act::ShowDescend, "initializer"};
+        if (is(type, "ui_property") || is(type, "ui_signal") || is(type, "ui_pragma"))
+            return {Act::Show, nullptr};
+        if (is(type, "enum_declaration"))
+            return {Act::ShowDescend, "body"};
+        if (is(type, "function_declaration"))
+            return {Act::ShowHead, "body"};
+        if (is(type, "ui_import") || is(type, "ui_binding"))
+            return {Act::Skip, nullptr};
+        break;
+
+    case Lang::Js:
+        if (is(type, "function_declaration") || is(type, "generator_function_declaration")
+            || is(type, "method_definition"))
+            return {Act::ShowHead, "body"};
+        if (is(type, "class_declaration"))
+            return {Act::ShowDescend, "body"};
+        if (is(type, "export_statement"))
+            return {Act::Wrap, nullptr};
+        // Объявление переменной показывается, только если значение — функция
+        // (проверяется в visit): иначе скелет забьётся константами.
+        if (is(type, "lexical_declaration") || is(type, "variable_declaration"))
+            return {Act::Show, nullptr};
+        if (is(type, "import_statement") || is(type, "arrow_function")
+            || is(type, "function_expression"))
+            return {Act::Skip, nullptr};
+        break;
+
+    case Lang::Py:
+        if (is(type, "function_definition"))
+            return {Act::ShowHead, "body"};
+        if (is(type, "class_definition"))
+            return {Act::ShowDescend, "body"};
+        if (is(type, "decorated_definition"))
+            return {Act::Wrap, nullptr};
+        if (is(type, "import_statement") || is(type, "import_from_statement"))
+            return {Act::Skip, nullptr};
+        break;
+
+    case Lang::None:
+        break;
+    }
+    return {};
+}
+
+// Текст из байтового диапазона в одну строку: многострочная сигнатура
+// склеивается, отступы и переносы схлопываются.
+QString flatten(const QByteArray &bytes, uint32_t start, uint32_t end)
+{
+    if (end <= start)
+        return QString();
+    QString text = QString::fromUtf8(bytes.constData() + start, int(end - start));
+    text.replace(QLatin1Char('\r'), QLatin1Char(' '));
+    text.replace(QLatin1Char('\n'), QLatin1Char(' '));
+    text.replace(QLatin1Char('\t'), QLatin1Char(' '));
+    text = text.simplified();
+    // Склейка переносов оставляет пробелы у скобок: «f( a, b )» после
+    // многострочного списка параметров читается хуже, чем «f(a, b)».
+    text.replace(QLatin1String("( "), QLatin1String("("));
+    text.replace(QLatin1String(" )"), QLatin1String(")"));
+    text.replace(QLatin1String(" ,"), QLatin1String(","));
+    text.replace(QLatin1String("[ "), QLatin1String("["));
+    text.replace(QLatin1String(" ]"), QLatin1String("]"));
+    text.replace(QLatin1String("{ "), QLatin1String("{"));
+    return text;
+}
+
+// Позиция символа вне строкового литерала: иначе «{» в строке значения
+// обрезал бы сигнатуру посреди литерала.
+int indexOutsideQuotes(const QString &text, QChar needle)
+{
+    QChar quote;
+    for (int i = 0; i < text.size(); ++i) {
+        const QChar c = text.at(i);
+        if (!quote.isNull()) {
+            if (c == QLatin1Char('\\')) {
+                ++i;
+                continue;
+            }
+            if (c == quote)
+                quote = QChar();
+            continue;
+        }
+        if (c == QLatin1Char('"') || c == QLatin1Char('\'')) {
+            quote = c;
+            continue;
+        }
+        if (c == needle)
+            return i;
+    }
+    return -1;
+}
+
+struct Builder
+{
+    const QByteArray *bytes = nullptr;
+    Lang lang = Lang::None;
+    int limit = 150;
+    int lineLimit = 160;
+    QStringList lines;
+    bool truncated = false;
+};
+
+void addLine(Builder &b, TSNode node, const QString &prefix, const QString &text)
+{
+    if (text.isEmpty())
+        return;
+    if (b.lines.size() >= b.limit) {
+        b.truncated = true;
+        return;
+    }
+    QString line = prefix + text;
+    if (b.lineLimit > 0 && line.size() > b.lineLimit)
+        line = line.left(b.lineLimit);
+    b.lines.append(QStringLiteral("%1|%2").arg(int(ts_node_start_point(node).row) + 1).arg(line));
+}
+
+// Сигнатура узла: всё до начала поля-тела, затем нормализация и обрезка
+// хвоста. hasBody говорит, что тело есть и его скобку нужно дописать.
+QString signature(const QByteArray &bytes, TSNode node, const char *bodyField, Lang lang,
+                  bool *hasBody)
+{
+    uint32_t start = ts_node_start_byte(node);
+    uint32_t end = ts_node_end_byte(node);
+    *hasBody = false;
+
+    if (bodyField != nullptr) {
+        const TSNode body =
+            ts_node_child_by_field_name(node, bodyField, uint32_t(std::strlen(bodyField)));
+        if (!ts_node_is_null(body)) {
+            end = ts_node_start_byte(body);
+            *hasBody = true;
+        }
+    }
+
+    // Битый разбор (например, макрос Q_OBJECT в классе): оставляем первую
+    // строку узла, иначе она склеится с соседним объявлением.
+    if (ts_node_has_error(node) && end > start) {
+        const int newline = bytes.indexOf('\n', int(start));
+        if (newline >= 0 && uint32_t(newline) < end)
+            end = uint32_t(newline);
+    }
+
+    QString text = flatten(bytes, start, end);
+    if (text.isEmpty())
+        return text;
+
+    const int brace = indexOutsideQuotes(text, QLatin1Char('{'));
+    const int semi = indexOutsideQuotes(text, QLatin1Char(';'));
+    if (brace >= 0) {
+        text = text.left(brace).trimmed();
+        if (!text.isEmpty())
+            text += QLatin1String(" {");
+    } else if (semi >= 0) {
+        text = text.left(semi + 1).trimmed();
+    } else if (*hasBody && lang != Lang::Py) {
+        text += QLatin1String(" {");
+    }
+    return text;
+}
+
+bool containsFunctionValue(TSNode node, int depth)
+{
+    if (depth <= 0)
+        return false;
+    const uint32_t count = ts_node_child_count(node);
+    for (uint32_t i = 0; i < count; ++i) {
+        const TSNode child = ts_node_child(node, i);
+        const SV type = ts_node_type(child);
+        if (is(type, "arrow_function") || is(type, "function_expression")
+            || is(type, "generator_function"))
+            return true;
+        if (containsFunctionValue(child, depth - 1))
+            return true;
+    }
+    return false;
+}
+
+void visit(Builder &b, TSNode node, const char *parentType, const QString &prefix)
+{
+    if (b.lines.size() >= b.limit) {
+        b.truncated = true;
+        return;
+    }
+
+    const SV type = ts_node_type(node);
+    const Rule rule = ruleFor(b.lang, type, SV(parentType != nullptr ? parentType : ""));
+
+    switch (rule.act) {
+    case Act::Skip:
+        return;
+
+    case Act::Wrap: {
+        if (is(type, "export_statement")) {
+            const TSNode declaration =
+                ts_node_child_by_field_name(node, "declaration", 11);
+            if (!ts_node_is_null(declaration)) {
+                visit(b, declaration, ts_node_type(node), prefix + QLatin1String("export "));
+                return;
+            }
+        } else {
+            // Декораторы Python: строка «@app.route(...)», затем само определение.
+            const uint32_t named = ts_node_named_child_count(node);
+            if (named > 0) {
+                const TSNode last = ts_node_named_child(node, named - 1);
+                const uint32_t lastStart = ts_node_start_byte(last);
+                const uint32_t selfStart = ts_node_start_byte(node);
+                if (lastStart > selfStart) {
+                    addLine(b, node, prefix,
+                            flatten(*b.bytes, selfStart, lastStart));
+                    visit(b, last, ts_node_type(node), prefix);
+                    return;
+                }
+            }
+        }
+        break;
+    }
+
+    case Act::Descend:
+        break;
+
+    case Act::Show:
+    case Act::ShowHead:
+    case Act::ShowDescend: {
+        if (b.lang == Lang::Js
+            && (is(type, "lexical_declaration") || is(type, "variable_declaration"))
+            && !containsFunctionValue(node, 5))
+            return;
+        bool hasBody = false;
+        const QString text = signature(*b.bytes, node, rule.body, b.lang, &hasBody);
+        addLine(b, node, prefix, text);
+        if (rule.act != Act::ShowDescend)
+            return;
+        break;
+    }
+    }
+
+    // Вложенные объявления: тела показанных функций уже отрезаны, поэтому
+    // внутрь идём только у контейнеров (класс, namespace, объект QML) и у
+    // узлов, которые ничего не показывали.
+    const uint32_t count = ts_node_child_count(node);
+    for (uint32_t i = 0; i < count; ++i)
+        visit(b, ts_node_child(node, i), ts_node_type(node), QString());
+}
+
+#endif // CHUI_HAVE_TREE_SITTER
+
+} // namespace
+
+bool supports(const QString &ext)
+{
+    return langForExt(ext) != Lang::None && compiledIn();
+}
+
+bool compiledIn()
+{
+#if defined(CHUI_HAVE_TREE_SITTER)
+    return true;
+#else
+    return false;
+#endif
+}
+
+Result signatures(const QString &ext, const QString &text, int maxLines, int lineLimit)
+{
+    Result result;
+    const Lang lang = langForExt(ext);
+    if (lang == Lang::None)
+        return result;
+
+#if !defined(CHUI_HAVE_TREE_SITTER)
+    Q_UNUSED(text);
+    Q_UNUSED(maxLines);
+    Q_UNUSED(lineLimit);
+    return result;
+#else
+    const TSLanguage *language = languageFor(lang);
+    if (language == nullptr)
+        return result;
+
+    // Парсер на вызов: FileTools считается вне UI-потока и может вызываться
+    // параллельно, а TSParser не потокобезопасен. Создание дешевле мьютекса.
+    TSParser *parser = ts_parser_new();
+    if (parser == nullptr)
+        return result;
+    if (!ts_parser_set_language(parser, language)) {
+        ts_parser_delete(parser);
+        return result;
+    }
+
+    const QByteArray bytes = text.toUtf8();
+    TSTree *tree = ts_parser_parse_string(parser, nullptr, bytes.constData(), uint32_t(bytes.size()));
+    if (tree == nullptr) {
+        ts_parser_delete(parser);
+        return result;
+    }
+
+    Builder builder;
+    builder.bytes = &bytes;
+    builder.lang = lang;
+    builder.limit = qMax(1, maxLines);
+    builder.lineLimit = lineLimit;
+    visit(builder, ts_tree_root_node(tree), "", QString());
+
+    ts_tree_delete(tree);
+    ts_parser_delete(parser);
+
+    result.ok = true;
+    result.lines = builder.lines;
+    result.truncated = builder.truncated;
+    return result;
+#endif
+}
+
+} // namespace Skeleton

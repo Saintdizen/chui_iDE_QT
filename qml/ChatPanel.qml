@@ -22,6 +22,12 @@ Island {
         return parts[parts.length - 1];
     }
 
+    // Контекст активного файла — первый чип в общем ряду с вложениями:
+    // в запрос он уходит тем же блоком (ChatController::contextBlock).
+    readonly property bool hasContextChip: useContext && contextFile.length > 0
+                                           && activeDocument !== null
+    readonly property string contextChipLabel: "контекст: " + contextFile
+
     // Композер не держит клавиатуру: после вопроса фокус уходит наружу
     // (в редактор), чтобы дальше работать горячими клавишами, не кликая.
     signal submitted()
@@ -730,6 +736,9 @@ Island {
                     required property var promptOptions
                     required property bool promptAnswered
                     required property string promptAnswer
+                    // Остаток времени на ответ («осталось 14:59») — тоже роль
+                    // модели: тикает она, а не QML-таймер в делегате.
+                    required property string promptCountdown
                     required property int index
 
                     readonly property bool mine: kind === "user"
@@ -743,21 +752,20 @@ Island {
                     // Вопрос пользователю — не инструмент: своя карточка
                     // с кнопками вариантов и полем своего ответа.
                     readonly property bool isPrompt: kind === "prompt"
+                    // Цена шага агентского хода — служебная строка: одна
+                    // серая строка, без пузыря и без markdown.
+                    readonly property bool isUsage: kind === "usage"
 
-                    // Ответ на карточку вопроса: Enter в поле — новая строка,
-                    // Ctrl+Enter и кнопка «Ответить» — отправка.
-                    function submitPromptAnswer() {
-                        if (!isPrompt || promptAnswered)
-                            return;
-                        ChatController.answerPrompt(index, promptAnswerField.text);
-                        promptAnswerField.text = "";
-                    }
                     // «Плотная» прячет удачные вызовы инструментов: остаются
                     // ошибки и сам ответ. Ошибки не прячем никогда.
-                    readonly property bool folded: isTool && panel.density === "compact" && toolOk
+                    readonly property bool folded: (isTool && panel.density === "compact" && toolOk)
+                                                   // В «Плотной» прячем и цену шага:
+                                                   // остаются ошибки и сам ответ.
+                                                   || (isUsage && panel.density === "compact")
                     // Гибридная вёрстка: пузырь — только у реплики пользователя,
                     // ответ агента — плоское полотно во всю ширину ленты.
                     readonly property bool plain: !mine && !notice && !isError && !isPrompt
+                                                   && !isUsage
                     readonly property bool showThinking: thinking.length > 0
                                                          && panel.density !== "compact"
 
@@ -806,14 +814,19 @@ Island {
                         // Внутренние поля пузыря: 14 по горизонтали и 12 по
                         // вертикали. У плоского полотна полей нет — воздух
                         // даёт отступ самого ListView.
-                        readonly property int padH: messageRow.plain || messageRow.isPrompt ? 0 : 14
-                        readonly property int padV: messageRow.plain || messageRow.isPrompt ? 0 : 12
+                        // Служебные строки (ответ, карточка вопроса, цена шага)
+                        // живут без полей: воздух даёт отступ самого ListView.
+                        readonly property bool flat: messageRow.plain || messageRow.isPrompt
+                                                     || messageRow.isUsage
+                        readonly property int padH: flat ? 0 : 14
+                        readonly property int padV: flat ? 0 : 12
 
                         // Плоское полотно и карточка ошибки — во всю ленту,
                         // «обнимающие» — по измеренному тексту, но не шире
                         // 82% (иначе пузырь съедает воздух и лента читается
                         // как простыня).
                         width: messageRow.plain || messageRow.isError || messageRow.isPrompt
+                               || messageRow.isUsage
                                ? messageRow.width
                                : Math.min(Math.ceil(messageRow.hugWidth) + 2 + 2 * padH,
                                           Math.round(messageRow.width * 0.82))
@@ -948,6 +961,20 @@ Island {
                                 }
                             }
 
+                            // Цена шага: одна серая строка над карточками вызовов,
+                            // которые этот запрос попросил (ChatUsage::formatStep).
+                            // Владелец формата — C++: QML только выводит строку.
+                            Label {
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                visible: messageRow.isUsage
+                                text: messageRow.text
+                                elide: Text.ElideRight
+                                color: Theme.textTertiary
+                                font.family: Theme.uiFont
+                                font.pixelSize: Theme.chatMetaFontSize
+                            }
+
                             // Карточка вызова инструмента: шапка
                             // [✓/✗] [имя] [сводка] [время] [подробнее].
                             // Имя, длительность, статус и сводка живут в модели,
@@ -1034,177 +1061,23 @@ Island {
                             }
 
                             // Карточка вопроса ask_user: агент остановил шаг
-                            // и ждёт решения. Пока ответа нет — варианты
-                            // кнопками и поле своего ответа; после — карточка
-                            // просто показывает, что выбрал пользователь.
-                            Rectangle {
-                                id: promptCard
+                            // и ждёт решения. Сама вёрстка — отдельный
+                            // компонент (PromptCard): состояние приходит
+                            // ролью строки, решение уходит сигналом, поэтому
+                            // карточку проверяет тест без модели и без сети.
+                            PromptCard {
                                 anchors.left: parent.left
                                 anchors.right: parent.right
                                 visible: messageRow.isPrompt
-                                height: promptColumn.implicitHeight + 20
-                                color: Theme.chatCard
-                                topLeftRadius: Theme.chatCardRadius
-                                topRightRadius: Theme.chatCardRadius
-                                bottomLeftRadius: Theme.chatCardRadius
-                                bottomRightRadius: Theme.chatCardRadius
-                                border.width: 1
-                                border.color: messageRow.promptAnswered ? Theme.border
-                                                                        : Theme.accent
-                                // Карточка появилась (или делегат достался
-                                // новому вопросу из reuseItems) — фокус в поле.
-                                onVisibleChanged: if (visible && !messageRow.promptAnswered)
-                                                       Qt.callLater(promptAnswerField.forceActiveFocus)
-
-                                ColumnLayout {
-                                    id: promptColumn
-                                    anchors.fill: parent
-                                    anchors.margins: 10
-                                    spacing: 8
-
-                                    // Шапка: вопрос — это пауза хода, и пока
-                                    // ответа нет, об этом стоит сказать прямо.
-                                    Label {
-                                        Layout.fillWidth: true
-                                        text: messageRow.promptAnswered
-                                              ? "вопрос агента"
-                                              : "вопрос агента · ждёт ответа"
-                                        color: messageRow.promptAnswered ? Theme.textTertiary
-                                                                         : Theme.accent
-                                        font.family: Theme.uiFont
-                                        font.pixelSize: Theme.chatMetaFontSize
-                                    }
-
-                                    Label {
-                                        Layout.fillWidth: true
-                                        text: messageRow.text
-                                        textFormat: Text.PlainText
-                                        wrapMode: Text.Wrap
-                                        color: Theme.text
-                                        font.family: Theme.uiFont
-                                        font.pixelSize: Theme.chatFontSize
-                                        lineHeight: 1.35
-                                    }
-
-                                    // Варианты: клик отвечает и продолжает шаг.
-                                    Flow {
-                                        Layout.fillWidth: true
-                                        spacing: 6
-                                        visible: !messageRow.promptAnswered
-
-                                        Repeater {
-                                            model: messageRow.promptOptions
-                                            delegate: AppButton {
-                                                required property int index
-                                                required property var modelData
-                                                // Номер на кнопке — подсказка к
-                                                // Alt+1…6: ответ с клавиатуры,
-                                                // не целясь мышью в карточку.
-                                                text: (index + 1) + ". " + String(modelData)
-                                                onClicked: ChatController.answerPrompt(
-                                                               messageRow.index, String(modelData))
-
-                                                Shortcut {
-                                                    sequence: "Alt+" + (index + 1)
-                                                    enabled: !messageRow.promptAnswered
-                                                    onActivated: ChatController.answerPrompt(
-                                                                     messageRow.index,
-                                                                     String(modelData))
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    // Свой ответ: многострочный — в ответе
-                                    // бывает список пунктов или кусок кода.
-                                    // Enter — новая строка, Ctrl+Enter —
-                                    // отправить. Пустое поле с «Ответить» не
-                                    // отправляется: для этого есть «Пропустить».
-                                    ColumnLayout {
-                                        Layout.fillWidth: true
-                                        spacing: 6
-                                        visible: !messageRow.promptAnswered
-
-                                        Rectangle {
-                                            Layout.fillWidth: true
-                                            Layout.preferredHeight: Math.min(
-                                                Math.max(promptAnswerField.contentHeight + 12,
-                                                         promptAnswerField.font.pixelSize * 2),
-                                                promptAnswerField.font.pixelSize * 9)
-                                            radius: Theme.radius
-                                            color: Theme.surface
-                                            border.width: 1
-                                            border.color: promptAnswerField.activeFocus
-                                                          ? Theme.accent : Theme.border
-
-                                            ScrollView {
-                                                anchors.fill: parent
-                                                anchors.margins: 6
-                                                clip: true
-                                                ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
-
-                                                TextArea {
-                                                    id: promptAnswerField
-                                                    objectName: "promptAnswer"
-                                                    width: parent.width
-                                                    placeholderText: "свой ответ…  Ctrl+Enter — ответить"
-                                                    placeholderTextColor: Theme.placeholderText
-                                                    color: Theme.text
-                                                    font.family: Theme.uiFont
-                                                    font.pixelSize: Theme.chatFontSize
-                                                    wrapMode: TextEdit.Wrap
-                                                    padding: 0
-                                                    background: null
-                                                    selectByMouse: true
-                                                    activeFocusOnTab: false
-
-                                                    // Карточка вопроса появляется
-                                                    // в ленте — фокус сразу в поле:
-                                                    // ответ пишется с клавиатуры.
-                                                    Component.onCompleted: if (!messageRow.promptAnswered)
-                                                                               Qt.callLater(forceActiveFocus)
-
-                                                    Keys.onPressed: function (event) {
-                                                        if ((event.key === Qt.Key_Return
-                                                                || event.key === Qt.Key_Enter)
-                                                                && (event.modifiers & Qt.ControlModifier)) {
-                                                            messageRow.submitPromptAnswer();
-                                                            event.accepted = true;
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-
-                                        RowLayout {
-                                            Layout.fillWidth: true
-                                            spacing: 6
-
-                                            AppButton {
-                                                text: "Ответить"
-                                                primary: true
-                                                enabled: promptAnswerField.text.trim().length > 0
-                                                onClicked: messageRow.submitPromptAnswer()
-                                            }
-
-                                            AppButton {
-                                                text: "Пропустить"
-                                                onClicked: ChatController.answerPrompt(messageRow.index, "")
-                                            }
-                                        }
-                                    }
-
-                                    Label {
-                                        Layout.fillWidth: true
-                                        visible: messageRow.promptAnswered
-                                        text: "→ " + (messageRow.promptAnswer.length > 0
-                                                      ? messageRow.promptAnswer : "без ответа")
-                                        wrapMode: Text.Wrap
-                                        color: Theme.textSecondary
-                                        font.family: Theme.uiFont
-                                        font.pixelSize: Theme.chatSecondaryFontSize
-                                    }
+                                question: messageRow.text
+                                options: messageRow.promptOptions
+                                answered: messageRow.promptAnswered
+                                answer: messageRow.promptAnswer
+                                countdown: messageRow.promptCountdown
+                                onChosen: function (text) {
+                                    ChatController.answerPrompt(messageRow.index, text)
                                 }
+                                onSkipped: ChatController.answerPrompt(messageRow.index, "")
                             }
 
                             // Тело вывода инструмента: свёрнутое — прячем целиком
@@ -1218,10 +1091,10 @@ Island {
                                 // агента просто не рисовался.
                                 anchors.left: parent.left
                                 anchors.right: parent.right
-                                // Карточка вопроса рисует текст сама: второй
-                                // раз (блоками markdown) он не нужен.
+                                // Карточка вопроса и цена шага рисуют текст сами:
+                                // второй раз (блоками markdown) он не нужен.
                                 visible: (!messageRow.isTool || messageRow.toolExpanded)
-                                         && !messageRow.isPrompt
+                                         && !messageRow.isPrompt && !messageRow.isUsage
                                 topPadding: messageRow.isTool ? 6 : 0
                                 // Воздух между блоками зависит от пары соседей:
                                 // перед заголовком — больше, вокруг кода — больше.
@@ -1763,12 +1636,24 @@ Island {
                     elide: Text.ElideRight
                 }
 
-                // Вложения и упоминания — чипами над полем: видно, что уйдёт
-                // вместе с вопросом, и можно убрать до отправки.
+                // Один блок чипов: контекст активного файла, вложения и
+                // упоминания @. Модели всё это уходит одним блоком контекста
+                // (ChatController::contextBlock), поэтому и в UI — один ряд,
+                // а не разные места. Крестик убирает файл из запроса.
                 Flow {
                     Layout.fillWidth: true
                     spacing: 5
-                    visible: panel.attachments.length > 0 || panel.mentions.length > 0
+                    visible: panel.hasContextChip || panel.attachments.length > 0
+                             || panel.mentions.length > 0
+
+                    // Активный файл — тоже участник контекста, поэтому живёт
+                    // в общем ряду. Крестик выключает его для следующих
+                    // вопросов; вернуть — пункт в меню «+».
+                    ComposerChip {
+                        visible: panel.hasContextChip
+                        label: panel.contextChipLabel
+                        onRemoved: panel.useContext = false
+                    }
 
                     Repeater {
                         model: panel.attachments
@@ -2054,6 +1939,21 @@ Island {
                         onTapped: {
                             attachMenu.close();
                             panel.attachFromClipboard();
+                        }
+                    }
+
+                    // Контекст активного файла — тот же участник запроса, что
+                    // вложения: крестик на чипе его убирает, а вернуть можно
+                    // только здесь — исчезнувший чип иначе не вернуть.
+                    ComposerMenuItem {
+                        width: attachMenu.width - 8
+                        label: panel.useContext ? "Убрать контекст активного файла"
+                                                : "Добавить контекст активного файла"
+                        hint: panel.contextFile
+                        available: panel.contextFile.length > 0
+                        onTapped: {
+                            attachMenu.close();
+                            panel.useContext = !panel.useContext;
                         }
                     }
                 }

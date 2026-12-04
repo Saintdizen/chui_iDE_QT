@@ -35,6 +35,11 @@ CodeEditorItem {
     property bool findPanelOpened: false
     readonly property bool findOpen: findPanelOpened
 
+    // Строка, к которой надо перейти после привязки документа. Панель поиска
+    // по проекту открывает файл и сразу просит строку, а текст с новым
+    // документом приходит чуть позже — ждём привязки.
+    property int pendingLine: -1
+
     // Замены идут через C++ блоком правок, чтобы Ctrl+Z снимал замену целиком.
     function replaceCurrent(replacement) {
         if (findCurrent < 0 || findCurrent >= findHits.length)
@@ -152,6 +157,37 @@ CodeEditorItem {
         view.select(hit.start, hit.start + hit.length)
         view.cursorPosition = hit.start + hit.length
         view.forceActiveFocus()
+    }
+
+    // ── Переход к строке ────────────────────────────────────────────────
+    // Из панели поиска по проекту: файл открывает контроллер, редактор только
+    // ставит каретку. Строка считается по text самого TextEdit — так же, как
+    // cursorLine, и не зависит от того, чем QTextDocument считает переводы строк.
+    function gotoLine(line) {
+        if (line <= 0)
+            return
+        pendingLine = line
+        applyPendingLine()
+    }
+
+    function applyPendingLine() {
+        if (pendingLine <= 0 || view.length === 0)
+            return
+        const text = view.text
+        let pos = 0
+        for (let l = 1; l < pendingLine; ++l) {
+            const nl = text.indexOf("\n", pos)
+            if (nl < 0) {
+                pos = text.length
+                break
+            }
+            pos = nl + 1
+        }
+        pendingLine = -1
+        setSelection(pos, pos)
+        view.cursorPosition = pos
+        view.forceActiveFocus()
+        view.followCursor()
     }
 
     // ── Редактирование ──────────────────────────────────────────────────
@@ -306,6 +342,8 @@ CodeEditorItem {
         setEditorFont(view.font)
         findHits = []
         findCurrent = -1
+        // Файл из панели поиска уже ждёт строку: текст появился только сейчас.
+        applyPendingLine()
     }
 
     // Текущая позиция каретки — строкой и столбцом (1-based), как в статусбаре IDE.

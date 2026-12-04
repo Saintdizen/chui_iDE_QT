@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.21)
 project(chui_ide
     VERSION 0.1.0
     DESCRIPTION "chui_iDE — Qt/QML code editor"
-    LANGUAGES CXX
+    LANGUAGES C CXX
 )
 
 set(CMAKE_CXX_STANDARD 20)
@@ -26,6 +26,117 @@ find_package(Qt6 6.5 QUIET COMPONENTS Test)
 
 qt_standard_project_setup()
 
+# file_skeleton: разбор через tree-sitter вместо эвристики по отступам.
+# Зависимость необязательная: исходники ядра и грамматик скачиваются
+# FetchContent при первой конфигурации в build/_deps (в git их нет). Без сети
+# конфигурация делается с -DCHUI_WITH_TREE_SITTER=OFF — тогда остаётся прежняя
+# эвристика. Локальные копии можно подсунуть стандартными переменными
+# FETCHCONTENT_SOURCE_DIR_TS_CORE/TS_CPP/... — тогда сеть не нужна вовсе.
+option(CHUI_WITH_TREE_SITTER "Разбирать file_skeleton через tree-sitter" ON)
+
+add_library(chui_skeleton STATIC
+    src/ai/Skeleton.h
+    src/ai/Skeleton.cpp
+)
+target_link_libraries(chui_skeleton PUBLIC Qt6::Core)
+target_include_directories(chui_skeleton PUBLIC src)
+
+if(CHUI_WITH_TREE_SITTER)
+    include(FetchContent)
+    # Грамматики собираем своими таргетами: их CMakeLists зовёт tree-sitter CLI
+    # и ставит install-правила, а нам нужны только parser.c/scanner.c.
+    if(POLICY CMP0169)
+        cmake_policy(SET CMP0169 OLD)
+    endif()
+
+    set(_ts_url https://codeload.github.com)
+    FetchContent_Declare(ts_core
+        URL ${_ts_url}/tree-sitter/tree-sitter/tar.gz/refs/tags/v0.25.10
+        URL_HASH SHA256=ad5040537537012b16ef6e1210a572b927c7cdc2b99d1ee88d44a7dcdc3ff44c
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+    FetchContent_Declare(ts_cpp
+        URL ${_ts_url}/tree-sitter/tree-sitter-cpp/tar.gz/refs/tags/v0.23.4
+        URL_HASH SHA256=7a2c55afe3028f4105f25762ea58cc16537d1f5a1dcd9cca90410b3cd5d46051
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+    FetchContent_Declare(ts_c
+        URL ${_ts_url}/tree-sitter/tree-sitter-c/tar.gz/refs/tags/v0.24.1
+        URL_HASH SHA256=25dd4bb3dec770769a407e0fc803f424ce02c494a56ce95fedc525316dcf9b48
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+    FetchContent_Declare(ts_js
+        URL ${_ts_url}/tree-sitter/tree-sitter-javascript/tar.gz/refs/tags/v0.25.0
+        URL_HASH SHA256=9712fc283d3dc01d996d20b6392143445d05867a7aad76fdd723824468428b86
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+    FetchContent_Declare(ts_py
+        URL ${_ts_url}/tree-sitter/tree-sitter-python/tar.gz/refs/tags/v0.25.0
+        URL_HASH SHA256=4609a3665a620e117acf795ff01b9e965880f81745f287a16336f4ca86cf270c
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+    FetchContent_Declare(ts_qmljs
+        URL ${_ts_url}/yuja/tree-sitter-qmljs/tar.gz/refs/tags/0.3.1
+        URL_HASH SHA256=a2ec4c64bc60ced57a8c8b527949b873803b64b74e3d524d1197ab853bd1d890
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+
+    foreach(_dep ts_core ts_cpp ts_c ts_js ts_py ts_qmljs)
+        FetchContent_GetProperties(${_dep})
+        if(NOT ${_dep}_POPULATED)
+            FetchContent_Populate(${_dep})
+        endif()
+    endforeach()
+
+    # Сгенерированные парсеры — мегабайты кода: предупреждения компилятора
+    # здесь бесполезны и только заслоняют вывод сборки проекта.
+    if(MSVC)
+        set(_ts_quiet /w)
+    else()
+        set(_ts_quiet -w)
+    endif()
+
+    add_library(ts_core STATIC ${ts_core_SOURCE_DIR}/lib/src/lib.c)
+    target_include_directories(ts_core PUBLIC ${ts_core_SOURCE_DIR}/lib/include)
+    target_include_directories(ts_core PRIVATE ${ts_core_SOURCE_DIR}/lib/src)
+    target_compile_definitions(ts_core PRIVATE
+        _POSIX_C_SOURCE=200112L _DEFAULT_SOURCE _DARWIN_C_SOURCE)
+    target_compile_options(ts_core PRIVATE ${_ts_quiet})
+    set_target_properties(ts_core PROPERTIES
+        C_STANDARD 11
+        POSITION_INDEPENDENT_CODE ON
+        AUTOMOC OFF
+        AUTORCC OFF
+        AUTOUIC OFF
+    )
+
+    function(chui_ts_grammar name)
+        set(_src "${${name}_SOURCE_DIR}/src")
+        set(_sources "${_src}/parser.c")
+        if(EXISTS "${_src}/scanner.c")
+            list(APPEND _sources "${_src}/scanner.c")
+        endif()
+        if(EXISTS "${_src}/scanner.cc")
+            list(APPEND _sources "${_src}/scanner.cc")
+            enable_language(CXX)
+        endif()
+        add_library(${name} STATIC ${_sources})
+        target_include_directories(${name} PRIVATE "${_src}")
+        target_compile_options(${name} PRIVATE ${_ts_quiet})
+        set_target_properties(${name} PROPERTIES
+            C_STANDARD 11
+            POSITION_INDEPENDENT_CODE ON
+            AUTOMOC OFF
+            AUTORCC OFF
+            AUTOUIC OFF
+        )
+    endfunction()
+
+    chui_ts_grammar(ts_cpp)
+    chui_ts_grammar(ts_c)
+    chui_ts_grammar(ts_js)
+    chui_ts_grammar(ts_py)
+    chui_ts_grammar(ts_qmljs)
+
+    target_compile_definitions(chui_skeleton PRIVATE CHUI_HAVE_TREE_SITTER=1)
+    target_link_libraries(chui_skeleton PRIVATE
+        ts_core ts_cpp ts_c ts_js ts_py ts_qmljs)
+endif()
+
 qt_add_executable(chui_ide
     src/main.cpp
     src/app/ApplicationController.h
@@ -42,18 +153,34 @@ qt_add_executable(chui_ide
     src/editor/CppHighlighter.cpp
     src/project/FileTreeModel.h
     src/project/FileTreeModel.cpp
+    src/project/ProjectSearchModel.h
+    src/project/ProjectSearchModel.cpp
     src/ai/AiSettings.h
     src/ai/AiSettings.cpp
     src/ai/ChatImages.h
     src/ai/ChatImages.cpp
+    src/ai/ChatUsage.h
+    src/ai/ChatUsage.cpp
+    src/ai/ModelCaps.h
+    src/ai/ModelCaps.cpp
     src/ai/FileTools.h
     src/ai/FileTools.cpp
+    src/ai/ProjectIndex.h
+    src/ai/ProjectIndex.cpp
     src/ai/PromptOptions.h
     src/ai/PromptOptions.cpp
     src/ai/Markdown.h
     src/ai/Markdown.cpp
     src/ai/ChatController.h
     src/ai/ChatController.cpp
+    src/terminal/VtScreen.h
+    src/terminal/VtScreen.cpp
+    src/terminal/TerminalProcess.h
+    src/terminal/TerminalProcess.cpp
+    src/terminal/TerminalSession.h
+    src/terminal/TerminalSession.cpp
+    src/terminal/TerminalItem.h
+    src/terminal/TerminalItem.cpp
 )
 
 target_include_directories(chui_ide PRIVATE
@@ -63,6 +190,7 @@ target_include_directories(chui_ide PRIVATE
     src/editor
     src/project
     src/ai
+    src/terminal
     ${CMAKE_CURRENT_BINARY_DIR}
 )
 
@@ -76,6 +204,7 @@ target_link_libraries(chui_ide PRIVATE
     # QtConcurrent::run — файловые инструменты агента считаются вне UI-потока.
     Qt6::Concurrent
     Qt6::Network
+    chui_skeleton
 )
 
 if(TARGET Qt6::Test)
@@ -93,7 +222,10 @@ qt_add_qml_module(chui_ide
         qml/CodeEditorView.qml
         qml/EditorPane.qml
         qml/ProjectPanel.qml
+        qml/ProjectSearchPanel.qml
         qml/ChatPanel.qml
+        qml/TerminalPanel.qml
+        qml/PromptCard.qml
         qml/AiSettingsSheet.qml
         qml/Island.qml
         qml/TabStrip.qml

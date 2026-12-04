@@ -4,15 +4,32 @@
 add_executable(chui_tests
     chui_tests.cpp
     ${CMAKE_SOURCE_DIR}/src/app/ClipboardHelper.cpp
+    # Контроллер чата целиком: ask_user (карточка вопроса, ответ, таймаут)
+    # проверяется на подменённом транспорте, без сети и без QML.
+    ${CMAKE_SOURCE_DIR}/src/ai/ChatController.cpp
+    ${CMAKE_SOURCE_DIR}/src/ai/AiSettings.cpp
+    ${CMAKE_SOURCE_DIR}/src/ai/Markdown.cpp
     ${CMAKE_SOURCE_DIR}/src/ai/ChatImages.cpp
+    ${CMAKE_SOURCE_DIR}/src/ai/ChatUsage.cpp
+    ${CMAKE_SOURCE_DIR}/src/ai/ModelCaps.cpp
     ${CMAKE_SOURCE_DIR}/src/ai/FileTools.cpp
+    ${CMAKE_SOURCE_DIR}/src/ai/ProjectIndex.cpp
+    # Панель поиска по проекту: обёртка над индексом проверяется без QML —
+    # роли строк, путь для перехода, победа последнего запроса.
+    ${CMAKE_SOURCE_DIR}/src/project/ProjectSearchModel.cpp
     ${CMAKE_SOURCE_DIR}/src/ai/PromptOptions.cpp
+    # Терминал: парсер экрана проверяется без PTY, процесс — с ним.
+    ${CMAKE_SOURCE_DIR}/src/terminal/VtScreen.cpp
+    ${CMAKE_SOURCE_DIR}/src/terminal/TerminalProcess.cpp
+    ${CMAKE_SOURCE_DIR}/src/terminal/TerminalSession.cpp
 )
 
 target_include_directories(chui_tests PRIVATE
     ${CMAKE_SOURCE_DIR}/src
     ${CMAKE_SOURCE_DIR}/src/app
     ${CMAKE_SOURCE_DIR}/src/ai
+    ${CMAKE_SOURCE_DIR}/src/project
+    ${CMAKE_SOURCE_DIR}/src/terminal
 )
 
 target_link_libraries(chui_tests PRIVATE
@@ -20,6 +37,36 @@ target_link_libraries(chui_tests PRIVATE
     Qt6::Gui
     Qt6::Qml
     Qt6::Test
+    # ChatController: HTTP к /chat/completions и пул агента для инструментов.
+    Qt6::Network
+    Qt6::Concurrent
+    # file_skeleton: AST tree-sitter (если сборка с CHUI_WITH_TREE_SITTER).
+    chui_skeleton
 )
+
+# Вёрстка карточки вопроса проверяется живьём, а не скриншотом: те же QML-файлы
+# собираются в модуль ChuiIde, который тест поднимает движком без окна
+# (см. TestPromptCard). Файлы берутся из qml/ приложения — копий нет, поэтому
+# разъехаться с боевой вёрсткой нечему.
+find_package(Qt6 6.5 REQUIRED COMPONENTS Quick QuickControls2)
+# Файлы берутся по абсолютному пути, поэтому каждому нужен alias: без него
+# ресурс получает абсолютный путь и URL компонента в тесте с ним не совпадёт.
+set(CHUI_TEST_QML_FILES
+    ${CMAKE_SOURCE_DIR}/qml/Theme.qml
+    ${CMAKE_SOURCE_DIR}/qml/AppButton.qml
+    ${CMAKE_SOURCE_DIR}/qml/PromptCard.qml
+)
+foreach(_chui_qml IN LISTS CHUI_TEST_QML_FILES)
+    get_filename_component(_chui_qml_name ${_chui_qml} NAME)
+    set_source_files_properties(${_chui_qml} PROPERTIES QT_RESOURCE_ALIAS qml/${_chui_qml_name})
+endforeach()
+set_source_files_properties(${CMAKE_SOURCE_DIR}/qml/Theme.qml
+    PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
+qt_add_qml_module(chui_tests
+    URI ChuiIde
+    VERSION 1.0
+    QML_FILES ${CHUI_TEST_QML_FILES}
+)
+target_link_libraries(chui_tests PRIVATE Qt6::Quick Qt6::QuickControls2)
 
 add_test(NAME chui_tests COMMAND chui_tests)

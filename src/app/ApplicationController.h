@@ -9,6 +9,7 @@
 #include "document/CodeDocument.h"
 #include "document/DocumentModel.h"
 #include "project/FileTreeModel.h"
+#include "project/ProjectSearchModel.h"
 
 // ApplicationController — фасад приложения для QML: вкладки документов, модель
 // дерева проекта, активный документ.
@@ -22,6 +23,7 @@ class ApplicationController : public QObject
 {
     Q_OBJECT
     Q_PROPERTY(FileTreeModel *fileTree READ fileTree CONSTANT)
+    Q_PROPERTY(ProjectSearchModel *projectSearch READ projectSearch CONSTANT)
     Q_PROPERTY(DocumentModel *documents READ documents CONSTANT)
     Q_PROPERTY(CodeDocument *activeDocument READ activeDocument NOTIFY activeDocumentChanged)
     Q_PROPERTY(QString projectPath READ projectPath NOTIFY projectPathChanged)
@@ -35,6 +37,7 @@ public:
     ~ApplicationController() override;
 
     FileTreeModel *fileTree() const { return m_fileTree; }
+    ProjectSearchModel *projectSearch() const { return m_projectSearch; }
     DocumentModel *documents() const { return m_documents; }
     CodeDocument *activeDocument() const { return m_activeDocument; }
     QString projectPath() const { return m_projectPath; }
@@ -73,6 +76,9 @@ private:
     void loadStartingProject();
 
     FileTreeModel *m_fileTree = nullptr;
+    // Результаты поиска по проекту для панели Ctrl+Shift+F. Свой экземпляр на
+    // контроллер: индекс общий (ProjectIndex), а строки и запрос — у панели.
+    ProjectSearchModel *m_projectSearch = nullptr;
     DocumentModel *m_documents = nullptr;
     int m_activeIndex = -1;
     QString m_statusText;

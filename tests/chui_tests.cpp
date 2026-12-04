@@ -2,17 +2,29 @@
 //  * ClipboardHelper::classify — что лежит в буфере (файлы / картинка / текст /
 //    пусто), ужатие картинки, потолок файла, дедуп по хэшу;
 //  * ChatImages::parts — правила vision-частей content (тип, data URL, число
-//    картинок, бюджет байтов и токенов).
+//    картинок, бюджет байтов и токенов);
+//  * ChatUsage — разбор usage у разных провайдеров и строка индикатора;
+//  * ModelCaps — возможности моделей из /models (только явные).
 //
 // Ничего не требует: ни сети, ни модели, ни экрана. QClipboard в Qt работает
 // и на offscreen-платформе (данные mime живут в памяти плагина), поэтому
 // буфер здесь настоящий, а не заглушка.
 
+#include "ai/ChatController.h"
 #include "ai/ChatImages.h"
+#include "ai/ChatUsage.h"
 #include "ai/FileTools.h"
+#include "ai/ModelCaps.h"
+#include "ai/ProjectIndex.h"
 #include "ai/PromptOptions.h"
+#include "ai/Skeleton.h"
 #include "app/ClipboardHelper.h"
+#include "project/ProjectSearchModel.h"
+#include "terminal/TerminalProcess.h"
+#include "terminal/TerminalSession.h"
+#include "terminal/VtScreen.h"
 
+#include <QBuffer>
 #include <QClipboard>
 #include <QCryptographicHash>
 #include <QDir>
@@ -21,13 +33,24 @@
 #include <QGuiApplication>
 #include <QImage>
 #include <QJsonArray>
+#include <QJsonDocument>
 #include <QJsonObject>
 #include <QMimeData>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QNetworkRequest>
+#include <QQmlComponent>
+#include <QQmlEngine>
+#include <QQuickItem>
+#include <QSignalSpy>
 #include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QThread>
 #include <QUrl>
 #include <QVariantMap>
+
+#include <memory>
 
 namespace {
 // Файл в каталоге теста: разбору буфера важны путь, размер и mime, а не байты.
@@ -478,6 +501,11 @@ private slots:
     void editBatchIsAtomic();
     void writeNeedsFullAccess();
     void skeletonQmlNested();
+    void skeletonMultiLineSignature();
+    void skeletonSkipsLambdaBody();
+    void skeletonPythonDecoratorAndMultiline();
+    void skeletonJsExportArrow();
+    void skeletonKeepsBomOutOfSignature();
     void searchFindsLine();
     void readStampsSha1();
     void editRejectsStaleRead();
@@ -487,6 +515,14 @@ private slots:
     void writeRejectsStaleRead();
     void writeCreatesNewWithoutBase();
     void writeKeepsCrlfOnOverwrite();
+    void readBudgetCutsRangeHonestly();
+    void readRefusesDenseFileWithoutRange();
+    void readCutsSingleHugeLine();
+    void readReportsJournalStamp();
+    void editWithoutBaseRejectsCommandChange();
+    void editWithoutBaseAcceptsFreshRead();
+    void editUpdatesJournal();
+    void writeOverwriteRejectsCommandChange();
 };
 
 namespace {
@@ -533,6 +569,77 @@ void TestFileTools::readRangeIsNumberedAndClipped()
     QVERIFY(result.output.contains(QStringLiteral("10|line 10")));
     QVERIFY(result.output.contains(QStringLiteral("%1|line %1").arg(FileTools::kReadRangeLimit + 9)));
     QVERIFY(!result.output.contains(QStringLiteral("line %1").arg(FileTools::kReadRangeLimit + 10)));
+}
+
+// Замер по проекту: 400 строк — это 19-29 КБ, то есть в бюджет вывода 12 КБ
+// влезает ≈160-250 строк. Раньше clip() резал вывод уже после шапки — модель
+// видела «строки 1-400» и не знала, где остановилась. Теперь шапка правдива,
+// а хвост говорит, с какой строки продолжать.
+void TestFileTools::readBudgetCutsRangeHonestly()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QStringList lines;
+    for (int i = 1; i <= 400; ++i)
+        lines.append(QStringLiteral("%1:%2")
+                         .arg(i, 4, 10, QLatin1Char('0'))
+                         .arg(QString(90, QLatin1Char('x'))));
+    QVERIFY(!writeFile(dir, QStringLiteral("dense.cpp"), lines.join('\n').toUtf8()).isEmpty());
+
+    const FileTools::Context context{dir.path(), QStringLiteral("full")};
+    QJsonObject arguments = toolArgs(QStringLiteral("dense.cpp"));
+    arguments.insert(QStringLiteral("start_line"), 1);
+    arguments.insert(QStringLiteral("end_line"), 400);
+    const FileTools::Result result =
+        FileTools::run(context, QStringLiteral("read_file"), arguments);
+    QVERIFY(result.ok);
+    // Вывод в бюджете и не «обрезан» клипом вслепую.
+    QVERIFY(result.output.size() <= FileTools::kToolClipLimit);
+    QVERIFY(!result.output.contains(QStringLiteral("… ответ обрезан")));
+    QVERIFY(!result.output.contains(QStringLiteral("строки 1-400")));
+    QVERIFY(result.output.contains(QStringLiteral("дальше не прочитано")));
+    QVERIFY(result.output.contains(QStringLiteral("продолжай с start_line=")));
+}
+
+// Число строк само по себе не защищает: 50 строк по 500 символов — это 25 КБ,
+// больше всего бюджета. Без диапазона такой файл не читается, иначе модель
+// получила бы обрезанный огрызок без понятной причины.
+void TestFileTools::readRefusesDenseFileWithoutRange()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QStringList lines;
+    for (int i = 0; i < 50; ++i)
+        lines.append(QString(500, QLatin1Char('y')));
+    QVERIFY(!writeFile(dir, QStringLiteral("dense.txt"), lines.join('\n').toUtf8()).isEmpty());
+
+    const FileTools::Context context{dir.path(), QStringLiteral("full")};
+    const FileTools::Result result =
+        FileTools::run(context, QStringLiteral("read_file"), toolArgs(QStringLiteral("dense.txt")));
+    QVERIFY(!result.ok);
+    QVERIFY(result.output.contains(QStringLiteral("start_line")));
+    QVERIFY(result.output.contains(QStringLiteral("КБ")));
+}
+
+// Строка минифицированного файла бывает длиннее всего бюджета: режем её сами
+// и помечаем, а не отдаём клипу весь вывод вместе с шапкой.
+void TestFileTools::readCutsSingleHugeLine()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(!writeFile(dir, QStringLiteral("min.js"), QString(20000, QLatin1Char('z')).toUtf8())
+                 .isEmpty());
+
+    const FileTools::Context context{dir.path(), QStringLiteral("full")};
+    QJsonObject arguments = toolArgs(QStringLiteral("min.js"));
+    arguments.insert(QStringLiteral("start_line"), 1);
+    arguments.insert(QStringLiteral("end_line"), 1);
+    const FileTools::Result result =
+        FileTools::run(context, QStringLiteral("read_file"), arguments);
+    QVERIFY(result.ok);
+    QVERIFY(result.output.size() <= FileTools::kToolClipLimit);
+    QVERIFY(result.output.contains(QStringLiteral("строки 1-1")));
+    QVERIFY(result.output.contains(QStringLiteral("длинные строки обрезаны")));
 }
 
 void TestFileTools::readOutsideProject()
@@ -681,6 +788,133 @@ void TestFileTools::skeletonQmlNested()
     QVERIFY(result.output.contains(QStringLiteral("ColumnLayout {")));
     QVERIFY(result.output.contains(QStringLiteral("property string title")));
     QVERIFY(result.output.contains(QStringLiteral("function helper()")));
+}
+
+// AST: сигнатура, разнесённая на строки, склеивается в одну, а тело функции
+// в скелет не попадает — эвристика по отступам такие строки пропускала.
+void TestFileTools::skeletonMultiLineSignature()
+{
+    if (!Skeleton::compiledIn())
+        QSKIP("сборка без tree-sitter: cpp-скелет строится эвристикой");
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString cpp = QStringLiteral("class Widget {\n"
+                                       "    void target(int a,\n"
+                                       "                int b) const {\n"
+                                       "        secretCall(a, b);\n"
+                                       "    }\n"
+                                       "};\n");
+    QVERIFY(!writeFile(dir, QStringLiteral("widget.h"), cpp.toUtf8()).isEmpty());
+
+    const FileTools::Context context{dir.path(), QStringLiteral("full")};
+    const FileTools::Result result =
+        FileTools::run(context, QStringLiteral("file_skeleton"), toolArgs(QStringLiteral("widget.h")));
+    QVERIFY(result.ok);
+    QVERIFY(result.output.contains(QStringLiteral("class Widget {")));
+    QVERIFY(result.output.contains(QStringLiteral("void target(int a, int b) const {")));
+    QVERIFY(!result.output.contains(QStringLiteral("secretCall")));
+}
+
+// Инициализатор поля с лямбдой — не ложная строка: тело лямбды отрезается
+// узлом, а не первым «{» в тексте.
+void TestFileTools::skeletonSkipsLambdaBody()
+{
+    if (!Skeleton::compiledIn())
+        QSKIP("сборка без tree-sitter: cpp-скелет строится эвристикой");
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString cpp = QStringLiteral("struct Holder {\n"
+                                       "    std::function<void(int)> cb = [this](int v) {\n"
+                                       "        counter += v;\n"
+                                       "    };\n"
+                                       "    int size = 0;\n"
+                                       "};\n");
+    QVERIFY(!writeFile(dir, QStringLiteral("holder.h"), cpp.toUtf8()).isEmpty());
+
+    const FileTools::Context context{dir.path(), QStringLiteral("full")};
+    const FileTools::Result result =
+        FileTools::run(context, QStringLiteral("file_skeleton"), toolArgs(QStringLiteral("holder.h")));
+    QVERIFY(result.ok);
+    QVERIFY(result.output.contains(QStringLiteral("cb = [this](int v) {")));
+    QVERIFY(!result.output.contains(QStringLiteral("counter += v")));
+    QVERIFY(result.output.contains(QStringLiteral("int size = 0;")));
+}
+
+void TestFileTools::skeletonPythonDecoratorAndMultiline()
+{
+    if (!Skeleton::compiledIn())
+        QSKIP("сборка без tree-sitter: python-скелет строится эвристикой");
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString py = QStringLiteral("class Store(Base):\n"
+                                      "    def put(self, key,\n"
+                                      "            value):\n"
+                                      "        hidden = 1\n"
+                                      "        return value\n"
+                                      "\n"
+                                      "@cached\n"
+                                      "def helper(a):\n"
+                                      "    return a\n");
+    QVERIFY(!writeFile(dir, QStringLiteral("store.py"), py.toUtf8()).isEmpty());
+
+    const FileTools::Context context{dir.path(), QStringLiteral("full")};
+    const FileTools::Result result =
+        FileTools::run(context, QStringLiteral("file_skeleton"), toolArgs(QStringLiteral("store.py")));
+    QVERIFY(result.ok);
+    QVERIFY(result.output.contains(QStringLiteral("class Store(Base):")));
+    QVERIFY(result.output.contains(QStringLiteral("def put(self, key, value):")));
+    QVERIFY(result.output.contains(QStringLiteral("@cached")));
+    QVERIFY(result.output.contains(QStringLiteral("def helper(a):")));
+    QVERIFY(!result.output.contains(QStringLiteral("hidden")));
+}
+
+void TestFileTools::skeletonJsExportArrow()
+{
+    if (!Skeleton::compiledIn())
+        QSKIP("сборка без tree-sitter: js-скелет строится эвристикой");
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString js = QStringLiteral("export const sum = (a,\n"
+                                      "                    b) => a + b;\n"
+                                      "export function run(x) {\n"
+                                      "    internal(x);\n"
+                                      "}\n"
+                                      "const hidden = { deep: 1 };\n");
+    QVERIFY(!writeFile(dir, QStringLiteral("api.js"), js.toUtf8()).isEmpty());
+
+    const FileTools::Context context{dir.path(), QStringLiteral("full")};
+    const FileTools::Result result =
+        FileTools::run(context, QStringLiteral("file_skeleton"), toolArgs(QStringLiteral("api.js")));
+    QVERIFY(result.ok);
+    QVERIFY(result.output.contains(QStringLiteral("export const sum = (a, b) => a + b;")));
+    QVERIFY(result.output.contains(QStringLiteral("export function run(x) {")));
+    QVERIFY(!result.output.contains(QStringLiteral("internal(x)")));
+    QVERIFY(!result.output.contains(QStringLiteral("hidden")));
+}
+
+// BOM и CRLF снимаются до разбора: иначе первый узел начинается с U+FEFF
+// и сигнатура первого объявления выглядит мусором.
+void TestFileTools::skeletonKeepsBomOutOfSignature()
+{
+    if (!Skeleton::compiledIn())
+        QSKIP("сборка без tree-sitter: cpp-скелет строится эвристикой");
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QByteArray raw = QByteArray("\xEF\xBB\xBF")
+                           + QByteArrayLiteral("void first() {\r\n}\r\n");
+    QVERIFY(!writeFile(dir, QStringLiteral("bom.cpp"), raw).isEmpty());
+
+    const FileTools::Context context{dir.path(), QStringLiteral("full")};
+    const FileTools::Result result =
+        FileTools::run(context, QStringLiteral("file_skeleton"), toolArgs(QStringLiteral("bom.cpp")));
+    QVERIFY(result.ok);
+    QVERIFY(result.output.contains(QStringLiteral("1|void first() {")));
+    QVERIFY(!result.output.contains(QChar(0xFEFF)));
 }
 
 void TestFileTools::searchFindsLine()
@@ -920,6 +1154,1891 @@ void TestFileTools::writeKeepsCrlfOnOverwrite()
              QByteArray("\xEF\xBB\xBF") + QByteArrayLiteral("one\r\nthree\r\n"));
 }
 
+// ── Журнал чтения: run_command в обход base_sha1 ─────────────────────────────
+// read_file отдаёт не только отпечаток в шапке, но и запись для журнала
+// контроллера: ключ — путь от корня, отпечаток — то, что модель видела.
+void TestFileTools::readReportsJournalStamp()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString absolute = writeFile(dir, QStringLiteral("a.cpp"), QByteArrayLiteral("int x = 1;\n"));
+    QVERIFY(!absolute.isEmpty());
+
+    const FileTools::Context context{dir.path(), QStringLiteral("full")};
+    // Ключ журнала не зависит от того, как модель назвала путь: абсолютный
+    // и относительный дают одну запись.
+    const FileTools::Result result =
+        FileTools::run(context, QStringLiteral("read_file"), toolArgs(absolute));
+    QVERIFY(result.ok);
+    QCOMPARE(result.stampPath, QStringLiteral("a.cpp"));
+    QCOMPARE(result.stamp, sha1FromOutput(result.output));
+}
+
+// Команда (git checkout, скрипт) меняет файл в обход отпечатка модели: раньше
+// это ловилось только при переданном base_sha1, а правка без него затирала
+// чужое содержимое. Теперь сверяется журнал последнего чтения.
+void TestFileTools::editWithoutBaseRejectsCommandChange()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(!writeFile(dir, QStringLiteral("a.cpp"), QByteArrayLiteral("int x = 1;\n")).isEmpty());
+
+    FileTools::Context context{dir.path(), QStringLiteral("full")};
+    const FileTools::Result read =
+        FileTools::run(context, QStringLiteral("read_file"), toolArgs(QStringLiteral("a.cpp")));
+    QVERIFY(!read.stamp.isEmpty());
+    // Контроллер запомнил чтение — именно это делает startFileTool.
+    context.readStamps.insert(read.stampPath, read.stamp);
+
+    // Между чтением и правкой отработала run_command.
+    QVERIFY(!writeFile(dir, QStringLiteral("a.cpp"), QByteArrayLiteral("int x = 2;\n")).isEmpty());
+
+    QJsonObject arguments = toolArgs(QStringLiteral("a.cpp"));
+    arguments.insert(QStringLiteral("find"), QStringLiteral("int x = 1;"));
+    arguments.insert(QStringLiteral("replace"), QStringLiteral("int x = 3;"));
+    const FileTools::Result result =
+        FileTools::run(context, QStringLiteral("edit_file"), arguments);
+
+    QVERIFY(!result.ok);
+    QVERIFY(result.output.contains(QStringLiteral("изменился после чтения")));
+    QVERIFY(result.output.contains(QStringLiteral("run_command")));
+    QFile file(dir.filePath(QStringLiteral("a.cpp")));
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    QCOMPARE(file.readAll(), QByteArrayLiteral("int x = 2;\n"));
+}
+
+// Журнал не мешает законной правке: файл после чтения не менялся, base_sha1
+// можно не передавать — поведение прежнее.
+void TestFileTools::editWithoutBaseAcceptsFreshRead()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(!writeFile(dir, QStringLiteral("a.cpp"), QByteArrayLiteral("int x = 1;\n")).isEmpty());
+
+    FileTools::Context context{dir.path(), QStringLiteral("full")};
+    const FileTools::Result read =
+        FileTools::run(context, QStringLiteral("read_file"), toolArgs(QStringLiteral("a.cpp")));
+    context.readStamps.insert(read.stampPath, read.stamp);
+
+    QJsonObject arguments = toolArgs(QStringLiteral("a.cpp"));
+    arguments.insert(QStringLiteral("find"), QStringLiteral("int x = 1;"));
+    arguments.insert(QStringLiteral("replace"), QStringLiteral("int x = 3;"));
+    const FileTools::Result result =
+        FileTools::run(context, QStringLiteral("edit_file"), arguments);
+    QVERIFY(result.ok);
+
+    QFile file(dir.filePath(QStringLiteral("a.cpp")));
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    QCOMPARE(file.readAll(), QByteArrayLiteral("int x = 3;\n"));
+}
+
+// Своя правка обновляет журнал: серия правок без base_sha1 не упирается в
+// отпечаток, снятый до первой из них.
+void TestFileTools::editUpdatesJournal()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(!writeFile(dir, QStringLiteral("a.cpp"), QByteArrayLiteral("int x = 1;\n")).isEmpty());
+
+    FileTools::Context context{dir.path(), QStringLiteral("full")};
+    const FileTools::Result read =
+        FileTools::run(context, QStringLiteral("read_file"), toolArgs(QStringLiteral("a.cpp")));
+    context.readStamps.insert(read.stampPath, read.stamp);
+
+    QJsonObject arguments = toolArgs(QStringLiteral("a.cpp"));
+    arguments.insert(QStringLiteral("find"), QStringLiteral("int x = 1;"));
+    arguments.insert(QStringLiteral("replace"), QStringLiteral("int x = 3;"));
+    const FileTools::Result first =
+        FileTools::run(context, QStringLiteral("edit_file"), arguments);
+    QVERIFY(first.ok);
+    QCOMPARE(first.stampPath, QStringLiteral("a.cpp"));
+    // Отпечаток — уже записанного файла, а не прочитанного раньше.
+    QCOMPARE(first.stamp,
+             QString::fromLatin1(QCryptographicHash::hash(QByteArrayLiteral("int x = 3;\n"),
+                                                          QCryptographicHash::Sha1)
+                                     .toHex()));
+    context.readStamps.insert(first.stampPath, first.stamp);
+
+    QJsonObject second = toolArgs(QStringLiteral("a.cpp"));
+    second.insert(QStringLiteral("find"), QStringLiteral("int x = 3;"));
+    second.insert(QStringLiteral("replace"), QStringLiteral("int x = 4;"));
+    QVERIFY(FileTools::run(context, QStringLiteral("edit_file"), second).ok);
+}
+
+// overwrite=true освобождает от base_sha1, но не от журнала: файл, изменённый
+// командой после чтения, всё равно требует перечитать.
+void TestFileTools::writeOverwriteRejectsCommandChange()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(!writeFile(dir, QStringLiteral("a.txt"), QByteArrayLiteral("one\n")).isEmpty());
+
+    FileTools::Context context{dir.path(), QStringLiteral("full")};
+    const FileTools::Result read =
+        FileTools::run(context, QStringLiteral("read_file"), toolArgs(QStringLiteral("a.txt")));
+    context.readStamps.insert(read.stampPath, read.stamp);
+
+    QVERIFY(!writeFile(dir, QStringLiteral("a.txt"), QByteArrayLiteral("two\n")).isEmpty());
+
+    QJsonObject arguments = toolArgs(QStringLiteral("a.txt"));
+    arguments.insert(QStringLiteral("content"), QStringLiteral("three\n"));
+    arguments.insert(QStringLiteral("overwrite"), true);
+    const FileTools::Result result =
+        FileTools::run(context, QStringLiteral("write_file"), arguments);
+    QVERIFY(!result.ok);
+    QVERIFY(result.output.contains(QStringLiteral("изменился после чтения")));
+
+    QFile file(dir.filePath(QStringLiteral("a.txt")));
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    QCOMPARE(file.readAll(), QByteArrayLiteral("two\n"));
+}
+
+// usage в ответах разных серверов: OpenAI и DeepSeek, прокси с input_tokens,
+// Ollama со счётчиками в корне. Разбор должен быть терпимым, а «нет данных»
+// оставаться «нет данных», а не нулём стоимости.
+class TestUsage : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void openAiUsage();
+    void deepSeekCache();
+    void liveDeepSeekShape();
+    void detailsFromOpenAi();
+    void alternativeNames();
+    void totalOnly();
+    void emptyStaysEmpty();
+    void turnAddsUpBySteps();
+    void estimateRoughly();
+    void turnFormat();
+    void stepFormat();
+};
+
+void TestUsage::openAiUsage()
+{
+    const QJsonObject usage = QJsonDocument::fromJson(R"({
+        "prompt_tokens": 1200, "completion_tokens": 300, "total_tokens": 1500
+    })").object();
+    const ChatUsage::Usage parsed = ChatUsage::parse(usage);
+    QCOMPARE(parsed.prompt, 1200);
+    QCOMPARE(parsed.completion, 300);
+    QCOMPARE(parsed.cached, 0);
+    QCOMPARE(parsed.reasoning, 0);
+    QCOMPARE(parsed.total(), 1500);
+}
+
+// DeepSeek кладёт кэш промпта плоскими счётчиками, а не внутри details.
+void TestUsage::deepSeekCache()
+{
+    const QJsonObject usage = QJsonDocument::fromJson(R"({
+        "prompt_tokens": 4000,
+        "prompt_cache_hit_tokens": 3500,
+        "prompt_cache_miss_tokens": 500,
+        "completion_tokens": 210
+    })").object();
+    const ChatUsage::Usage parsed = ChatUsage::parse(usage);
+    QCOMPARE(parsed.cached, 3500);
+    // Кэш — часть prompt, а не добавка к нему: в сумму хода он не идёт.
+    QCOMPARE(parsed.total(), 4210);
+}
+
+// Точная форма usage с живого ответа DeepSeek (снято с deepseek-flash):
+// кэш приходит дважды — вложенно и плоским счётчиком, размышления — в
+// details, рядом лежит prompt_cache_miss_tokens. Одно и то же число в двух
+// местах не должно складываться, а total() обязан совпасть с total_tokens
+// сервера — иначе индикатор хода разъедется с его счётом.
+void TestUsage::liveDeepSeekShape()
+{
+    const QJsonObject usage = QJsonDocument::fromJson(R"({
+        "prompt_tokens": 1171, "completion_tokens": 107, "total_tokens": 1278,
+        "prompt_tokens_details": { "cached_tokens": 1152 },
+        "completion_tokens_details": { "reasoning_tokens": 105 },
+        "prompt_cache_hit_tokens": 1152, "prompt_cache_miss_tokens": 19
+    })").object();
+    const ChatUsage::Usage parsed = ChatUsage::parse(usage);
+    QCOMPARE(parsed.prompt, 1171);
+    QCOMPARE(parsed.completion, 107);
+    QCOMPARE(parsed.cached, 1152);
+    QCOMPARE(parsed.reasoning, 105);
+    QCOMPARE(parsed.reported, 1278);
+    QCOMPARE(parsed.total(), 1278);
+    // miss сервер присылает отдельно, но он выводится: prompt − кэш.
+    QCOMPARE(parsed.prompt - parsed.cached, 19);
+
+    // Промах по кэшу: cached_tokens 0 в details, плоские счётчики тоже нули —
+    // ноль остаётся нулём, а не «нет данных».
+    const QJsonObject miss = QJsonDocument::fromJson(R"({
+        "prompt_tokens": 1118, "completion_tokens": 41, "total_tokens": 1159,
+        "prompt_tokens_details": { "cached_tokens": 0 },
+        "completion_tokens_details": { "reasoning_tokens": 39 },
+        "prompt_cache_hit_tokens": 0, "prompt_cache_miss_tokens": 1118
+    })").object();
+    const ChatUsage::Usage first = ChatUsage::parse(miss);
+    QCOMPARE(first.cached, 0);
+    QCOMPARE(first.reasoning, 39);
+    QCOMPARE(first.total(), 1159);
+}
+
+void TestUsage::detailsFromOpenAi()
+{
+    const QJsonObject usage = QJsonDocument::fromJson(R"({
+        "prompt_tokens": 900,
+        "completion_tokens": 512,
+        "prompt_tokens_details": { "cached_tokens": 640 },
+        "completion_tokens_details": { "reasoning_tokens": 384 }
+    })").object();
+    const ChatUsage::Usage parsed = ChatUsage::parse(usage);
+    QCOMPARE(parsed.cached, 640);
+    QCOMPARE(parsed.reasoning, 384);
+    QCOMPARE(parsed.total(), 1412);
+}
+
+// Прокси Anthropic-стиля и локальные серверы называют те же числа иначе.
+void TestUsage::alternativeNames()
+{
+    const QJsonObject proxy = QJsonDocument::fromJson(R"({
+        "input_tokens": 700, "output_tokens": 50, "cache_read_input_tokens": 300
+    })").object();
+    const ChatUsage::Usage parsed = ChatUsage::parse(proxy);
+    QCOMPARE(parsed.prompt, 700);
+    QCOMPARE(parsed.completion, 50);
+    QCOMPARE(parsed.cached, 300);
+
+    // Ollama/старый llama.cpp: счётчики в корне ответа, а не в usage.
+    const QJsonObject ollama = QJsonDocument::fromJson(R"({
+        "prompt_eval_count": 812, "eval_count": 64
+    })").object();
+    const ChatUsage::Usage fromRoot = ChatUsage::fromReply(ollama);
+    QCOMPARE(fromRoot.prompt, 812);
+    QCOMPARE(fromRoot.completion, 64);
+    QCOMPARE(fromRoot.total(), 876);
+}
+
+// Сервер, приславший только total_tokens, не должен обнулять индикатор.
+void TestUsage::totalOnly()
+{
+    const QJsonObject usage = QJsonDocument::fromJson(R"({ "total_tokens": 777 })").object();
+    const ChatUsage::Usage parsed = ChatUsage::parse(usage);
+    QVERIFY(!parsed.isEmpty());
+    QCOMPARE(parsed.total(), 777);
+}
+
+void TestUsage::emptyStaysEmpty()
+{
+    QVERIFY(ChatUsage::parse(QJsonObject()).isEmpty());
+    QVERIFY(ChatUsage::fromReply(QJsonObject()).isEmpty());
+    // Ошибка сети: usage нет — индикатор не рисует нули.
+    QVERIFY(ChatUsage::formatTurn(ChatUsage::Usage(), 0).isEmpty());
+    QVERIFY(ChatUsage::formatStep(1, ChatUsage::Usage()).isEmpty());
+    // Кэш не может быть больше prompt: сервер, присылающий его сверх, не
+    // раздувает стоимость хода.
+    const ChatUsage::Usage clamped = ChatUsage::parse(QJsonDocument::fromJson(
+        R"({ "prompt_tokens": 100, "prompt_cache_hit_tokens": 400 })").object());
+    QCOMPARE(clamped.cached, 100);
+    QCOMPARE(clamped.total(), 100);
+}
+
+// Ход — сумма шагов: каждый шаг приезжает отдельным ответом.
+// ── Индекс файлов проекта (search_text) ─────────────────────────────────────
+class TestProjectIndex : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void indexesTextFilesOnly();
+    void reusesSnapshotUntilInvalidated();
+    void searchSeesNewFileAfterInvalidate();
+    void searchNarrowsBySubdirectory();
+    void searchUsesContentIndex();
+    void searchIgnoresStaleText();
+    void searchFindsShortQuery();
+    void searchFindsNewFileFromWatcher();
+    void searchSeesInPlaceEditFromWatcher();
+    void searchDoesNotTrustUnappliedWatches();
+    void watcherCapsAreVisible();
+    void segmentCoversFilesOutsideBudget();
+    void segmentSurvivesIndexReset();
+};
+
+namespace {
+// Совпадения одного поиска: пути в том порядке, в каком их отдал индекс.
+QStringList hitFiles(const ProjectIndex::Search &found)
+{
+    QStringList files;
+    for (const ProjectIndex::Match &match : found.matches)
+        files.append(match.file);
+    return files;
+}
+} // namespace
+
+// Индекс — кэш путей, а не содержимого: бинарники, незнакомые расширения и
+// шумные каталоги в него не попадают, иначе поиск читал бы мегабайты данных.
+void TestProjectIndex::indexesTextFilesOnly()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(!writeFile(dir, QStringLiteral("a.cpp"), QByteArrayLiteral("int a;\n")).isEmpty());
+    QVERIFY(!writeFile(dir, QStringLiteral("README"), QByteArrayLiteral("text\n")).isEmpty());
+    QVERIFY(!writeFile(dir, QStringLiteral("data.bin"), QByteArray(16, '\0')).isEmpty());
+    QVERIFY(!writeFile(dir, QStringLiteral("notes.unknownext"), QByteArrayLiteral("x\n"))
+                 .isEmpty());
+    QVERIFY(QDir(dir.path()).mkpath(QStringLiteral("build")));
+    QVERIFY(!writeFile(dir, QStringLiteral("build/gen.cpp"), QByteArrayLiteral("int b;\n"))
+                 .isEmpty());
+
+    ProjectIndex::invalidate();
+    bool truncated = true;
+    const QStringList files = ProjectIndex::files(dir.path(), &truncated);
+    QVERIFY(!truncated);
+    QVERIFY(files.contains(QStringLiteral("a.cpp")));
+    QVERIFY(files.contains(QStringLiteral("README")));
+    QVERIFY(!files.contains(QStringLiteral("data.bin")));
+    QVERIFY(!files.contains(QStringLiteral("notes.unknownext")));
+    QVERIFY(!files.contains(QStringLiteral("build/gen.cpp")));
+}
+
+// Повторный вызов берёт готовый список, invalidate — обходит дерево заново:
+// иначе search_text не увидел бы файл, созданный командой или другим окном.
+void TestProjectIndex::reusesSnapshotUntilInvalidated()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(!writeFile(dir, QStringLiteral("a.cpp"), QByteArrayLiteral("int a;\n")).isEmpty());
+
+    ProjectIndex::invalidate(dir.path());
+    const int before = ProjectIndex::scanCount();
+    ProjectIndex::files(dir.path());
+    ProjectIndex::files(dir.path());
+    QCOMPARE(ProjectIndex::scanCount(), before + 1);
+
+    QVERIFY(!writeFile(dir, QStringLiteral("b.cpp"), QByteArrayLiteral("int b;\n")).isEmpty());
+    QVERIFY(!ProjectIndex::files(dir.path()).contains(QStringLiteral("b.cpp")));
+    ProjectIndex::invalidate(dir.path());
+    QVERIFY(ProjectIndex::files(dir.path()).contains(QStringLiteral("b.cpp")));
+    QCOMPARE(ProjectIndex::scanCount(), before + 2);
+}
+
+// search_text идёт по индексу: без сброса новый файл не нашёлся бы.
+void TestProjectIndex::searchSeesNewFileAfterInvalidate()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(!writeFile(dir, QStringLiteral("a.cpp"), QByteArrayLiteral("int needle = 1;\n"))
+                 .isEmpty());
+
+    const FileTools::Context context{dir.path(), QStringLiteral("full")};
+    const QJsonObject arguments{{QStringLiteral("query"), QStringLiteral("needle")}};
+    const FileTools::Result first =
+        FileTools::run(context, QStringLiteral("search_text"), arguments);
+    QVERIFY(first.ok);
+    QVERIFY(first.output.contains(QStringLiteral("a.cpp:1:")));
+
+    QVERIFY(!writeFile(dir, QStringLiteral("b.cpp"), QByteArrayLiteral("int needle = 2;\n"))
+                 .isEmpty());
+    ProjectIndex::invalidate(dir.path());
+    const FileTools::Result second =
+        FileTools::run(context, QStringLiteral("search_text"), arguments);
+    QVERIFY(second.ok);
+    QVERIFY(second.output.contains(QStringLiteral("b.cpp:1:")));
+}
+
+// path у search_text — не второй обход, а фильтр по префиксу индекса.
+void TestProjectIndex::searchNarrowsBySubdirectory()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(QDir(dir.path()).mkpath(QStringLiteral("src")));
+    QVERIFY(QDir(dir.path()).mkpath(QStringLiteral("tests")));
+    QVERIFY(!writeFile(dir, QStringLiteral("src/a.cpp"), QByteArrayLiteral("int needle;\n"))
+                 .isEmpty());
+    QVERIFY(!writeFile(dir, QStringLiteral("tests/b.cpp"), QByteArrayLiteral("int needle;\n"))
+                 .isEmpty());
+    ProjectIndex::invalidate(dir.path());
+
+    const FileTools::Context context{dir.path(), QStringLiteral("full")};
+    QJsonObject arguments = toolArgs(QStringLiteral("src"));
+    arguments.insert(QStringLiteral("query"), QStringLiteral("needle"));
+    const FileTools::Result result =
+        FileTools::run(context, QStringLiteral("search_text"), arguments);
+    QVERIFY(result.ok);
+    QVERIFY(result.output.contains(QStringLiteral("src/a.cpp:1:")));
+    QVERIFY(!result.output.contains(QStringLiteral("tests/b.cpp")));
+}
+
+// Полнотекстовый индекс: текст файлов лежит в памяти вместе с триграммами,
+// поэтому второй поиск не читает диск, а файлы без нужных триграмм даже не
+// проверяются.
+void TestProjectIndex::searchUsesContentIndex()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(!writeFile(dir, QStringLiteral("a.cpp"),
+                       QByteArrayLiteral("int needle = 1;\nint other = 2;\n"))
+                 .isEmpty());
+    QVERIFY(!writeFile(dir, QStringLiteral("b.cpp"), QByteArrayLiteral("int haystack = 3;\n"))
+                 .isEmpty());
+    ProjectIndex::invalidate(dir.path());
+
+    const ProjectIndex::Search first = ProjectIndex::search(dir.path(), QStringLiteral("needle"));
+    QCOMPARE(hitFiles(first), QStringList{QStringLiteral("a.cpp")});
+    QCOMPARE(first.matches.at(0).line, 1);
+    QVERIFY(first.matches.at(0).text.contains(QStringLiteral("int needle = 1;")));
+    QCOMPARE(first.fromDisk, 0);
+
+    // Первый поиск собрал индекс содержимого: оба файла в бюджете.
+    const ProjectIndex::Stats stats = ProjectIndex::stats(dir.path());
+    QCOMPARE(stats.files, 2);
+    QCOMPARE(stats.indexed, 2);
+    QVERIFY(stats.covered);
+    QVERIFY(stats.postings > 0);
+
+    const ProjectIndex::Search second = ProjectIndex::search(dir.path(), QStringLiteral("haystack"));
+    QCOMPARE(hitFiles(second), QStringList{QStringLiteral("b.cpp")});
+    QCOMPARE(second.fromDisk, 0);
+    QCOMPARE(second.indexed, 1); // a.cpp отсеян триграммами, а не чтением с диска
+}
+
+// Файл, изменённый в обход инструментов, не должен давать совпадений в старом
+// тексте: индекс сверяет текст с диском по mtime/size и просит пересборку.
+void TestProjectIndex::searchIgnoresStaleText()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(!writeFile(dir, QStringLiteral("a.cpp"), QByteArrayLiteral("int needle = 1;\n"))
+                 .isEmpty());
+    ProjectIndex::invalidate(dir.path());
+    QCOMPARE(ProjectIndex::search(dir.path(), QStringLiteral("needle")).matches.size(), 1);
+
+    // Размер другой: сверка не должна зависеть от разрешения mtime.
+    QVERIFY(!writeFile(dir, QStringLiteral("a.cpp"),
+                       QByteArrayLiteral("int haystack = 12345;\n"))
+                 .isEmpty());
+    QCOMPARE(ProjectIndex::search(dir.path(), QStringLiteral("needle")).matches.size(), 0);
+    const ProjectIndex::Search fresh = ProjectIndex::search(dir.path(), QStringLiteral("haystack"));
+    QCOMPARE(hitFiles(fresh), QStringList{QStringLiteral("a.cpp")});
+}
+
+// Запрос короче трёх символов триграммами не отбирается — он проверяется по
+// всему тексту из памяти, а не с диска.
+void TestProjectIndex::searchFindsShortQuery()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(!writeFile(dir, QStringLiteral("a.cpp"), QByteArrayLiteral("int ab = 1;\n"))
+                 .isEmpty());
+    QVERIFY(!writeFile(dir, QStringLiteral("b.cpp"), QByteArrayLiteral("int cd = 2;\n"))
+                 .isEmpty());
+    ProjectIndex::invalidate(dir.path());
+
+    const ProjectIndex::Search found = ProjectIndex::search(dir.path(), QStringLiteral("ab"));
+    QCOMPARE(hitFiles(found), QStringList{QStringLiteral("a.cpp")});
+    QCOMPARE(found.fromDisk, 0);
+    QCOMPARE(found.indexed, 2);
+}
+
+// Наблюдение за деревом вместо TTL: новый файл виден без invalidate — событие
+// файловой системы помечает индекс, а поиск сам пересобирает список путей.
+void TestProjectIndex::searchFindsNewFileFromWatcher()
+{
+    QVERIFY(ProjectIndex::attachWatcher());
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(!writeFile(dir, QStringLiteral("a.cpp"), QByteArrayLiteral("int needle = 1;\n"))
+                 .isEmpty());
+    ProjectIndex::invalidate(dir.path());
+    QCOMPARE(hitFiles(ProjectIndex::search(dir.path(), QStringLiteral("needle"))),
+             QStringList{QStringLiteral("a.cpp")});
+
+    QVERIFY(!writeFile(dir, QStringLiteral("b.cpp"), QByteArrayLiteral("int needle = 2;\n"))
+                 .isEmpty());
+    ProjectIndex::Search found;
+    for (int i = 0; i < 100 && found.matches.size() < 2; ++i) {
+        QTest::qWait(20);
+        found = ProjectIndex::search(dir.path(), QStringLiteral("needle"));
+    }
+    QCOMPARE(found.matches.size(), 2);
+    QVERIFY(hitFiles(found).contains(QStringLiteral("a.cpp")));
+    QVERIFY(hitFiles(found).contains(QStringLiteral("b.cpp")));
+
+    ProjectIndex::detachWatcher();
+    ProjectIndex::invalidate();
+    QVERIFY(!ProjectIndex::watching());
+}
+
+// Правка на месте: событие файла (а не каталога) тоже помечает индекс, поэтому
+// новое слово в изменённом файле находится без invalidate. Без события старые
+// триграммы просто не пустили бы файл в кандидаты.
+void TestProjectIndex::searchSeesInPlaceEditFromWatcher()
+{
+    QVERIFY(ProjectIndex::attachWatcher());
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(!writeFile(dir, QStringLiteral("a.cpp"), QByteArrayLiteral("int needle = 1;\n"))
+                 .isEmpty());
+    ProjectIndex::invalidate(dir.path());
+    QCOMPARE(hitFiles(ProjectIndex::search(dir.path(), QStringLiteral("needle"))),
+             QStringList{QStringLiteral("a.cpp")});
+
+    // Синтетический стенд: слово, которого в старом тексте нет ни в одной
+    // триграмме — только пересборка индекса позволит его найти.
+    QVERIFY(!writeFile(dir, QStringLiteral("a.cpp"), QByteArrayLiteral("int foxbat = 7;\n"))
+                 .isEmpty());
+    ProjectIndex::Search found;
+    for (int i = 0; i < 100 && found.matches.isEmpty(); ++i) {
+        QTest::qWait(20);
+        found = ProjectIndex::search(dir.path(), QStringLiteral("foxbat"));
+    }
+    QCOMPARE(hitFiles(found), QStringList{QStringLiteral("a.cpp")});
+
+    ProjectIndex::detachWatcher();
+    ProjectIndex::invalidate();
+}
+
+// Фоновый путь (search_text в пуле потоков) ставит наблюдения отложенно:
+// между обходом дерева и addPaths есть окно, в котором правка не даёт события.
+// Пока пакет не применён, индекс не имеет права считать себя свежим из-за
+// наблюдения — работает только запасной TTL. Иначе событие в этом окне терялось
+// бы молча: триграммы старого текста не пустили бы файл в кандидаты, и с диска
+// он бы уже не читался.
+void TestProjectIndex::searchDoesNotTrustUnappliedWatches()
+{
+    QVERIFY(ProjectIndex::attachWatcher());
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(!writeFile(dir, QStringLiteral("a.cpp"), QByteArrayLiteral("int needle = 1;\n"))
+                 .isEmpty());
+    ProjectIndex::invalidate(dir.path());
+    // Короткий TTL: три секунды в тесте ждать незачем, но все ветки та же.
+    ProjectIndex::setTtlMs(50);
+
+    // Обход из чужого потока: addPaths уходит в очередь UI-потока, а он занят
+    // ожиданием — события дерева ещё не работают.
+    QThread *worker = QThread::create([&dir] {
+        ProjectIndex::search(dir.path(), QStringLiteral("needle"));
+    });
+    worker->start();
+    QVERIFY(worker->wait(10000));
+    delete worker;
+
+    // TTL уже истёк, но очередь событий не разбираем: обновление наблюдений
+    // должно остаться невидимым для индекса (msleep, а не qWait).
+    QThread::msleep(80);
+    QVERIFY(!writeFile(dir, QStringLiteral("a.cpp"), QByteArrayLiteral("int foxbat = 7;\n"))
+                 .isEmpty());
+    // Наблюдение пока не покрывает дерево — поиск обязан перечитать список.
+    QCOMPARE(hitFiles(ProjectIndex::search(dir.path(), QStringLiteral("foxbat"))),
+             QStringList{QStringLiteral("a.cpp")});
+
+    ProjectIndex::setTtlMs(0);
+    ProjectIndex::detachWatcher();
+    ProjectIndex::invalidate();
+}
+
+// Потолки inotify: когда файлов в индексе больше, чем можно наблюдать, индекс
+// говорит watchCapped, и за такой корень отвечает ещё и TTL — иначе правка
+// в непокрытой части дерева давала бы устаревшие совпадения.
+void TestProjectIndex::watcherCapsAreVisible()
+{
+    QVERIFY(ProjectIndex::attachWatcher());
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const int count = ProjectIndex::kMaxWatchedFiles + 1;
+    for (int i = 0; i < count; ++i) {
+        const QString name = QStringLiteral("f%1.cpp").arg(i, 5, 10, QLatin1Char('0'));
+        QVERIFY(!writeFile(dir, name, QByteArrayLiteral("int marker;\n")).isEmpty());
+    }
+    ProjectIndex::invalidate(dir.path());
+    QVERIFY(!ProjectIndex::search(dir.path(), QStringLiteral("marker")).matches.isEmpty());
+
+    const ProjectIndex::Stats stats = ProjectIndex::stats(dir.path());
+    QVERIFY(stats.watching);
+    QVERIFY(stats.watchCapped);
+
+    ProjectIndex::detachWatcher();
+    ProjectIndex::invalidate();
+}
+
+// Бюджет текста не покрыл список — файлы уходят в сегмент постингов на диске,
+// и запрос, которого в них нет, не читает их вовсе. Раньше каждый поиск читал
+// с диска всё, что не влезло в память.
+void TestProjectIndex::segmentCoversFilesOutsideBudget()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QTemporaryDir cache;
+    QVERIFY(cache.isValid());
+    qputenv("CHUI_INDEX_CACHE", QFile::encodeName(cache.path()));
+    QVERIFY(!writeFile(dir, QStringLiteral("a_memory.cpp"), QByteArrayLiteral("int alpha = 1;\n"))
+                 .isEmpty());
+    QVERIFY(!writeFile(dir, QStringLiteral("b_disk.cpp"), QByteArrayLiteral("int beta = 2;\n"))
+                 .isEmpty());
+    QVERIFY(!writeFile(dir, QStringLiteral("c_disk.cpp"), QByteArrayLiteral("int gamma = 3;\n"))
+                 .isEmpty());
+
+    // Бюджет меньше любого файла: ни один не попадает в память, все три живут
+    // постингами на диске — так тест не зависит от порядка обхода дерева.
+    ProjectIndex::setTextBudget(1);
+    ProjectIndex::invalidate(dir.path());
+    const int builds = ProjectIndex::segmentBuildCount();
+    ProjectIndex::Search found = ProjectIndex::search(dir.path(), QStringLiteral("alpha"));
+    QCOMPARE(hitFiles(found), QStringList{QStringLiteral("a_memory.cpp")});
+    QCOMPARE(found.fromDisk, 1); // текст прочитан по постингам, а не перебором
+    const ProjectIndex::Stats stats = ProjectIndex::stats(dir.path());
+    QVERIFY(!stats.covered);
+    QCOMPARE(stats.indexed, 0);
+    QVERIFY(stats.segment);
+    QCOMPARE(stats.segmentFiles, 3);
+    QCOMPARE(ProjectIndex::segmentBuildCount(), builds + 1);
+
+    // Совпадение в любом файле списка находится.
+    found = ProjectIndex::search(dir.path(), QStringLiteral("gamma"));
+    QCOMPARE(hitFiles(found), QStringList{QStringLiteral("c_disk.cpp")});
+    QCOMPARE(found.fromDisk, 1);
+
+    // А запрос, которого нет ни в одном файле сегмента, не читает с диска
+    // ничего: постинги говорят, что триграммы нет.
+    found = ProjectIndex::search(dir.path(), QStringLiteral("zzzqqq"));
+    QVERIFY(found.matches.isEmpty());
+    QCOMPARE(found.fromDisk, 0);
+
+    ProjectIndex::setTextBudget(0);
+    ProjectIndex::invalidate();
+    qunsetenv("CHUI_INDEX_CACHE");
+}
+
+// Сегмент переживает сброс индекса и перезапуск: подпись списка файлов (путь,
+// размер, mtime) та же — постинги с диска годятся, файлы повторно не читаются.
+void TestProjectIndex::segmentSurvivesIndexReset()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QTemporaryDir cache;
+    QVERIFY(cache.isValid());
+    qputenv("CHUI_INDEX_CACHE", QFile::encodeName(cache.path()));
+    QVERIFY(!writeFile(dir, QStringLiteral("a.cpp"), QByteArrayLiteral("int alpha = 1;\n"))
+                 .isEmpty());
+    QVERIFY(!writeFile(dir, QStringLiteral("b.cpp"), QByteArrayLiteral("int beta = 2;\n"))
+                 .isEmpty());
+    QVERIFY(!writeFile(dir, QStringLiteral("c.cpp"), QByteArrayLiteral("int gamma = 3;\n"))
+                 .isEmpty());
+
+    ProjectIndex::setTextBudget(1);
+    ProjectIndex::invalidate(dir.path());
+    const int builds = ProjectIndex::segmentBuildCount();
+    QCOMPARE(hitFiles(ProjectIndex::search(dir.path(), QStringLiteral("alpha"))),
+             QStringList{QStringLiteral("a.cpp")});
+    QCOMPARE(ProjectIndex::segmentBuildCount(), builds + 1);
+
+    // Сброс кэша — как новый запуск: сегмент поднимается с диска, а не
+    // пересобирается чтением всех файлов.
+    ProjectIndex::invalidate(dir.path());
+    QCOMPARE(hitFiles(ProjectIndex::search(dir.path(), QStringLiteral("gamma"))),
+             QStringList{QStringLiteral("c.cpp")});
+    QCOMPARE(ProjectIndex::segmentBuildCount(), builds + 1);
+
+    // Файл изменился — подпись списка другая, старый сегмент не годится.
+    QVERIFY(!writeFile(dir, QStringLiteral("b.cpp"), QByteArrayLiteral("int beta = 22;\n"))
+                 .isEmpty());
+    ProjectIndex::invalidate(dir.path());
+    QCOMPARE(hitFiles(ProjectIndex::search(dir.path(), QStringLiteral("gamma"))),
+             QStringList{QStringLiteral("c.cpp")});
+    QCOMPARE(ProjectIndex::segmentBuildCount(), builds + 2);
+
+    ProjectIndex::setTextBudget(0);
+    ProjectIndex::invalidate();
+    qunsetenv("CHUI_INDEX_CACHE");
+}
+
+// Оценка токенов — грубая, но монотонная: по ней меряется цена вывода
+// инструментов, когда живого usage ещё нет (TASKS.md, пороги чтения).
+void TestUsage::estimateRoughly()
+{
+    QCOMPARE(ChatUsage::estimateTokens(QString()), 0);
+    // ≈4 символа латиницы на токен, кириллица вдвое тяжелее.
+    QCOMPARE(ChatUsage::estimateTokens(QStringLiteral("abcd")), 1);
+    QCOMPARE(ChatUsage::estimateTokens(QStringLiteral("абвг")), 2);
+    const int ascii = ChatUsage::estimateTokens(QString(4000, QLatin1Char('x')));
+    const int cyrillic = ChatUsage::estimateTokens(QString(4000, QChar(0x044F)));
+    QCOMPARE(ascii, 1000);
+    QVERIFY(cyrillic > ascii);
+    // Оценка снизу, а не сверху: 4 КБ ASCII — это тысячи токенов, а не 4000.
+    QVERIFY(ascii < 4000);
+}
+
+void TestUsage::turnAddsUpBySteps()
+{
+    ChatUsage::Usage turn;
+    turn += ChatUsage::parse(QJsonDocument::fromJson(
+        R"({ "prompt_tokens": 1000, "completion_tokens": 200 })").object());
+    turn += ChatUsage::parse(QJsonDocument::fromJson(
+        R"({ "prompt_tokens": 1300, "completion_tokens": 90,
+             "prompt_cache_hit_tokens": 1000 })").object());
+    QCOMPARE(turn.total(), 2590);
+    QCOMPARE(turn.cached, 1000);
+}
+
+void TestUsage::turnFormat()
+{
+    ChatUsage::Usage turn;
+    turn.prompt = 4200;
+    turn.completion = 380;
+    turn.cached = 3600;
+    QCOMPARE(ChatUsage::formatTurn(turn, 0),
+             QStringLiteral("ход: 4580 ток. (4200 → 380 · из кэша 3600)"));
+    // Оценка вложений не суммируется с usage: серверный prompt её уже включает.
+    QCOMPARE(ChatUsage::formatTurn(turn, 170),
+             QStringLiteral("ход: 4580 ток. (4200 → 380 · из кэша 3600) · вложения ≈ 170"));
+    QCOMPARE(ChatUsage::formatTurn(ChatUsage::Usage(), 170),
+             QStringLiteral("вложения ≈ 170 ток."));
+    // Размышления — часть completion, показываем отдельно, в сумму не добавляем.
+    ChatUsage::Usage reasoning;
+    reasoning.prompt = 100;
+    reasoning.completion = 500;
+    reasoning.reasoning = 400;
+    QCOMPARE(ChatUsage::formatTurn(reasoning, 0),
+             QStringLiteral("ход: 600 ток. (100 → 500 · размышления 400)"));
+}
+
+void TestUsage::stepFormat()
+{
+    ChatUsage::Usage step;
+    step.prompt = 1200;
+    step.completion = 300;
+    QCOMPARE(ChatUsage::formatStep(2, step),
+             QStringLiteral("шаг 2 · 1500 ток. (1200 → 300)"));
+    step = ChatUsage::Usage();
+    step.prompt = 812;
+    step.completion = 64;
+    QCOMPARE(ChatUsage::formatStep(7, step),
+             QStringLiteral("шаг 7 · 876 ток. (812 → 64)"));
+}
+
+// Возможности моделей из /models: только явные сообщения сервера, без
+// догадок по имени — молчание остаётся молчанием, флаг vision ручной.
+class TestModelCaps : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void silenceGivesNothing();
+    void openRouterModalities();
+    void llamaCppCapabilities();
+    void textOnlyIsExplicit();
+};
+
+void TestModelCaps::silenceGivesNothing()
+{
+    // DeepSeek и Ollama отдают только id: угадать по имени нельзя.
+    const QJsonObject reply = QJsonDocument::fromJson(R"({
+        "object": "list",
+        "data": [ { "id": "deepseek-flash", "object": "model" },
+                  { "id": "deepseek-v4-pro", "object": "model" } ]
+    })").object();
+    QVERIFY(ModelCaps::visionModels(reply).isEmpty());
+}
+
+void TestModelCaps::openRouterModalities()
+{
+    const QJsonObject reply = QJsonDocument::fromJson(R"({
+        "data": [
+            { "id": "openai/gpt-4o",
+              "architecture": { "input_modalities": ["text", "image"] } },
+            { "id": "openai/gpt-3.5-turbo",
+              "architecture": { "input_modalities": ["text"] } }
+        ]
+    })").object();
+    const QHash<QString, bool> caps = ModelCaps::visionModels(reply);
+    QCOMPARE(caps.value(QStringLiteral("openai/gpt-4o")), true);
+    QCOMPARE(caps.value(QStringLiteral("openai/gpt-3.5-turbo")), false);
+}
+
+void TestModelCaps::llamaCppCapabilities()
+{
+    const QJsonObject reply = QJsonDocument::fromJson(R"({
+        "data": [ { "id": "llava:13b", "capabilities": ["completion", "vision"] } ]
+    })").object();
+    QCOMPARE(ModelCaps::visionModels(reply).value(QStringLiteral("llava:13b")), true);
+}
+
+// Явное «только текст» — тоже знание: не путать с молчанием.
+void TestModelCaps::textOnlyIsExplicit()
+{
+    const QJsonObject reply = QJsonDocument::fromJson(R"({
+        "data": [ { "id": "qwen2.5-coder", "capabilities": ["completion"] },
+                  { "id": "mystery" } ]
+    })").object();
+    const QHash<QString, bool> caps = ModelCaps::visionModels(reply);
+    QVERIFY(caps.contains(QStringLiteral("qwen2.5-coder")));
+    QCOMPARE(caps.value(QStringLiteral("qwen2.5-coder")), false);
+    QVERIFY(!caps.contains(QStringLiteral("mystery")));
+}
+
+// ── ask_user: карточка вопроса, ответ и таймаут ─────────────────────────────
+// Контроллер чата проверяется без сети: транспорт подменяется менеджером,
+// который на каждый запрос отдаёт заранее заготовленный ответ сервера, а
+// тела запросов складывает для сверки. Так проверяются роли карточки
+// вопроса, очередь вызовов шага и то, что ответ (или таймаут) уходит модели
+// именно tool-сообщением с тем же tool_call_id.
+class FakeReply : public QNetworkReply
+{
+public:
+    explicit FakeReply(const QByteArray &body, QObject *parent = nullptr)
+        : QNetworkReply(parent)
+    {
+        m_body.setData(body);
+        m_body.open(QIODevice::ReadOnly);
+        setAttribute(QNetworkRequest::HttpStatusCodeAttribute, 200);
+        open(QIODevice::ReadOnly);
+        // finished — отложенно: контроллер успевает подключиться к сигналу.
+        QMetaObject::invokeMethod(
+            this,
+            [this] {
+                setFinished(true);
+                emit finished();
+            },
+            Qt::QueuedConnection);
+    }
+
+    void abort() override { }
+    qint64 bytesAvailable() const override
+    {
+        return m_body.bytesAvailable() + QNetworkReply::bytesAvailable();
+    }
+
+protected:
+    qint64 readData(char *data, qint64 maxSize) override { return m_body.read(data, maxSize); }
+
+private:
+    QBuffer m_body;
+};
+
+class FakeNetwork : public QNetworkAccessManager
+{
+public:
+    // Ответы сервера по очереди: шаг 1, шаг 2, … Кончились — пустой объект
+    // (финального шага в тесте нет).
+    QStringList replies;
+    QVector<QByteArray> requests;
+
+protected:
+    QNetworkReply *createRequest(Operation operation, const QNetworkRequest &request,
+                                 QIODevice *outgoingData = nullptr) override
+    {
+        Q_UNUSED(operation);
+        Q_UNUSED(request);
+        requests.append(outgoingData ? outgoingData->readAll() : QByteArray());
+        const QByteArray body =
+            replies.isEmpty() ? QByteArrayLiteral("{}") : replies.takeFirst().toUtf8();
+        return new FakeReply(body, this);
+    }
+};
+
+namespace {
+// Ответ сервера: текст и/или вызовы инструментов.
+QString chatReply(const QString &content, const QJsonArray &calls = QJsonArray())
+{
+    QJsonObject message{{QStringLiteral("role"), QStringLiteral("assistant")},
+                        {QStringLiteral("content"), content}};
+    if (!calls.isEmpty())
+        message.insert(QStringLiteral("tool_calls"), calls);
+    const QJsonObject root{
+        {QStringLiteral("choices"), QJsonArray{QJsonObject{{QStringLiteral("message"), message}}}},
+        {QStringLiteral("usage"),
+         QJsonObject{{QStringLiteral("prompt_tokens"), 100},
+                     {QStringLiteral("completion_tokens"), 10}}}};
+    return QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact));
+}
+
+QJsonObject toolCall(const QString &id, const QString &name, const QJsonObject &arguments)
+{
+    return QJsonObject{
+        {QStringLiteral("id"), id},
+        {QStringLiteral("type"), QStringLiteral("function")},
+        {QStringLiteral("function"),
+         QJsonObject{{QStringLiteral("name"), name},
+                     {QStringLiteral("arguments"),
+                      QString::fromUtf8(
+                          QJsonDocument(arguments).toJson(QJsonDocument::Compact))}}}};
+}
+
+// Вызов ask_user в том виде, в каком его присылает модель.
+QJsonObject askUserCall(const QString &question, const QStringList &options,
+                        const QString &id = QStringLiteral("call_ask"))
+{
+    QJsonArray list;
+    for (const QString &option : options)
+        list.append(option);
+    return toolCall(id, QStringLiteral("ask_user"),
+                    QJsonObject{{QStringLiteral("question"), question},
+                                {QStringLiteral("options"), list}});
+}
+
+// Обвязка: свой корень «проекта», свой ai.ini (боевой ~/.config не трогаем)
+// и подменённый транспорт.
+struct ChatFixture
+{
+    QTemporaryDir project;
+    QTemporaryDir config;
+    FakeNetwork network;
+    std::unique_ptr<ChatController> chat;
+
+    explicit ChatFixture(const QByteArray &promptTimeoutSeconds = QByteArray())
+    {
+        qputenv("CHUI_AI_INI", QFile::encodeName(config.filePath(QStringLiteral("ai.ini"))));
+        // Окружение не должно подсовывать ключ и базу помимо теста.
+        qunsetenv("DEEPSEEK_API_KEY");
+        qunsetenv("CHUI_AI_API_KEY");
+        qunsetenv("OPENAI_API_KEY");
+        qunsetenv("CHUI_AI_BASE_URL");
+        if (promptTimeoutSeconds.isNull())
+            qunsetenv("CHUI_AI_PROMPT_TIMEOUT");
+        else
+            qputenv("CHUI_AI_PROMPT_TIMEOUT", promptTimeoutSeconds);
+
+        chat = std::make_unique<ChatController>();
+        chat->setTransport(&network);
+        chat->applySettings(QStringLiteral("test-key"), QStringLiteral("http://127.0.0.1:9"),
+                            QStringLiteral("test-model"), 0, -1);
+        chat->setMode(QStringLiteral("agent"));
+        chat->setAccess(QStringLiteral("full"));
+        chat->setProjectRoot(project.path());
+    }
+
+    // Последняя карточка вопроса: в ленте их бывает несколько (ход за ходом).
+    int promptRow() const
+    {
+        for (int row = chat->rowCount() - 1; row >= 0; --row) {
+            if (chat->data(chat->index(row), ChatController::KindRole).toString()
+                == QLatin1String("prompt"))
+                return row;
+        }
+        return -1;
+    }
+
+    QVariant role(int row, int role) const { return chat->data(chat->index(row), role); }
+
+    QJsonObject lastRequest() const
+    {
+        return network.requests.isEmpty()
+                   ? QJsonObject()
+                   : QJsonDocument::fromJson(network.requests.last()).object();
+    }
+
+    // Сообщения истории последнего запроса — по ним видно, что ушло модели.
+    QJsonArray lastMessages() const
+    {
+        return lastRequest().value(QStringLiteral("messages")).toArray();
+    }
+};
+
+// Сообщение с ролью role и заданным полем: tool_call_id для tool, иначе content.
+QJsonObject findMessage(const QJsonArray &messages, const QString &role, const QString &id)
+{
+    for (const QJsonValue &value : messages) {
+        const QJsonObject message = value.toObject();
+        if (message.value(QStringLiteral("role")).toString() != role)
+            continue;
+        if (id.isEmpty() || message.value(QStringLiteral("tool_call_id")).toString() == id)
+            return message;
+    }
+    return {};
+}
+} // namespace
+
+class TestChatController : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void questionWaitsInsteadOfContinuing();
+    void promptCountdownTicks();
+    void answerContinuesTurn();
+    void emptyAnswerIsSkipped();
+    void timeoutSkipsQuestion();
+    void staleTimeoutDoesNotCloseQuestion();
+    void toolCallsAfterQuestionWaitTheirTurn();
+    void staleClickAndNewTurn();
+};
+
+// Вопрос — пауза шага: busy = false, второй запрос не уходит, карточка ждёт.
+void TestChatController::questionWaitsInsteadOfContinuing()
+{
+    ChatFixture f;
+    f.network.replies = {chatReply("", {askUserCall(QStringLiteral("Какой файл править?"),
+                                                {QStringLiteral("a.cpp"), QStringLiteral("b.cpp")})}),
+                         chatReply(QStringLiteral("готово"))};
+
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("привет")}});
+    QTRY_VERIFY(f.chat->promptPending());
+
+    QCOMPARE(f.network.requests.size(), 1);
+    QVERIFY(!f.chat->busy());
+    QVERIFY(f.chat->promptTimeoutMs() > 0);
+
+    const int row = f.promptRow();
+    QVERIFY(row >= 0);
+    QCOMPARE(f.role(row, ChatController::TextRole).toString(), QStringLiteral("Какой файл править?"));
+    QCOMPARE(f.role(row, ChatController::PromptOptionsRole).toStringList(),
+             (QStringList{QStringLiteral("a.cpp"), QStringLiteral("b.cpp")}));
+    QCOMPARE(f.role(row, ChatController::PendingRole).toBool(), true);
+    QCOMPARE(f.role(row, ChatController::PromptAnsweredRole).toBool(), false);
+}
+
+// Остаток времени на карточке: его тикает модель (а не QML-таймер в делегате
+// с reuseItems), строка та же, что в statusText, а после ответа счётчик
+// гаснет вместе с вопросом.
+void TestChatController::promptCountdownTicks()
+{
+    ChatFixture f(QByteArrayLiteral("30"));
+    QCOMPARE(f.chat->promptTimeoutMs(), 30000);
+    f.network.replies = {chatReply("", {askUserCall(QStringLiteral("Править?"),
+                                                  {QStringLiteral("да")})}),
+                         chatReply(QStringLiteral("готово"))};
+
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("привет")}});
+    QTRY_VERIFY(f.chat->promptPending());
+    const int row = f.promptRow();
+    QCOMPARE(f.role(row, ChatController::PromptCountdownRole).toString(),
+             QStringLiteral("осталось 0:30"));
+    QVERIFY(f.chat->statusText().contains(QStringLiteral("0:30")));
+
+    // Секунда прошла — и карточка, и статус показывают меньший остаток.
+    // Сверяем не точное значение: за время ожидания могла пройти не одна.
+    QTRY_VERIFY_WITH_TIMEOUT(
+        f.role(row, ChatController::PromptCountdownRole).toString()
+            != QStringLiteral("осталось 0:30"),
+        3000);
+    QVERIFY(f.role(row, ChatController::PromptCountdownRole).toString().startsWith(
+        QStringLiteral("осталось 0:2")));
+    QVERIFY(f.chat->statusText().contains(QStringLiteral("0:2")));
+
+    // Ответ закрывает вопрос: счётчика у карточки больше нет и он не тикает.
+    f.chat->answerPrompt(row, QStringLiteral("да"));
+    QCOMPARE(f.role(row, ChatController::PromptCountdownRole).toString(), QString());
+    QTest::qWait(1200);
+    QCOMPARE(f.role(row, ChatController::PromptCountdownRole).toString(), QString());
+    QTRY_VERIFY(!f.chat->busy());
+}
+
+// Ответ закрывает карточку и уходит модели выводом инструмента — с тем же
+// tool_call_id, иначе следующий шаг упрётся в «tool_calls missing».
+void TestChatController::answerContinuesTurn()
+{
+    ChatFixture f;
+    f.network.replies = {chatReply("", {askUserCall(QStringLiteral("Править?"),
+                                                  {QStringLiteral("да"), QStringLiteral("нет")})}),
+                         chatReply(QStringLiteral("готово"))};
+
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("привет")}});
+    QTRY_VERIFY(f.chat->promptPending());
+    const int row = f.promptRow();
+    f.chat->answerPrompt(row, QStringLiteral("  да \n"));
+
+    QVERIFY(!f.chat->promptPending());
+    QCOMPARE(f.role(row, ChatController::PromptAnsweredRole).toBool(), true);
+    QCOMPARE(f.role(row, ChatController::PromptAnswerRole).toString(), QStringLiteral("да"));
+    QCOMPARE(f.role(row, ChatController::PendingRole).toBool(), false);
+
+    QTRY_COMPARE(f.network.requests.size(), 2);
+    const QJsonObject tool = findMessage(f.lastMessages(), QStringLiteral("tool"),
+                                        QStringLiteral("call_ask"));
+    QVERIFY(!tool.isEmpty());
+    QCOMPARE(tool.value(QStringLiteral("content")).toString(), QStringLiteral("да"));
+    // Второй шаг закрылся финальным ответом — ход завершён, стадия «ответ».
+    QTRY_VERIFY(!f.chat->busy());
+    // Текст появляется чуть позже busy: блоки markdown считает пул агента.
+    QTRY_VERIFY(f.chat->debugDumpFeed().contains(QStringLiteral("готово")));
+}
+
+// «Пропустить» (пустая строка) — тоже tool-сообщение: без него шаг не поедет.
+void TestChatController::emptyAnswerIsSkipped()
+{
+    ChatFixture f;
+    f.network.replies = {chatReply("", {askUserCall(QStringLiteral("Править?"), {})}),
+                         chatReply(QStringLiteral("ладно"))};
+
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("привет")}});
+    QTRY_VERIFY(f.chat->promptPending());
+    const int row = f.promptRow();
+    f.chat->answerPrompt(row, QString());
+
+    QCOMPARE(f.role(row, ChatController::PromptAnswerRole).toString(), QString());
+    QCOMPARE(f.role(row, ChatController::PromptAnsweredRole).toBool(), true);
+    QTRY_COMPARE(f.network.requests.size(), 2);
+    const QJsonObject tool = findMessage(f.lastMessages(), QStringLiteral("tool"),
+                                        QStringLiteral("call_ask"));
+    QVERIFY(tool.value(QStringLiteral("content")).toString().contains(
+        QStringLiteral("без ответа")));
+    QTRY_VERIFY(!f.chat->busy());
+}
+
+// Вопрос без таймаута замораживал бы ход навсегда: по таймауту он закрывается
+// как пропущенный, а шаг продолжается сам.
+void TestChatController::timeoutSkipsQuestion()
+{
+    ChatFixture f(QByteArrayLiteral("1")); // CHUI_AI_PROMPT_TIMEOUT=1 с
+    QCOMPARE(f.chat->promptTimeoutMs(), 1000);
+    f.network.replies = {chatReply("", {askUserCall(QStringLiteral("Править?"),
+                                                  {QStringLiteral("да")})}),
+                         chatReply(QStringLiteral("действую сам"))};
+
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("привет")}});
+    QTRY_VERIFY(f.chat->promptPending());
+    const int row = f.promptRow();
+
+    QTRY_VERIFY_WITH_TIMEOUT(!f.chat->promptPending(), 5000);
+    QCOMPARE(f.role(row, ChatController::PromptAnsweredRole).toBool(), true);
+    QVERIFY(f.role(row, ChatController::PromptAnswerRole).toString().contains(
+        QStringLiteral("пропущено")));
+
+    QTRY_COMPARE(f.network.requests.size(), 2);
+    const QJsonObject tool = findMessage(f.lastMessages(), QStringLiteral("tool"),
+                                        QStringLiteral("call_ask"));
+    QVERIFY(tool.value(QStringLiteral("content")).toString().contains(
+        QStringLiteral("не ответил")));
+    QTRY_VERIFY(!f.chat->busy());
+}
+
+// Запоздавшее срабатывание таймера прошлого вопроса не должно закрывать
+// чужой вопрос: человек уже ответил, шаг поехал дальше — таймер, поставленный
+// первому вопросу, к этому моменту уже неактуален.
+void TestChatController::staleTimeoutDoesNotCloseQuestion()
+{
+    ChatFixture f;
+    f.network.replies = {chatReply(QString(), {askUserCall(QStringLiteral("Править?"),
+                                                          {QStringLiteral("да")})}),
+                         chatReply(QStringLiteral("готово"))};
+
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("привет")}});
+    QTRY_VERIFY(f.chat->promptPending());
+    const int row = f.promptRow();
+
+    // Чужое поколение — вопрос остаётся висящим, второй запрос не уходит.
+    QVERIFY(f.chat->debugFirePromptTimeout(true));
+    QVERIFY(f.chat->promptPending());
+    QCOMPARE(f.role(row, ChatController::PromptAnsweredRole).toBool(), false);
+    QCOMPARE(f.role(row, ChatController::PromptAnswerRole).toString(), QString());
+    QCOMPARE(f.network.requests.size(), 1);
+
+    // Своё поколение — закрывает вопрос как пропущенный и продолжает шаг.
+    QVERIFY(f.chat->debugFirePromptTimeout(false));
+    QVERIFY(!f.chat->promptPending());
+    QCOMPARE(f.role(row, ChatController::PromptAnsweredRole).toBool(), true);
+    QTRY_COMPARE(f.network.requests.size(), 2);
+    const QJsonObject tool = findMessage(f.lastMessages(), QStringLiteral("tool"),
+                                        QStringLiteral("call_ask"));
+    QVERIFY(tool.value(QStringLiteral("content")).toString().contains(
+        QStringLiteral("не ответил")));
+    QTRY_VERIFY(!f.chat->busy());
+    // Вопроса больше нет — запоздавшему таймеру закрывать нечего.
+    QVERIFY(!f.chat->debugFirePromptTimeout(true));
+}
+
+// ask_user рядом с write_file в одном шаге: второй вызов ждёт ответа и только
+// потом выполняется, а оба tool-сообщения уходят в порядке вызовов.
+void TestChatController::toolCallsAfterQuestionWaitTheirTurn()
+{
+    ChatFixture f;
+    const QString target = f.project.filePath(QStringLiteral("note.txt"));
+    f.network.replies = {
+        chatReply(QString(),
+                  {askUserCall(QStringLiteral("Писать?"), {QStringLiteral("да")}),
+                   toolCall(QStringLiteral("call_write"), QStringLiteral("write_file"),
+                            QJsonObject{{QStringLiteral("path"), QStringLiteral("note.txt")},
+                                        {QStringLiteral("content"), QStringLiteral("ok")}})}),
+        chatReply(QStringLiteral("записал"))};
+
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("пиши")}});
+    QTRY_VERIFY(f.chat->promptPending());
+    // Пока вопрос висит, write_file не выполняется.
+    QVERIFY(!QFile::exists(target));
+    QCOMPARE(f.network.requests.size(), 1);
+
+    const int row = f.promptRow();
+    f.chat->answerPrompt(row, QStringLiteral("да"));
+    QTRY_VERIFY(QFile::exists(target));
+    QFile written(target);
+    QVERIFY(written.open(QIODevice::ReadOnly));
+    QCOMPARE(QString::fromUtf8(written.readAll()), QStringLiteral("ok"));
+    written.close();
+
+    QTRY_COMPARE(f.network.requests.size(), 2);
+    const QJsonArray messages = f.lastMessages();
+    const QJsonObject asked = findMessage(messages, QStringLiteral("tool"),
+                                         QStringLiteral("call_ask"));
+    const QJsonObject wrote = findMessage(messages, QStringLiteral("tool"),
+                                         QStringLiteral("call_write"));
+    QVERIFY(!asked.isEmpty());
+    QVERIFY(!wrote.isEmpty());
+    // Порядок вызовов сохранён: ask_user идёт раньше write_file.
+    int askAt = -1;
+    int writeAt = -1;
+    for (int i = 0; i < messages.size(); ++i) {
+        const QString id = messages.at(i).toObject().value(QStringLiteral("tool_call_id")).toString();
+        if (id == QLatin1String("call_ask"))
+            askAt = i;
+        if (id == QLatin1String("call_write"))
+            writeAt = i;
+    }
+    QVERIFY(askAt >= 0 && writeAt > askAt);
+    QTRY_VERIFY(!f.chat->busy());
+}
+
+// Клик по уже закрытой карточке ничего не делает, а новый ход закрывает
+// висящий вопрос: карточка не должна остаться «живой» навсегда.
+void TestChatController::staleClickAndNewTurn()
+{
+    ChatFixture f;
+    f.network.replies = {chatReply("", {askUserCall(QStringLiteral("Править?"),
+                                                    {QStringLiteral("да")})}),
+                         chatReply(QStringLiteral("первый")),
+                         // Второй ход: снова вопрос, а затем — снятие и ответ.
+                         chatReply("", {askUserCall(QStringLiteral("И снова править?"),
+                                                    {QStringLiteral("нет")},
+                                                    QStringLiteral("call_ask_2"))}),
+                         chatReply(QStringLiteral("третий"))};
+
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("первый вопрос")}});
+    QTRY_VERIFY(f.chat->promptPending());
+    const int row = f.promptRow();
+    f.chat->answerPrompt(row, QStringLiteral("да"));
+    QTRY_VERIFY(!f.chat->busy());
+
+    // Повторный клик по закрытой строке — no-op: новых запросов не появляется.
+    const int before = f.network.requests.size();
+    f.chat->answerPrompt(row, QStringLiteral("ещё раз"));
+    QTest::qWait(50);
+    QCOMPARE(f.network.requests.size(), before);
+    QCOMPARE(f.role(row, ChatController::PromptAnswerRole).toString(), QStringLiteral("да"));
+
+    // Второй ход: вопрос висит, а новый вопрос человека снимает его.
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("второй ход")}});
+    QTRY_VERIFY(f.chat->promptPending());
+    const int second = f.promptRow();
+    QVERIFY(second > row);
+
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("третий ход")}});
+    QCOMPARE(f.role(second, ChatController::PromptAnsweredRole).toBool(), true);
+    QVERIFY(f.role(second, ChatController::PromptAnswerRole).toString().contains(
+        QStringLiteral("снят")));
+    QVERIFY(!f.chat->promptPending());
+    QTRY_VERIFY(!f.chat->busy());
+}
+
+// ── ask_user: вёрстка карточки вопроса ───────────────────────────────────────
+// Пиксельных тестов в проекте нет, поэтому карточка проверяется живьём:
+// qml/PromptCard.qml собирается в модуль ChuiIde (см. tests/CMakeLists.txt),
+// поднимается QML-движком без окна — и тест смотрит то, что иначе видно только
+// на снимке CHUI_DEBUG_SHOT: шапку с остатком времени, нумерацию вариантов,
+// поле ответа, подпись после ответа и то, что клик уходит сигналом.
+class TestPromptCard : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void pendingShowsQuestionOptionsAndCountdown();
+    void answeredHidesControlsAndShowsAnswer();
+    void answerAndSkipGoBySignals();
+};
+
+namespace {
+// Карточка из того же файла, что и в приложении: если вёрстка уедет,
+// тест это заметит — копии файла в тестах нет.
+struct Card
+{
+    QQmlEngine engine;
+    std::unique_ptr<QObject> object;
+    QQuickItem *item = nullptr;
+
+    bool open(const QVariantMap &props = QVariantMap())
+    {
+        // Тип берётся из модуля ChuiIde (qmldir собирается из qml/ приложения),
+        // а не по пути к файлу: так тест ловит и то, что карточка забыта в
+        // QML_FILES, и то, что она переименована.
+        QQmlComponent component(&engine);
+        component.setData(QByteArrayLiteral("import ChuiIde\nPromptCard {}"), QUrl());
+        object.reset(component.create());
+        if (!object) {
+            qWarning("PromptCard: %s", qUtf8Printable(component.errorString()));
+            return false;
+        }
+        item = qobject_cast<QQuickItem *>(object.get());
+        if (!item) {
+            qWarning("PromptCard: корень не Item (QQuickItem)");
+            return false;
+        }
+        object->setProperty("autoFocus", false);       // окна нет — фокус некуда
+        object->setProperty("width", 480);             // раскладка как в ленте
+        for (auto it = props.cbegin(); it != props.cend(); ++it)
+            object->setProperty(it.key().toUtf8().constData(), it.value());
+        return true;
+    }
+
+    QObject *child(const char *name) const
+    {
+        return item ? item->findChild<QObject *>(QString::fromLatin1(name)) : nullptr;
+    }
+
+    QString text(const char *name) const
+    {
+        QObject *obj = child(name);
+        return obj ? obj->property("text").toString() : QString();
+    }
+
+    bool visibleOf(const char *name) const
+    {
+        QObject *obj = child(name);
+        return obj ? obj->property("visible").toBool() : false;
+    }
+
+    // Варианты создаёт Repeater: у делегатов QObject-родитель — сам Repeater,
+    // поэтому findChild по карточке их не видит, а itemAt(count) — видит.
+    QObject *optionsRepeater() const { return child("promptOptions"); }
+
+    int optionCount() const
+    {
+        QObject *repeater = optionsRepeater();
+        return repeater ? repeater->property("count").toInt() : -1;
+    }
+
+    QObject *optionAt(int index) const
+    {
+        QObject *repeater = optionsRepeater();
+        QQuickItem *button = nullptr;
+        if (!repeater
+            || !QMetaObject::invokeMethod(repeater, "itemAt", Q_RETURN_ARG(QQuickItem *, button),
+                                          Q_ARG(int, index)))
+            return nullptr;
+        return button;
+    }
+};
+} // namespace
+
+// Открытая карточка: вопрос, нумерованные варианты, поле и обе кнопки,
+// а в шапке — пауза хода и остаток времени из модели.
+void TestPromptCard::pendingShowsQuestionOptionsAndCountdown()
+{
+    Card card;
+    QVERIFY(card.open({{QStringLiteral("question"), QStringLiteral("Править?")},
+                       {QStringLiteral("options"),
+                        QStringList{QStringLiteral("да"), QStringLiteral("нет"),
+                                    QStringLiteral("покажи план")}},
+                       {QStringLiteral("countdown"), QStringLiteral("осталось 14:59")}}));
+
+    QCOMPARE(card.text("promptQuestion"), QStringLiteral("Править?"));
+    QCOMPARE(card.text("promptHeader"),
+             QStringLiteral("вопрос агента · ждёт ответа · осталось 14:59"));
+
+    QCOMPARE(card.optionCount(), 3);
+    QObject *first = card.optionAt(0);
+    QObject *third = card.optionAt(2);
+    QVERIFY(first && third);
+    QCOMPARE(first->property("text").toString(), QStringLiteral("1. да"));
+    QCOMPARE(third->property("text").toString(), QStringLiteral("3. покажи план"));
+
+    // Свой ответ: поле и кнопки видны, подписи — как в карточке.
+    QVERIFY(card.visibleOf("promptOptionsFlow"));
+    QVERIFY(card.visibleOf("promptInputRow"));
+    QVERIFY(card.child("promptAnswer"));
+    QCOMPARE(card.text("promptSubmit"), QStringLiteral("Ответить"));
+    QCOMPARE(card.text("promptSkip"), QStringLiteral("Пропустить"));
+    // Подписи ответа у открытого вопроса нет.
+    QVERIFY(!card.visibleOf("promptAnswerLabel"));
+
+    // Без таймаута в шапке нет счётчика, но пауза названа.
+    Card noTimeout;
+    QVERIFY(noTimeout.open({{QStringLiteral("question"), QStringLiteral("Править?")}}));
+    QCOMPARE(noTimeout.text("promptHeader"),
+             QStringLiteral("вопрос агента · ждёт ответа"));
+}
+
+// Закрытая карточка: кнопки и поле убраны, вместо них — что выбрали.
+void TestPromptCard::answeredHidesControlsAndShowsAnswer()
+{
+    Card card;
+    QVERIFY(card.open({{QStringLiteral("question"), QStringLiteral("Править?")},
+                       {QStringLiteral("options"), QStringList{QStringLiteral("да")}},
+                       {QStringLiteral("answered"), true},
+                       {QStringLiteral("answer"), QStringLiteral("нет")},
+                       {QStringLiteral("countdown"), QStringLiteral("осталось 14:59")}}));
+
+    QCOMPARE(card.text("promptHeader"), QStringLiteral("вопрос агента"));
+    QVERIFY(!card.visibleOf("promptOptionsFlow"));
+    QVERIFY(!card.visibleOf("promptInputRow"));
+    QVERIFY(card.visibleOf("promptAnswerLabel"));
+    QCOMPARE(card.text("promptAnswerLabel"), QStringLiteral("→ нет"));
+
+    // Пропуск без ответа так и подписан: карточка не врёт о решении.
+    Card skipped;
+    QVERIFY(skipped.open({{QStringLiteral("answered"), true}}));
+    QCOMPARE(skipped.text("promptAnswerLabel"), QStringLiteral("→ без ответа"));
+}
+
+// Решение уходит сигналами: пустое поле не отправляется, вариант и «Ответить»
+// дают chosen, «Пропустить» — skipped. Сама карточка ничего не знает о модели.
+void TestPromptCard::answerAndSkipGoBySignals()
+{
+    Card card;
+    QVERIFY(card.open({{QStringLiteral("question"), QStringLiteral("Править?")},
+                       {QStringLiteral("options"),
+                        QStringList{QStringLiteral("да"), QStringLiteral("нет")}}}));
+    QSignalSpy chosen(card.object.get(), SIGNAL(chosen(QString)));
+    QSignalSpy skipped(card.object.get(), SIGNAL(skipped()));
+    QVERIFY(chosen.isValid());
+    QVERIFY(skipped.isValid());
+
+    // Пустое поле — не ответ: для него есть «Пропустить».
+    QMetaObject::invokeMethod(card.object.get(), "submit");
+    QCOMPARE(chosen.count(), 0);
+
+    card.child("promptAnswer")->setProperty("text", QStringLiteral("  свой ответ \n"));
+    QMetaObject::invokeMethod(card.object.get(), "submit");
+    QCOMPARE(chosen.count(), 1);
+    QCOMPARE(chosen.at(0).at(0).toString(), QStringLiteral("свой ответ"));
+    // Поле очищено: тот же текст не отправится дважды.
+    QCOMPARE(card.child("promptAnswer")->property("text").toString(), QString());
+
+    // Клик по варианту — тоже ответ, и уходит текстом варианта.
+    QObject *second = card.optionAt(1);
+    QVERIFY(second);
+    QMetaObject::invokeMethod(second, "clicked");
+    QCOMPARE(chosen.count(), 2);
+    QCOMPARE(chosen.at(1).at(0).toString(), QStringLiteral("нет"));
+
+    QMetaObject::invokeMethod(card.object.get(), "skip");
+    QCOMPARE(skipped.count(), 1);
+    QCOMPARE(chosen.count(), 2);     // пропуск — не ответ
+}
+
+// ---------------------------------------------------------------------------
+// Терминал: разбор потока байт и сетка экрана
+// ---------------------------------------------------------------------------
+
+namespace {
+
+QString screenLine(const VtScreen &screen, int row)
+{
+    QString text;
+    for (int column = 0; column < screen.columns(); ++column) {
+        const VtScreen::Cell cell = screen.cellAt(row, column);
+        if (cell.wide == 2)
+            continue;
+        const char32_t codepoint = cell.ch;
+        text += QString::fromUcs4(&codepoint, 1);
+    }
+    while (text.endsWith(QLatin1Char(' ')))
+        text.chop(1);
+    return text;
+}
+
+bool screenContains(const VtScreen &screen, const QString &needle)
+{
+    for (int row = 0; row < screen.rows(); ++row) {
+        if (screenLine(screen, row).contains(needle))
+            return true;
+    }
+    return false;
+}
+
+} // namespace
+
+class TestVtScreen : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void plainTextAndWrap();
+    void utf8SplitAcrossChunks();
+    void sgrAttributesAndColors();
+    void truecolorAndExtendedColors();
+    void cursorMovementAndErase();
+    void scrollbackKeepsHistory();
+    void alternateScreenRestoresMain();
+    void decGraphicsForBoxDrawing();
+    void deviceStatusReportReplies();
+    void oscSetsTitle();
+    void wideCharsOccupyTwoCells();
+    void eraseAndInsertShiftText();
+    void resizeKeepsScrollbackWidth();
+    void tabStopsMoveCursor();
+    void writeAfterLastColumnWaitsForWrap();
+};
+
+// Обычный текст переносится по границе последней колонки: на конце строки
+// курсор остаётся с флагом «перенос отложен», иначе перенос срабатывал бы
+// раньше времени и последняя колонка простаивала.
+void TestVtScreen::writeAfterLastColumnWaitsForWrap()
+{
+    VtScreen screen(3, 2);
+    screen.feedText(QStringLiteral("abc"));
+    QCOMPARE(screen.cursorRow(), 0);
+    QCOMPARE(screen.cursorColumn(), 2);
+
+    screen.feedText(QStringLiteral("d"));
+    QCOMPARE(screen.cursorRow(), 1);
+    QCOMPARE(screen.cursorColumn(), 1);
+    QCOMPARE(screenLine(screen, 0), QStringLiteral("abc"));
+    QCOMPARE(screenLine(screen, 1), QStringLiteral("d"));
+}
+
+void TestVtScreen::plainTextAndWrap()
+{
+    VtScreen screen(5, 2);
+    screen.feedText(QStringLiteral("abcdefg"));
+    QCOMPARE(screenLine(screen, 0), QStringLiteral("abcde"));
+    QCOMPARE(screenLine(screen, 1), QStringLiteral("fg"));
+}
+
+// UTF-8 может разрезаться между двумя read(): парсер обязан помнить
+// недописанный кодпоинт, иначе кириллица в выводе превратится в мусор.
+void TestVtScreen::utf8SplitAcrossChunks()
+{
+    VtScreen screen(10, 2);
+    const QByteArray encoded = QStringLiteral("ж").toUtf8();
+    QCOMPARE(encoded.size(), 2);
+    screen.feed(encoded.left(1));
+    QCOMPARE(screenLine(screen, 0), QString());
+    screen.feed(encoded.mid(1));
+    QCOMPARE(screenLine(screen, 0), QStringLiteral("ж"));
+
+    // А ещё ESC внутри недописанной последовательности не должен ломать парсер.
+    screen.feed(QByteArray::fromHex("d0"));
+    screen.feedText(QStringLiteral("ok"));
+    QCOMPARE(screenLine(screen, 0), QStringLiteral("жok"));
+}
+
+void TestVtScreen::sgrAttributesAndColors()
+{
+    VtScreen screen(10, 2);
+    screen.feedText(QStringLiteral("\x1b[1;31mX\x1b[0mY"));
+
+    const VtScreen::Cell bold = screen.cellAt(0, 0);
+    QVERIFY(bold.ch == U'X');
+    QVERIFY(bold.attrs & VtScreen::AttrBold);
+    QCOMPARE(int(bold.fg.kind), int(VtScreen::Color::Indexed));
+    QCOMPARE(int(bold.fg.index), 1);
+
+    const VtScreen::Cell plain = screen.cellAt(0, 1);
+    QVERIFY(plain.ch == U'Y');
+    QCOMPARE(int(plain.attrs), 0);
+    QCOMPARE(int(plain.fg.kind), int(VtScreen::Color::Default));
+}
+
+void TestVtScreen::truecolorAndExtendedColors()
+{
+    VtScreen screen(10, 2);
+    screen.feedText(QStringLiteral("\x1b[38;2;10;20;30mA\x1b[48;5;200mB"));
+
+    const VtScreen::Cell a = screen.cellAt(0, 0);
+    QCOMPARE(int(a.fg.kind), int(VtScreen::Color::Rgb));
+    QCOMPARE(int(a.fg.red), 10);
+    QCOMPARE(int(a.fg.green), 20);
+    QCOMPARE(int(a.fg.blue), 30);
+
+    const VtScreen::Cell b = screen.cellAt(0, 1);
+    QCOMPARE(int(b.bg.kind), int(VtScreen::Color::Indexed));
+    QCOMPARE(int(b.bg.index), 200);
+}
+
+void TestVtScreen::cursorMovementAndErase()
+{
+    VtScreen screen(10, 3);
+    screen.feedText(QStringLiteral("hello"));
+    screen.feedText(QStringLiteral("\x1b[2;3H")); // CUP: строка 2, колонка 3
+    QCOMPARE(screen.cursorRow(), 1);
+    QCOMPARE(screen.cursorColumn(), 2);
+
+    screen.feedText(QStringLiteral("\x1b[H\x1b[2J")); // домой + весь экран
+    QCOMPARE(screen.cursorRow(), 0);
+    QCOMPARE(screen.cursorColumn(), 0);
+    QCOMPARE(screenLine(screen, 0), QString());
+}
+
+void TestVtScreen::scrollbackKeepsHistory()
+{
+    VtScreen screen(5, 2);
+    screen.feedText(QStringLiteral("a\r\nb\r\nc"));
+    QCOMPARE(screen.scrollbackCount(), 1);
+    QCOMPARE(screenLine(screen, -1), QStringLiteral("a"));
+    QCOMPARE(screenLine(screen, 0), QStringLiteral("b"));
+    QCOMPARE(screenLine(screen, 1), QStringLiteral("c"));
+
+    screen.scrollBy(1);
+    QCOMPARE(screen.scrollOffset(), 1);
+    screen.scrollToBottom();
+    QCOMPARE(screen.scrollOffset(), 0);
+}
+
+void TestVtScreen::alternateScreenRestoresMain()
+{
+    VtScreen screen(10, 2);
+    screen.feedText(QStringLiteral("main"));
+    screen.feedText(QStringLiteral("\x1b[?1049h"));
+    QVERIFY(screen.alternateScreen());
+    QCOMPARE(screenLine(screen, 0), QString());
+
+    // Курсор при входе в альтернативный экран сохраняется (как в xterm):
+    // приложения сами делают clear+home, здесь повторяем этот шаг.
+    screen.feedText(QStringLiteral("\x1b[Halt"));
+    QCOMPARE(screenLine(screen, 0), QStringLiteral("alt"));
+
+    screen.feedText(QStringLiteral("\x1b[?1049l"));
+    QVERIFY(!screen.alternateScreen());
+    QCOMPARE(screenLine(screen, 0), QStringLiteral("main"));
+    QCOMPARE(screen.cursorColumn(), 4);
+}
+
+// htop/ncurses рисуют рамки через DEC special graphics — без этой таблицы
+// на экране получаются буквы q, x, l вместо линий.
+void TestVtScreen::decGraphicsForBoxDrawing()
+{
+    VtScreen screen(10, 2);
+    screen.feedText(QStringLiteral("\x1b(0q\x1b(Bq"));
+    QVERIFY(screen.cellAt(0, 0).ch == 0x2500); // ─
+    QVERIFY(screen.cellAt(0, 1).ch == U'q');
+}
+
+void TestVtScreen::deviceStatusReportReplies()
+{
+    VtScreen screen(10, 2);
+    screen.feedText(QStringLiteral("ab"));
+    screen.feedText(QStringLiteral("\x1b[6n"));
+    QCOMPARE(screen.takeReply(), QByteArrayLiteral("\x1b[1;3R"));
+    QCOMPARE(screen.takeReply(), QByteArray());
+
+    screen.feedText(QStringLiteral("\x1b[5n"));
+    QCOMPARE(screen.takeReply(), QByteArrayLiteral("\x1b[0n"));
+}
+
+void TestVtScreen::oscSetsTitle()
+{
+    VtScreen screen(10, 2);
+    screen.feedText(QStringLiteral("\x1b]0;hello\x07"));
+    QCOMPARE(screen.title(), QStringLiteral("hello"));
+
+    screen.feedText(QStringLiteral("\x1b]2;мир\x1b\\"));
+    QCOMPARE(screen.title(), QStringLiteral("мир"));
+}
+
+void TestVtScreen::wideCharsOccupyTwoCells()
+{
+    VtScreen screen(10, 2);
+    screen.feedText(QStringLiteral("中a"));
+    QCOMPARE(int(screen.cellAt(0, 0).wide), 1);
+    QCOMPARE(int(screen.cellAt(0, 1).wide), 2);
+    QVERIFY(screen.cellAt(0, 0).ch == 0x4E2D);
+    QVERIFY(screen.cellAt(0, 2).ch == U'a');
+    QCOMPARE(screen.cursorColumn(), 3);
+}
+
+void TestVtScreen::eraseAndInsertShiftText()
+{
+    VtScreen screen(6, 2);
+    screen.feedText(QStringLiteral("abcdef\x1b[H"));
+    screen.feedText(QStringLiteral("\x1b[2@")); // вставить две пустые ячейки
+    QCOMPARE(screenLine(screen, 0), QStringLiteral("  abcd"));
+    screen.feedText(QStringLiteral("\x1b[2P")); // удалить две ячейки
+    QCOMPARE(screenLine(screen, 0), QStringLiteral("abcd"));
+}
+
+void TestVtScreen::resizeKeepsScrollbackWidth()
+{
+    VtScreen screen(5, 2);
+    screen.feedText(QStringLiteral("a\r\nb\r\nc"));
+    QCOMPARE(screen.scrollbackCount(), 1);
+
+    screen.resize(8, 3);
+    QCOMPARE(screen.columns(), 8);
+    QCOMPARE(screen.rows(), 3);
+    QVERIFY(screen.cellAt(-1, 7).ch == U' ');
+
+    screen.resize(3, 2);
+    QCOMPARE(screen.columns(), 3);
+    QVERIFY(screen.cellAt(-1, 2).ch == U' ');
+    QVERIFY(screen.cellAt(-1, 3).ch == U' ');
+}
+
+void TestVtScreen::tabStopsMoveCursor()
+{
+    VtScreen screen(20, 1);
+    screen.feedText(QStringLiteral("\tX"));
+    QCOMPARE(screen.cursorColumn(), 9);
+    QVERIFY(screen.cellAt(0, 8).ch == U'X');
+}
+
+#if defined(Q_OS_UNIX)
+
+// ---------------------------------------------------------------------------
+// Псевдотерминал: проверка, что оболочка заводится в PTY и отдаёт вывод
+// ---------------------------------------------------------------------------
+
+class TestTerminalPty : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void processStreamsOutput();
+    void sessionEchoesTypedCommand();
+};
+
+void TestTerminalPty::processStreamsOutput()
+{
+    QVERIFY(TerminalProcess::supported());
+
+    TerminalProcess process;
+    QSignalSpy output(&process, &TerminalProcess::output);
+    QSignalSpy finished(&process, &TerminalProcess::finished);
+
+    QString error;
+    QVERIFY2(process.start(QStringLiteral("/bin/sh"),
+                           {QStringLiteral("-c"), QStringLiteral("printf chui-pty")},
+                           QDir::tempPath(), QProcessEnvironment::systemEnvironment(), 80, 24,
+                           &error),
+             qPrintable(error));
+    QVERIFY(process.isRunning());
+
+    QTRY_VERIFY_WITH_TIMEOUT(finished.count() > 0, 10000);
+    QByteArray collected;
+    for (const QList<QVariant> &args : output)
+        collected += args.at(0).toByteArray();
+    QVERIFY2(collected.contains("chui-pty"), collected.constData());
+    QCOMPARE(finished.at(0).at(0).toInt(), 0);
+}
+
+// Живая сессия: печатаем команду и ждём её эха и результата на экране.
+void TestTerminalPty::sessionEchoesTypedCommand()
+{
+    TerminalSession session;
+    session.setShell(QStringLiteral("/bin/sh"));
+    session.setWorkingDirectory(QDir::tempPath());
+    session.start();
+    QVERIFY2(session.running(), qPrintable(session.statusText()));
+
+    session.sendText(QStringLiteral("printf chui-echo\\n\n"));
+    QTRY_VERIFY_WITH_TIMEOUT(screenContains(*session.screen(), QStringLiteral("chui-echo")),
+                             10000);
+
+    session.sendText(QStringLiteral("exit\n"));
+    QTRY_VERIFY_WITH_TIMEOUT(!session.running(), 10000);
+    QCOMPARE(session.exitCode(), 0);
+}
+
+#endif // Q_OS_UNIX
+
+// Панель поиска по проекту: модель — тонкая обёртка над ProjectIndex, поэтому
+// проверяется то, чего у индекса нет: роли строк и абсолютный путь для перехода
+// к совпадению, победа последнего запроса и сброс строк.
+class TestProjectSearchModel : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void reportsRolesAndAbsolutePath();
+    void latestQueryWins();
+    void clearDropsRowsAndInFlight();
+};
+
+void TestProjectSearchModel::reportsRolesAndAbsolutePath()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(QDir(dir.path()).mkpath(QStringLiteral("sub")));
+    QVERIFY(!writeFile(dir, QStringLiteral("a.cpp"),
+                       QByteArrayLiteral("int alpha;\nint beta;\n"))
+                 .isEmpty());
+    QVERIFY(!writeFile(dir, QStringLiteral("sub/b.cpp"),
+                       QByteArrayLiteral("// alpha here\n"))
+                 .isEmpty());
+
+    ProjectIndex::invalidate();
+    ProjectSearchModel model;
+    model.setRootPath(dir.path());
+    model.setQuery(QStringLiteral("alpha"));
+    model.search();
+    QTRY_VERIFY_WITH_TIMEOUT(!model.searching(), 10000);
+    QCOMPARE(model.count(), 2);
+
+    // Порядок — как список путей индекса: сначала файл в корне, потом подкаталог.
+    const QModelIndex first = model.index(0, 0);
+    QCOMPARE(model.data(first, ProjectSearchModel::FileRole).toString(),
+             QStringLiteral("a.cpp"));
+    QCOMPARE(model.data(first, ProjectSearchModel::LineRole).toInt(), 1);
+    QCOMPARE(model.data(first, ProjectSearchModel::TextRole).toString(),
+             QStringLiteral("int alpha;"));
+    // Переход к строке идёт от абсолютного пути: относительный openPath() не
+    // поймёт — он считает его от рабочего каталога процесса.
+    QCOMPARE(model.data(first, ProjectSearchModel::PathRole).toString(),
+             QFileInfo(dir.filePath(QStringLiteral("a.cpp"))).absoluteFilePath());
+
+    // rowInfo — та же строка одним словарём (им пользуются клавиши в панели).
+    const QVariantMap info = model.rowInfo(1);
+    QCOMPARE(info.value(QStringLiteral("file")).toString(), QStringLiteral("sub/b.cpp"));
+    QCOMPARE(info.value(QStringLiteral("line")).toInt(), 1);
+    QCOMPARE(info.value(QStringLiteral("path")).toString(),
+             QFileInfo(dir.filePath(QStringLiteral("sub/b.cpp"))).absoluteFilePath());
+    QVERIFY(info.value(QStringLiteral("text")).toString().contains(QStringLiteral("alpha")));
+
+    // Индекс у строки вне диапазона — пусто, а не падение: QML может спросить
+    // строку, которую только что срезал лимит.
+    QVERIFY(model.rowInfo(99).isEmpty());
+    ProjectIndex::invalidate();
+}
+
+// Запрос, набранный поверх идущего поиска, должен победить: старый ответ
+// приходит с другим поколением и в модель не попадает.
+void TestProjectSearchModel::latestQueryWins()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(!writeFile(dir, QStringLiteral("a.cpp"),
+                       QByteArrayLiteral("int alpha;\nint beta;\n"))
+                 .isEmpty());
+
+    ProjectIndex::invalidate();
+    ProjectSearchModel model;
+    model.setRootPath(dir.path());
+    model.setQuery(QStringLiteral("alpha"));
+    model.search();
+    model.setQuery(QStringLiteral("beta"));
+    model.search();
+
+    QTRY_COMPARE_WITH_TIMEOUT(model.count(), 1, 10000);
+    QTRY_VERIFY_WITH_TIMEOUT(!model.searching(), 10000);
+    QCOMPARE(model.data(model.index(0, 0), ProjectSearchModel::TextRole).toString(),
+             QStringLiteral("int beta;"));
+    ProjectIndex::invalidate();
+}
+
+void TestProjectSearchModel::clearDropsRowsAndInFlight()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(!writeFile(dir, QStringLiteral("a.cpp"),
+                       QByteArrayLiteral("int alpha;\n"))
+                 .isEmpty());
+
+    ProjectIndex::invalidate();
+    ProjectSearchModel model;
+    model.setRootPath(dir.path());
+    model.setQuery(QStringLiteral("alpha"));
+    model.search();
+    // Сброс до ответа: строки не должны вернуться вместе с ответом.
+    model.clear();
+    QCOMPARE(model.count(), 0);
+    QTRY_VERIFY_WITH_TIMEOUT(!model.searching(), 10000);
+    QCOMPARE(model.count(), 0);
+    QVERIFY(!model.more());
+    QVERIFY(!model.listTruncated());
+
+    // Смена корня — тоже сброс: результаты принадлежат прежнему проекту.
+    model.setQuery(QStringLiteral("alpha"));
+    model.search();
+    QTRY_COMPARE_WITH_TIMEOUT(model.count(), 1, 10000);
+    model.setRootPath(QString());
+    QCOMPARE(model.count(), 0);
+    ProjectIndex::invalidate();
+}
+
 int main(int argc, char **argv)
 {
     // Без экрана: QClipboard на offscreen-платформе держит mime-данные в памяти.
@@ -944,6 +3063,40 @@ int main(int argc, char **argv)
         TestFileTools tools;
         failed += QTest::qExec(&tools, argc, argv);
     }
+    {
+        TestProjectIndex index;
+        failed += QTest::qExec(&index, argc, argv);
+    }
+    {
+        TestUsage usage;
+        failed += QTest::qExec(&usage, argc, argv);
+    }
+    {
+        TestProjectSearchModel search;
+        failed += QTest::qExec(&search, argc, argv);
+    }
+    {
+        TestModelCaps caps;
+        failed += QTest::qExec(&caps, argc, argv);
+    }
+    {
+        TestChatController chat;
+        failed += QTest::qExec(&chat, argc, argv);
+    }
+    {
+        TestPromptCard card;
+        failed += QTest::qExec(&card, argc, argv);
+    }
+    {
+        TestVtScreen screen;
+        failed += QTest::qExec(&screen, argc, argv);
+    }
+#if defined(Q_OS_UNIX)
+    {
+        TestTerminalPty pty;
+        failed += QTest::qExec(&pty, argc, argv);
+    }
+#endif
     return failed;
 }
 

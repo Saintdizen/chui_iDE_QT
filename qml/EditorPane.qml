@@ -15,6 +15,13 @@ Rectangle {
             editor.openFind()
     }
 
+    // Переход к строке из панели поиска по проекту: открытие файла — забота
+    // контроллера, редактор только ставит каретку.
+    function gotoLine(line) {
+        if (editor.visible)
+            editor.gotoLine(line)
+    }
+
     function focusEditor() {
         // Фокус нужен внутреннему TextEdit: у корневого CodeEditorItem
         // клавиатуру не перехватить, текст перестал бы набираться.

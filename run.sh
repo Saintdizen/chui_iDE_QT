@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
 # Собрать и запустить chui_iDE.
-#   ./run.sh                 # инкрементальная сборка (RelWithDebInfo) + запуск
+#   ./run.sh                      # инкрементальная сборка (RelWithDebInfo) + запуск
 #   BUILD_TYPE=Debug ./run.sh
-#   ./run.sh --rebuild       # с нуля
-#   ./run.sh --build-only    # только собрать
-#   ./run.sh --clean         # удалить build/ и выйти
+#   ./run.sh --rebuild            # с нуля
+#   ./run.sh --build-only         # только собрать
+#   ./run.sh --clean              # удалить build/ и выйти
+#   ./run.sh --no-tree-sitter     # скелет без AST: -DCHUI_WITH_TREE_SITTER=OFF
+#   ./run.sh --tree-sitter        # вернуть AST (по умолчанию ON)
+#   TREE_SITTER=OFF ./run.sh      # то же переменной окружения; пусто — как в кэше
+#   FETCHCONTENT_SOURCE_DIR_TS_CPP=/path ./run.sh   # локальные исходники, без сети
 # Аргументы после `--` уходят приложению.
 set -euo pipefail
 
@@ -13,14 +17,28 @@ cd "$(dirname "$(readlink -f "$0")")"
 BUILD_DIR="${BUILD_DIR:-build}"
 BUILD_TYPE="${BUILD_TYPE:-RelWithDebInfo}"
 
+# ON / OFF / пусто. Пусто — не трогать уже собранную конфигурацию.
+ts_want=""
+normalize_ts() {
+    case "${1^^}" in
+        '')             echo "" ;;
+        ON|1|TRUE|YES)  echo ON ;;
+        OFF|0|FALSE|NO) echo OFF ;;
+        *) echo "run.sh: TREE_SITTER=$1 — ожидается ON или OFF" >&2; exit 2 ;;
+    esac
+}
+[[ -n "${TREE_SITTER:-}" ]] && ts_want="$(normalize_ts "$TREE_SITTER")"
+
 clean_only=0 rebuild=0 build_only=0 app_args=()
 while (($#)); do
     case "$1" in
-        --clean)      clean_only=1 ;;
-        --rebuild)    rebuild=1 ;;
-        --build-only) build_only=1 ;;
-        --)           shift; app_args=("$@"); break ;;
-        *)            app_args+=("$1") ;;
+        --clean)          clean_only=1 ;;
+        --rebuild)        rebuild=1 ;;
+        --build-only)     build_only=1 ;;
+        --tree-sitter)    ts_want=ON ;;
+        --no-tree-sitter) ts_want=OFF ;;
+        --)               shift; app_args=("$@"); break ;;
+        *)                app_args+=("$1") ;;
     esac
     shift
 done
@@ -35,10 +53,64 @@ if (( rebuild )); then
     rm -rf -- "$BUILD_DIR"
 fi
 
+# FetchContent-переменные окружения пробрасываем в кэш: офлайн-сборка
+# обходится без правки CMakeLists и без сети.
+fetch_args=()
+while IFS= read -r name; do
+    case "$name" in
+        FETCHCONTENT_SOURCE_DIR_*|FETCHCONTENT_FULLY_DISCONNECTED|FETCHCONTENT_UPDATES_DISCONNECTED)
+            [[ -n "${!name}" ]] && fetch_args+=("-D$name=${!name}") ;;
+    esac
+done < <(compgen -e)
+
+cache_get() {  # $1 — имя переменной кэша
+    sed -n "s/^$1:[A-Za-z]*=//p" "$BUILD_DIR/CMakeCache.txt" 2>/dev/null | head -n1
+}
+
+configure_log="$BUILD_DIR/configure.log"
+
+# Переконфигурируем, только если кэша нет или запрошенное отличается от него
+# (иначе -D молча терялся бы: cmake зовётся не на каждый запуск).
+need_configure=0
 if [[ ! -f "$BUILD_DIR/CMakeCache.txt" ]]; then
-    if command -v ninja >/dev/null 2>&1; then gen=(-G Ninja); else gen=(); fi
-    echo "==> configure ($BUILD_TYPE, $BUILD_DIR)"
-    cmake -S . -B "$BUILD_DIR" "${gen[@]}" -DCMAKE_BUILD_TYPE="$BUILD_TYPE"
+    need_configure=1
+else
+    if [[ -n "$ts_want" && "$ts_want" != "$(cache_get CHUI_WITH_TREE_SITTER)" ]]; then
+        need_configure=1
+    fi
+    for arg in "${fetch_args[@]}"; do
+        key="${arg%%=*}"; key="${key#-D}"
+        [[ "${arg#*=}" == "$(cache_get "$key")" ]] || need_configure=1
+    done
+fi
+
+configure() {  # $1 — CHUI_WITH_TREE_SITTER ("" — оставить как в кэше)
+    local ts="$1" args=(-S . -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE="$BUILD_TYPE")
+    if [[ ! -f "$BUILD_DIR/CMakeCache.txt" ]] && command -v ninja >/dev/null 2>&1; then
+        args+=(-G Ninja)
+    fi
+    [[ -n "$ts" ]] && args+=("-DCHUI_WITH_TREE_SITTER=$ts")
+    args+=("${fetch_args[@]}")
+    echo "==> configure ($BUILD_TYPE, $BUILD_DIR${ts:+, tree-sitter=$ts})"
+    mkdir -p "$BUILD_DIR"
+    cmake "${args[@]}" 2>&1 | tee "$configure_log"
+}
+
+if (( need_configure )); then
+    ts_eff="$ts_want"
+    [[ -z "$ts_eff" && ! -f "$BUILD_DIR/CMakeCache.txt" ]] && ts_eff=ON
+    if ! configure "$ts_eff"; then
+        # Похоже на отсутствие сети при скачивании tree-sitter — повторяем
+        # без AST, чтобы редактор всё равно собрался (скелет будет эвристикой).
+        if [[ "$ts_eff" == ON ]] && grep -qiE 'failed to download|could not resolve|resolve host|curl|ssl|timeout|download' "$configure_log"; then
+            echo "!! не удалось скачать tree-sitter (нет сети?) — повторяю с CHUI_WITH_TREE_SITTER=OFF" >&2
+            echo "!! локальные исходники: FETCHCONTENT_SOURCE_DIR_TS_CPP=/path ... ./run.sh" >&2
+            configure OFF || { tail -n 30 "$configure_log" >&2; exit 1; }
+        else
+            tail -n 30 "$configure_log" >&2
+            exit 1
+        fi
+    fi
 fi
 
 echo "==> build"

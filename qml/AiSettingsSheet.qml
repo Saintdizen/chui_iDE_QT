@@ -21,6 +21,9 @@ AppDialog {
     // Понимает ли модель картинки. Черновик, как и остальные поля: уходит
     // в ChatController только по «Сохранить».
     property bool draftVision: false
+    // Тумблер трогали руками. Нетронутый не сохраняется: иначе «Сохранить»
+    // затирало бы флаг, выставленный по ответу /models.
+    property bool draftVisionTouched: false
 
     // Список моделей меняется: живой /models отдаёт deepseek-flash и
     // deepseek-v4-pro — эти два запасных, настоящие
@@ -61,6 +64,7 @@ AppDialog {
         draftMaxTokens = ChatController.maxTokens;
         draftTemperature = ChatController.temperature;
         draftVision = ChatController.vision;
+        draftVisionTouched = false;
         ChatController.setSettingsNote("");
 
         // Список моделей ещё не знаем — спрашиваем /models, чтобы не показывать
@@ -75,7 +79,9 @@ AppDialog {
                                      draftMaxTokens, draftTemperature);
         // Vision — отдельный флаг, а не поле модели: applySettings пишет
         // настройки целиком, поэтому порядок важен (сначала он, потом флаг).
-        ChatController.vision = draftVision;
+        // Нетронутый тумблер не переписываем — см. draftVisionTouched.
+        if (draftVisionTouched)
+            ChatController.vision = draftVision;
     }
 
     ColumnLayout {
@@ -336,9 +342,17 @@ AppDialog {
 
                 Label {
                     Layout.fillWidth: true
-                    text: sheet.draftVision
-                          ? "Картинки из композера уходят в запрос отдельными частями vision."
-                          : "Картинки из композера в запрос не уходят — модель без vision ответит 400."
+                    text: {
+                        const state = sheet.draftVision
+                                    ? "Картинки из композера уходят в запрос отдельными частями vision."
+                                    : "Картинки из композера в запрос не уходят — модель без vision ответит 400.";
+                        // Флаг мог прийти из /models: сервер сам сообщил возможности
+                        // модели. Ручное переключение его перекрывает.
+                        if (ChatController.visionAuto
+                                && sheet.draftVision === ChatController.vision)
+                            return state + " Выставлено по ответу /models; переключение руками главнее.";
+                        return state;
+                    }
                     color: Theme.textTertiary
                     font.pixelSize: 10
                     wrapMode: Text.Wrap
@@ -348,7 +362,10 @@ AppDialog {
             CheckBox {
                 text: sheet.draftVision ? "включено" : "выключено"
                 checked: sheet.draftVision
-                onToggled: sheet.draftVision = checked
+                onToggled: {
+                    sheet.draftVision = checked;
+                    sheet.draftVisionTouched = true;
+                }
             }
         }
 

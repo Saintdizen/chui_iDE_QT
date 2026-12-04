@@ -53,6 +53,10 @@ AiSettings AiSettings::load()
     settings.density = normalizeDensity(ini.value(QStringLiteral("density")).toString());
     if (ini.contains(QStringLiteral("vision")))
         settings.vision = ini.value(QStringLiteral("vision")).toBool();
+    // Ключа visionManual в старых файлах нет. Считать любое сохранённое
+    // значение ручным нельзя: save() писал vision всегда, и подстановка из
+    // /models оказалась бы выключена у всех навсегда. По умолчанию false.
+    settings.visionManual = ini.value(QStringLiteral("visionManual")).toBool();
     ini.endGroup();
 
     while (settings.baseUrl.endsWith(QLatin1Char('/')))
@@ -80,6 +84,7 @@ void AiSettings::save() const
     ini.setValue(QStringLiteral("effort"), normalizeEffort(effort));
     ini.setValue(QStringLiteral("density"), normalizeDensity(density));
     ini.setValue(QStringLiteral("vision"), vision);
+    ini.setValue(QStringLiteral("visionManual"), visionManual);
     ini.endGroup();
     ini.sync();
 
@@ -119,6 +124,8 @@ AiSettings AiSettings::fromEnvironment()
     if (!vision.isEmpty()) {
         settings.vision = vision == QLatin1String("1") || vision == QLatin1String("true")
                           || vision == QLatin1String("yes") || vision == QLatin1String("on");
+        // Окружение — явное указание человека: сервер его не перекрывает.
+        settings.visionManual = true;
     }
     return settings;
 }

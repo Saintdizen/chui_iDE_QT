@@ -115,10 +115,22 @@ int main(int argc, char *argv[])
     const bool debugMenu = qEnvironmentVariableIsSet("CHUI_DEBUG_MENU");
     // CHUI_DEBUG_CTX=1 — перед снимком открыть контекстное меню дерева проекта.
     const bool debugCtx = qEnvironmentVariableIsSet("CHUI_DEBUG_CTX");
+    // CHUI_DEBUG_QUIT=1 — нажать «Выход» до снимка: с CHUI_DEBUG_AI_FEED=prompt
+    // проверяется предупреждение о висящем ask_user (в логе — QUIT deferred=1,
+    // на снимке — диалог). Без висящего вопроса окно закрылось бы сразу.
+    const bool debugQuit = qEnvironmentVariableIsSet("CHUI_DEBUG_QUIT");
+    // CHUI_DEBUG_TERMINAL=1 — открыть нижнюю панель терминала перед снимком:
+    // проверка вёрстки островка и того, что оболочка стартует в PTY.
+    const bool debugTerminal = qEnvironmentVariableIsSet("CHUI_DEBUG_TERMINAL");
+    // CHUI_DEBUG_SEARCH="запрос" — открыть панель поиска по проекту с готовым
+    // запросом: вёрстку списка результатов в offscreen мышью не набрать (без
+    // запроса панель показывает только подсказку о Ctrl+Shift+F).
+    const QString debugSearch = qEnvironmentVariable("CHUI_DEBUG_SEARCH");
 
     // CHUI_DEBUG_SHOT=<файл.png>: снять окно после отрисовки и выйти — для
     // пиксельных проверок верстки без ручного скриншота.
-    if (qEnvironmentVariableIsSet("CHUI_DEBUG_SHOT") || debugMenu || debugCtx) {
+    if (qEnvironmentVariableIsSet("CHUI_DEBUG_SHOT") || debugMenu || debugCtx || debugQuit
+        || debugTerminal || !debugSearch.isEmpty()) {
         QString shotPath = qEnvironmentVariable("CHUI_DEBUG_SHOT");
         if (shotPath.isEmpty())
             shotPath = QStringLiteral("/tmp/chui_menu.png");
@@ -138,9 +150,58 @@ int main(int argc, char *argv[])
                 }
             });
         }
-        QTimer::singleShot(1500, &app, [&engine, &app, shotPath]() {
+        if (debugTerminal) {
+            QTimer::singleShot(700, &app, [&engine]() {
+                for (QObject *root : engine.rootObjects()) {
+                    if (root->metaObject()->indexOfMethod("toggleTerminal()") >= 0)
+                        QMetaObject::invokeMethod(root, "toggleTerminal");
+                }
+            });
+        }
+        if (!debugSearch.isEmpty()) {
+            QTimer::singleShot(700, &app, [&engine, debugSearch]() {
+                for (QObject *root : engine.rootObjects()) {
+                    if (root->metaObject()->indexOfMethod("openProjectSearchWith(QVariant)") >= 0)
+                        QMetaObject::invokeMethod(root, "openProjectSearchWith",
+                                                  Q_ARG(QVariant, debugSearch));
+                }
+            });
+        }
+        // CHUI_DEBUG_SEARCH_OPEN=1 — открыть первое совпадение: проверка
+        // перехода к строке без клика мышью (offscreen его не сделать).
+        if (!debugSearch.isEmpty() && qEnvironmentVariableIsSet("CHUI_DEBUG_SEARCH_OPEN")) {
+            QTimer::singleShot(1700, &app, [&engine]() {
+                for (QObject *root : engine.rootObjects()) {
+                    if (root->metaObject()->indexOfMethod("activateFirstSearchResult()") >= 0)
+                        QMetaObject::invokeMethod(root, "activateFirstSearchResult");
+                }
+            });
+        }
+        if (debugQuit) {
+            QTimer::singleShot(900, &app, [&engine]() {
+                for (QObject *root : engine.rootObjects()) {
+                    if (root->metaObject()->indexOfMethod("requestQuit()") < 0)
+                        continue;
+                    QVariant deferred;
+                    const bool ok = QMetaObject::invokeMethod(
+                        root, "requestQuit", Q_RETURN_ARG(QVariant, deferred));
+                    qInfo("QUIT requestQuit ok=%d deferred=%d", int(ok),
+                          int(deferred.toBool()));
+                }
+            });
+        }
+        // С поиском ждём дольше: пауза-дребезг плюс сам проход по дереву.
+        const int shotDelay = debugSearch.isEmpty() ? 1500 : 2400;
+        QTimer::singleShot(shotDelay, &app, [&engine, &app, shotPath]() {
             for (QObject *root : engine.rootObjects()) {
                 if (auto *window = qobject_cast<QQuickWindow *>(root)) {
+                    // Строка каретки — единственный признак, что переход из
+                    // панели поиска сработал: в логе видно EDITOR cursorLine=…
+                    if (QObject *editor = window->findChild<QObject *>(
+                            QStringLiteral("codeEditor"), Qt::FindChildrenRecursively)) {
+                        qInfo("EDITOR cursorLine=%d",
+                              editor->property("cursorLine").toInt());
+                    }
                     const QImage shot = window->grabWindow();
                     qInfo("SHOT %s %dx%d saved=%d", qUtf8Printable(shotPath), shot.width(),
                           shot.height(), int(shot.save(shotPath)));
@@ -181,9 +242,14 @@ int main(int argc, char *argv[])
     // CHUI_DEBUG_AI_DUMP=<файл|->: дождаться ответа агента, распечатать ленту
     // в порядке строк и выйти. Машинная проверка шагового цикла: карточки
     // инструментов и текст ответа должны идти в том порядке, в каком их читают.
+    // CHUI_DEBUG_AI_DUMP_MS — сколько ждать до дампа: с локальной заглушкой
+    // хватает 6 с по умолчанию, а живому провайдеру (ask_user и второй шаг)
+    // нужно больше.
     const QString debugAiDump = qEnvironmentVariable("CHUI_DEBUG_AI_DUMP");
+    const int debugAiDumpMs = qEnvironmentVariableIntValue("CHUI_DEBUG_AI_DUMP_MS");
     if (!debugAiDump.isEmpty()) {
-        QTimer::singleShot(6000, &app, [&engine, &app, debugAiDump]() {
+        QTimer::singleShot(debugAiDumpMs > 0 ? debugAiDumpMs : 6000, &app,
+                           [&engine, &app, debugAiDump]() {
             QString text;
             if (auto *chat = engine.singletonInstance<ChatController *>(
                     QStringLiteral("ChuiIde"), QStringLiteral("ChatController")))

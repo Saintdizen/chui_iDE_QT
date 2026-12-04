@@ -24,8 +24,11 @@ struct AiSettings
     QString density = QStringLiteral("balanced");
     // Понимает ли модель картинки (vision). По id не угадывается: сервер без
     // поддержки изображений отвечает 400 на часть image_url, а локальная
-    // llava — понимает. Поэтому ручной флаг, по умолчанию выключен.
+    // llava — понимает. Флаг подставляется из ответа /models, если сервер
+    // сообщает возможности модели (см. ModelCaps); ручной выбор человека
+    // главнее: visionManual = true — и сервер флаг больше не перекрывает.
     bool vision = false;
+    bool visionManual = false;
 
     static QString normalizeMode(const QString &value);
     static QString normalizeAccess(const QString &value);

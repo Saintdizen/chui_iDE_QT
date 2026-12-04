@@ -14,10 +14,12 @@
 // Без ключа и без своей базы панель не молчит: на вопрос приходит подсказка,
 // как её подключить.
 #include "ai/AiSettings.h"
+#include "ai/ChatUsage.h"
 
 #include <QAbstractListModel>
 #include <QByteArray>
 #include <QElapsedTimer>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QQmlEngine>
@@ -58,8 +60,13 @@ class ChatController : public QAbstractListModel
 
     // Понимает ли выбранная модель картинки (vision). По имени id не угадать:
     // OpenAI-совместимый сервер без vision отвечает 400 на часть image_url,
-    // а локальная llava — понимает. Поэтому ручной флаг, по умолчанию выкл.
+    // а локальная llava — понимает. Флаг подставляется из ответа /models,
+    // если сервер сообщает возможности модели (ModelCaps), а ручной выбор
+    // человека главнее — см. visionAuto.
     Q_PROPERTY(bool vision READ vision WRITE setVision NOTIFY settingsChanged)
+    // true — флаг vision выставлен по ответу /models, а не руками: ручной
+    // тумблер его перекрывает и запоминается (AiSettings::visionManual).
+    Q_PROPERTY(bool visionAuto READ visionAuto NOTIFY settingsChanged)
     // Корень открытого проекта: инструменты агента работают только внутри него.
     // Пустая строка — проекта нет, режим «Агент» отвечает обычным текстом.
     Q_PROPERTY(QString projectRoot READ projectRoot WRITE setProjectRoot NOTIFY projectRootChanged)
@@ -78,13 +85,16 @@ class ChatController : public QAbstractListModel
     // Токены текущего хода: после первого ответа — usage сервера, до него —
     // оценка вложений (картинки). Живёт по ходу и сбрасывается новым вопросом.
     Q_PROPERTY(int turnTokens READ turnTokens NOTIFY turnUsageChanged)
-    // Готовая строка для UI: «ход: 1234 ток. (900 → 334) · вложения ≈ 170».
-    // Считается здесь, а не в QML: формат должен совпадать с логом.
+    // Готовая строка для UI: «ход: 1234 ток. (900 → 334 · из кэша 800) ·
+    // вложения ≈ 170». Считается в ChatUsage, а не в QML: формат должен
+    // совпадать с строкой шага и с логом.
     Q_PROPERTY(QString turnUsageText READ turnUsageText NOTIFY turnUsageChanged)
 
 public:
     enum Roles {
-        KindRole = Qt::UserRole + 1, // user | assistant | notice | tool | prompt | error
+        // user | assistant | notice | tool | prompt | error | usage.
+        // usage — цена одного шага (строка вида «шаг 2 · 812 ток.»).
+        KindRole = Qt::UserRole + 1,
         TextRole,
         ThinkingRole, // reasoning_content у размышляющей модели (может быть пустым)
         PendingRole, // true, пока ответ на это сообщение ещё не пришёл
@@ -103,6 +113,11 @@ public:
         PromptOptionsRole,  // готовые варианты ответа (кнопки)
         PromptAnsweredRole, // вопрос уже закрыт (ответили, пропустили, отменили)
         PromptAnswerRole,   // что выбрал/написал пользователь
+        // Готовый остаток времени на ответ («осталось 14:59»; пусто — таймаута
+        // нет или вопрос закрыт). Строку собирает модель, а не QML: во-первых,
+        // формат должен совпадать со statusText, во-вторых, таймер на строке
+        // с reuseItems переехал бы на чужой вопрос.
+        PromptCountdownRole,
     };
 
     // Готовый к показу вывод инструмента. Собирается в потоке агента
@@ -145,6 +160,7 @@ public:
     QString effort() const { return m_settings.effort; }
     QString density() const { return m_settings.density; }
     bool vision() const { return m_settings.vision; }
+    bool visionAuto() const { return !m_settings.visionManual && visionKnown(); }
     QString projectRoot() const { return m_projectRoot; }
     void setProjectRoot(const QString &root);
     void setMode(const QString &mode);
@@ -185,11 +201,24 @@ public:
     // «пользователь не ответил», иначе следующий шаг упрётся в tool_calls
     // без ответа. Строка проверяется: клик по чужой/закрытой карточке — no-op.
     Q_INVOKABLE void answerPrompt(int row, const QString &answer);
+    // Сколько ждём ответа на ask_user, прежде чем пропустить вопрос (мс).
+    // 0 — ждать сколько угодно. Задаётся окружением CHUI_AI_PROMPT_TIMEOUT
+    // (секунды), по умолчанию 15 минут: висящий без таймаута вопрос
+    // замораживает ход навсегда (busy = false, шаг не продолжается).
+    int promptTimeoutMs() const { return m_promptTimeoutMs; }
+    // Подмена транспорта (тесты): контроллер общается с API через этот
+    // менеджер. nullptr — вернуть свой. Владение остаётся у вызывающего,
+    // поэтому объект обязан жить дольше контроллера.
+    void setTransport(QNetworkAccessManager *manager);
     // Отладочный вход: вставить готовое сообщение без сети (CHUI_DEBUG_AI_TEXT).
     Q_INVOKABLE int debugAppend(const QString &kind, const QString &text);
     // Отладочный вход: ответить на висящий ask_user, не кликая карточку
     // (CHUI_DEBUG_AI_ANSWER). false — вопроса сейчас нет.
     Q_INVOKABLE bool debugAnswerPrompt(const QString &answer);
+    // Отладочный вход: сработать таймаутом ask_user, не дожидаясь часов.
+    // stale = true — событие от прошлого вопроса: оно обязано быть
+    // проигнорировано, иначе запоздавший таймаут закрыл бы чужой вопрос.
+    Q_INVOKABLE bool debugFirePromptTimeout(bool stale);
     // Отладочная лента (CHUI_DEBUG_AI_FEED=1): все виды записей без сети —
     // для пиксельных проверок вёрстки вместе с CHUI_DEBUG_SHOT.
     Q_INVOKABLE void debugSeedFeed();
@@ -264,6 +293,23 @@ private:
     void startAskUser(const QJsonObject &call, const QJsonObject &arguments);
     // Закрыть висящий вопрос: ответ, «пропустить» или отмену хода.
     void closePrompt(const QString &answer);
+    // Общий хвост закрытия вопроса: карточка получает подпись для показа,
+    // а шаговый цикл — tool-сообщение с тем же смыслом, после чего шаг
+    // продолжается с того же места очереди. Используется и ответом человека,
+    // и таймаутом (у него подпись и текст разведены).
+    void finishPrompt(const QString &toolContent, const QString &cardAnswer);
+    // Таймаут вопроса: вопрос закрывается как пропущенный, ход продолжается.
+    // seq — поколение вопроса, которому ставился таймер: срабатывание от
+    // прошлого вопроса (человек ответил, а следующий уже спросил) игнорируется.
+    void timeoutPrompt(quint64 seq);
+    // Тик остатка времени: раз в секунду уменьшает его и обновляет карточку
+    // со statusText. Пока вопроса нет — таймер стоит (см. startAskUser).
+    void tickPrompt();
+    // Остаток времени готовой строкой для карточки и статуса.
+    QString promptCountdownText() const;
+    // Статус паузы вопроса: с таймаутом — с остатком времени, без — просто
+    // «ждёт ответа».
+    QString promptWaitStatus() const;
     // Единая точка записи текста: текст и его блоки не должны разъезжаться.
     void setMessageText(int row, const QString &text, const QString &thinking = QString(),
                         bool pending = false, int thinkingMs = 0);
@@ -280,7 +326,13 @@ private:
     void setTurnPhase(const QString &phase);
     QString defaultStatus() const;
     // usage из ответа сервера: копится по шагам хода, сбрасывается в beginTurn.
-    void addUsage(const QJsonObject &root);
+    // Возвращает разобранный usage этого шага — из него собирается строка шага.
+    ChatUsage::Usage addUsage(const QJsonObject &root);
+    // Сервер сообщил возможности модели в /models — подставить флаг vision,
+    // если человек его не выставлял. true — значение изменилось.
+    bool applyServerVision();
+    // true — про выбранную модель сервер сказал, понимает ли она картинки.
+    bool visionKnown() const;
     QByteArray buildBody() const;
     // Шаговый цикл агента: один запрос — либо tool_calls, либо финальный ответ.
     void postStep();
@@ -321,6 +373,9 @@ private:
     // run_command: вывод бывает в сотни килобайт — карточка готовится в фоне,
     // шаговый цикл продолжается из finished (порядок шага не меняется).
     void completeCallAsync(const QJsonObject &call, const QString &output, int elapsedMs, bool ok);
+    // Учитывает вывод инструмента для замера по usage (лог BUDGET):
+    // сколько байт и токенов реально ушло модели за текущий шаг.
+    void noteToolOutput(const QString &name, const QString &content);
     // Пустая строка — команду запускать можно, иначе причина отказа.
     QString commandRefusal(const QString &command) const;
     void startCommand(const QString &command, const QJsonObject &call, int timeoutMs);
@@ -355,13 +410,32 @@ private:
     // шаг не продолжается: ответ пользователя и есть вывод инструмента.
     int m_promptRow = -1;
     QJsonObject m_pendingCall;
+    // Таймаут висящего вопроса: без него ход замирает навсегда (см. startAskUser).
+    int m_promptTimeoutMs = 0;
+    // Поколение вопроса: таймер ставится на номер, поэтому запоздавшее
+    // срабатывание прошлого вопроса не закроет следующий (см. timeoutPrompt).
+    quint64 m_promptSeq = 0;
+    // Остаток времени на ответ, секунды. -1 — таймаута нет (или вопрос закрыт).
+    // Тикает m_promptTick: карточка показывает его, пока ждёт ответа.
+    int m_promptSecondsLeft = -1;
+    QTimer *m_promptTick = nullptr;
 
-    // Токены хода: usage сервера по шагам (prompt/completion) плюс оценка
+    // Токены хода: usage сервера по шагам (prompt/completion/кэш) плюс оценка
     // вложений — она нужна, пока ответа ещё нет. Оценка не суммируется с usage:
     // серверный prompt_tokens картинки уже включает.
-    int m_promptTokens = 0;
-    int m_completionTokens = 0;
+    ChatUsage::Usage m_turnUsage;
+    ChatUsage::Usage m_stepUsage;
     int m_attachmentTokens = 0;
+    // Замер цены вывода инструментов (TASKS.md, пороги read_file/skeleton):
+    // что ушло модели за шаг и какой был prompt у предыдущего запроса — их
+    // разница и есть фактическая цена вывода в токенах (лог BUDGET).
+    QStringList m_toolNames;
+    int m_toolOutBytes = 0;
+    int m_toolOutTokens = 0;
+    int m_prevPrompt = 0;
+    // Возможности моделей из последнего ответа /models: id -> понимает ли
+    // картинки. Пусто — сервер ничего не сообщил, флаг vision остаётся ручным.
+    QHash<QString, bool> m_modelCaps;
 
     // Живая команда: указатель нужен, чтобы таймаут и cancel() могли убить
     // процесс, а не только оборвать HTTP-ответ.
@@ -377,12 +451,19 @@ private:
     // результат устарел (нажали «стоп» или начался новый ход). Указатель на
     // задачу для этого не годится — брошенные задачи доживают в пуле потоков.
     quint64 m_toolSeq = 0;
+    // Отпечатки последнего чтения: путь от корня -> sha1, который модель видела
+    // (см. FileTools::Context::readStamps). Нужны, чтобы правка без base_sha1
+    // не легла поверх файла, изменённого после чтения командой run_command.
+    QHash<QString, QString> m_readStamps;
 
     // Свой пул агента: файловые инструменты и подготовка ленты не занимают
     // глобальный пул QtConcurrent (там же могут считаться чужие задачи) — и
     // наоборот, чужое не тормозит агента. Один поток: вызовы шага идут по очереди.
     QThreadPool *m_agentPool = nullptr;
 
+    // Свой менеджер создаётся всегда: транспорт можно подменить (тесты),
+    // и тогда m_network указывает на подмену, а свой остаётся для возврата.
+    QNetworkAccessManager *m_ownedNetwork = nullptr;
     QNetworkAccessManager *m_network = nullptr;
     QNetworkReply *m_reply = nullptr;
     QNetworkReply *m_probe = nullptr;

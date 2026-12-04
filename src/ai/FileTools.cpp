@@ -1,8 +1,10 @@
 #include "ai/FileTools.h"
 
+#include "ai/ProjectIndex.h"
+#include "ai/Skeleton.h"
+
 #include <QCryptographicHash>
 #include <QDir>
-#include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
@@ -11,6 +13,10 @@
 
 namespace FileTools {
 namespace {
+
+// Сколько совпадений отдаёт search_text: больше модель всё равно не читает,
+// а контекст шага дорожает с каждой строкой.
+constexpr int kSearchHits = 60;
 
 // Сколько текста уходит модели, а не в карточку: мегабайтный лог не должен
 // превратить шаг агента в дорогой запрос.
@@ -37,15 +43,29 @@ QString toLf(const QString &text)
     return normalized;
 }
 
-bool isNoisyDir(const QString &dirPath)
+// Ключ журнала чтения: путь так, как его видит модель, — относительно корня.
+// Модель может передать и абсолютный путь, и «./src/a.cpp»: ключ один.
+QString journalKey(const QString &root, const QString &filePath)
 {
-    static const QStringList skip{QStringLiteral("/.git"), QStringLiteral("/build"),
-                                  QStringLiteral("/.cache")};
-    for (const QString &part : skip) {
-        if (dirPath.contains(part))
-            return true;
+    return QDir(QDir(root).absolutePath()).relativeFilePath(filePath);
+}
+
+// Отпечаток защищает только от гонки с инструментами: файл могла изменить
+// команда (`git checkout`, скрипт) уже после read_file, и base_sha1 у модели
+// устарел бы — а без base_sha1 правка молча легла бы поверх чужого
+// содержимого. Поэтому сверяем диск с отпечатком последнего чтения из
+// журнала, даже если base_sha1 не передан.
+QString staleRead(const Context &context, const QString &key, const QString &disk)
+{
+    const auto it = context.readStamps.constFind(key);
+    if (it == context.readStamps.constEnd()
+        || it.value().compare(disk, Qt::CaseInsensitive) == 0) {
+        return QString();
     }
-    return false;
+    return QStringLiteral("%1 изменился после чтения: при чтении %2, на диске %3 — "
+                          "файл могла изменить команда run_command или другой инструмент; "
+                          "перечитай файл и повтори правку; файл не изменён")
+        .arg(key, it.value(), disk);
 }
 
 int indentWidth(const QString &line)
@@ -299,6 +319,28 @@ QString skeleton(const QString &path, const QString &text)
             .arg(lines.size());
     }
 
+    // Сначала AST: многострочные сигнатуры и тела лямбд он режет по узлам,
+    // а не по эвристике. Если грамматики нет или разбор не удался — ниже
+    // остаётся прежний построчный проход.
+    const Skeleton::Result ast =
+        Skeleton::signatures(ext, text, kSkeletonMaxLines, kSkeletonLineLimit);
+    if (ast.ok) {
+        if (ast.lines.isEmpty()) {
+            return QStringLiteral("%1 — определений не найдено (%2 строк): "
+                                  "читай read_file по диапазону")
+                .arg(path)
+                .arg(lines.size());
+        }
+        QStringList astFound = ast.lines;
+        if (ast.truncated)
+            astFound.append(QStringLiteral("… скелет обрезан: первые %1 сигнатур")
+                                .arg(kSkeletonMaxLines));
+        return QStringLiteral("%1 — %2 строк, скелет:\n%3")
+            .arg(path)
+            .arg(lines.size())
+            .arg(astFound.join(QLatin1Char('\n')));
+    }
+
     QStringList found;
     for (int i = 0; i < lines.size(); ++i) {
         const QString &line = lines.at(i);
@@ -371,11 +413,17 @@ Result run(const Context &context, const QString &name, const QJsonObject &argum
         const int rangeFirst = arguments.value(QStringLiteral("start_line")).toInt(0);
         const int rangeLast = arguments.value(QStringLiteral("end_line")).toInt(0);
         const bool hasRange = rangeFirst > 0 || rangeLast > 0;
-        if (!hasRange && all.size() > kReadWholeFileLimit) {
-            return failure(QStringLiteral("файл %1 — %2 строк: укажи start_line/end_line "
-                                          "(или сначала file_skeleton)")
+        // Без диапазона читаем только то, что влезает в бюджет вывода: число
+        // строк само по себе не спасает — замер по проекту даёт медиану
+        // 47 байт на строку и p90 74, а строки минифицированного файла бывают
+        // в килобайты. Отказ лучше молчаливого обрезания.
+        if (!hasRange
+            && (all.size() > kReadWholeFileLimit || raw.size() > kToolClipLimit)) {
+            return failure(QStringLiteral("файл %1 — %2 строк (%3 КБ): укажи "
+                                          "start_line/end_line (или сначала file_skeleton)")
                                .arg(path)
-                               .arg(all.size()));
+                               .arg(all.size())
+                               .arg(raw.size() / 1024));
         }
         int first = arguments.value(QStringLiteral("start_line")).toInt(1);
         int last = arguments.value(QStringLiteral("end_line")).toInt(0);
@@ -384,21 +432,62 @@ Result run(const Context &context, const QString &name, const QJsonObject &argum
             last = all.size();
         if (first > last)
             return failure(QStringLiteral("пустой диапазон строк: %1-%2").arg(first).arg(last));
+        // Сколько запрошено — помним до среза по kReadRangeLimit: подсказка
+        // «продолжай с…» должна знать, что модель просила больше.
+        const int askedLast = last;
         last = qMin(last, first + kReadRangeLimit - 1);
+
+        // Режет не число строк, а бюджет вывода: в 12 КБ влезает ≈250 строк
+        // медианного файла и ≈160 плотного (замер по проекту). Раньше диапазон
+        // резался clip() уже после шапки: модель видела «строки 1-400», а получала
+        // ≈240 и не знала, где остановилась. Теперь шапка правдива, а хвост
+        // говорит, с какой строки продолжать.
+        const int reserve = 200; // шапка и подсказка в хвосте
+        const int budget = kToolClipLimit - reserve;
         QStringList numbered;
-        for (int i = first; i <= last; ++i)
-            numbered.append(QStringLiteral("%1|%2").arg(i, 5).arg(all.at(i - 1)));
+        int used = 0;
+        int shownLast = first - 1;
+        bool lineCut = false;
+        for (int i = first; i <= last; ++i) {
+            QString line = all.at(i - 1);
+            // Строка минифицированного файла бывает длиннее всего бюджета:
+            // режем её сами и честно помечаем, а не отдаём клипу весь вывод.
+            if (line.size() > budget) {
+                line = line.left(budget) + QStringLiteral(" …");
+                lineCut = true;
+            }
+            const QString numberedLine = QStringLiteral("%1|%2").arg(i, 5).arg(line);
+            if (shownLast >= first && used + numberedLine.size() + 1 > budget)
+                break;
+            numbered.append(numberedLine);
+            used += numberedLine.size() + 1;
+            shownLast = i;
+        }
+
         // Отпечаток в шапке: его же модель вернёт в edit_file.base_sha1, иначе
         // правка поверх устаревшего чтения затрёт чужие изменения.
         const QString head = QStringLiteral("%1 (строки %2-%3 из %4, sha1=%5)")
                                  .arg(path)
                                  .arg(first)
-                                 .arg(last)
+                                 .arg(shownLast < first ? first : shownLast)
                                  .arg(all.size())
                                  .arg(stamp);
+        QString tail;
+        if (shownLast < askedLast) {
+            tail = QStringLiteral("\n… дальше не прочитано (лимит вывода %1 КБ): "
+                                  "продолжай с start_line=%2")
+                       .arg(kToolClipLimit / 1024)
+                       .arg(qMax(first, shownLast) + 1);
+        }
+        if (lineCut)
+            tail += QStringLiteral("\n… длинные строки обрезаны");
         Result result;
-        result.output = clip(head + QLatin1Char('\n') + numbered.join(QLatin1Char('\n')),
+        result.output = clip(head + QLatin1Char('\n') + numbered.join(QLatin1Char('\n')) + tail,
                              kToolClipLimit);
+        // Журнал чтения ведёт контроллер: по нему правка без base_sha1 узнаёт,
+        // что файл менялся после того, как модель его видела.
+        result.stampPath = journalKey(context.root, filePath);
+        result.stamp = stamp;
         return result;
     }
 
@@ -407,10 +496,14 @@ Result run(const Context &context, const QString &name, const QJsonObject &argum
         if (!inside)
             return failure(QStringLiteral("путь вне проекта: %1").arg(path));
         QFile file(filePath);
-        if (!file.open(QIODevice::ReadOnly | QIODevice::Text))
+        if (!file.open(QIODevice::ReadOnly))
             return failure(QStringLiteral("не открылся %1: %2").arg(path, file.errorString()));
         Result result;
-        result.output = skeleton(path, QString::fromUtf8(file.readAll()));
+        // decode снимает BOM и приводит переводы строк до разбора: иначе BOM
+        // попадает в первую сигнатуру, а «\r» — в текст узла.
+        // Скелет — тоже вывод инструмента: в крайнем случае 150 сигнатур по
+        // kSkeletonLineLimit дали бы 24 КБ, поэтому бюджет общий, как у остальных.
+        result.output = clip(skeleton(path, decode(file.readAll()).text), kToolClipLimit);
         return result;
     }
 
@@ -421,36 +514,40 @@ Result run(const Context &context, const QString &name, const QJsonObject &argum
         const QString dirPath = resolveInProject(context.root, path, &inside);
         if (!inside)
             return failure(QStringLiteral("путь вне проекта: %1").arg(path));
-        static const QStringList filters{QStringLiteral("*.cpp"),  QStringLiteral("*.h"),
-                                         QStringLiteral("*.c"),    QStringLiteral("*.qml"),
-                                         QStringLiteral("*.md"),   QStringLiteral("*.txt"),
-                                         QStringLiteral("*.json"), QStringLiteral("*.ini"),
-                                         QStringLiteral("*.sh")};
-        const QDir base(dirPath);
+
+        // Поиск целиком в индексе (ProjectIndex): список путей собирается один
+        // раз, а текст проиндексированных файлов лежит в памяти вместе с
+        // триграммами, поэтому повторный поиск не читает диск. Файл, изменённый
+        // в обход инструментов, сверяется с диском по mtime/size — совпадение
+        // всегда в актуальном тексте, а не в забытом кэше.
+        const QDir rootDir(QDir(context.root).absolutePath());
+        // path сужает поиск до подкаталога: отсекаем по префиксу относительного
+        // пути, а не вторым обходом.
+        const QString relativeDir = rootDir.relativeFilePath(dirPath);
+        const ProjectIndex::Search found = ProjectIndex::search(
+            context.root, query,
+            relativeDir == QLatin1String(".") ? QString() : relativeDir, kSearchHits);
         QStringList hits;
-        int scanned = 0;
-        QDirIterator it(dirPath, filters, QDir::Files, QDirIterator::Subdirectories);
-        while (it.hasNext() && hits.size() < 60 && scanned < 3000) {
-            const QString filePath = it.next();
-            if (isNoisyDir(filePath))
-                continue;
-            QFile file(filePath);
-            if (!file.open(QIODevice::ReadOnly | QIODevice::Text))
-                continue;
-            ++scanned;
-            const QStringList lines = QString::fromUtf8(file.readAll()).split(QLatin1Char('\n'));
-            for (int i = 0; i < lines.size() && hits.size() < 60; ++i) {
-                if (!lines.at(i).contains(query, Qt::CaseInsensitive))
-                    continue;
-                hits.append(QStringLiteral("%1:%2: %3")
-                                .arg(base.relativeFilePath(filePath))
-                                .arg(i + 1)
-                                .arg(lines.at(i).trimmed().left(160)));
-            }
+        hits.reserve(found.matches.size() + 2);
+        for (const ProjectIndex::Match &match : found.matches) {
+            hits.append(QStringLiteral("%1:%2: %3")
+                            .arg(match.file)
+                            .arg(match.line)
+                            .arg(match.text));
         }
         Result result;
-        result.output = hits.isEmpty() ? QStringLiteral("не найдено: %1").arg(query)
-                                       : clip(hits.join(QLatin1Char('\n')), kToolClipLimit);
+        if (hits.isEmpty()) {
+            result.output = QStringLiteral("не найдено: %1").arg(query);
+            return result;
+        }
+        // Об обрезанных результатах модель должна знать: иначе «больше нет»
+        // и «есть ещё» выглядят одинаково.
+        if (found.more)
+            hits.append(QStringLiteral("… совпадений больше: сузь запрос или path"));
+        if (found.listTruncated)
+            hits.append(QStringLiteral("… индекс обрезан (%1 файлов): см. TASKS.md")
+                            .arg(ProjectIndex::kMaxFiles));
+        result.output = clip(hits.join(QLatin1Char('\n')), kToolClipLimit);
         return result;
     }
 
@@ -467,6 +564,7 @@ Result run(const Context &context, const QString &name, const QJsonObject &argum
         if (!file.open(QIODevice::ReadOnly))
             return failure(QStringLiteral("не открылся %1: %2").arg(path, file.errorString()));
         const QByteArray raw = file.readAll();
+        const QString key = journalKey(context.root, filePath);
         // Правка поверх устаревшего чтения затирает чужие изменения: если модель
         // передала отпечаток из read_file, он должен совпасть с диском.
         const QString base = arguments.value(QStringLiteral("base_sha1")).toString().trimmed();
@@ -476,6 +574,13 @@ Result run(const Context &context, const QString &name, const QJsonObject &argum
                                           "на диске %3 — перечитай файл и повтори правку; "
                                           "файл не изменён")
                                .arg(path, base, current));
+        }
+        // Без base_sha1 остаётся журнал: команда, отработавшая после read_file,
+        // меняет файл в обход модельного отпечатка.
+        if (base.isEmpty()) {
+            const QString refusal = staleRead(context, key, current);
+            if (!refusal.isEmpty())
+                return failure(refusal);
         }
         const FileText original = decode(raw);
         file.close();
@@ -526,6 +631,10 @@ Result run(const Context &context, const QString &name, const QJsonObject &argum
                             .arg(path)
                             .arg(applied)
                             .arg(lineCount(original.text), lineCount(updated));
+        // Своя же правка — свежее чтение: следующая правка без base_sha1 не
+        // должна упираться в устаревший журнал.
+        result.stampPath = key;
+        result.stamp = fingerprint(bytes);
         return result;
     }
 
@@ -556,6 +665,7 @@ Result run(const Context &context, const QString &name, const QJsonObject &argum
         }
         const QString base = arguments.value(QStringLiteral("base_sha1")).toString().trimmed();
         const bool overwrite = arguments.value(QStringLiteral("overwrite")).toBool(false);
+        const QString key = journalKey(context.root, filePath);
         if (exists) {
             const QString disk = fingerprint(raw);
             if (base.isEmpty() && !overwrite) {
@@ -570,6 +680,13 @@ Result run(const Context &context, const QString &name, const QJsonObject &argum
                                               "на диске %3 — перечитай файл и повтори запись; "
                                               "файл не изменён")
                                    .arg(path, base, disk));
+            }
+            // overwrite=true освобождает от base_sha1, но не от журнала: файл,
+            // изменённый командой после чтения, всё равно требует перечитать.
+            if (base.isEmpty()) {
+                const QString refusal = staleRead(context, key, disk);
+                if (!refusal.isEmpty())
+                    return failure(refusal);
             }
         } else if (!base.isEmpty()) {
             return failure(QStringLiteral("запись %1 отклонена: файла нет, а base_sha1 передан — "
@@ -597,6 +714,8 @@ Result run(const Context &context, const QString &name, const QJsonObject &argum
                             .arg(path)
                             .arg(content.size())
                             .arg(exists ? QStringLiteral("перезапись") : QStringLiteral("новый файл"));
+        result.stampPath = key;
+        result.stamp = fingerprint(content);
         return result;
     }
 
