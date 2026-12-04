@@ -4,6 +4,7 @@
 #include <QChar>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <string_view>
 
@@ -117,6 +118,17 @@ public:
                 QString::fromUtf8(m_bytes.constData() + m_lineStartByte.at(index), int(inLine))
                     .size();
     }
+
+    // Начало строки в байтах: по ним Session вырезает окно пересборки.
+    // Индекс клампится к последней строке — сентинел конца текста остаётся
+    // сентинелом.
+    uint32_t lineStartByte(int line) const
+    {
+        return m_lineStartByte.at(qBound(0, line, int(m_lineStartByte.size()) - 2));
+    }
+
+    // Последняя строка документа (нумерация с нуля, как у токенов).
+    int lastLine() const { return int(m_lineStartByte.size()) - 2; }
 
 private:
     bool isAscii(int index) const
@@ -238,12 +250,27 @@ bool contextKind(TSNode node, SV parent, SV field, Kind *kind)
 
 // Обход дерева: узлы, которые красятся целиком, разрезаются по строкам — формат
 // в QTextDocument не выходит за пределы блока.
+//
+// Окно [from, to) и диапазон строк [lowLine, highLine] — та часть нового
+// текста, которую надо пересобрать; токены вне окна остаются из прошлого
+// разбора (см. Session::tokens). У полного разбора окно — весь документ.
 class Writer
 {
 public:
-    Writer(const QByteArray &bytes, const Locator &locator) : m_bytes(bytes), m_locator(locator)
+    Writer(const QByteArray &bytes, const Locator &locator, uint32_t from, uint32_t to,
+           int lowLine, int highLine)
+        : m_bytes(bytes), m_locator(locator), m_from(from), m_to(to), m_lowLine(lowLine),
+          m_highLine(highLine)
     {
     }
+
+    // Узел целиком вне окна: его поддерево обходить незачем.
+    bool outside(uint32_t start, uint32_t end) const { return end <= m_from || start >= m_to; }
+
+    // Ребёнок начинается за окном — следующий тоже, перебор можно кончать.
+    bool pastEnd(uint32_t start) const { return start >= m_to; }
+
+    uint32_t windowFrom() const { return m_from; }
 
     void addRange(uint32_t start, uint32_t end, Kind kind)
     {
@@ -262,7 +289,10 @@ public:
                 int last = 0;
                 m_locator.locate(from, &line, &first);
                 m_locator.locate(stop, &lastLine, &last);
-                if (lastLine == line && last > first) {
+                // Многострочный узел (блок комментария, сырая строка) может
+                // начаться выше окна: его строки вне окна уже есть в прошлых
+                // токенах, второй раз их не пишем.
+                if (lastLine == line && last > first && line >= m_lowLine && line <= m_highLine) {
                     Token token;
                     token.line = line;
                     token.character = first;
@@ -280,12 +310,35 @@ public:
 private:
     const QByteArray &m_bytes;
     const Locator &m_locator;
+    uint32_t m_from = 0;
+    uint32_t m_to = 0;
+    int m_lowLine = 0;
+    int m_highLine = 0;
     QVector<Token> m_tokens;
 };
 
-void visit(const TSNode &node, SV parentType, SV field, Writer *out)
+// Обход идёт курсором, а не ts_node_child(node, i): нумерованный доступ
+// к ребёнку широкого узла (translation_unit на двадцать тысяч объявлений)
+// перебирает детей с начала, и обход становится квадратичным — на файле
+// в 20 тыс. строк это 77 мс вместо единиц. У курсора и переход к ребёнку,
+// и переход к соседу — шаг по дереву.
+//
+// Окно пересборки обходится без перебора соседей с начала: узел, начавшийся
+// выше окна, спускается сразу к ребёнку, который окно накрывает
+// (ts_tree_cursor_goto_first_child_for_byte), а перебор кончается на первом
+// ребёнке за окном. Поэтому цена правки не зависит от глубины вложенности
+// и числа соседей.
+void visit(TSTreeCursor *cursor, SV parentType, Writer *out)
 {
+    const TSNode node = ts_tree_cursor_current_node(cursor);
+    // Роль слова зависит только от него самого и его предков, поэтому
+    // поддерево вне окна можно пропустить целиком — даже не заходя внутрь.
+    if (out->outside(ts_node_start_byte(node), ts_node_end_byte(node)))
+        return;
+
     const SV type = ts_node_type(node);
+    const char *fieldName = ts_tree_cursor_current_field_name(cursor);
+    const SV field = fieldName ? SV(fieldName) : SV();
     const uint32_t childCount = ts_node_child_count(node);
 
     if (!ts_node_is_named(node)) {
@@ -311,11 +364,27 @@ void visit(const TSNode &node, SV parentType, SV field, Writer *out)
         }
     }
 
-    for (uint32_t i = 0; i < childCount; ++i) {
-        const TSNode child = ts_node_child(node, i);
-        const char *name = ts_node_field_name_for_child(node, i);
-        visit(child, type, name ? SV(name) : SV(), out);
-    }
+    // Ребёнок, накрывающий начало окна, ищется сразу: спуск от первого значил
+    // бы перебрать всех соседей над окном — ту же цену, что и весь обход.
+    const bool entered = ts_node_start_byte(node) < out->windowFrom()
+        ? ts_tree_cursor_goto_first_child_for_byte(cursor, out->windowFrom())
+        : ts_tree_cursor_goto_first_child(cursor);
+    if (!entered)
+        return;
+    do {
+        if (out->pastEnd(ts_node_start_byte(ts_tree_cursor_current_node(cursor))))
+            break;
+        visit(cursor, type, out);
+    } while (ts_tree_cursor_goto_next_sibling(cursor));
+    ts_tree_cursor_goto_parent(cursor);
+}
+
+// Проход по всему дереву от корня: курсор создаётся и удаляется здесь же.
+void collect(TSNode root, Writer *out)
+{
+    TSTreeCursor cursor = ts_tree_cursor_new(root);
+    visit(&cursor, SV(), out);
+    ts_tree_cursor_delete(&cursor);
 }
 
 #endif // CHUI_HAVE_TREE_SITTER
@@ -350,6 +419,7 @@ struct Session::Impl
     TSParser *parser = nullptr;
     TSTree *tree = nullptr; // прошлое дерево
     QByteArray bytes;       // текст, к которому относится tree
+    QVector<Token> tokens;  // токены того же текста: их и пересобирает правка
     Lang lang = Lang::None;
 
     ~Impl()
@@ -369,6 +439,7 @@ struct Session::Impl
             ts_tree_delete(tree);
         tree = nullptr;
         bytes.clear();
+        tokens.clear();
     }
 #endif
 };
@@ -417,7 +488,18 @@ TSPoint pointAt(const QByteArray &bytes, int offset)
 // Правка между двумя версиями текста: общий префикс и общий хвост. Одна
 // сплошная правка покрывает и вставку символа, и замену строки, и вставку
 // блока — набранный текст меняется именно так.
-void applyEdit(TSTree *tree, const QByteArray &before, const QByteArray &after)
+//
+// Границы возвращаются строками: по ним Session решает, какие токены
+// пересобирать, а какие переносить из прошлого разбора.
+struct Edit
+{
+    bool changed = false;
+    int firstLine = 0;   // где правка началась (у старого и нового текста одна строка)
+    int oldLastLine = 0; // последняя затронутая строка старого текста
+    int newLastLine = 0; // то же у нового
+};
+
+Edit applyEdit(TSTree *tree, const QByteArray &before, const QByteArray &after)
 {
     const int oldSize = int(before.size());
     const int newSize = int(after.size());
@@ -437,7 +519,7 @@ void applyEdit(TSTree *tree, const QByteArray &before, const QByteArray &after)
         --suffix;
 
     if (prefix == oldSize && prefix == newSize)
-        return; // текст тот же — править нечего
+        return {}; // текст тот же — править нечего
 
     TSInputEdit edit;
     edit.start_byte = uint32_t(prefix);
@@ -447,6 +529,30 @@ void applyEdit(TSTree *tree, const QByteArray &before, const QByteArray &after)
     edit.old_end_point = pointAt(before, oldSize - suffix);
     edit.new_end_point = pointAt(after, newSize - suffix);
     ts_tree_edit(tree, &edit);
+
+    Edit result;
+    result.changed = true;
+    result.firstLine = int(edit.start_point.row);
+    result.oldLastLine = int(edit.old_end_point.row);
+    result.newLastLine = int(edit.new_end_point.row);
+    return result;
+}
+
+// Строки, где разошлась структура дерева, а не только текст: удалённый «*/»
+// делает комментарием весь хвост файла, и строки правки об этом ничего не
+// знают. Координаты — нового дерева, потому что старое уже отредактировано
+// ts_tree_edit. Диапазон правки и эти строки только расширяются: правка в
+// комментарии той же длины структуру не меняет, и её покрывает сама правка.
+void extendByChangedRanges(TSTree *oldTree, TSTree *newTree, int *lowLine, int *highLine)
+{
+    uint32_t count = 0;
+    TSRange *ranges = ts_tree_get_changed_ranges(oldTree, newTree, &count);
+    for (uint32_t i = 0; i < count; ++i) {
+        *lowLine = qMin(*lowLine, int(ranges[i].start_point.row));
+        *highLine = qMax(*highLine, int(ranges[i].end_point.row));
+    }
+    // Массив выделен malloc внутри tree-sitter, а не new.
+    std::free(ranges);
 }
 
 } // namespace
@@ -489,8 +595,13 @@ QVector<Token> Session::tokens(const QString &ext, const QString &text)
 
     QByteArray bytes = text.toUtf8();
     TSTree *previous = m_impl->tree;
+    Edit edit;
     if (previous)
-        applyEdit(previous, m_impl->bytes, bytes);
+        edit = applyEdit(previous, m_impl->bytes, bytes);
+    // Тот же текст (например, перерисовка без правки): прошлые токены
+    // годятся как есть, разбирать и обходить нечего.
+    if (previous && !edit.changed)
+        return m_impl->tokens;
 
     TSTree *tree = ts_parser_parse_string(m_impl->parser, previous, bytes.constData(),
                                           uint32_t(bytes.size()));
@@ -501,8 +612,44 @@ QVector<Token> Session::tokens(const QString &ext, const QString &text)
     }
 
     const Locator locator(text, bytes);
-    Writer writer(bytes, locator);
-    visit(ts_tree_root_node(tree), SV(), SV(), &writer);
+    QVector<Token> tokens;
+    if (previous) {
+        // Пересобирается не весь файл, а только строки правки и те, где
+        // разошлась структура; токены выше и ниже переезжают из прошлого
+        // разбора (ниже — со сдвигом на разницу строк).
+        int lowLine = edit.firstLine;
+        int highLine = edit.newLastLine;
+        extendByChangedRanges(previous, tree, &lowLine, &highLine);
+        const int lastLine = locator.lastLine();
+        lowLine = qBound(0, lowLine, lastLine);
+        highLine = qBound(lowLine, highLine, lastLine);
+
+        const uint32_t from = locator.lineStartByte(lowLine);
+        const uint32_t to = highLine >= lastLine ? uint32_t(bytes.size())
+                                                 : locator.lineStartByte(highLine + 1);
+        Writer writer(bytes, locator, from, to, lowLine, highLine);
+        collect(ts_tree_root_node(tree), &writer);
+
+        const int shift = edit.newLastLine - edit.oldLastLine;
+        const int oldHighLine = highLine - shift;
+        tokens.reserve(m_impl->tokens.size() + 64);
+        for (const Token &token : std::as_const(m_impl->tokens)) {
+            if (token.line < lowLine)
+                tokens.append(token);
+        }
+        tokens += writer.taken();
+        for (const Token &token : std::as_const(m_impl->tokens)) {
+            if (token.line <= oldHighLine)
+                continue;
+            Token moved = token;
+            moved.line += shift;
+            tokens.append(moved);
+        }
+    } else {
+        Writer writer(bytes, locator, 0, uint32_t(bytes.size()), 0, locator.lastLine());
+        collect(ts_tree_root_node(tree), &writer);
+        tokens = writer.taken();
+    }
 
     // Прошлое дерево живёт до конца разбора: parse вернул новое, а это
     // поддеревьями уже не делится.
@@ -510,7 +657,8 @@ QVector<Token> Session::tokens(const QString &ext, const QString &text)
         ts_tree_delete(m_impl->tree);
     m_impl->tree = tree;
     m_impl->bytes = std::move(bytes);
-    return writer.taken();
+    m_impl->tokens = tokens;
+    return m_impl->tokens;
 #endif
 }
 

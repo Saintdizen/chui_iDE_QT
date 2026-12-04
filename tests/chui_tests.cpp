@@ -46,6 +46,7 @@
 #include <QClipboard>
 #include <QCryptographicHash>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
@@ -5837,6 +5838,8 @@ private slots:
     void pythonRoles();
     void documentReparsesOnEdit();
     void incrementalParseMatchesFull();
+    void unclosedCommentRepaintsTail();
+    void editAtEndReusesTokens();
 };
 
 namespace {
@@ -6096,6 +6099,12 @@ void TestAstHighlight::incrementalParseMatchesFull()
         // правка в хвосте
         QStringLiteral("#include <QString>\n// комментарий с кириллицей\nint value = 1;\n"
                        "void f() { int b = 2; }\nstruct Point { int x; int y; int z; };\n"),
+        // слово в комментарии той же длины: текст поменялся, структура — нет
+        QStringLiteral("#include <QString>\n// комментврий с кириллицей\nint value = 1;\n"
+                       "void f() { int b = 2; }\nstruct Point { int x; int y; int z; };\n"),
+        // незакрытая скобка в середине: дерево ниже правки уходит в ERROR
+        QStringLiteral("#include <QString>\n// комментврий с кириллицей\nint value = 1;\n"
+                       "void f() { int b = 2; }\nvoid g() {\nstruct Point { int x; int y; int z;\n"),
         // тот же текст — править нечего
         base,
     };
@@ -6127,6 +6136,66 @@ void TestAstHighlight::incrementalParseMatchesFull()
     Ast::Kind kind = Ast::Kind::Comment;
     QVERIFY(astKindAt(session.tokens(QStringLiteral("cpp"), current), 2, 0, &kind));
     QCOMPARE(roleOf(kind), roleOf(Ast::Kind::Keyword));
+}
+
+// Структурная правка может поменять роли далеко за пределами своей строки:
+// удалённый закрывающий «*/» делает комментарием весь хвост файла. Строки
+// правки об этом ничего не знают — границы пересборки расширяет changed_ranges.
+void TestAstHighlight::unclosedCommentRepaintsTail()
+{
+    if (!Ast::compiledIn())
+        QSKIP("сборка без tree-sitter: ролей из дерева нет");
+
+    Ast::Session session;
+    const QString base = QStringLiteral("/* x\nint a = 1;\n*/\nint b = 2;\n");
+    QVERIFY(sameTokens(session.tokens(QStringLiteral("cpp"), base),
+                       Ast::tokens(QStringLiteral("cpp"), base)));
+
+    // Правка — два символа в третьей строке, а четвёртая из кода стала текстом
+    // комментария. Сверка с полным разбором и есть проверка.
+    const QString edited = QStringLiteral("/* x\nint a = 1;\nint b = 2;\n");
+    QVERIFY(sameTokens(session.tokens(QStringLiteral("cpp"), edited),
+                       Ast::tokens(QStringLiteral("cpp"), edited)));
+}
+
+// Токены вне правки переезжают из прошлого разбора, а не собираются заново:
+// на большом файле правка в хвосте должна стоить несравнимо дешевле полного
+// разбора, иначе обход дерева так и остался бы платой за каждую правку.
+// Роли при этом сверяются с полным разбором — выигрыш не в ущерб подсветке.
+void TestAstHighlight::editAtEndReusesTokens()
+{
+    if (!Ast::compiledIn())
+        QSKIP("сборка без tree-sitter: ролей из дерева нет");
+
+    const int lines = 20000;
+    QString base;
+    base.reserve(lines * 28);
+    for (int i = 0; i < lines; ++i)
+        base += QStringLiteral("int value%1 = %1; // строка\n").arg(i);
+
+    QElapsedTimer timer;
+    timer.start();
+    Ast::Session session;
+    const QVector<Ast::Token> first = session.tokens(QStringLiteral("cpp"), base);
+    const qint64 fullMs = qMax<qint64>(timer.elapsed(), 1);
+    QVERIFY(!first.isEmpty());
+
+    // Правка в самом хвосте: до неё тысячи нетронутых строк.
+    const QString tail = QStringLiteral("int value19999 = 19999;");
+    QString edited = base;
+    QVERIFY(edited.contains(tail));
+    edited.replace(tail, QStringLiteral("int value19999 = 7;"));
+    QVERIFY(edited != base);
+    timer.restart();
+    const QVector<Ast::Token> incremental = session.tokens(QStringLiteral("cpp"), edited);
+    const qint64 editMs = timer.elapsed();
+
+    QVERIFY(sameTokens(incremental, Ast::tokens(QStringLiteral("cpp"), edited)));
+    qInfo("[INFO] AST lines=%d full=%dms edit=%dms", lines, int(fullMs), int(editMs));
+    QVERIFY2(editMs * 2 < fullMs,
+             qPrintable(QStringLiteral("правка в хвосте %1 мс против полного разбора %2 мс")
+                            .arg(editMs)
+                            .arg(fullMs)));
 }
 
 // Модель панели «Проблемы»: приход по файлу заменяет его строки, счётчики и
