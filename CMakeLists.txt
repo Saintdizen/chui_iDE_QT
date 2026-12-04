@@ -270,6 +270,7 @@ qt_add_qml_module(chui_ide
         qml/LspSettingsSheet.qml
         qml/SessionInfoSheet.qml
         qml/PromptCard.qml
+        qml/ChatTable.qml
         qml/AiSettingsSheet.qml
         qml/Island.qml
         qml/TabStrip.qml

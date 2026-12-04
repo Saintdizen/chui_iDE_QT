@@ -1113,6 +1113,12 @@ Island {
                                         readonly property string codeLang: modelData.lang || ""
                                         readonly property int depth: modelData.depth || 0
                                         readonly property int level: modelData.level || 1
+                                        // Таблица: ячейки приходят готовым html, ширины —
+                                        // относительными весами (см. Markdown::blocks).
+                                        readonly property var tableHeader: modelData.header || []
+                                        readonly property var tableRows: modelData.rows || []
+                                        readonly property var tableAligns: modelData.aligns || []
+                                        readonly property var colWeights: modelData.widths || []
                                         // Заголовки расходятся по размеру: h1 > h2 > h3+,
                                         // но остаются крупнее основного текста 14 px.
                                         readonly property int fontSize: blockKind === "heading"
@@ -1127,12 +1133,15 @@ Island {
                                         height: blockColumn.implicitHeight + topPad
 
                                         // Воздух перед блоком: заголовок отделяется
-                                        // сильнее, код и цитата — заметно, текст — слабо.
+                                        // сильнее, код, цитата и таблица — заметно, текст —
+                                        // слабо, пункты списка — почти слитно (своего воздуха
+                                        // у них нет: строки идут одна за другой).
                                         readonly property int topPad:
                                             index === 0 ? 0
                                                         : blockKind === "heading" ? (level <= 2 ? 14 : 10)
-                                                                                   : (blockKind === "code" || blockKind === "quote") ? 10
-                                                                                                                                        : blockKind.indexOf("list") === 0 ? 3 : 8
+                                                                                   : (blockKind === "code" || blockKind === "quote"
+                                                                                      || blockKind === "table") ? 10
+                                                                                                                : blockKind === "item" ? 3 : 8
 
                                         // Акцентная черта цитаты — фоном, не элементом:
                                         // Column не должна считать её отдельным блоком.
@@ -1216,6 +1225,20 @@ Island {
                                                     height: 1
                                                     color: Theme.border
                                                 }
+                                            }
+
+                                            // Таблица: ячейки и ширины колонок
+                                            // собирает ChatTable — компонент общий
+                                            // с тестами, поэтому вёрстка таблицы
+                                            // проверяется без скриншота.
+                                            ChatTable {
+                                                width: parent.width
+                                                visible: blockRow.blockKind === "table"
+                                                header: blockRow.tableHeader
+                                                rows: blockRow.tableRows
+                                                aligns: blockRow.tableAligns
+                                                weights: blockRow.colWeights
+                                                textColor: blockRow.blockColor
                                             }
 
                                             // Код: своя карточка, горизонтальный скролл

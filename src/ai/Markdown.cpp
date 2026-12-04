@@ -274,6 +274,74 @@ QString joinLines(const QStringList &lines, QChar glue)
     return out;
 }
 
+// ── таблицы ───────────────────────────────────────────────────────────────
+// Разделитель под шапкой: |---|:---:|---:|. Колонка — не меньше одного
+// дефиса, палки по краям необязательны, двоеточия задают выравнивание.
+const QRegularExpression &tableDelimRe()
+{
+    static const QRegularExpression re(
+        QStringLiteral("^\\s*\\|?\\s*:?-+:?\\s*(?:\\|\\s*:?-+:?\\s*)*\\|?\\s*$"));
+    return re;
+}
+
+// Есть ли в строке палка-разделитель. Палка внутри `кода` — это текст
+// ячейки, а не граница: «| a `x|y` | b |» — две колонки, не три.
+bool hasCellSeparator(const QString &line)
+{
+    bool inCode = false;
+    for (const QChar ch : line) {
+        if (ch == QLatin1Char('`'))
+            inCode = !inCode;
+        else if (ch == QLatin1Char('|') && !inCode)
+            return true;
+    }
+    return false;
+}
+
+// Ячейки строки таблицы. Экранированная \| — это палка в тексте.
+QStringList splitTableRow(const QString &line)
+{
+    QString body = line.trimmed();
+    if (body.startsWith(QLatin1Char('|')))
+        body.remove(0, 1);
+    if (body.endsWith(QLatin1Char('|')))
+        body.chop(1);
+
+    QStringList cells;
+    QString cell;
+    bool inCode = false;
+    for (int i = 0; i < body.size(); ++i) {
+        const QChar ch = body.at(i);
+        if (ch == QLatin1Char('\\') && i + 1 < body.size()
+            && body.at(i + 1) == QLatin1Char('|')) {
+            cell += QLatin1Char('|');
+            ++i;
+        } else if (ch == QLatin1Char('`')) {
+            inCode = !inCode;
+            cell += ch;
+        } else if (ch == QLatin1Char('|') && !inCode) {
+            cells.append(cell.trimmed());
+            cell.clear();
+        } else {
+            cell += ch;
+        }
+    }
+    cells.append(cell.trimmed());
+    return cells;
+}
+
+// Длина ячейки без маркеров разметки: по ней колонки делят ширину ленты.
+int cellLength(const QString &cell)
+{
+    int length = 0;
+    for (const QChar ch : cell) {
+        if (ch == QLatin1Char('*') || ch == QLatin1Char('_') || ch == QLatin1Char('`'))
+            continue;
+        ++length;
+    }
+    return length;
+}
+
 } // namespace
 
 QString Markdown::inlineHtml(const QString &text)
@@ -348,17 +416,23 @@ QVariantList Markdown::blocks(const QString &markdown)
 
     // Накопитель абзаца: строки до пустой/структурной сливаются через пробел.
     QString paragraph;
+    // Была ли перед текущей строкой пустая. Нужно продолжению пункта
+    // списка: после пустой строки текст у левого края — уже не он.
+    bool afterBlank = true;
     const auto flush = [&out, &paragraph]() {
         const QString body = paragraph.trimmed();
         paragraph.clear();
-        if (!body.isEmpty())
-            out.append(QVariantMap{{QStringLiteral("kind"), QStringLiteral("text")},
-                                   {QStringLiteral("html"), inlineHtml(body)}});
+        if (body.isEmpty())
+            return;
+        out.append(QVariantMap{{QStringLiteral("kind"), QStringLiteral("text")},
+                               {QStringLiteral("html"), inlineHtml(body)}});
     };
 
     for (int i = 0; i < lines.size(); ++i) {
         const QString &line = lines.at(i);
         const QString trimmed = line.trimmed();
+        const bool blankBefore = afterBlank;
+        afterBlank = false;
 
         // Блок кода: до закрывающего забора содержимое берём как есть, без разметки.
         const QRegularExpressionMatch fence = fenceRe.match(line);
@@ -384,6 +458,7 @@ QVariantList Markdown::blocks(const QString &markdown)
 
         if (trimmed.isEmpty()) {
             flush();
+            afterBlank = true;
             continue;
         }
 
@@ -429,6 +504,77 @@ QVariantList Markdown::blocks(const QString &markdown)
             continue;
         }
 
+        // Таблица: шапка с палками, следом разделитель |---|:---| и строки
+        // до пустой. Число колонок задаёт шапка: разделитель с другим числом
+        // ячеек — это уже не таблица (например, «a | b» и «---»).
+        if (hasCellSeparator(line) && i + 1 < lines.size()
+            && tableDelimRe().match(lines.at(i + 1)).hasMatch()) {
+            const QStringList headCells = splitTableRow(line);
+            const QStringList delimCells = splitTableRow(lines.at(i + 1));
+            if (!headCells.isEmpty() && headCells.size() == delimCells.size()) {
+                flush();
+                const int columns = headCells.size();
+
+                // Строки таблицы забираем подряд, пока они похожи на строки
+                // таблицы: пустая строка или текст без палок её закрывают.
+                QList<QStringList> body;
+                int next = i + 2;
+                for (; next < lines.size(); ++next) {
+                    const QString &rowLine = lines.at(next);
+                    if (rowLine.trimmed().isEmpty() || !hasCellSeparator(rowLine))
+                        break;
+                    body.append(splitTableRow(rowLine));
+                }
+
+                // Ячейки собираем до HTML: по тексту считается ширина колонки.
+                // Веса относительные: длинная колонка получает больше места,
+                // но ни одна не сжимается меньше трёх символов.
+                QVariantList widths;
+                for (int c = 0; c < columns; ++c) {
+                    int length = qMax(3, cellLength(headCells.at(c)));
+                    for (const QStringList &row : body)
+                        length = qMax(length, cellLength(c < row.size() ? row.at(c) : QString()));
+                    widths.append(qMin(24, length));
+                }
+
+                QVariantList header;
+                header.reserve(columns);
+                for (const QString &cell : headCells)
+                    header.append(inlineHtml(cell));
+
+                QVariantList rows;
+                rows.reserve(body.size());
+                for (const QStringList &cells : body) {
+                    QVariantList row;
+                    row.reserve(columns);
+                    for (int c = 0; c < columns; ++c)
+                        row.append(inlineHtml(c < cells.size() ? cells.at(c) : QString()));
+                    // fromValue, а не append(row): QList<QVariant> принял бы
+                    // вложенный список за готовый QVariant и строка таблицы
+                    // распалась бы на отдельные ячейки.
+                    rows.append(QVariant::fromValue(row));
+                }
+
+                // Выравнивание из двоеточий разделителя: 0 — влево, 1 — центр,
+                // 2 — вправо. Делегат в QML переводит это в Text.Align*.
+                QVariantList aligns;
+                aligns.reserve(columns);
+                for (const QString &cell : delimCells) {
+                    const bool left = cell.startsWith(QLatin1Char(':'));
+                    const bool right = cell.endsWith(QLatin1Char(':'));
+                    aligns.append(left && right ? 1 : (right ? 2 : 0));
+                }
+
+                out.append(QVariantMap{{QStringLiteral("kind"), QStringLiteral("table")},
+                                       {QStringLiteral("header"), header},
+                                       {QStringLiteral("rows"), rows},
+                                       {QStringLiteral("aligns"), aligns},
+                                       {QStringLiteral("widths"), widths}});
+                i = next - 1;
+                continue;
+            }
+        }
+
         const QRegularExpressionMatch item = itemRe.match(line);
         if (item.hasMatch()) {
             flush();
@@ -450,6 +596,21 @@ QVariantList Markdown::blocks(const QString &markdown)
                 entry.insert(QStringLiteral("html"), inlineHtml(item.captured(3)));
             }
             out.append(entry);
+            continue;
+        }
+
+        // Продолжение пункта списка: строка с отступом сразу после «- текст» —
+        // это ещё текст того же пункта (мягкий перенос — пробел), а не новый
+        // абзац у левого края. Пустая строка между ними его отрывает.
+        if (paragraph.isEmpty() && !blankBefore && !out.isEmpty()
+            && (line.startsWith(QLatin1Char(' ')) || line.startsWith(QLatin1Char('\t')))
+            && out.constLast().toMap().value(QStringLiteral("kind")).toString()
+                   == QLatin1String("item")) {
+            QVariantMap entry = out.last().toMap();
+            entry.insert(QStringLiteral("html"),
+                         entry.value(QStringLiteral("html")).toString() + QLatin1Char(' ')
+                             + inlineHtml(trimmed));
+            out.last() = entry;
             continue;
         }
 

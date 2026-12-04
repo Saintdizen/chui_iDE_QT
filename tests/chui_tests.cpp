@@ -15,6 +15,7 @@
 #include "ai/AiBalance.h"
 #include "ai/ChatImages.h"
 #include "ai/ChatUsage.h"
+#include "ai/Markdown.h"
 #include "ai/ContextBudget.h"
 #include "ai/FileTools.h"
 #include "ai/ModelCaps.h"
@@ -66,6 +67,7 @@
 #include <QQmlComponent>
 #include <QQmlEngine>
 #include <QQuickItem>
+#include <QQuickWindow>
 #include <QSignalSpy>
 #include <QStandardPaths>
 #include <QTemporaryDir>
@@ -6030,6 +6032,257 @@ void TestDiagnostics::keepsRangeForEditor()
     QVERIFY(model.diagnosticsFor(QStringLiteral("/tmp/chui-range/b.cpp")).isEmpty());
 }
 
+// Вёрстка ответа модели: блоки разбираются здесь, поэтому таблицы, списки
+// и код проверяются без QML — по картам, которые получит делегат ленты.
+class TestMarkdown : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void tableBecomesCellBlock();
+    void tableKeepsCodeSpanIntact();
+    void pipesWithoutDelimiterStayText();
+    void ruleAfterParagraphStaysRule();
+    void indentedLineContinuesItem();
+};
+
+void TestMarkdown::tableBecomesCellBlock()
+{
+    const QVariantList blocks = Markdown::blocks(QStringLiteral(
+        "| имя | тип | значение |\n"
+        "| :--- | :---: | ---: |\n"
+        "| `a` | int | 1 |\n"
+        "| **b** | строка | 22 |\n"));
+    QCOMPARE(blocks.size(), 1);
+
+    const QVariantMap table = blocks.first().toMap();
+    QCOMPARE(table.value(QStringLiteral("kind")).toString(), QStringLiteral("table"));
+
+    const QVariantList header = table.value(QStringLiteral("header")).toList();
+    QCOMPARE(header.size(), 3);
+    QCOMPARE(header.at(0).toString(), QStringLiteral("имя"));
+    // Ячейка — готовый html: инлайн-код и жирный рисует делегат.
+    QVERIFY(header.at(2).toString().contains(QStringLiteral("значение")));
+
+    const QVariantList rows = table.value(QStringLiteral("rows")).toList();
+    QCOMPARE(rows.size(), 2);
+    const QVariantList first = rows.at(0).toList();
+    QCOMPARE(first.size(), 3);
+    QVERIFY(first.at(0).toString().contains(QStringLiteral("font-family")));
+    QCOMPARE(first.at(2).toString(), QStringLiteral("1"));
+    QVERIFY(rows.at(1).toList().at(0).toString().contains(QStringLiteral("<b>b</b>")));
+
+    // Выравнивание — из двоеточий разделителя.
+    const QVariantList aligns = table.value(QStringLiteral("aligns")).toList();
+    QCOMPARE(aligns.size(), 3);
+    QCOMPARE(aligns.at(0).toInt(), 0);
+    QCOMPARE(aligns.at(1).toInt(), 1);
+    QCOMPARE(aligns.at(2).toInt(), 2);
+
+    // Ширины — относительные веса: у всех колонок есть ненулевой вес.
+    const QVariantList widths = table.value(QStringLiteral("widths")).toList();
+    QCOMPARE(widths.size(), 3);
+    for (const QVariant &weight : widths)
+        QVERIFY(weight.toInt() > 0);
+}
+
+void TestMarkdown::tableKeepsCodeSpanIntact()
+{
+    // Палка внутри `кода` границей колонки не считается — иначе разъехались бы
+    // ячейки с куском кода.
+    const QVariantList blocks =
+        Markdown::blocks(QStringLiteral("| а | б |\n| --- | --- |\n| `x|y` | 2 |\n"));
+    QCOMPARE(blocks.size(), 1);
+    const QVariantList row = blocks.first().toMap().value(QStringLiteral("rows")).toList().at(0).toList();
+    QCOMPARE(row.size(), 2);
+    QVERIFY(row.at(0).toString().contains(QStringLiteral("x|y")));
+    QCOMPARE(row.at(1).toString(), QStringLiteral("2"));
+}
+
+void TestMarkdown::pipesWithoutDelimiterStayText()
+{
+    const QVariantList blocks = Markdown::blocks(QStringLiteral("a | b\nпросто текст | тоже"));
+    QCOMPARE(blocks.size(), 1);
+    QCOMPARE(blocks.first().toMap().value(QStringLiteral("kind")).toString(),
+             QStringLiteral("text"));
+    QVERIFY(blocks.first().toMap().value(QStringLiteral("html")).toString().contains(
+        QLatin1Char('|')));
+}
+
+void TestMarkdown::ruleAfterParagraphStaysRule()
+{
+    // «a | b», за которым идёт «---», — это абзац и разделитель, а не таблица
+    // из одной колонки: число ячеек разделителя не совпало с шапкой.
+    const QVariantList blocks = Markdown::blocks(QStringLiteral("a | b\n---\n"));
+    QCOMPARE(blocks.size(), 2);
+    QCOMPARE(blocks.at(0).toMap().value(QStringLiteral("kind")).toString(),
+             QStringLiteral("text"));
+    QCOMPARE(blocks.at(1).toMap().value(QStringLiteral("kind")).toString(),
+             QStringLiteral("rule"));
+}
+
+void TestMarkdown::indentedLineContinuesItem()
+{
+    // Строка с отступом — это ещё текст пункта, а не новый абзац у левого
+    // края: иначе список разваливается на пункт и отдельный абзац.
+    const QVariantList blocks = Markdown::blocks(QStringLiteral(
+        "1. первый пункт,\n"
+        "   его продолжение\n"
+        "2. второй пункт\n"
+        "\n"
+        "   текст после пустой строки"));
+    QCOMPARE(blocks.size(), 3);
+
+    const QVariantMap first = blocks.at(0).toMap();
+    QCOMPARE(first.value(QStringLiteral("kind")).toString(), QStringLiteral("item"));
+    QCOMPARE(first.value(QStringLiteral("html")).toString(),
+             QStringLiteral("первый пункт, его продолжение"));
+
+    // Второй пункт остался отдельным: строки с маркером — всегда новый пункт.
+    const QVariantMap second = blocks.at(1).toMap();
+    QCOMPARE(second.value(QStringLiteral("kind")).toString(), QStringLiteral("item"));
+    QCOMPARE(second.value(QStringLiteral("html")).toString(),
+             QStringLiteral("второй пункт"));
+
+    // Пустая строка отрывает текст от пункта: это уже абзац.
+    QCOMPARE(blocks.at(2).toMap().value(QStringLiteral("kind")).toString(),
+             QStringLiteral("text"));
+}
+
+// Таблица в ленте: вёрстка проверяется живьём — компонент берётся из модуля
+// ChuiIde, того же файла, что видит ChatPanel. Скриншот тут не нужен:
+// ширины колонок и высота строк — геометрия, её видно из QQuickItem.
+class TestChatTable : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void columnsSplitWidthByWeight();
+    void headerIsBoldAndRowsAreSeparated();
+};
+
+namespace {
+// Ячейки создаёт Repeater: у делегатов QObject-родитель — сам Repeater,
+// поэтому ищем их через itemAt, а не findChild.
+QQuickItem *repeaterItem(QQuickItem *from, const QString &name, int index)
+{
+    QObject *repeater = from ? from->findChild<QObject *>(name) : nullptr;
+    QQuickItem *item = nullptr;
+    if (!repeater
+        || !QMetaObject::invokeMethod(repeater, "itemAt", Q_RETURN_ARG(QQuickItem *, item),
+                                      Q_ARG(int, index)))
+        return nullptr;
+    return item;
+}
+
+// Ячейка шапки (row всегда 0) или тела: у тела делегат — строка, внутри неё
+// свой Repeater с ячейками.
+QQuickItem *cellAt(QQuickItem *table, bool header, int row, int col)
+{
+    if (header)
+        return repeaterItem(table, QStringLiteral("tableHeader"), col);
+    QQuickItem *rowItem = repeaterItem(table, QStringLiteral("tableBody"), row);
+    return rowItem ? repeaterItem(rowItem, QStringLiteral("tableCells"), col) : nullptr;
+}
+
+struct TableHarness
+{
+    QQmlEngine engine;
+    std::unique_ptr<QObject> object;
+    std::unique_ptr<QQuickWindow> window;
+    QQuickItem *item = nullptr;
+
+    // Окно нужно не для пикселей, а для раскладки: без него QML не проходит
+    // polish, и высоты строк остаются нулевыми (текст ещё не свёрстан).
+    bool open(qreal width)
+    {
+        QQmlComponent component(&engine);
+        component.setData(QByteArrayLiteral("import ChuiIde\nChatTable {}"), QUrl());
+        object.reset(component.create());
+        if (!object) {
+            qWarning("ChatTable: %s", qUtf8Printable(component.errorString()));
+            return false;
+        }
+        item = qobject_cast<QQuickItem *>(object.get());
+        if (!item) {
+            qWarning("ChatTable: корень не Item (QQuickItem)");
+            return false;
+        }
+        object->setProperty("width", width);
+
+        window = std::make_unique<QQuickWindow>();
+        window->resize(int(width) + 16, 600);
+        item->setParentItem(window->contentItem());
+        item->setPosition(QPointF(8, 8));
+        window->show();
+        return true;
+    }
+
+    void fill(const QStringList &header, const QVariantList &rows, const QVariantList &aligns,
+              const QVariantList &weights)
+    {
+        object->setProperty("header", header);
+        object->setProperty("rows", rows);
+        object->setProperty("aligns", aligns);
+        object->setProperty("weights", weights);
+        QTest::qWait(30); // кадр раскладки: колонки и высоты строк пересчитаны
+    }
+};
+} // namespace
+
+// Колонки делят ширину ленты по весам: сумма — ровно width, поэтому шапка
+// и строки сходятся по вертикалям.
+void TestChatTable::columnsSplitWidthByWeight()
+{
+    TableHarness table;
+    QVERIFY(table.open(400));
+    table.fill({QStringLiteral("свойство"), QStringLiteral("цена")},
+               {QVariantList{QStringLiteral("a"), QStringLiteral("1")}},
+               {0, 2}, {1, 3});
+
+    QQuickItem *shortCell = cellAt(table.item, true, 0, 0);
+    QQuickItem *longCell = cellAt(table.item, true, 0, 1);
+    QVERIFY(shortCell && longCell);
+    QCOMPARE(shortCell->width(), 100.0);
+    QCOMPARE(longCell->width(), 300.0);
+
+    // Вправо — из выравнивания колонки, а не из веса.
+    QCOMPARE(longCell->property("horizontalAlignment").toInt(), int(Qt::AlignRight));
+    QCOMPARE(shortCell->property("horizontalAlignment").toInt(), int(Qt::AlignLeft));
+}
+
+// Высоту таблица считает сама (Column по строкам), шапка — подложка карточки,
+// строки разделены линией в 1 px.
+void TestChatTable::headerIsBoldAndRowsAreSeparated()
+{
+    TableHarness table;
+    QVERIFY(table.open(320));
+    table.fill({QStringLiteral("имя")},
+               {QVariantList{QStringLiteral("строка 1")},
+                QVariantList{QStringLiteral("строка 2")}},
+               {0}, {1});
+
+    QVERIFY(table.item->implicitHeight() > 0);
+    QCOMPARE(table.object->property("rowCount").toInt(), 2);
+
+    QQuickItem *head = cellAt(table.item, true, 0, 0);
+    QVERIFY(head);
+    QCOMPARE(head->property("text").toString(), QStringLiteral("имя"));
+    QVERIFY(head->property("font").value<QFont>().bold());
+
+    QQuickItem *first = cellAt(table.item, false, 0, 0);
+    QQuickItem *second = cellAt(table.item, false, 1, 0);
+    QVERIFY(first && second);
+    QCOMPARE(first->property("text").toString(), QStringLiteral("строка 1"));
+    QCOMPARE(second->property("text").toString(), QStringLiteral("строка 2"));
+    // Ячейки — дети Row внутри строки, поэтому их y локальный: строки
+    // сравниваем в координатах таблицы.
+    QVERIFY(first->height() > 0);
+    const qreal firstY = first->mapToItem(table.item, QPointF(0, 0)).y();
+    const qreal secondY = second->mapToItem(table.item, QPointF(0, 0)).y();
+    QVERIFY2(secondY > firstY, qPrintable(QStringLiteral("y: %1, %2").arg(firstY).arg(secondY)));
+}
+
 int main(int argc, char **argv)
 {
     // Заглушка языкового сервера: тест сам себя перезапускает в этом режиме,
@@ -6122,6 +6375,14 @@ int main(int argc, char **argv)
     {
         TestPromptCard card;
         failed += QTest::qExec(&card, argc, argv);
+    }
+    {
+        TestMarkdown markdown;
+        failed += QTest::qExec(&markdown, argc, argv);
+    }
+    {
+        TestChatTable table;
+        failed += QTest::qExec(&table, argc, argv);
     }
     {
         TestVtScreen screen;

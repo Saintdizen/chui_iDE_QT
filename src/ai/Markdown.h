@@ -13,10 +13,15 @@
 
 namespace Markdown {
 
-// Блоки для Repeater (QVariantMap): kind = text | heading | quote | item | code | rule.
+// Блоки для Repeater (QVariantMap): kind = text | heading | quote | item | table | code | rule.
 // text/heading/quote/item несут готовый html, code — исходник, язык и подсветку
 // (html собирается из него: пробелы — &nbsp;, строки — <br/>, токены — <span>),
 // item — ещё маркер и глубину вложенности, heading — уровень.
+// table — ячейки по отдельности, а не готовый HTML: шапка (header), строки
+// (rows, массив массивов), выравнивание колонок (aligns: 0 — влево, 1 — центр,
+// 2 — вправо) и относительные веса ширин (widths). Ширины считает парсер по
+// тексту ячеек, а делит их QML по фактической ширине ленты: у StyledText
+// таблица не тянется по ширине контейнера.
 QVariantList blocks(const QString &markdown);
 
 // Инлайн-разметка одной строки в HTML (экранирование + подстановки).

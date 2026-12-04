@@ -1013,7 +1013,13 @@ void ChatController::debugSeedFeed()
         "}\n"
         "```\n\n"
         "- держите низ только пока `atYEnd`, иначе пользователь не прочтёт историю;\n"
-        "- после `Qt.callLater` проверяйте позицию ещё раз.");
+        "- после `Qt.callLater` проверяйте позицию ещё раз.\n\n"
+        // Таблица: на снимке видно шапку, выравнивание колонок и границы строк.
+        "| свойство | когда читать | цена |\n"
+        "| :--- | :--- | ---: |\n"
+        "| `contentHeight` | после вставки строки | 1 кадр |\n"
+        "| `atYEnd` | перед прокруткой | 0 |\n"
+        "| `contentY` | в `onContentHeightChanged` | 1 кадр |");
     const int row = appendMessage(QStringLiteral("assistant"), answer);
     m_messages[row].thinking =
         QStringLiteral("Смотрю делегат: positionViewAtEnd() двигает позицию раньше, "
