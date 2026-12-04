@@ -11,6 +11,9 @@ add_executable(chui_tests
     ${CMAKE_SOURCE_DIR}/src/ai/Markdown.cpp
     ${CMAKE_SOURCE_DIR}/src/ai/ChatImages.cpp
     ${CMAKE_SOURCE_DIR}/src/ai/ChatUsage.cpp
+    # Бюджет контекста: окно модели, оценка токенов сообщений, сжатие вывода
+    # команды и границы групп tool_call/tool_result — без сети и без модели.
+    ${CMAKE_SOURCE_DIR}/src/ai/ContextBudget.cpp
     ${CMAKE_SOURCE_DIR}/src/ai/AiBalance.cpp
     ${CMAKE_SOURCE_DIR}/src/ai/ModelCaps.cpp
     ${CMAKE_SOURCE_DIR}/src/ai/FileTools.cpp

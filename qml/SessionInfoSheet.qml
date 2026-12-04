@@ -16,7 +16,8 @@ AppDialog {
     acceptText: qsTr("Закрыть")
     showCancel: false
     implicitWidth: 480
-    implicitHeight: 420
+    // Ниже счётчика баланса появилась карточка контекста: окно держит и её.
+    implicitHeight: 560
 
     // Контроллер чата (синглтон QML). Свойство, а не прямое обращение к типу:
     // так лист можно открыть и в отладочной сцене с подменённым контроллером.
@@ -95,6 +96,69 @@ AppDialog {
                     color: Theme.text
                     font.pixelSize: 11
                     wrapMode: Text.WrapAnywhere
+                }
+            }
+        }
+
+        // Контекст запроса: сколько токенов уйдёт следующим запросом и сколько
+        // влезает в окно модели. Сжатие освобождает окно, не трогая ленту:
+        // на экране остаётся вся переписка, из запроса уходит её часть.
+        // Цифра «≈» — оценка без токенизатора, а не usage сервера.
+        Rectangle {
+            Layout.fillWidth: true
+            Layout.topMargin: 4
+            implicitHeight: contextColumn.implicitHeight + 24
+            radius: Theme.radius
+            color: Theme.panel
+            border.width: 1
+            border.color: Theme.border
+
+            ColumnLayout {
+                id: contextColumn
+                anchors.fill: parent
+                anchors.margins: 12
+                spacing: 6
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+
+                    Label {
+                        Layout.fillWidth: true
+                        text: qsTr("Контекст запроса")
+                        color: Theme.textTertiary
+                        font.pixelSize: 11
+                    }
+
+                    AppButton {
+                        text: qsTr("Сжать контекст")
+                        implicitHeight: 22
+                        // Сжимать нечего или сеть не настроена — кнопка гаснет:
+                        // клик по ней ничего не сделал бы.
+                        enabled: sheet.chat && sheet.chat.canCompact
+                        opacity: enabled ? 1 : 0.5
+                        onClicked: if (sheet.chat) sheet.chat.compactNow()
+                    }
+                }
+
+                Label {
+                    Layout.fillWidth: true
+                    text: sheet.chat && sheet.chat.contextText.length > 0
+                          ? sheet.chat.contextText
+                          : qsTr("окно модели неизвестно")
+                    color: Theme.text
+                    font.pixelSize: 13
+                    font.bold: true
+                    wrapMode: Text.Wrap
+                }
+
+                Label {
+                    Layout.fillWidth: true
+                    text: qsTr("Порог автосжатия — 75% окна: дальше старые сообщения "
+                               + "заменяются сводкой модели, а лента остаётся целиком.")
+                    color: Theme.textTertiary
+                    font.pixelSize: 10
+                    wrapMode: Text.Wrap
                 }
             }
         }

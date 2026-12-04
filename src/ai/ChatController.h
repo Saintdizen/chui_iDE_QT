@@ -91,6 +91,18 @@ class ChatController : public QAbstractListModel
     // вложения ≈ 170». Считается в ChatUsage, а не в QML: формат должен
     // совпадать с строкой шага и с логом.
     Q_PROPERTY(QString turnUsageText READ turnUsageText NOTIFY turnUsageChanged)
+    // Сколько токенов уйдёт следующим запросом и сколько влезает в окно модели
+    // (см. ai/ContextBudget.h). Считается по тому же массиву сообщений, что и
+    // сам запрос: отдельного «счётчика контекста», который мог бы разъехаться
+    // с телом запроса, здесь нет намеренно.
+    Q_PROPERTY(int contextTokens READ contextTokens NOTIFY contextChanged)
+    Q_PROPERTY(int contextWindow READ contextWindow NOTIFY contextChanged)
+    Q_PROPERTY(int contextPercent READ contextPercent NOTIFY contextChanged)
+    // Готовая строка для окна «Информация о сессии»: «≈ 21 300 / 128 000 ток. ·
+    // 17%». Формат — в модели, а не в QML: та же цифра уходит в лог.
+    Q_PROPERTY(QString contextText READ contextText NOTIFY contextChanged)
+    // Есть ли что сжимать прямо сейчас (кнопка «Сжать контекст»).
+    Q_PROPERTY(bool canCompact READ canCompact NOTIFY contextChanged)
     // Остаток на счёте провайдера (GET {base}/user/balance — так умеет DeepSeek).
     // Пустая строка — сервер такого запроса не знает или его ещё не спрашивали.
     // Цену за миллион токенов не считаем: провайдер уже посчитал её сам, а
@@ -164,6 +176,11 @@ public:
     bool promptPending() const { return m_promptRow >= 0; }
     int turnTokens() const;
     QString turnUsageText() const;
+    int contextTokens() const;
+    int contextWindow() const { return m_contextWindow; }
+    int contextPercent() const;
+    QString contextText() const;
+    bool canCompact() const;
     void setModelName(const QString &model);
     void setReasoning(bool on);
     QString mode() const { return m_settings.mode; }
@@ -204,6 +221,10 @@ public:
     // (окно «Информация о сессии» открыли, кнопка «Обновить»), а не фоном:
     // у Ollama и llama.cpp такого запроса нет, и каждый ход давал бы 404.
     Q_INVOKABLE void refreshBalance();
+    // Сжать контекст сейчас, не дожидаясь порога (кнопка в окне «Информация
+    // о сессии»): видимая история и рабочий диалог хода заменяются сводкой
+    // модели. Лента при этом не меняется — из запроса уходит, а не с экрана.
+    Q_INVOKABLE void compactNow();
 
     // contextName/contextText — активный файл: уходит перед вопросом отдельным
     // блоком, чтобы модель видела код. Пустые строки — вопрос без контекста.
@@ -261,6 +282,8 @@ signals:
     void projectRootChanged();
     void promptPendingChanged();
     void turnUsageChanged();
+    // Изменился бюджет контекста: другая модель/окно, новое сообщение, сжатие.
+    void contextChanged();
     void balanceChanged();
 
 private:
@@ -354,7 +377,26 @@ private:
     bool applyServerVision();
     // true — про выбранную модель сервер сказал, понимает ли она картинки.
     bool visionKnown() const;
+    // Сообщения запроса как есть: system, видимая история (с учётом сжатия),
+    // сводка выпавшего и рабочий диалог текущего хода. Один источник правды
+    // и для тела запроса, и для оценки бюджета.
+    QJsonArray composeMessages() const;
+    // Инструкция для system: режим, доступ, команда композера.
+    QString systemPrompt() const;
     QByteArray buildBody() const;
+    // Сжатие контекста перед запросом. Возвращает true, если что-то выпало
+    // и ушло в сводку: тогда запрос надо отложить до её прихода.
+    bool compactContext(bool force);
+    // Запрос сводки (тот же /chat/completions, но вне шагового цикла).
+    void requestCompaction(const QString &dump);
+    void applyCompaction(QNetworkReply *reply);
+    // Ступень перед postStep: ушли за порог — сжимаем и ждём сводку.
+    bool compactBeforeStep();
+    // Токены схемы инструментов с кэшем по настройкам: JSON строится тяжело,
+    // а contextTokens читается из QML на каждый пересчёт вёрстки.
+    int toolsTokens() const;
+    // Текст выпавших сообщений для сводки: роли, вызовы и начала выводов.
+    QString dumpForSummary(const QVector<int> &historyRows, const QJsonArray &stepMessages) const;
     // Шаговый цикл агента: один запрос — либо tool_calls, либо финальный ответ.
     void postStep();
     void handleStep(QNetworkReply *reply);
@@ -455,6 +497,27 @@ private:
     int m_toolOutBytes = 0;
     int m_toolOutTokens = 0;
     int m_prevPrompt = 0;
+
+    // Бюджет контекста (ai/ContextBudget.h). Окно — по id модели, а окружение
+    // (CHUI_AI_CONTEXT_TOKENS) перекрывает: у локального сервера окно задано
+    // при запуске, и угадать его по имени модели нельзя.
+    int m_contextWindow = 0;
+    // С какого сообщения видимая история едет в запрос: всё, что раньше, уже
+    // заменено сводкой. Лента при этом показывает историю целиком — сжатие
+    // касается запроса, а не экрана.
+    int m_historyStart = 0;
+    // Сводка выпавшей истории. Живёт до конца сеанса: переживает ходы, потому
+    // что вопрос следующего хода опирается на то же, на что и предыдущий.
+    QString m_contextSummary;
+    // Сжатие в полёте: запрос сводки уже отправлен.
+    QNetworkReply *m_compactReply = nullptr;
+    // Сводка придёт — и шаг надо будет отправить (автосжатие перед postStep).
+    bool m_compactPending = false;
+    // Оценка контекста до сжатия — для честной строки «было → стало».
+    int m_compactBefore = 0;
+    // Кэш цены схемы инструментов: ключ — от чего она зависит.
+    mutable int m_toolsTokens = 0;
+    mutable QString m_toolsTokensKey;
     // Возможности моделей из последнего ответа /models: id -> понимает ли
     // картинки. Пусто — сервер ничего не сообщил, флаг vision остаётся ручным.
     QHash<QString, bool> m_modelCaps;

@@ -1,6 +1,7 @@
 #include "ai/ChatController.h"
 
 #include "ai/ChatImages.h"
+#include "ai/ContextBudget.h"
 #include "ai/FileTools.h"
 #include "ai/Markdown.h"
 #include "ai/ProjectIndex.h"
@@ -38,6 +39,13 @@ namespace {
 // Больше контекста модели всё равно не влезет в окно, а запрос станет дорогим.
 constexpr int kContextLimit = 20000;
 constexpr int kHistoryLimit = 20;
+// Сжатие контекста (см. ChatController::compactContext). Сводка — не ответ
+// человеку: 800 токенов хватает на «что просили, что читали, что правили,
+// чем кончилось»; дамп входа и одна запись в нём тоже под потолком, иначе
+// сама сводка стоила бы как несжатая история.
+constexpr int kCompactMaxTokens = 800;
+constexpr int kCompactDumpLimit = 24000;
+constexpr int kCompactEntryLimit = 1200;
 // Потолок одного файла контекста (вложение, упоминание): мегабайтный лог
 // не должен превратить вопрос в дорогой запрос. Режем по байтам ДО декодирования.
 constexpr qsizetype kContextFileLimit = 256 * 1024;
@@ -90,6 +98,28 @@ constexpr auto kDefaultBaseUrl = "https://api.deepseek.com";
 // Потолок вывода команды в памяти: модели всё равно уйдёт не больше 12 КБ,
 // а `yes` или `cat` мегабайтного лога не должны съесть память IDE.
 constexpr qsizetype kMaxCommandBytes = 256 * 1024;
+// Окно модели: таблица провайдеров (ContextBudget) плюс перекрытие окружением —
+// у локального сервера окно задаётся при запуске (`-c 8192`), и по имени
+// модели его не угадать, а проверка — один qEnvironmentVariableIsEmpty.
+int resolveContextWindow(const QString &model)
+{
+    if (!qEnvironmentVariableIsEmpty("CHUI_AI_CONTEXT_TOKENS"))
+        return qMax(ContextBudget::kMinWindow,
+                    qEnvironmentVariableIntValue("CHUI_AI_CONTEXT_TOKENS"));
+    return ContextBudget::windowForModel(model);
+}
+
+// Вывод инструмента перед отправкой модели: у команд снимаем шум (прогресс,
+// ANSI, повторы) — см. ContextBudget::compactCommandOutput. Файловые
+// инструменты не трогаем: в прочитанном файле повтор строки — это содержание,
+// а не спам, и выкидывать его нельзя.
+QString compactToolOutput(const QString &name, const QString &output)
+{
+    if (name == QLatin1String("run_command") || name == QLatin1String("git_diff"))
+        return ContextBudget::compactCommandOutput(output);
+    return output;
+}
+
 // Сколько вывода инструмента уходит модели, а сколько показываем в карточке.
 constexpr int kToolClipLimit = 12000;
 constexpr int kToolFeedLimit = 4000;
@@ -255,6 +285,9 @@ ChatController::ChatController(QObject *parent)
     // Источник правды — ini в каталоге конфига (AiSettings), окружение —
     // запасной путь для тех, кто не хочет трогать настройки в окне.
     m_settings = AiSettings::load();
+    // Окно контекста — из таблицы провайдеров (ContextBudget): по нему считается
+    // и процент в окне «Информация о сессии», и порог автосжатия.
+    m_contextWindow = resolveContextWindow(m_settings.model);
 
     // Отдельный пул агента: файловые инструменты и подготовка ленты (обрезка,
     // разбор markdown, подсветка кода) считаются здесь, а не в UI-потоке и не
@@ -393,6 +426,9 @@ void ChatController::setModelName(const QString &model)
         return;
     m_settings.model = trimmed;
     m_settings.save();
+    // У другой модели другое окно — порог сжатия считается от него.
+    m_contextWindow = resolveContextWindow(m_settings.model);
+    emit contextChanged();
     // Модель сменилась — если про неё сервер уже сказал, понимает ли она
     // картинки, флаг подставляется сразу (если его не выставили руками).
     applyServerVision();
@@ -429,6 +465,8 @@ void ChatController::setMode(const QString &mode)
     m_settings.mode = value;
     m_settings.save();
     emit settingsChanged();
+    // Набор инструментов зависит от режима — вместе с ним меняется цена схемы.
+    emit contextChanged();
 }
 
 void ChatController::setAccess(const QString &access)
@@ -439,6 +477,8 @@ void ChatController::setAccess(const QString &access)
     m_settings.access = value;
     m_settings.save();
     emit settingsChanged();
+    // Схема инструментов зависит и от доступа (write_file только при full).
+    emit contextChanged();
 }
 
 void ChatController::setEffort(const QString &effort)
@@ -553,9 +593,11 @@ void ChatController::applySettings(const QString &apiKey, const QString &baseUrl
     m_settings.maxTokens = maxTokens;
     m_settings.temperature = temperature;
     m_settings.save();
+    m_contextWindow = resolveContextWindow(m_settings.model);
 
     emit modelChanged();
     emit settingsChanged();
+    emit contextChanged();
     setStatus(defaultStatus());
     setSettingsNote(m_settings.isCustomBase() || !m_settings.apiKey.isEmpty()
                         ? QStringLiteral("сохранено в %1").arg(AiSettings::filePath())
@@ -804,6 +846,9 @@ void ChatController::beginTurn(const QString &prompt)
     m_stepMessages = QJsonArray();
     m_calls = QJsonArray();
     m_step = 0;
+    // Отложенный шаг прошлого хода нового вопроса не касается: если сводка всё
+    // ещё в пути, её ответ не должен отправлять второй запрос вместо этого.
+    m_compactPending = false;
 
     // Токены считаются по ходу: новый вопрос — новый счётчик. Замер цены
     // инструментов тоже с нуля: prompt прошлого хода к новому не относится.
@@ -818,6 +863,9 @@ void ChatController::beginTurn(const QString &prompt)
     m_answerRow = beginAnswerRow();
     setBusy(true);
     setStatus(QStringLiteral("думает…"));
+    // Новый вопрос — новый бюджет: рабочий диалог прошлого хода уже выброшен
+    // строкой выше, а видимая история и сводка остались.
+    emit contextChanged();
     postStep();
 }
 
@@ -875,8 +923,13 @@ QString ChatController::contextBlock(const QVariantMap &payload) const
     addFiles(QStringLiteral("mentions"), payload);
 
     // Всё вместе не должно раздувать запрос: прежний предел действовал для
-    // одного активного файла, теперь — на весь контекст хода.
-    return block.left(kContextLimit);
+    // одного активного файла, теперь — на весь контекст хода. Обрезка молча
+    // съела бы половину файла — модели уходит пометка, что она видит часть.
+    if (block.size() > kContextLimit) {
+        block = block.left(kContextLimit)
+                + QStringLiteral("\n… контекст обрезан: часть вложений не влезла");
+    }
+    return block;
 }
 
 // Картинки идут не в текст, а отдельными частями content последнего вопроса:
@@ -1045,6 +1098,11 @@ void ChatController::clear()
     m_stepUsage = ChatUsage::Usage();
     m_attachmentTokens = 0;
     emit turnUsageChanged();
+    // Сжатие живёт по ленте: лента пустая — и сводки больше не нужны.
+    m_historyStart = 0;
+    m_contextSummary.clear();
+    m_compactBefore = 0;
+    emit contextChanged();
     // Лента пустая — и хода нет: селектор стадии не должен показывать вчерашнюю.
     setTurnPhase(QStringLiteral("idle"));
     setStatus(defaultStatus());
@@ -1059,6 +1117,15 @@ void ChatController::cancel()
         reply->abort();
         reply->deleteLater();
     }
+    // Сводка сжатия — тоже ответ сервера, и она тоже устарела вместе с ходом.
+    if (m_compactReply) {
+        QNetworkReply *reply = m_compactReply;
+        m_compactReply = nullptr;
+        reply->abort();
+        reply->deleteLater();
+    }
+    // Ждать сводку больше не для кого: отложенный шаг отменён вместе с ходом.
+    m_compactPending = false;
     // Команда агента тоже должна умереть: иначе «стоп» оставлял бы дочерний
     // процесс (и всех его потомков) работать в фоне.
     abortCommand();
@@ -1107,6 +1174,8 @@ int ChatController::appendMessage(const QString &kind, const QString &text, bool
     endInsertRows();
     if (text.size() > kSyncMarkdownLimit)
         updateBlocks(row, text);
+    // Строка ленты — то же, что строка запроса: бюджет контекста изменился.
+    emit contextChanged();
     return row;
 }
 
@@ -1435,6 +1504,10 @@ void ChatController::removeEmptyAnswerRow()
     beginRemoveRows(QModelIndex(), row, row);
     m_messages.remove(row);
     endRemoveRows();
+    // Сжатие запомнило начало истории индексом — после удаления строки перед
+    // ним оно съехало бы на сообщение назад.
+    if (row < m_historyStart)
+        --m_historyStart;
 }
 
 // Закрыть шаг без нового текста (ошибка запроса, отмена): индикатор «…»
@@ -1541,7 +1614,10 @@ void ChatController::noteToolOutput(const QString &name, const QString &content)
     m_toolOutTokens += ChatUsage::estimateTokens(content);
 }
 
-QByteArray ChatController::buildBody() const
+// Инструкция для system: режим, доступ, команда композера. Отдельно от
+// composeMessages: это единственная часть запроса, которая не сжимается
+// никогда — терять её нельзя, а историю можно.
+QString ChatController::systemPrompt() const
 {
     // Пилюли композера (режим/доступ) влияют и на текст инструкции, и на набор
     // инструментов: файлы правит только «Агент» при полном доступе.
@@ -1565,12 +1641,31 @@ QByteArray ChatController::buildBody() const
     // Команда композера уточняет задачу на весь ход, не меняя режим.
     if (!m_commandHint.isEmpty())
         system += QLatin1Char(' ') + commandInstruction(m_commandHint);
+    return system;
+}
 
+// Сообщения запроса как есть. Один источник правды и для тела запроса, и для
+// оценки бюджета: «счётчик контекста», считающийся по другой копии данных,
+// рано или поздно разошёлся бы с тем, что реально уходит модели.
+QJsonArray ChatController::composeMessages() const
+{
     QJsonArray history;
-    history.append(QJsonObject{{"role", "system"}, {"content", system}});
+    history.append(QJsonObject{{"role", "system"}, {"content", systemPrompt()}});
 
-    // Последние сообщения ограничиваем, чтобы не упираться в лимит модели.
-    const int from = qMax(0, m_messages.size() - kHistoryLimit);
+    // Сводка выпавшей истории — вторым system: лента показывает переписку
+    // целиком, а модели едет пересказ. Именно system, а не user: это не реплика
+    // человека, и спорить с ней модель не должна.
+    if (!m_contextSummary.isEmpty())
+        history.append(QJsonObject{
+            {QStringLiteral("role"), QStringLiteral("system")},
+            {QStringLiteral("content"),
+             QStringLiteral("Сводка предыдущей работы (часть переписки сжата): ")
+                 + m_contextSummary}});
+
+    // Последние сообщения ограничиваем, чтобы не упираться в лимит модели;
+    // m_historyStart сдвигает начало вперёд, когда сработало сжатие.
+    const int from = qBound(0, qMax(m_historyStart, m_messages.size() - kHistoryLimit),
+                            m_messages.size());
     int lastUser = -1;
     for (int i = from; i < m_messages.size(); ++i) {
         if (m_messages.at(i).kind == QLatin1String("user"))
@@ -1609,9 +1704,13 @@ QByteArray ChatController::buildBody() const
     // В m_messages такие роли не складываются — модель бы их отфильтровала.
     for (const QJsonValue &step : m_stepMessages)
         history.append(step.toObject());
+    return history;
+}
 
+QByteArray ChatController::buildBody() const
+{
     QJsonObject body{{"model", m_settings.model},
-                     {"messages", history},
+                     {"messages", composeMessages()},
                      {"stream", false}};
     if (toolsEnabled()) {
         const QJsonArray tools = toolsSchema();
@@ -1628,6 +1727,294 @@ QByteArray ChatController::buildBody() const
     if (m_settings.temperature >= 0 && !m_settings.reasoning())
         body.insert(QStringLiteral("temperature"), m_settings.temperature);
     return QJsonDocument(body).toJson(QJsonDocument::Compact);
+}
+
+// Сколько токенов займёт следующий запрос: сообщения плюс схема инструментов.
+// Оценка, а не серверный счётчик: своего токенизатора в IDE нет, но ошибка в
+// десяток процентов на решении «сжимать или нет» не сказывается.
+int ChatController::contextTokens() const
+{
+    return ContextBudget::messagesTokens(composeMessages()) + toolsTokens();
+}
+
+int ChatController::contextPercent() const
+{
+    return ContextBudget::percentOf(contextTokens(), m_contextWindow);
+}
+
+QString ChatController::contextText() const
+{
+    if (m_contextWindow <= 0)
+        return QString();
+    // «≈» не для красоты: цифра — оценка, а не usage сервера.
+    return QStringLiteral("≈ %1 / %2 ток. · %3%")
+        .arg(contextTokens())
+        .arg(m_contextWindow)
+        .arg(contextPercent());
+}
+
+// Сжимать есть что, когда есть что выкинуть: переписка или рабочий диалог хода.
+bool ChatController::canCompact() const
+{
+    return isConfigured() && (m_messages.size() > 2 || !m_stepMessages.isEmpty());
+}
+
+// Цена схемы инструментов: JSON с описаниями уходит модели целиком, и на
+// агентском ходе это 700-900 токенов — их надо учитывать в бюджете, иначе
+// оценка «сколько осталось» врёт в большую сторону.
+int ChatController::toolsTokens() const
+{
+    if (!toolsEnabled())
+        return 0;
+    const QString key = m_settings.mode + QLatin1Char('|') + m_settings.access + QLatin1Char('|')
+                        + m_projectRoot;
+    if (m_toolsTokensKey == key)
+        return m_toolsTokens;
+    m_toolsTokensKey = key;
+    m_toolsTokens = ContextBudget::textTokens(
+        QString::fromUtf8(QJsonDocument(toolsSchema()).toJson(QJsonDocument::Compact)));
+    return m_toolsTokens;
+}
+
+// Сжатие контекста: из запроса уходят самые старые сообщения, вместо них —
+// сводка модели. Лента не меняется: сжимается то, что уйдёт, а не то, что уже
+// показано. force — кнопка «Сжать контекст» (без ожидания порога).
+// true — что-то выпало и ждёт сводку (запрос надо отложить).
+bool ChatController::compactContext(bool force)
+{
+    // Сеть не настроена или сводка уже в пути: вторую не просим.
+    if (!isConfigured() || m_compactReply)
+        return false;
+
+    const int before = contextTokens();
+    const int trigger = int(qint64(m_contextWindow) * ContextBudget::kTriggerPercent / 100);
+    if (!force && before <= trigger)
+        return false;
+
+    // Сколько токенов оставляем в запросе: доля окна минус запас на ответ
+    // и цена схемы инструментов — она уходит целиком, её не сжать.
+    int budget = int(qint64(m_contextWindow) * ContextBudget::kTargetPercent / 100)
+                 - toolsTokens() - ContextBudget::kAnswerReserve;
+    if (budget < 512)
+        budget = 512;
+
+    // 1. Видимая история: всё до последнего вопроса заменяется сводкой.
+    //    Держать в запросе и пересказ, и оригинал значило бы платить дважды.
+    int lastUser = -1;
+    for (int i = m_messages.size() - 1; i >= qMax(0, m_historyStart); --i) {
+        if (m_messages.at(i).kind == QLatin1String("user")) {
+            lastUser = i;
+            break;
+        }
+    }
+    QVector<int> droppable;
+    if (lastUser > m_historyStart) {
+        for (int i = m_historyStart; i < lastUser; ++i) {
+            const Message &message = m_messages.at(i);
+            if (message.kind != QLatin1String("user")
+                && message.kind != QLatin1String("assistant"))
+                continue;
+            // Пустые заглушки и преамбулы шага в запрос и так не едут.
+            if (message.text.isEmpty() || message.preamble)
+                continue;
+            droppable.append(i);
+        }
+    }
+
+    // 2. Рабочий диалог хода. Считаем, сколько токенов уже занято тем, что
+    //    точно поедет: инструкция, сводка, оставшаяся история.
+    int kept = ContextBudget::textTokens(systemPrompt()) + 4;
+    if (!m_contextSummary.isEmpty())
+        kept += ContextBudget::textTokens(m_contextSummary) + 4;
+    for (int i = droppable.isEmpty() ? m_historyStart : lastUser; i < m_messages.size(); ++i) {
+        const Message &message = m_messages.at(i);
+        if (message.kind != QLatin1String("user")
+            && message.kind != QLatin1String("assistant"))
+            continue;
+        if (message.text.isEmpty() || message.preamble)
+            continue;
+        kept += ContextBudget::textTokens(message.text) + 4;
+    }
+    const int stepBudget = qMax(512, budget - kept);
+    const ContextBudget::Cut cut = ContextBudget::dropOldest(m_stepMessages, stepBudget);
+
+    if (droppable.isEmpty() && cut.empty())
+        return false; // резать нечего: запрос и так уйдёт как есть
+
+    const QString dump = dumpForSummary(droppable, cut.dropped);
+    if (!droppable.isEmpty())
+        m_historyStart = lastUser;
+    // Пустой cut — это «в рабочий диалог не влезло ничего лишнего»: kept
+    // в нём пуст, и присваивать его без проверки значило бы стереть шаг.
+    if (!cut.empty())
+        m_stepMessages = cut.kept;
+    m_compactBefore = before;
+    qInfo("[INFO] CONTEXT compact start before=%d stepDropped=%d historyDropped=%d window=%d",
+          before, int(cut.dropped.size()), int(droppable.size()), m_contextWindow);
+    requestCompaction(dump);
+    emit contextChanged();
+    return true;
+}
+
+// Что именно выпало — текстом для сводки. Прежняя сводка идёт первой: новая
+// её заменяет, и без этого факты, сжатые в прошлый раз, потерялись бы.
+QString ChatController::dumpForSummary(const QVector<int> &historyRows,
+                                      const QJsonArray &stepMessages) const
+{
+    QString dump;
+    if (!m_contextSummary.isEmpty())
+        dump += QStringLiteral("Сводка, сделанная раньше:\n%1\n\n").arg(m_contextSummary);
+
+    for (int row : historyRows) {
+        if (row < 0 || row >= m_messages.size())
+            continue;
+        const Message &message = m_messages.at(row);
+        const QString text = message.text.left(kCompactEntryLimit).trimmed();
+        if (text.isEmpty())
+            continue;
+        dump += (message.kind == QLatin1String("user") ? QStringLiteral("Пользователь: ")
+                                                       : QStringLiteral("Ассистент: "))
+                + text + QStringLiteral("\n\n");
+    }
+
+    for (const QJsonValue &value : stepMessages) {
+        const QJsonObject message = value.toObject();
+        const QString role = message.value(QStringLiteral("role")).toString();
+        const QString content = message.value(QStringLiteral("content")).toString().trimmed();
+        if (role == QLatin1String("tool")) {
+            dump += QStringLiteral("Вывод инструмента: %1\n\n")
+                        .arg(content.left(kCompactEntryLimit));
+            continue;
+        }
+        const QJsonArray calls = message.value(QStringLiteral("tool_calls")).toArray();
+        QStringList names;
+        for (const QJsonValue &call : calls) {
+            const QJsonObject function =
+                call.toObject().value(QStringLiteral("function")).toObject();
+            names.append(QStringLiteral("%1(%2)")
+                             .arg(function.value(QStringLiteral("name")).toString(),
+                                  function.value(QStringLiteral("arguments")).toString().left(300)));
+        }
+        if (!names.isEmpty())
+            dump += QStringLiteral("Агент вызвал: %1\n\n").arg(names.join(QStringLiteral(", ")));
+        if (!content.isEmpty())
+            dump += QStringLiteral("Ассистент: %1\n\n").arg(content.left(kCompactEntryLimit));
+    }
+    return dump.left(kCompactDumpLimit);
+}
+
+// Запрос сводки: тот же /chat/completions, но вне шагового цикла — в историю
+// шага он не попадает и в счётчики токенов хода не идёт (это не ответ на
+// вопрос). Ошибка связи не ломает ход: см. applyCompaction.
+void ChatController::requestCompaction(const QString &dump)
+{
+    const QString system = QStringLiteral(
+        "Ты сжимаешь историю работы агента в редакторе кода. Верни только сводку на "
+        "русском языке: что просил пользователь, какие файлы читались и правились, "
+        "что выяснилось, какие решения приняты и что осталось несделанным. Пути, "
+        "имена, номера строк и найденные причины — дословно. Не пересказывай ход "
+        "рассуждений и не повторяй вывод инструментов. Не больше 200 слов.");
+
+    QJsonArray messages;
+    messages.append(QJsonObject{{QStringLiteral("role"), QStringLiteral("system")},
+                               {QStringLiteral("content"), system}});
+    messages.append(QJsonObject{{QStringLiteral("role"), QStringLiteral("user")},
+                               {QStringLiteral("content"), dump}});
+    QJsonObject body{{QStringLiteral("model"), m_settings.model},
+                     {QStringLiteral("messages"), messages},
+                     {QStringLiteral("stream"), false},
+                     {QStringLiteral("max_tokens"), kCompactMaxTokens}};
+    if (m_settings.temperature >= 0 && !m_settings.reasoning())
+        body.insert(QStringLiteral("temperature"), m_settings.temperature);
+
+    QNetworkRequest request{QUrl(m_settings.baseUrl + QStringLiteral("/chat/completions"))};
+    request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    if (!m_settings.apiKey.isEmpty())
+        request.setRawHeader("Authorization", "Bearer " + m_settings.apiKey.toUtf8());
+
+    setStatus(QStringLiteral("сжимаю контекст…"));
+    QNetworkReply *reply = m_network->post(request, QJsonDocument(body).toJson(QJsonDocument::Compact));
+    m_compactReply = reply;
+    connect(reply, &QNetworkReply::finished, this, [this, reply] {
+        // Ответ устарел (новый вопрос или cancel) — молча уходим.
+        if (reply != m_compactReply) {
+            reply->deleteLater();
+            return;
+        }
+        m_compactReply = nullptr;
+        applyCompaction(reply);
+        reply->deleteLater();
+    });
+}
+
+// Сводка пришла (или не пришла). Выпавшие сообщения уже не поедут — отказаться
+// от сжатия на этом шаге нельзя, поэтому неудачная сводка превращается
+// в честную пометку, а не в откат истории.
+void ChatController::applyCompaction(QNetworkReply *reply)
+{
+    const QByteArray payload = reply->readAll();
+    const QJsonObject root = QJsonDocument::fromJson(payload).object();
+    QString summary;
+    if (reply->error() == QNetworkReply::NoError) {
+        const QJsonArray choices = root.value(QStringLiteral("choices")).toArray();
+        if (!choices.isEmpty())
+            summary = choices.first()
+                          .toObject()
+                          .value(QStringLiteral("message"))
+                          .toObject()
+                          .value(QStringLiteral("content"))
+                          .toString()
+                          .trimmed();
+    }
+    if (summary.isEmpty())
+        summary = QStringLiteral("часть переписки опущена: сводку получить не удалось "
+                                "(ошибка связи или пустой ответ)");
+
+    m_contextSummary = summary;
+    const int after = contextTokens();
+    qInfo("[INFO] CONTEXT compact done before=%d after=%d window=%d", m_compactBefore, after,
+          m_contextWindow);
+
+    // Строка в ленте — только когда лента свободна: вставить служебную запись
+    // ПОД «думает…» значит показать её не на месте.
+    const QString note = QStringLiteral("Контекст сжат: ≈ %1 → ≈ %2 ток. Лента целиком "
+                                        "осталась на экране, из запроса ушла часть истории.")
+                             .arg(m_compactBefore)
+                             .arg(after);
+    if (!m_busy && m_answerRow < 0)
+        appendMessage(QStringLiteral("notice"), note);
+    else
+        setStatus(note);
+    emit contextChanged();
+
+    // Автосжатие откладывало шаг — самое время его отправить.
+    if (m_compactPending) {
+        m_compactPending = false;
+        postStep();
+    }
+}
+
+// Ступень перед postStep: ушли за порог — сжимаем и ждём сводку.
+bool ChatController::compactBeforeStep()
+{
+    if (!compactContext(false))
+        return false;
+    m_compactPending = true;
+    return true;
+}
+
+// Кнопка «Сжать контекст» в окне «Информация о сессии».
+void ChatController::compactNow()
+{
+    if (m_compactReply) {
+        setStatus(QStringLiteral("сжатие уже идёт…"));
+        return;
+    }
+    if (compactContext(true))
+        return;
+    appendMessage(QStringLiteral("notice"),
+                  QStringLiteral("Сжимать нечего: переписка короткая, из запроса ничего не "
+                                 "выкинуть без потери текущего шага."));
 }
 
 // Разбор ответа: handleStep отдаёт уже разобранный JSON, чтобы тело ответа
@@ -1708,6 +2095,8 @@ void ChatController::setProjectRoot(const QString &root)
     if (!m_projectRoot.isEmpty())
         ProjectIndex::attachWatcher();
     emit projectRootChanged();
+    // Без проекта инструментов нет — цена схемы в бюджете меняется.
+    emit contextChanged();
 }
 
 bool ChatController::toolsEnabled() const
@@ -1951,6 +2340,8 @@ int ChatController::appendToolCard(const QString &name, const ToolFeed &feed, in
     message.toolExpanded = m_settings.density == QLatin1String("detailed");
     m_messages.append(message);
     endInsertRows();
+    // Вывод инструмента уехал в рабочий диалог шага — контекст вырос.
+    emit contextChanged();
     return row;
 }
 
@@ -2059,7 +2450,9 @@ void ChatController::completeCall(const QJsonObject &call, const QString &output
                              .toObject()
                              .value(QStringLiteral("name"))
                              .toString();
-    const QString content = clipForModel(output);
+    // Шум команды снимаем ДО потолка: иначе повторы съели бы бюджет, а полезное
+    // в конец уже не влезло бы (см. ContextBudget::compactCommandOutput).
+    const QString content = clipForModel(compactToolOutput(name, output));
     m_stepMessages.append(QJsonObject{
         {QStringLiteral("role"), QStringLiteral("tool")},
         {QStringLiteral("tool_call_id"), call.value(QStringLiteral("id")).toString()},
@@ -2078,7 +2471,7 @@ void ChatController::completeCallAsync(const QJsonObject &call, const QString &o
                              .toObject()
                              .value(QStringLiteral("name"))
                              .toString();
-    const QString content = clipForModel(output);
+    const QString content = clipForModel(compactToolOutput(name, output));
     m_stepMessages.append(QJsonObject{
         {QStringLiteral("role"), QStringLiteral("tool")},
         {QStringLiteral("tool_call_id"), call.value(QStringLiteral("id")).toString()},
@@ -2323,6 +2716,15 @@ void ChatController::runNextCall()
 
 void ChatController::postStep()
 {
+    // Ход отменён — слать нечего. Сюда же приходит продолжение после сводки
+    // сжатия: пока она считалась, человек мог нажать «стоп».
+    if (!m_busy)
+        return;
+    // Бюджет: ушли за порог — сначала сжатие, а запрос подождёт сводку
+    // (applyCompaction позовёт postStep снова).
+    if (compactBeforeStep())
+        return;
+
     QNetworkRequest request{QUrl(m_settings.baseUrl + QStringLiteral("/chat/completions"))};
     request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
     if (!m_settings.apiKey.isEmpty())

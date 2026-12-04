@@ -15,6 +15,7 @@
 #include "ai/AiBalance.h"
 #include "ai/ChatImages.h"
 #include "ai/ChatUsage.h"
+#include "ai/ContextBudget.h"
 #include "ai/FileTools.h"
 #include "ai/ModelCaps.h"
 #include "ai/ProjectIndex.h"
@@ -2921,6 +2922,217 @@ void TestProjectReplace::undoRefusesLaterChanges()
     QCOMPARE(file.readAll(), QByteArrayLiteral("x\n"));
 }
 
+// ── Бюджет контекста: окно модели, оценка и сжатие ──────────────────────────
+// Правила, на которых держится сжатие: окно по id модели, цена сообщения,
+// дедуп шума в выводе команды и границы групп tool_call/tool_result. Всё это
+// чистые функции — проверяются без сети, без модели и без QML.
+class TestContextBudget : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void windowByModelId();
+    void percentOfWindow();
+    void messageTokensCountsCalls();
+    void dropOldestKeepsGroupsWhole();
+    void dropOldestLeavesShortHistoryAlone();
+    void dropOldestAlwaysKeepsLastGroup();
+    void commandOutputFoldsRepeats();
+    void commandOutputFoldsProgress();
+    void commandOutputStripsAnsiAndCarriageReturns();
+    void commandOutputCapsLines();
+};
+
+void TestContextBudget::windowByModelId()
+{
+    // Известные семейства — по таблице провайдеров.
+    QCOMPARE(ContextBudget::windowForModel(QStringLiteral("deepseek-chat")), 128000);
+    QCOMPARE(ContextBudget::windowForModel(QStringLiteral("deepseek-reasoner")), 128000);
+    QCOMPARE(ContextBudget::windowForModel(QStringLiteral("llama3.2:3b")), 8192);
+    QCOMPARE(ContextBudget::windowForModel(QStringLiteral("claude-3-5-sonnet")), 200000);
+    // Неизвестное имя — безопасная середина, а не «сколько угодно»: меньшее окно
+    // стоит одного лишнего сжатия, большее — 400 от сервера вместо ответа.
+    QCOMPARE(ContextBudget::windowForModel(QStringLiteral("my-tuned-model")), 32768);
+    QCOMPARE(ContextBudget::windowForModel(QString()), 32768);
+}
+
+void TestContextBudget::percentOfWindow()
+{
+    QCOMPARE(ContextBudget::percentOf(64000, 128000), 50);
+    QCOMPARE(ContextBudget::percentOf(0, 128000), 0);
+    // Окно неизвестно — процент не выдумываем.
+    QCOMPARE(ContextBudget::percentOf(1000, 0), 0);
+    // Больше окна — больше 100%, а не «уперлось в потолок»: именно эта цифра
+    // показывает, что запрос вообще не влезет.
+    QCOMPARE(ContextBudget::percentOf(160000, 128000), 125);
+}
+
+void TestContextBudget::messageTokensCountsCalls()
+{
+    const QJsonObject user{{QStringLiteral("role"), QStringLiteral("user")},
+                           {QStringLiteral("content"), QString(400, QLatin1Char('a'))}};
+    // Текст по оценке ChatUsage (4 символа на токен) плюс запас на роль.
+    QCOMPARE(ContextBudget::messageTokens(user), ContextBudget::textTokens(user.value("content").toString()) + 4);
+
+    // Вызов инструмента — тоже вход: имя и аргументы сервер считает.
+    const QJsonObject call{
+        {QStringLiteral("id"), QStringLiteral("call_1")},
+        {QStringLiteral("type"), QStringLiteral("function")},
+        {QStringLiteral("function"),
+         QJsonObject{{QStringLiteral("name"), QStringLiteral("read_file")},
+                     {QStringLiteral("arguments"), QStringLiteral("{\"path\":\"a.cpp\"}")}}}};
+    const QJsonObject assistant{{QStringLiteral("role"), QStringLiteral("assistant")},
+                                {QStringLiteral("content"), QString()},
+                                {QStringLiteral("tool_calls"), QJsonArray{call}}};
+    const int expected = 8 + ContextBudget::textTokens(QStringLiteral("read_file"))
+                         + ContextBudget::textTokens(QStringLiteral("{\"path\":\"a.cpp\"}"));
+    QCOMPARE(ContextBudget::messageTokens(assistant), expected);
+}
+
+void TestContextBudget::dropOldestKeepsGroupsWhole()
+{
+    // Ход агента: два шага с вызовами и финальный текст. Первый вывод дорогой
+    // (≈1000 токенов), остальное — мелочь.
+    const QJsonObject callOne{{QStringLiteral("id"), QStringLiteral("call_1")},
+                              {QStringLiteral("function"),
+                               QJsonObject{{QStringLiteral("name"), QStringLiteral("read_file")}}}};
+    const QJsonObject callTwo{{QStringLiteral("id"), QStringLiteral("call_2")},
+                              {QStringLiteral("function"),
+                               QJsonObject{{QStringLiteral("name"), QStringLiteral("list_dir")}}}};
+    const QJsonArray messages{
+        QJsonObject{{QStringLiteral("role"), QStringLiteral("user")},
+                    {QStringLiteral("content"), QString(4000, QLatin1Char('a'))}},
+        QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")},
+                    {QStringLiteral("content"), QString()},
+                    {QStringLiteral("tool_calls"), QJsonArray{callOne}}},
+        QJsonObject{{QStringLiteral("role"), QStringLiteral("tool")},
+                    {QStringLiteral("tool_call_id"), QStringLiteral("call_1")},
+                    {QStringLiteral("content"), QString(4000, QLatin1Char('b'))}},
+        QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")},
+                    {QStringLiteral("content"), QString()},
+                    {QStringLiteral("tool_calls"), QJsonArray{callTwo}}},
+        QJsonObject{{QStringLiteral("role"), QStringLiteral("tool")},
+                    {QStringLiteral("tool_call_id"), QStringLiteral("call_2")},
+                    {QStringLiteral("content"), QStringLiteral("ok")}},
+        QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")},
+                    {QStringLiteral("content"), QStringLiteral("готово")}},
+    };
+
+    const ContextBudget::Cut cut = ContextBudget::dropOldest(messages, 200);
+    QVERIFY(!cut.empty());
+    QVERIFY(!cut.kept.isEmpty());
+    // Каждый ответ инструмента в остатке имеет свой вызов: иначе сервер
+    // ответит 400 «tool message without preceding tool_calls».
+    QStringList keptCalls;
+    for (const QJsonValue &value : cut.kept) {
+        const QJsonObject message = value.toObject();
+        if (message.value(QStringLiteral("role")).toString() == QLatin1String("tool"))
+            QVERIFY(keptCalls.contains(message.value(QStringLiteral("tool_call_id")).toString()));
+        for (const QJsonValue &call : message.value(QStringLiteral("tool_calls")).toArray())
+            keptCalls.append(call.toObject().value(QStringLiteral("id")).toString());
+    }
+    // И наоборот: вызов без своих ответов в остатке не остаётся — вызовов
+    // в остатке ровно столько же, сколько ответов.
+    int keptToolResults = 0;
+    for (const QJsonValue &value : cut.kept)
+        if (value.toObject().value(QStringLiteral("role")).toString() == QLatin1String("tool"))
+            ++keptToolResults;
+    QCOMPARE(keptCalls.size(), keptToolResults);
+    QVERIFY(cut.dropped.size() > 0);
+    QCOMPARE(cut.kept.size() + cut.dropped.size(), messages.size());
+}
+
+void TestContextBudget::dropOldestLeavesShortHistoryAlone()
+{
+    const QJsonArray messages{
+        QJsonObject{{QStringLiteral("role"), QStringLiteral("user")},
+                    {QStringLiteral("content"), QStringLiteral("привет")}},
+        QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")},
+                    {QStringLiteral("content"), QStringLiteral("здравствуйте")}},
+    };
+    const ContextBudget::Cut cut = ContextBudget::dropOldest(messages, 100000);
+    QVERIFY(cut.empty());
+    QVERIFY(cut.kept.isEmpty());
+}
+
+void TestContextBudget::dropOldestAlwaysKeepsLastGroup()
+{
+    // Даже без бюджета остаётся последняя группа: без неё шаг продолжать нечем.
+    const QJsonObject call{{QStringLiteral("id"), QStringLiteral("call_1")},
+                           {QStringLiteral("function"),
+                            QJsonObject{{QStringLiteral("name"), QStringLiteral("read_file")}}}};
+    const QJsonArray messages{
+        QJsonObject{{QStringLiteral("role"), QStringLiteral("user")},
+                    {QStringLiteral("content"), QString(4000, QLatin1Char('a'))}},
+        QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")},
+                    {QStringLiteral("content"), QString()},
+                    {QStringLiteral("tool_calls"), QJsonArray{call}}},
+        QJsonObject{{QStringLiteral("role"), QStringLiteral("tool")},
+                    {QStringLiteral("tool_call_id"), QStringLiteral("call_1")},
+                    {QStringLiteral("content"), QStringLiteral("ok")}},
+    };
+    const ContextBudget::Cut cut = ContextBudget::dropOldest(messages, 0);
+    QCOMPARE(cut.kept.size(), 2); // вызов и его ответ — одна группа
+    QCOMPARE(cut.dropped.size(), 1);
+    QCOMPARE(cut.kept.last().toObject().value(QStringLiteral("role")).toString(),
+             QStringLiteral("tool"));
+}
+
+void TestContextBudget::commandOutputFoldsRepeats()
+{
+    QStringList lines{QStringLiteral("make: сборка начинается")};
+    for (int i = 0; i < 100; ++i)
+        lines.append(QStringLiteral("Warning: deprecated API used"));
+    const QString compacted = ContextBudget::compactCommandOutput(lines.join(QLatin1Char('\n')));
+
+    // Сотня одинаковых предупреждений — одна строка со счётчиком: именно они
+    // и съедали бюджет, ничего не сообщая.
+    QCOMPARE(compacted.count(QStringLiteral("deprecated")), 1);
+    QVERIFY(compacted.contains(QStringLiteral("та же строка ещё 99 раз")));
+    QVERIFY(compacted.contains(QStringLiteral("сборка начинается")));
+}
+
+void TestContextBudget::commandOutputFoldsProgress()
+{
+    QStringList lines;
+    for (int i = 0; i <= 100; ++i)
+        lines.append(QStringLiteral("Downloading file.tar.gz: %1%").arg(i));
+    const QString compacted = ContextBudget::compactCommandOutput(lines.join(QLatin1Char('\n')));
+
+    // Кадры прогресса отличаются только цифрами — остаётся последний (он и есть
+    // итог), а не сто строк по строке на кадр.
+    QVERIFY(compacted.contains(QStringLiteral("Downloading file.tar.gz: 100%")));
+    QVERIFY(!compacted.contains(QStringLiteral("Downloading file.tar.gz: 50%")));
+    QVERIFY(compacted.contains(QStringLiteral("обновлений прогресса пропущено")));
+}
+
+void TestContextBudget::commandOutputStripsAnsiAndCarriageReturns()
+{
+    // Цветной вывод и прогресс через \r: в контексте от них остаётся мусор.
+    const QString noisy = QStringLiteral("\x1b[32mOK\x1b[0m\nprogress: 10%\rprogress: 100%\n");
+    QCOMPARE(ContextBudget::compactCommandOutput(noisy),
+             QStringLiteral("OK\nprogress: 100%\n"));
+}
+
+void TestContextBudget::commandOutputCapsLines()
+{
+    QStringList lines;
+    for (int i = 0; i < 1000; ++i) {
+        // Буквенные имена, а не номера: цифровые строка свернулись бы как
+        // обновления прогресса, и потолок строк было бы не проверить.
+        const QString word = QString(QChar(u'a' + i % 26)) + QChar(u'a' + (i / 26) % 26);
+        lines.append(QStringLiteral("line %1 ready").arg(word));
+    }
+    const QString compacted = ContextBudget::compactCommandOutput(lines.join(QLatin1Char('\n')));
+
+    QVERIFY(compacted.contains(QStringLiteral("пропущено строк вывода: 600")));
+    // Голова и хвост на месте: ошибка сборки печатается в конце, и её терять
+    // нельзя, а начало — это команда и первые ошибки.
+    QVERIFY(compacted.startsWith(QStringLiteral("line aa ready")));
+    QVERIFY(compacted.endsWith(lines.last()));
+    QVERIFY(compacted.split(QLatin1Char('\n')).size() <= 402);
+}
+
 // ── ask_user: карточка вопроса, ответ и таймаут ─────────────────────────────
 // Контроллер чата проверяется без сети: транспорт подменяется менеджером,
 // который на каждый запрос отдаёт заранее заготовленный ответ сервера, а
@@ -3030,7 +3242,10 @@ struct ChatFixture
     FakeNetwork network;
     std::unique_ptr<ChatController> chat;
 
-    explicit ChatFixture(const QByteArray &promptTimeoutSeconds = QByteArray())
+    // contextTokens — окно модели в токенах (CHUI_AI_CONTEXT_TOKENS): маленькое
+    // окно позволяет проверить автосжатие на нескольких сообщениях.
+    explicit ChatFixture(const QByteArray &promptTimeoutSeconds = QByteArray(),
+                         const QByteArray &contextTokens = QByteArray())
     {
         qputenv("CHUI_AI_INI", QFile::encodeName(config.filePath(QStringLiteral("ai.ini"))));
         // Окружение не должно подсовывать ключ и базу помимо теста.
@@ -3042,6 +3257,11 @@ struct ChatFixture
             qunsetenv("CHUI_AI_PROMPT_TIMEOUT");
         else
             qputenv("CHUI_AI_PROMPT_TIMEOUT", promptTimeoutSeconds);
+        // Окно модели — из окружения, иначе осталось бы от предыдущего теста.
+        if (contextTokens.isNull())
+            qunsetenv("CHUI_AI_CONTEXT_TOKENS");
+        else
+            qputenv("CHUI_AI_CONTEXT_TOKENS", contextTokens);
 
         chat = std::make_unique<ChatController>();
         chat->setTransport(&network);
@@ -3108,6 +3328,8 @@ private slots:
     void staleClickAndNewTurn();
     void balanceFromServer();
     void gitDiffGoesThroughCommand();
+    void autoCompactsOverBudget();
+    void compactNowSummarizesHistory();
 };
 
 // Вопрос — пауза шага: busy = false, второй запрос не уходит, карточка ждёт.
@@ -3450,6 +3672,116 @@ void TestChatController::gitDiffGoesThroughCommand()
     const QString card = f.role(row, ChatController::TextRole).toString();
     QVERIFY(card.contains(QStringLiteral("-one")));
     QVERIFY(card.contains(QStringLiteral("+two")));
+}
+
+// Автосжатие: ход ушёл за порог окна — перед следующим шагом старые сообщения
+// заменяются сводкой модели. Сводка заказывается тем же /chat/completions,
+// поэтому в очереди ответов выглядит как обычный ответ.
+void TestChatController::autoCompactsOverBudget()
+{
+    // Окно маленькое (CHUI_AI_CONTEXT_TOKENS): порог 75% от 3000 токенов
+    // наступает уже после одного read_file, и сжатие видно по запросам.
+    ChatFixture f(QByteArray(), QByteArrayLiteral("3000"));
+
+    QFile big(f.project.filePath(QStringLiteral("big.txt")));
+    QVERIFY(big.open(QIODevice::WriteOnly));
+    for (int line = 0; line < 150; ++line)
+        big.write(QByteArray(60, 'x') + '\n');
+    big.close();
+
+    f.network.replies = {
+        chatReply(QString(),
+                  {toolCall(QStringLiteral("call_read"), QStringLiteral("read_file"),
+                            QJsonObject{{QStringLiteral("path"), QStringLiteral("big.txt")}})}),
+        chatReply(QString(),
+                  {toolCall(QStringLiteral("call_list"), QStringLiteral("list_dir"),
+                            QJsonObject{{QStringLiteral("path"), QStringLiteral(".")}})}),
+        chatReply(QStringLiteral("Сводка: прочитан big.txt, в проекте один файл")),
+        chatReply(QStringLiteral("готово"))};
+
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("посмотри проект")}});
+    QTRY_VERIFY_WITH_TIMEOUT(!f.chat->busy(), 15000);
+
+    QCOMPARE(f.network.requests.size(), 4);
+
+    // Третий запрос — сводка: своя инструкция, а не шаг агента, и в дампе —
+    // именно вывод инструмента.
+    const QString compactBody = QString::fromUtf8(f.network.requests.at(2));
+    const QJsonObject compact = QJsonDocument::fromJson(f.network.requests.at(2)).object();
+    QVERIFY(compact.value(QStringLiteral("messages"))
+                .toArray()
+                .first()
+                .toObject()
+                .value(QStringLiteral("content"))
+                .toString()
+                .contains(QStringLiteral("сжимаешь историю")));
+    QVERIFY(compactBody.contains(QStringLiteral("Вывод инструмента")));
+
+    // Финальный запрос: история заменена сводкой, большой вывод выпал,
+    // а последняя группа (вызов + ответ) осталась — без неё шаг не продолжить.
+    const QJsonArray messages = f.lastMessages();
+    bool hasSummary = false;
+    int toolResults = 0;
+    for (const QJsonValue &value : messages) {
+        const QJsonObject message = value.toObject();
+        const QString role = message.value(QStringLiteral("role")).toString();
+        const QString content = message.value(QStringLiteral("content")).toString();
+        if (role == QLatin1String("system")
+            && content.contains(QStringLiteral("Сводка предыдущей работы")))
+            hasSummary = true;
+        if (role == QLatin1String("tool")) {
+            ++toolResults;
+            // Это уже list_dir, а не прочитанные 150 строк.
+            QVERIFY(content.size() < 1000);
+        }
+    }
+    QVERIFY(hasSummary);
+    QCOMPARE(toolResults, 1);
+    // Запрос снова влезает в окно. Требовать меньше 75% нельзя: одна схема
+    // инструментов в агентском режиме стоит ≈2 тыс. токенов (описания с
+    // правилами чтения), и на игрушечном окне в 3000 она сама — львиная доля.
+    QVERIFY2(f.chat->contextTokens() < 3000, qPrintable(f.chat->contextText()));
+}
+
+// Кнопка «Сжать контекст»: сводка заказывается без ожидания порога, а лента
+// остаётся целиком — из запроса уходит, а не с экрана.
+void TestChatController::compactNowSummarizesHistory()
+{
+    ChatFixture f;
+    f.network.replies = {chatReply(QStringLiteral("первый ответ")),
+                         chatReply(QStringLiteral("второй ответ"))};
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("вопрос один")}});
+    QTRY_VERIFY(!f.chat->busy());
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("вопрос два")}});
+    QTRY_VERIFY(!f.chat->busy());
+    QCOMPARE(f.network.requests.size(), 2);
+    QVERIFY(f.chat->canCompact());
+
+    f.network.replies = {chatReply(QStringLiteral("Сводка: обсуждали два вопроса"))};
+    f.chat->compactNow();
+    QTRY_COMPARE(f.network.requests.size(), 3);
+    // Сводка применена и видна строкой в ленте; сама лента не тронута.
+    QTRY_COMPARE(f.chat->rowCount(), 5);
+    QCOMPARE(f.role(4, ChatController::KindRole).toString(), QStringLiteral("notice"));
+    QCOMPARE(f.role(0, ChatController::KindRole).toString(), QStringLiteral("user"));
+    QCOMPARE(f.role(0, ChatController::TextRole).toString(), QStringLiteral("вопрос один"));
+
+    // Следующий запрос везёт сводку вместо выпавшей части переписки.
+    f.network.replies = {chatReply(QStringLiteral("третий ответ"))};
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("вопрос три")}});
+    QTRY_VERIFY(!f.chat->busy());
+
+    bool hasSummary = false;
+    bool hasFirstQuestion = false;
+    for (const QJsonValue &value : f.lastMessages()) {
+        const QString content = value.toObject().value(QStringLiteral("content")).toString();
+        if (content.contains(QStringLiteral("Сводка предыдущей работы")))
+            hasSummary = true;
+        if (content.contains(QStringLiteral("вопрос один")))
+            hasFirstQuestion = true;
+    }
+    QVERIFY(hasSummary);
+    QVERIFY(!hasFirstQuestion);
 }
 
 // ── ask_user: вёрстка карточки вопроса ───────────────────────────────────────
@@ -5778,6 +6110,10 @@ int main(int argc, char **argv)
     {
         TestModelCaps caps;
         failed += QTest::qExec(&caps, argc, argv);
+    }
+    {
+        TestContextBudget budget;
+        failed += QTest::qExec(&budget, argc, argv);
     }
     {
         TestChatController chat;

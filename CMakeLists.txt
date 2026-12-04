@@ -191,6 +191,8 @@ qt_add_executable(chui_ide
     src/ai/ChatImages.cpp
     src/ai/ChatUsage.h
     src/ai/ChatUsage.cpp
+    src/ai/ContextBudget.h
+    src/ai/ContextBudget.cpp
     src/ai/ModelCaps.h
     src/ai/ModelCaps.cpp
     src/ai/FileTools.h
