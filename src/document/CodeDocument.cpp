@@ -1,5 +1,6 @@
 #include "document/CodeDocument.h"
 
+#include "ast/AstTokens.h"
 #include "editor/CppHighlighter.h"
 
 #include <QDir>
@@ -9,6 +10,7 @@
 #include <QTextCursor>
 #include <QTextDocument>
 #include <QTextDocumentFragment>
+#include <QTimer>
 
 namespace {
 // Текст из документа: без завершающего параграфа-артефакта QTextDocument.
@@ -34,6 +36,7 @@ void CodeDocument::initDocument()
             [this](int position, int removed, int added) {
                 if (m_applyingContents) {
                     onTextChanged();
+                    scheduleSyntaxParse();
                     return;
                 }
                 // Смена формата тоже приходит этим сигналом, но текста не
@@ -55,6 +58,7 @@ void CodeDocument::initDocument()
                 }
                 emit contentsEdited(position, removed, inserted);
                 onTextChanged();
+                scheduleSyntaxParse();
             });
     // Модифицированность считает сам документ: только он знает про откат undo
     // назад к сохранённому состоянию. Ручной флаг оставался включённым после undo.
@@ -68,6 +72,34 @@ void CodeDocument::initDocument()
     // Второй QSyntaxHighlighter на том же документе перетирал бы форматы
     // первого, поэтому слой один, а источников цвета два.
     m_highlighter = new CppHighlighter(m_textDocument);
+
+    // Дерево разбора пересобирается после паузы в наборе: подсветка по AST
+    // краскает документ целиком, и на каждый символ это была бы лишняя работа.
+    m_syntaxTimer = new QTimer(this);
+    m_syntaxTimer->setSingleShot(true);
+    m_syntaxTimer->setInterval(150);
+    connect(m_syntaxTimer, &QTimer::timeout, this, &CodeDocument::reparseSyntax);
+}
+
+void CodeDocument::scheduleSyntaxParse(int delayMs)
+{
+    if (!m_syntaxTimer || !m_highlighter)
+        return;
+    m_syntaxTimer->start(qMax(0, delayMs));
+}
+
+void CodeDocument::reparseSyntax()
+{
+    if (!m_highlighter || !m_textDocument)
+        return;
+    const QString ext = QFileInfo(m_filePath).suffix().toLower();
+    if (!Ast::supports(ext)) {
+        // Грамматики нет (Markdown, TypeScript, «Безымянный») — остаются
+        // правила-регексы.
+        m_highlighter->clearAstTokens();
+        return;
+    }
+    m_highlighter->setAstTokens(Ast::tokens(ext, textFrom(m_textDocument)));
 }
 
 void CodeDocument::onTextChanged()
@@ -251,4 +283,7 @@ void CodeDocument::setFilePath(const QString &path)
         return;
     m_filePath = path;
     emit filePathChanged();
+    // Расширение могло смениться («Сохранить как…»): у нового языка может не
+    // быть грамматики, и слой токенов надо снять или пересобрать.
+    scheduleSyntaxParse(0);
 }

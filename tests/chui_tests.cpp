@@ -19,6 +19,8 @@
 #include "ai/PromptOptions.h"
 #include "ai/Skeleton.h"
 #include "app/ClipboardHelper.h"
+#include "ast/AstTokens.h"
+#include "document/CodeDocument.h"
 #include "editor/CppHighlighter.h"
 #include "lsp/DiagnosticsModel.h"
 #include "lsp/LspClient.h"
@@ -3841,6 +3843,233 @@ void TestDiagnosticUnderline::clearRemovesWave()
              QTextCharFormat::NoUnderline);
 }
 
+// Подсветка по дереву разбора: роли слов проверяются на настоящем разборе,
+// формат — по QTextLayout, как и у остальных слоёв.
+class TestAstHighlight : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void cppRoles();
+    void multilineCommentPerLine();
+    void unicodeColumns();
+    void astColorsIdentifiers();
+    void astClearsToRules();
+    void semanticWinsOverAst();
+    void pythonRoles();
+    void documentReparsesOnEdit();
+};
+
+namespace {
+// Роль, накрывающая позицию (строка, колонка).
+bool astKindAt(const QVector<Ast::Token> &tokens, int line, int character, Ast::Kind *kind)
+{
+    for (const Ast::Token &token : tokens) {
+        if (token.line == line && token.character <= character
+            && character < token.character + token.length) {
+            *kind = token.kind;
+            return true;
+        }
+    }
+    return false;
+}
+
+// QCOMPARE над enum class без QDebug-оператора печатает только номера:
+// переводим роль в число, чтобы проверка вообще собралась.
+int roleOf(Ast::Kind kind)
+{
+    return int(kind);
+}
+} // namespace
+
+void TestAstHighlight::cppRoles()
+{
+    if (!Ast::compiledIn())
+        QSKIP("сборка без tree-sitter: роли слов берутся из правил");
+
+    const QString code = QStringLiteral("#include <vector>\n"
+                                        "// int в комментарии\n"
+                                        "struct Point { int x = 0; };\n"
+                                        "int main() {\n"
+                                        "    int total = 0;\n"
+                                        "    return total + 42;\n"
+                                        "}\n");
+    const QVector<Ast::Token> tokens = Ast::tokens(QStringLiteral("cpp"), code);
+    QVERIFY(!tokens.isEmpty());
+
+    Ast::Kind kind = Ast::Kind::Comment;
+    // Директива и системный заголовок — разные роли.
+    QVERIFY(astKindAt(tokens, 0, 0, &kind));
+    QCOMPARE(roleOf(kind), roleOf(Ast::Kind::Preprocessor));
+    QVERIFY(astKindAt(tokens, 0, 9, &kind));
+    QCOMPARE(roleOf(kind), roleOf(Ast::Kind::String));
+    // Слово в комментарии ключевым не становится.
+    QVERIFY(astKindAt(tokens, 1, 3, &kind));
+    QCOMPARE(roleOf(kind), roleOf(Ast::Kind::Comment));
+    // Объявление: struct — ключевое, Point — тип, поле — свойство.
+    QVERIFY(astKindAt(tokens, 2, 0, &kind));
+    QCOMPARE(roleOf(kind), roleOf(Ast::Kind::Keyword));
+    QVERIFY(astKindAt(tokens, 2, 7, &kind));
+    QCOMPARE(roleOf(kind), roleOf(Ast::Kind::Type));
+    QVERIFY(astKindAt(tokens, 2, 15, &kind));
+    QCOMPARE(roleOf(kind), roleOf(Ast::Kind::Keyword));
+    QVERIFY(astKindAt(tokens, 2, 19, &kind));
+    QCOMPARE(roleOf(kind), roleOf(Ast::Kind::Property));
+    QVERIFY(astKindAt(tokens, 2, 23, &kind));
+    QCOMPARE(roleOf(kind), roleOf(Ast::Kind::Number));
+    // Имя функции в определении — функция, а не переменная.
+    QVERIFY(astKindAt(tokens, 3, 4, &kind));
+    QCOMPARE(roleOf(kind), roleOf(Ast::Kind::Function));
+    // Локальная переменная — переменная (правила такого не знали).
+    QVERIFY(astKindAt(tokens, 4, 8, &kind));
+    QCOMPARE(roleOf(kind), roleOf(Ast::Kind::Variable));
+    QVERIFY(astKindAt(tokens, 5, 11, &kind));
+    QCOMPARE(roleOf(kind), roleOf(Ast::Kind::Variable));
+    QVERIFY(astKindAt(tokens, 5, 19, &kind));
+    QCOMPARE(roleOf(kind), roleOf(Ast::Kind::Number));
+}
+
+void TestAstHighlight::multilineCommentPerLine()
+{
+    if (!Ast::compiledIn())
+        QSKIP("сборка без tree-sitter: роли слов берутся из правил");
+
+    // Блочный комментарий — один узел дерева, но формат живёт в пределах
+    // блока, поэтому токенов должно быть по одному на строку.
+    const QString code = QStringLiteral("/* первый\nвторой */\nint x = 1;\n");
+    const QVector<Ast::Token> tokens = Ast::tokens(QStringLiteral("cpp"), code);
+
+    Ast::Kind kind = Ast::Kind::Keyword;
+    QVERIFY(astKindAt(tokens, 0, 3, &kind));
+    QCOMPARE(roleOf(kind), roleOf(Ast::Kind::Comment));
+    QVERIFY(astKindAt(tokens, 1, 2, &kind));
+    QCOMPARE(roleOf(kind), roleOf(Ast::Kind::Comment));
+    QVERIFY(astKindAt(tokens, 2, 0, &kind));
+    QCOMPARE(roleOf(kind), roleOf(Ast::Kind::Keyword));
+}
+
+void TestAstHighlight::unicodeColumns()
+{
+    if (!Ast::compiledIn())
+        QSKIP("сборка без tree-sitter: роли слов берутся из правил");
+
+    // Байты дерева и колонки UTF-16 в QTextDocument — разные вещи: после
+    // строки с кириллицей колонки разъезжаются на длину её UTF-8.
+    const QString code = QStringLiteral("const char *s = \"привет\"; int x = 1;\n");
+    const QVector<Ast::Token> tokens = Ast::tokens(QStringLiteral("cpp"), code);
+
+    Ast::Kind kind = Ast::Kind::Comment;
+    QVERIFY(astKindAt(tokens, 0, 20, &kind));
+    QCOMPARE(roleOf(kind), roleOf(Ast::Kind::String));
+    QVERIFY(astKindAt(tokens, 0, 26, &kind));
+    QCOMPARE(roleOf(kind), roleOf(Ast::Kind::Keyword));
+    QVERIFY(astKindAt(tokens, 0, 30, &kind));
+    QCOMPARE(roleOf(kind), roleOf(Ast::Kind::Variable));
+}
+
+void TestAstHighlight::astColorsIdentifiers()
+{
+    if (!Ast::compiledIn())
+        QSKIP("сборка без tree-sitter: подсветка остаётся на правилах");
+
+    const QString code = QStringLiteral("int value = 1;\n");
+    QTextDocument document;
+    document.setPlainText(code);
+    CppHighlighter highlighter(&document);
+
+    // Правила такое слово не знают: до AST «value» — обычный текст.
+    QCOMPARE(colorAt(document.firstBlock(), 4).name(), QStringLiteral("#000000"));
+
+    highlighter.setAstTokens(Ast::tokens(QStringLiteral("cpp"), code));
+    QVERIFY(highlighter.astActive());
+    QCOMPARE(colorAt(document.firstBlock(), 0).name(), QStringLiteral("#569cd6"));
+    QCOMPARE(colorAt(document.firstBlock(), 4).name(), QStringLiteral("#9cdcfe"));
+    QCOMPARE(colorAt(document.firstBlock(), 12).name(), QStringLiteral("#b5cea8"));
+}
+
+void TestAstHighlight::astClearsToRules()
+{
+    if (!Ast::compiledIn())
+        QSKIP("сборка без tree-sitter: подсветка остаётся на правилах");
+
+    const QString code = QStringLiteral("int value = 1;\n");
+    QTextDocument document;
+    document.setPlainText(code);
+    CppHighlighter highlighter(&document);
+    highlighter.setAstTokens(Ast::tokens(QStringLiteral("cpp"), code));
+    QCOMPARE(colorAt(document.firstBlock(), 4).name(), QStringLiteral("#9cdcfe"));
+
+    // Документ переименовали в формат без грамматики — возвращается правило.
+    highlighter.clearAstTokens();
+    QVERIFY(!highlighter.astActive());
+    QCOMPARE(colorAt(document.firstBlock(), 0).name(), QStringLiteral("#569cd6"));
+    QCOMPARE(colorAt(document.firstBlock(), 4).name(), QStringLiteral("#000000"));
+}
+
+void TestAstHighlight::semanticWinsOverAst()
+{
+    if (!Ast::compiledIn())
+        QSKIP("сборка без tree-sitter: подсветка остаётся на правилах");
+
+    const QString code = QStringLiteral("int value = 1;\n");
+    QTextDocument document;
+    document.setPlainText(code);
+    CppHighlighter highlighter(&document);
+    highlighter.setAstTokens(Ast::tokens(QStringLiteral("cpp"), code));
+    QCOMPARE(colorAt(document.firstBlock(), 4).name(), QStringLiteral("#9cdcfe"));
+
+    // Сервер знает больше дерева (переменная на самом деле функция) — его цвет
+    // ложится поверх AST.
+    highlighter.setSemanticTokens({{0, 4, 5, QStringLiteral("function")}});
+    QCOMPARE(colorAt(document.firstBlock(), 4).name(), QStringLiteral("#dcdcaa"));
+}
+
+void TestAstHighlight::pythonRoles()
+{
+    if (!Ast::compiledIn())
+        QSKIP("сборка без tree-sitter: роли слов берутся из правил");
+
+    const QString code = QStringLiteral("def foo(a):\n    return 1\n");
+    const QVector<Ast::Token> tokens = Ast::tokens(QStringLiteral("py"), code);
+    QVERIFY(!tokens.isEmpty());
+
+    Ast::Kind kind = Ast::Kind::Comment;
+    QVERIFY(astKindAt(tokens, 0, 0, &kind));
+    QCOMPARE(roleOf(kind), roleOf(Ast::Kind::Keyword));
+    QVERIFY(astKindAt(tokens, 0, 4, &kind));
+    QCOMPARE(roleOf(kind), roleOf(Ast::Kind::Function));
+    QVERIFY(astKindAt(tokens, 0, 8, &kind));
+    QCOMPARE(roleOf(kind), roleOf(Ast::Kind::Variable));
+    QVERIFY(astKindAt(tokens, 1, 4, &kind));
+    QCOMPARE(roleOf(kind), roleOf(Ast::Kind::Keyword));
+    QVERIFY(astKindAt(tokens, 1, 11, &kind));
+    QCOMPARE(roleOf(kind), roleOf(Ast::Kind::Number));
+}
+
+void TestAstHighlight::documentReparsesOnEdit()
+{
+    if (!Ast::compiledIn())
+        QSKIP("сборка без tree-sitter: подсветка остаётся на правилах");
+
+    QTemporaryDir dir;
+    const QString path = writeFile(dir, QStringLiteral("sample.cpp"), QByteArray("int value = 1;\n"));
+    QVERIFY(!path.isEmpty());
+
+    CodeDocument document;
+    QVERIFY(document.load(path));
+    // Разбор идёт по паузе, а не в самом load: ждём срабатывания таймера.
+    QTRY_VERIFY_WITH_TIMEOUT(document.highlighter()->astActive(), 2000);
+    QCOMPARE(colorAt(document.textDocument()->firstBlock(), 4).name(),
+             QStringLiteral("#9cdcfe"));
+
+    // Текст пришёл извне (reload, ответ агента) — те же пауза и пересборка.
+    document.setContents(QStringLiteral("int value = 1;\nlong more = 2;\n"));
+    QTRY_VERIFY_WITH_TIMEOUT(
+        colorAt(document.textDocument()->findBlockByNumber(1), 5).name()
+            == QStringLiteral("#9cdcfe"),
+        2000);
+}
+
 // Модель панели «Проблемы»: приход по файлу заменяет его строки, счётчики и
 // путь от корня считаются на лету.
 class TestDiagnostics : public QObject
@@ -3970,6 +4199,10 @@ int main(int argc, char **argv)
     {
         TestDiagnosticUnderline underline;
         failed += QTest::qExec(&underline, argc, argv);
+    }
+    {
+        TestAstHighlight ast;
+        failed += QTest::qExec(&ast, argc, argv);
     }
     {
         TestDiagnostics diagnostics;

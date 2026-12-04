@@ -137,6 +137,22 @@ if(CHUI_WITH_TREE_SITTER)
         ts_core ts_cpp ts_c ts_js ts_py ts_qmljs)
 endif()
 
+# Подсветка по дереву разбора: тот же движок и те же грамматики, что у скелета,
+# но отдельной библиотекой — токены нужны и приложению (редактор), и тестам.
+# Без CHUI_WITH_TREE_SITTER библиотека собирается, но supports() всегда false
+# и подсветка остаётся на правилах-регексах.
+add_library(chui_ast STATIC
+    src/ast/AstTokens.h
+    src/ast/AstTokens.cpp
+    src/ast/TsLanguages.h
+)
+target_link_libraries(chui_ast PUBLIC Qt6::Core)
+target_include_directories(chui_ast PUBLIC src)
+if(CHUI_WITH_TREE_SITTER)
+    target_compile_definitions(chui_ast PRIVATE CHUI_HAVE_TREE_SITTER=1)
+    target_link_libraries(chui_ast PRIVATE ts_core ts_cpp ts_c ts_js ts_py ts_qmljs)
+endif()
+
 qt_add_executable(chui_ide
     src/main.cpp
     src/app/ApplicationController.h
@@ -212,6 +228,8 @@ target_link_libraries(chui_ide PRIVATE
     Qt6::Concurrent
     Qt6::Network
     chui_skeleton
+    # Роли слов для подсветки: дерево разбора tree-sitter.
+    chui_ast
 )
 
 if(TARGET Qt6::Test)

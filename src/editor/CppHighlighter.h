@@ -1,7 +1,16 @@
 // CppHighlighter — подсветка синтаксиса C/C++ поверх QTextDocument.
-// Первый инкремент: набор правил QSyntaxHighlighter. Позже заменяется
-// на инкрементальный tree-sitter без изменения внешнего API.
+//
+// Слоёв три, снизу вверх:
+//  * базовый — роли слов: либо из дерева разбора tree-sitter (Ast::tokens),
+//    либо, если грамматики для языка нет, правила-регексы с проходом по строке;
+//  * семантический — textDocument/semanticTokens языкового сервера: он уточняет
+//    то, что разбор знает только по форме (тип переменной);
+//  * диагностика — волнистое подчёркивание, цвет букв не трогает.
+// Последний setFormat в блоке побеждает, поэтому слои ложатся именно в таком
+// порядке. Прежние методы не тронуты: слой AST добавляется рядом с правилами.
 #pragma once
+
+#include "ast/AstTokens.h"
 
 #include <QRegularExpression>
 #include <QSyntaxHighlighter>
@@ -55,10 +64,24 @@ public:
     void clearDiagnostics();
     bool hasDiagnostics() const { return !m_diagnostics.isEmpty(); }
 
+    // Базовый слой по дереву разбора (Ast::tokens). Пока слой включён,
+    // правила-регексы не применяются: роли слов известны точно, а два
+    // источника базового цвета спорили бы за одни и те же буквы.
+    // Пустой список — тоже включённый слой: в файле просто нет слов.
+    void setAstTokens(const QVector<Ast::Token> &tokens);
+    void clearAstTokens();
+    bool astActive() const { return m_astActive; }
+
 protected:
     void highlightBlock(const QString &text) override;
 
 private:
+    // Покрасить участок и запомнить его: диагностике нужен выигравший цвет.
+    void putFormat(int start, int count, const QTextCharFormat &format,
+                   QVector<QTextLayout::FormatRange> *applied);
+    // Базовый слой: либо токены дерева разбора, либо правила-регексы.
+    void applyAstTokens(int textLength, QVector<QTextLayout::FormatRange> *applied);
+    void applyRules(const QString &text, QVector<QTextLayout::FormatRange> *applied);
     // Пересечение диапазонов диагностики со строкой блока — волнистое
     // подчёркивание. Нужны len строки (LSP-колонки могут вылезать за её конец)
     // и уже применённые в блоке форматы: из них берётся цвет букв, чтобы
@@ -72,6 +95,12 @@ private:
     };
 
     QVector<Rule> m_rules;
+    // Токены дерева разбора, отсортированные по строке и колонке (тот же
+    // двоичный поиск, что и у семантических). m_astActive отделён от пустоты
+    // списка: пустой список — это «язык разобран, ролей нет», и тогда правила
+    // тоже молчат.
+    QVector<Ast::Token> m_ast;
+    bool m_astActive = false;
     // Токены сервера, отсортированные по строке и колонке: highlightBlock
     // берёт из них только свою строку (двоичный поиск).
     QVector<SemanticToken> m_semantic;

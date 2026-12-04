@@ -26,6 +26,9 @@ add_executable(chui_tests
     # Семантические токены ложатся в подсветку документа — проверяется по
     # форматам QTextLayout, а не глазами.
     ${CMAKE_SOURCE_DIR}/src/editor/CppHighlighter.cpp
+    # Документ целиком: пауза перед разбором AST и выбор языка по расширению
+    # проверяются на настоящем файле во временном каталоге.
+    ${CMAKE_SOURCE_DIR}/src/document/CodeDocument.cpp
     ${CMAKE_SOURCE_DIR}/src/ai/PromptOptions.cpp
     # Терминал: парсер экрана проверяется без PTY, процесс — с ним.
     ${CMAKE_SOURCE_DIR}/src/terminal/VtScreen.cpp
@@ -40,6 +43,7 @@ target_include_directories(chui_tests PRIVATE
     ${CMAKE_SOURCE_DIR}/src/project
     ${CMAKE_SOURCE_DIR}/src/lsp
     ${CMAKE_SOURCE_DIR}/src/editor
+    ${CMAKE_SOURCE_DIR}/src/document
     ${CMAKE_SOURCE_DIR}/src/terminal
 )
 
@@ -53,6 +57,8 @@ target_link_libraries(chui_tests PRIVATE
     Qt6::Concurrent
     # file_skeleton: AST tree-sitter (если сборка с CHUI_WITH_TREE_SITTER).
     chui_skeleton
+    # Роли слов для подсветки — тот же tree-sitter, разбор другого вида.
+    chui_ast
 )
 
 # Вёрстка карточки вопроса проверяется живьём, а не скриншотом: те же QML-файлы

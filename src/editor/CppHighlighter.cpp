@@ -60,6 +60,70 @@ bool semanticFormat(const QString &type, QTextCharFormat *format)
     return true;
 }
 
+// Цвет роли из дерева разбора. Палитра общая с правилами и семантическими
+// токенами: три источника цвета не должны давать разные оттенки одного понятия.
+const QTextCharFormat &astFormat(Ast::Kind kind)
+{
+    static const QTextCharFormat keyword = makeFormat(QColor(QStringLiteral("#569cd6")), true);
+    static const QTextCharFormat type = makeFormat(QColor(QStringLiteral("#4ec9b0")));
+    static const QTextCharFormat function = makeFormat(QColor(QStringLiteral("#dcdcaa")));
+    static const QTextCharFormat variable = makeFormat(QColor(QStringLiteral("#9cdcfe")));
+    static const QTextCharFormat number = makeFormat(QColor(QStringLiteral("#b5cea8")));
+    static const QTextCharFormat string = makeFormat(QColor(QStringLiteral("#ce9178")));
+    static const QTextCharFormat comment =
+        makeFormat(QColor(QStringLiteral("#6a9955")), false, true);
+    static const QTextCharFormat preprocessor = makeFormat(QColor(QStringLiteral("#c586c0")));
+
+    switch (kind) {
+    case Ast::Kind::Keyword:
+        return keyword;
+    case Ast::Kind::Type:
+        return type;
+    case Ast::Kind::Function:
+        return function;
+    case Ast::Kind::Variable:
+    case Ast::Kind::Property:
+        return variable;
+    case Ast::Kind::Number:
+        return number;
+    case Ast::Kind::String:
+        return string;
+    case Ast::Kind::Comment:
+        return comment;
+    case Ast::Kind::Preprocessor:
+        return preprocessor;
+    }
+    return variable;
+}
+
+// Строки, вид которых изменился: только их и надо перекрашивать. Оба списка
+// отсортированы, поэтому сравнение идёт слиянием, а не словарём на строку.
+QSet<int> changedLines(const QVector<Ast::Token> &before, const QVector<Ast::Token> &after)
+{
+    QSet<int> lines;
+    int i = 0;
+    int j = 0;
+    while (i < before.size() || j < after.size()) {
+        if (i < before.size() && j < after.size() && before.at(i).line == after.at(j).line
+            && before.at(i).character == after.at(j).character
+            && before.at(i).length == after.at(j).length
+            && before.at(i).kind == after.at(j).kind) {
+            ++i;
+            ++j;
+            continue;
+        }
+        const bool takeBefore =
+            j >= after.size() || (i < before.size() && before.at(i).line < after.at(j).line);
+        const int line = takeBefore ? before.at(i).line : after.at(j).line;
+        lines.insert(line);
+        if (i < before.size() && before.at(i).line == line)
+            ++i;
+        if (j < after.size() && after.at(j).line == line)
+            ++j;
+    }
+    return lines;
+}
+
 // Цвет волны по важности LSP: ошибка, предупреждение, всё остальное —
 // информация и подсказка. Оттенки те же, что у панели «Проблемы».
 QColor diagnosticColor(int severity)
@@ -143,23 +207,76 @@ CppHighlighter::CppHighlighter(QTextDocument *parent)
 
 void CppHighlighter::highlightBlock(const QString &text)
 {
-    constexpr int StateInBlockComment = 1;
-
-    setCurrentBlockState(0);
-
     const int len = text.length();
-    // Участки, занятые литералами и комментариями: правила слов к ним не применяем.
-    QVector<QPair<int, int>> protectedRanges;
     // Что уже покрашено в этом блоке — в порядке применения. QSyntaxHighlighter
     // форматы не сливает: перекрывающий setFormat заменяет цвет участка
     // целиком (последний побеждает). Диагностике нужен выигравший цвет — иначе
     // подчёркивание стёрло бы цвет букв.
     QVector<QTextLayout::FormatRange> applied;
-    const auto putFormat = [this, &applied](int start, int count, const QTextCharFormat &format) {
-        if (count <= 0)
-            return;
-        setFormat(start, count, format);
-        applied.append(QTextLayout::FormatRange{start, count, format});
+
+    setCurrentBlockState(0);
+
+    // Базовый слой: роли из дерева разбора, если для языка есть грамматика,
+    // иначе — правила-регексы.
+    if (m_astActive)
+        applyAstTokens(len, &applied);
+    else
+        applyRules(text, &applied);
+
+    // Семантический слой — последним из цветов: он уточняет то, что базовый
+    // слой угадал по форме (тип переменной, объявление против использования).
+    if (!m_semantic.isEmpty()) {
+        const int blockNumber = currentBlock().blockNumber();
+        auto token = std::lower_bound(m_semantic.cbegin(), m_semantic.cend(), blockNumber,
+                                      [](const SemanticToken &value, int line) {
+                                          return value.line < line;
+                                      });
+        for (; token != m_semantic.cend() && token->line == blockNumber; ++token) {
+            const int start = qBound(0, token->character, len);
+            const int count = qMin(token->length, len - start);
+            QTextCharFormat format;
+            if (count > 0 && semanticFormat(token->type, &format))
+                putFormat(start, count, format, &applied);
+        }
+    }
+
+    // Диагностика — совсем последней: цвет для неё берём из уже покрашенного,
+    // чтобы волна не стёрла подсветку.
+    applyDiagnostics(len, applied);
+}
+
+void CppHighlighter::putFormat(int start, int count, const QTextCharFormat &format,
+                               QVector<QTextLayout::FormatRange> *applied)
+{
+    if (count <= 0)
+        return;
+    setFormat(start, count, format);
+    applied->append(QTextLayout::FormatRange{start, count, format});
+}
+
+void CppHighlighter::applyAstTokens(int textLength, QVector<QTextLayout::FormatRange> *applied)
+{
+    const int blockNumber = currentBlock().blockNumber();
+    auto token = std::lower_bound(m_ast.cbegin(), m_ast.cend(), blockNumber,
+                                  [](const Ast::Token &value, int line) {
+                                      return value.line < line;
+                                  });
+    for (; token != m_ast.cend() && token->line == blockNumber; ++token) {
+        const int start = qBound(0, token->character, textLength);
+        const int count = qMin(token->length, textLength - start);
+        putFormat(start, count, astFormat(token->kind), applied);
+    }
+}
+
+void CppHighlighter::applyRules(const QString &text, QVector<QTextLayout::FormatRange> *applied)
+{
+    constexpr int StateInBlockComment = 1;
+
+    const int len = text.length();
+    // Участки, занятые литералами и комментариями: правила слов к ним не применяем.
+    QVector<QPair<int, int>> protectedRanges;
+    const auto putFormat = [this, applied](int start, int count, const QTextCharFormat &format) {
+        CppHighlighter::putFormat(start, count, format, applied);
     };
     int i = 0;
 
@@ -169,7 +286,6 @@ void CppHighlighter::highlightBlock(const QString &text)
         if (end < 0) {
             putFormat(0, len, m_commentFormat);
             setCurrentBlockState(StateInBlockComment);
-            applyDiagnostics(len, applied);
             return;
         }
         putFormat(0, end + 2, m_commentFormat);
@@ -254,29 +370,6 @@ void CppHighlighter::highlightBlock(const QString &text)
                 putFormat(start, end - start, rule.format);
         }
     }
-
-    // Семантический слой — последним из цветов: он уточняет то, что правила
-    // угадали по форме (тип переменной, объявление против использования).
-    if (!m_semantic.isEmpty()) {
-        const int blockNumber = currentBlock().blockNumber();
-        auto token = std::lower_bound(m_semantic.cbegin(), m_semantic.cend(), blockNumber,
-                                      [](const SemanticToken &value, int line) {
-                                          return value.line < line;
-                                      });
-        for (; token != m_semantic.cend() && token->line == blockNumber; ++token) {
-            const int start = qBound(0, token->character, len);
-            const int count = qMin(token->length, len - start);
-            if (count <= 0)
-                continue;
-            QTextCharFormat format;
-            if (semanticFormat(token->type, &format))
-                putFormat(start, count, format);
-        }
-    }
-
-    // Диагностика — совсем последней: цвет для неё берём из уже покрашенного,
-    // чтобы волна не стёрла подсветку.
-    applyDiagnostics(len, applied);
 }
 
 void CppHighlighter::setSemanticTokens(const QVector<SemanticToken> &tokens)
@@ -312,6 +405,50 @@ void CppHighlighter::clearSemanticTokens()
     if (m_semantic.isEmpty())
         return;
     setSemanticTokens({});
+}
+
+void CppHighlighter::setAstTokens(const QVector<Ast::Token> &tokens)
+{
+    QVector<Ast::Token> next = tokens;
+    std::stable_sort(next.begin(), next.end(),
+                     [](const Ast::Token &left, const Ast::Token &right) {
+                         if (left.line != right.line)
+                             return left.line < right.line;
+                         return left.character < right.character;
+                     });
+
+    // Включение слоя меняет вид всего документа: без AST строку красили
+    // правила, с AST — только роли из дерева. Выключение — такая же смена
+    // режима, поэтому в обоих случаях пересчитывается весь документ.
+    const bool modeChanged = !m_astActive;
+    const QSet<int> lines = modeChanged ? QSet<int>() : changedLines(m_ast, next);
+    m_ast = std::move(next);
+    m_astActive = true;
+
+    QTextDocument *doc = document();
+    if (!doc)
+        return;
+    if (modeChanged) {
+        rehighlight();
+        return;
+    }
+    // Токены те же — перекрашивать нечего. Иначе правим только те строки, где
+    // роли поехали: набор идёт после каждой паузы, а файл чаще всего
+    // меняется в одном месте.
+    for (const int line : lines) {
+        const QTextBlock block = doc->findBlockByNumber(line);
+        if (block.isValid())
+            rehighlightBlock(block);
+    }
+}
+
+void CppHighlighter::clearAstTokens()
+{
+    if (!m_astActive)
+        return;
+    m_ast.clear();
+    m_astActive = false;
+    rehighlight();
 }
 
 void CppHighlighter::applyDiagnostics(int textLength,

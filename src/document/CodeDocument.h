@@ -13,6 +13,7 @@
 
 class CppHighlighter;
 class QTextDocument;
+class QTimer;
 
 class CodeDocument : public QObject
 {
@@ -86,6 +87,12 @@ private:
     void setFilePath(const QString &path);
     void initDocument();
     void onTextChanged();
+    // Подсветка по AST: перезапускает паузу после правки (0 — сразу, как для
+    // только что открытого файла) и делает сам разбор. Полный разбор на каждый
+    // символ складывался бы в очередь, а на паузе 150 мс он один и тот же, что
+    // и didChange у языкового сервера.
+    void scheduleSyntaxParse(int delayMs = 150);
+    void reparseSyntax();
 
     QString m_displayName;
     QString m_filePath;
@@ -93,6 +100,8 @@ private:
     // Подсветка живёт вместе с документом (parent = m_textDocument), но
     // указатель нужен снаружи: на неё накладываются семантические токены.
     CppHighlighter *m_highlighter = nullptr;
+    // Пауза перед разбором дерева; владелец — документ (parent = this).
+    QTimer *m_syntaxTimer = nullptr;
     bool m_applyingContents = false;
     bool m_modified = false;
     bool m_readOnly = false;
