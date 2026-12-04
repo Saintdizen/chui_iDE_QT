@@ -1397,13 +1397,18 @@ Island {
                 visible: !log.autoScroll && log.count > 0
                 color: jumpMouse.containsMouse ? Theme.accentFill : Theme.surfacePopup
                 border.width: 1
-                border.color: jumpMouse.containsMouse ? Theme.accent : Theme.border
+                // На синей заливке рамка-акцент не видна — по наведению
+                // подсвечиваем кант светлой ступенью.
+                border.color: jumpMouse.containsMouse
+                              ? Qt.rgba(1, 1, 1, 0.35) : Theme.border
 
                 Label {
                     id: jumpRow
                     anchors.centerIn: parent
                     text: "↓ к новым сообщениям"
-                    color: jumpMouse.containsMouse ? Theme.accent : Theme.textDim
+                    // По наведению плашка заливается синим: текст на ней
+                    // должен быть светлым, а не акцентным (иначе синее на синем).
+                    color: jumpMouse.containsMouse ? Theme.textHover : Theme.textDim
                     font.family: Theme.uiFont
                     font.pixelSize: Theme.chatMetaFontSize
                 }
