@@ -40,6 +40,40 @@ CodeEditorItem {
     // документом приходит чуть позже — ждём привязки.
     property int pendingLine: -1
 
+    // ── Наведение и переход к определению ───────────────────────────────
+    // Контроллер приложения: через него уходят вопросы языковому серверу.
+    property var controller: null
+    // Текст подсказки и место над ним (координаты root). Пустая строка —
+    // подсказки нет.
+    property string hoverText: ""
+    property point hoverAt: Qt.point(0, 0)
+    // Позиция документа, о которой спросили: по ней сверяется ответ.
+    property int hoverPending: -1
+
+    function scheduleHover() {
+        hoverText = ""
+        if (hover.hovered && controller && view.selectionStart === view.selectionEnd)
+            hoverTimer.restart()
+        else
+            hoverTimer.stop()
+    }
+
+    function requestHoverNow() {
+        if (!hover.hovered || !controller)
+            return
+        // positionAt ждёт координаты TextEdit, а попап живёт в root:
+        // разница — прокрутка Flickable.
+        const p = hover.point.position
+        hoverAt = Qt.point(p.x - fl.contentX, p.y - fl.contentY)
+        hoverPending = view.positionAt(p.x, p.y)
+        controller.requestHover(hoverPending)
+    }
+
+    function requestDefinitionAt(position) {
+        if (controller && position >= 0)
+            controller.requestDefinition(position)
+    }
+
     // Замены идут через C++ блоком правок, чтобы Ctrl+Z снимал замену целиком.
     function replaceCurrent(replacement) {
         if (findCurrent < 0 || findCurrent >= findHits.length)
@@ -428,6 +462,24 @@ CodeEditorItem {
                                            r.x + r.width - fl.width)
             }
 
+            // Наведение: запрос уходит, только когда мышь остановилась —
+            // таймер перезапускается на каждое движение.
+            HoverHandler {
+                id: hover
+                acceptedDevices: PointerDevice.Mouse
+                onHoveredChanged: root.scheduleHover()
+                onPointChanged: root.scheduleHover()
+            }
+
+            // Ctrl+клик — переход к определению. Без Ctrl обработчик выключен,
+            // иначе перехватывал бы обычные клики и каретка не ставилась бы.
+            TapHandler {
+                acceptedButtons: Qt.LeftButton
+                enabled: (hover.point.modifiers & Qt.ControlModifier) !== 0
+                onSingleTapped: (eventPoint) => root.requestDefinitionAt(
+                    view.positionAt(eventPoint.position.x, eventPoint.position.y))
+            }
+
             // Tab по умолчанию уводит фокус на следующий элемент: редактор
             // терял клавиатуру. Enter сохраняет отступ текущей строки.
             Keys.onPressed: (event) => {
@@ -441,6 +493,12 @@ CodeEditorItem {
                 }
                 if (event.matches(StandardKey.Redo)) {
                     root.redo()
+                    event.accepted = true
+                    return
+                }
+                // F12 — переход к определению под кареткой.
+                if (event.key === Qt.Key_F12) {
+                    root.requestDefinitionAt(view.cursorPosition)
                     event.accepted = true
                     return
                 }
@@ -530,7 +588,12 @@ CodeEditorItem {
             // Показ «3 из 17» и подсветка вхождений — в CodeEditorView.search*.
             // Здесь только перевод курсора к началу найденного и обновление
             // счётчика: саму подсветку кладёт C++ через ExtraSelection.
-            onTextChanged: root.searchChanged()
+            onTextChanged: {
+                // Подсказка наведения относится к прежнему тексту — после
+                // правки её место уже не то.
+                root.hoverText = ""
+                root.searchChanged()
+            }
 
             // C++ не видит выделение QML-объекта — держим зеркало актуальным.
             onCursorPositionChanged: root.syncSelection()
@@ -546,6 +609,58 @@ CodeEditorItem {
                 // весь блок целиком, а не по символу.
             }
 
+        }
+    }
+
+    // Ответ сервера на наведение. Показываем, только если мышь всё ещё там,
+    // о чём спрашивали: иначе подсказка всплывала бы над другим местом.
+    Connections {
+        target: root.controller
+        ignoreUnknownSignals: true
+
+        function onHoverInfo(text, line, character) {
+            if (!hover.hovered || !root.controller)
+                return
+            const p = hover.point.position
+            const where = root.lineColumnAt(view.positionAt(p.x, p.y))
+            if (!where || where.line !== line || where.character !== character)
+                return
+            root.hoverText = text
+        }
+    }
+
+    Timer {
+        id: hoverTimer
+        interval: 450
+        onTriggered: root.requestHoverNow()
+    }
+
+    // Подсказка наведения: сервер отдаёт текст с разметкой Markdown, но
+    // показываем его как есть — подсветки разметки в подсказке нет.
+    Rectangle {
+        id: hoverPopup
+        visible: root.hoverText.length > 0
+        x: Math.max(4, Math.min(root.hoverAt.x + 12, root.width - width - 4))
+        y: Math.max(4, Math.min(root.hoverAt.y + 18, root.height - height - 4))
+        width: Math.min(hoverLabel.implicitWidth + 16, 460)
+        height: hoverLabel.implicitHeight + 12
+        color: Theme.surfacePopup
+        border.color: Theme.border
+        border.width: 1
+        radius: Theme.radius
+        z: 20
+
+        Text {
+            id: hoverLabel
+            x: 8
+            y: 6
+            width: parent.width - 16
+            text: root.hoverText
+            color: Theme.text
+            font.family: Theme.monoFont
+            font.pixelSize: Theme.fontSize - 1
+            textFormat: Text.PlainText
+            wrapMode: Text.Wrap
         }
     }
 

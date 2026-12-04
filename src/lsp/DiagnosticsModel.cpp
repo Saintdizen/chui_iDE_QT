@@ -32,6 +32,10 @@ QVariant DiagnosticsModel::data(const QModelIndex &index, int role) const
         return entry.line;
     case ColumnRole:
         return entry.column;
+    case EndLineRole:
+        return entry.endLine;
+    case EndCharacterRole:
+        return entry.endCharacter;
     case SeverityRole:
         return entry.severity;
     case MessageRole:
@@ -50,6 +54,8 @@ QHash<int, QByteArray> DiagnosticsModel::roleNames() const
         {PathRole, QByteArrayLiteral("path")},
         {LineRole, QByteArrayLiteral("line")},
         {ColumnRole, QByteArrayLiteral("column")},
+        {EndLineRole, QByteArrayLiteral("endLine")},
+        {EndCharacterRole, QByteArrayLiteral("endCharacter")},
         {SeverityRole, QByteArrayLiteral("severity")},
         {MessageRole, QByteArrayLiteral("message")},
         {SourceRole, QByteArrayLiteral("source")},
@@ -82,6 +88,8 @@ void DiagnosticsModel::setFileDiagnostics(const QString &path, const QVariantLis
         entry.path = path;
         entry.line = item.value(QStringLiteral("line")).toInt();
         entry.column = item.value(QStringLiteral("character")).toInt();
+        entry.endLine = item.value(QStringLiteral("endLine"), entry.line).toInt();
+        entry.endCharacter = item.value(QStringLiteral("endCharacter"), entry.column).toInt();
         entry.severity = item.value(QStringLiteral("severity")).toInt();
         entry.message = item.value(QStringLiteral("message")).toString();
         entry.source = item.value(QStringLiteral("source")).toString();
@@ -124,10 +132,31 @@ QVariantMap DiagnosticsModel::rowInfo(int row) const
         {QStringLiteral("path"), entry.path},
         {QStringLiteral("line"), entry.line},
         {QStringLiteral("column"), entry.column},
+        {QStringLiteral("endLine"), entry.endLine},
+        {QStringLiteral("endCharacter"), entry.endCharacter},
         {QStringLiteral("severity"), entry.severity},
         {QStringLiteral("message"), entry.message},
         {QStringLiteral("source"), entry.source},
     };
+}
+
+QVariantList DiagnosticsModel::diagnosticsFor(const QString &path) const
+{
+    QVariantList items;
+    for (const Entry &entry : m_entries) {
+        if (entry.path != path)
+            continue;
+        items.append(QVariantMap{
+            {QStringLiteral("line"), entry.line},
+            {QStringLiteral("character"), entry.column},
+            {QStringLiteral("endLine"), entry.endLine},
+            {QStringLiteral("endCharacter"), entry.endCharacter},
+            {QStringLiteral("severity"), entry.severity},
+            {QStringLiteral("message"), entry.message},
+            {QStringLiteral("source"), entry.source},
+        });
+    }
+    return items;
 }
 
 void DiagnosticsModel::rebuild()

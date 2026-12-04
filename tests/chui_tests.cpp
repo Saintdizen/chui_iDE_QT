@@ -3137,6 +3137,37 @@ int runStubLspServer()
             response.insert(QStringLiteral("id"), id);
             response.insert(QStringLiteral("result"), result);
             send(response);
+        } else if (method == QLatin1String("textDocument/hover")) {
+            // MarkedString-массив: клиент должен склеить value в обычный текст.
+            QJsonObject contents;
+            contents.insert(QStringLiteral("language"), QStringLiteral("cpp"));
+            contents.insert(QStringLiteral("value"), QStringLiteral("int foo()"));
+            QJsonObject result;
+            result.insert(QStringLiteral("contents"), QJsonArray{contents});
+            QJsonObject response;
+            response.insert(QStringLiteral("jsonrpc"), QStringLiteral("2.0"));
+            response.insert(QStringLiteral("id"), id);
+            response.insert(QStringLiteral("result"), result);
+            send(response);
+        } else if (method == QLatin1String("textDocument/definition")) {
+            // Массив Location: путь тот же, что у открытого документа.
+            QJsonObject start;
+            start.insert(QStringLiteral("line"), 2);
+            start.insert(QStringLiteral("character"), 4);
+            QJsonObject end;
+            end.insert(QStringLiteral("line"), 2);
+            end.insert(QStringLiteral("character"), 7);
+            QJsonObject range;
+            range.insert(QStringLiteral("start"), start);
+            range.insert(QStringLiteral("end"), end);
+            QJsonObject location;
+            location.insert(QStringLiteral("uri"), pendingUri);
+            location.insert(QStringLiteral("range"), range);
+            QJsonObject response;
+            response.insert(QStringLiteral("jsonrpc"), QStringLiteral("2.0"));
+            response.insert(QStringLiteral("id"), id);
+            response.insert(QStringLiteral("result"), QJsonArray{location});
+            send(response);
         } else if (method == QLatin1String("shutdown")) {
             QJsonObject response;
             response.insert(QStringLiteral("jsonrpc"), QStringLiteral("2.0"));
@@ -3185,6 +3216,7 @@ class TestLsp : public QObject
 private slots:
     void handshakeAnswersServerRequests();
     void semanticTokensDecodedByLegend();
+    void hoverAndDefinitionRoundTrip();
     void managerRoutesByExtension();
 };
 
@@ -3223,6 +3255,50 @@ void TestLsp::handshakeAnswersServerRequests()
     QCOMPARE(item.value(QStringLiteral("message")).toString(),
              QStringLiteral("заглушка: ошибка"));
     QVERIFY(client.receivedCount() >= 3);
+    client.stop();
+    qunsetenv("CHUI_LSP_STUB");
+}
+
+void TestLsp::hoverAndDefinitionRoundTrip()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = writeFile(dir, QStringLiteral("a.qml"),
+                                   QByteArrayLiteral("int foo = 1;\n"));
+    QVERIFY(!path.isEmpty());
+
+    qputenv("CHUI_LSP_STUB", QByteArrayLiteral("1"));
+    LspClient client;
+    LspClient::ServerConfig config;
+    config.program = QCoreApplication::applicationFilePath();
+    config.languageId = QStringLiteral("test");
+
+    QSignalSpy readySpy(&client, &LspClient::ready);
+    QSignalSpy hoverSpy(&client, &LspClient::hoverResult);
+    QSignalSpy definitionSpy(&client, &LspClient::definitionResult);
+    QVERIFY(client.start(config, dir.path()));
+    QTRY_COMPARE_WITH_TIMEOUT(readySpy.count(), 1, 10000);
+    client.openDocument(path, QStringLiteral("int foo = 1;\n"));
+
+    // Наведение: содержимое склеено в обычный текст, позиция вернулась та же,
+    // о которой спрашивали (по ней интерфейс решает, показывать ли подсказку).
+    client.requestHover(path, 3, 1);
+    QTRY_COMPARE_WITH_TIMEOUT(hoverSpy.count(), 1, 10000);
+    QCOMPARE(hoverSpy.at(0).at(0).toString(), path);
+    QCOMPARE(hoverSpy.at(0).at(1).toInt(), 3);
+    QCOMPARE(hoverSpy.at(0).at(2).toInt(), 1);
+    QCOMPARE(hoverSpy.at(0).at(3).toString(), QStringLiteral("int foo()"));
+
+    // Определение: Location разобран в {path, line, character}.
+    client.requestDefinition(path, 3, 1);
+    QTRY_COMPARE_WITH_TIMEOUT(definitionSpy.count(), 1, 10000);
+    const QVariantList locations = definitionSpy.at(0).at(3).toList();
+    QCOMPARE(locations.size(), 1);
+    const QVariantMap target = locations.first().toMap();
+    QCOMPARE(target.value(QStringLiteral("path")).toString(), path);
+    QCOMPARE(target.value(QStringLiteral("line")).toInt(), 2);
+    QCOMPARE(target.value(QStringLiteral("character")).toInt(), 4);
+
     client.stop();
     qunsetenv("CHUI_LSP_STUB");
 }
@@ -3356,6 +3432,110 @@ void TestSemanticHighlight::clearRestoresRules()
     QCOMPARE(colorAt(document.firstBlock(), 0).name(), QStringLiteral("#569cd6"));
 }
 
+// Волнистые подчёркивания диагностики живут в форматах блока: цвет букв —
+// от подсветки, подчёркивание — от сервера. Проверяем именно слияние, потому
+// что рисует его QTextEdit уже по формату (как и цвет в тесте выше).
+class TestDiagnosticUnderline : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void waveOnRangeKeepsForeground();
+    void multilineSpanCoversWholeLines();
+    void emptySpanMarksNeighbour();
+    void clearRemovesWave();
+};
+
+namespace {
+// Слияние всех FormatRange, накрывающих позицию, — ровно то, что делает
+// QTextLayout при отрисовке (формат диагностики идёт последним).
+QTextCharFormat mergedFormatAt(const QTextBlock &block, int position)
+{
+    QTextCharFormat format;
+    const QVector<QTextLayout::FormatRange> formats = block.layout()->formats();
+    for (const QTextLayout::FormatRange &range : formats) {
+        if (range.start <= position && position < range.start + range.length)
+            format.merge(range.format);
+    }
+    return format;
+}
+} // namespace
+
+void TestDiagnosticUnderline::waveOnRangeKeepsForeground()
+{
+    QTextDocument document;
+    document.setPlainText(QStringLiteral("int value = 1;\n"));
+    CppHighlighter highlighter(&document);
+
+    QVector<CppHighlighter::DiagnosticSpan> spans;
+    spans.append({0, 0, 0, 3, 1});
+    highlighter.setDiagnostics(spans);
+    QVERIFY(highlighter.hasDiagnostics());
+
+    const QTextBlock block = document.firstBlock();
+    const QTextCharFormat marked = mergedFormatAt(block, 0);
+    QCOMPARE(marked.underlineStyle(), QTextCharFormat::WaveUnderline);
+    QCOMPARE(marked.underlineColor().name(), QStringLiteral("#f14c4c"));
+    // Волна не затирает цвет слова от подсветки синтаксиса.
+    QCOMPARE(marked.foreground().color().name(), QStringLiteral("#569cd6"));
+    // За пределом диапазона волны нет.
+    QCOMPARE(mergedFormatAt(block, 4).underlineStyle(), QTextCharFormat::NoUnderline);
+}
+
+void TestDiagnosticUnderline::multilineSpanCoversWholeLines()
+{
+    QTextDocument document;
+    document.setPlainText(QStringLiteral("int a = 1;\nint b = 2;\nint c = 3;\n"));
+    CppHighlighter highlighter(&document);
+
+    // Предупреждение с середины первой строки до третьей строки.
+    highlighter.setDiagnostics({{0, 5, 2, 3, 2}});
+
+    QTextBlock block = document.firstBlock();
+    QCOMPARE(mergedFormatAt(block, 4).underlineStyle(), QTextCharFormat::NoUnderline);
+    QCOMPARE(mergedFormatAt(block, 5).underlineColor().name(), QStringLiteral("#cca700"));
+
+    // Средняя строка накрыта целиком — от нулевой колонки.
+    block = block.next();
+    QCOMPARE(mergedFormatAt(block, 0).underlineStyle(), QTextCharFormat::WaveUnderline);
+    QCOMPARE(mergedFormatAt(block, block.length() - 2).underlineStyle(),
+             QTextCharFormat::WaveUnderline);
+
+    // Третья — только до присланной колонки.
+    block = block.next();
+    QCOMPARE(mergedFormatAt(block, 2).underlineStyle(), QTextCharFormat::WaveUnderline);
+    QCOMPARE(mergedFormatAt(block, 3).underlineStyle(), QTextCharFormat::NoUnderline);
+}
+
+void TestDiagnosticUnderline::emptySpanMarksNeighbour()
+{
+    QTextDocument document;
+    document.setPlainText(QStringLiteral("int value = 1;\n"));
+    CppHighlighter highlighter(&document);
+
+    // Сервер указал точку (start == end): подчёркиваем соседний символ,
+    // иначе такая ошибка была бы невидимой.
+    highlighter.setDiagnostics({{0, 5, 0, 5, 1}});
+    const QTextBlock block = document.firstBlock();
+    QCOMPARE(mergedFormatAt(block, 5).underlineStyle(), QTextCharFormat::WaveUnderline);
+}
+
+void TestDiagnosticUnderline::clearRemovesWave()
+{
+    QTextDocument document;
+    document.setPlainText(QStringLiteral("int value = 1;\n"));
+    CppHighlighter highlighter(&document);
+    highlighter.setDiagnostics({{0, 0, 0, 3, 1}});
+    QCOMPARE(mergedFormatAt(document.firstBlock(), 0).underlineStyle(),
+             QTextCharFormat::WaveUnderline);
+
+    // Файл стал чистым (пустой publishDiagnostics) — волны снимаются.
+    highlighter.clearDiagnostics();
+    QVERIFY(!highlighter.hasDiagnostics());
+    QCOMPARE(mergedFormatAt(document.firstBlock(), 0).underlineStyle(),
+             QTextCharFormat::NoUnderline);
+}
+
 // Модель панели «Проблемы»: приход по файлу заменяет его строки, счётчики и
 // путь от корня считаются на лету.
 class TestDiagnostics : public QObject
@@ -3364,6 +3544,7 @@ class TestDiagnostics : public QObject
 
 private slots:
     void groupsByFileAndCounts();
+    void keepsRangeForEditor();
 };
 
 void TestDiagnostics::groupsByFileAndCounts()
@@ -3404,6 +3585,32 @@ void TestDiagnostics::groupsByFileAndCounts()
     QCOMPARE(model.count(), 0);
     QCOMPARE(model.errorCount(), 0);
     QVERIFY(model.rowInfo(0).isEmpty());
+}
+
+void TestDiagnostics::keepsRangeForEditor()
+{
+    const QString path = QStringLiteral("/tmp/chui-range/a.cpp");
+    DiagnosticsModel model;
+
+    QVariantMap item;
+    item.insert(QStringLiteral("line"), 4);
+    item.insert(QStringLiteral("character"), 2);
+    item.insert(QStringLiteral("endLine"), 4);
+    item.insert(QStringLiteral("endCharacter"), 9);
+    item.insert(QStringLiteral("severity"), 2);
+    item.insert(QStringLiteral("message"), QStringLiteral("мелочь"));
+    model.setFileDiagnostics(path, {item});
+
+    // Конец диапазона нужен редактору: без него волна была бы в один символ.
+    QCOMPARE(model.data(model.index(0, 0), DiagnosticsModel::EndLineRole).toInt(), 4);
+    QCOMPARE(model.data(model.index(0, 0), DiagnosticsModel::EndCharacterRole).toInt(), 9);
+
+    // Тот, кто открыл файл позже прихода диагностики, берёт её отсюда.
+    const QVariantList stored = model.diagnosticsFor(path);
+    QCOMPARE(stored.size(), 1);
+    QCOMPARE(stored.first().toMap().value(QStringLiteral("endCharacter")).toInt(), 9);
+    QCOMPARE(stored.first().toMap().value(QStringLiteral("severity")).toInt(), 2);
+    QVERIFY(model.diagnosticsFor(QStringLiteral("/tmp/chui-range/b.cpp")).isEmpty());
 }
 
 int main(int argc, char **argv)
@@ -3454,6 +3661,10 @@ int main(int argc, char **argv)
     {
         TestSemanticHighlight highlight;
         failed += QTest::qExec(&highlight, argc, argv);
+    }
+    {
+        TestDiagnosticUnderline underline;
+        failed += QTest::qExec(&underline, argc, argv);
     }
     {
         TestDiagnostics diagnostics;

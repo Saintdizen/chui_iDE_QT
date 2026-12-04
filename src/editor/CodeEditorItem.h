@@ -80,6 +80,10 @@ public:
     Q_INVOKABLE void highlightMatches(const QString &needle, const QVariantList &hits, int current);
     Q_INVOKABLE void clearHighlights();
 
+    // Смещение в документе → строка и колонка с нуля (как в LSP). Нужно
+    // наведению: мышь даёт позицию в TextEdit, а запрос идёт в LSP-координатах.
+    Q_INVOKABLE QVariantMap lineColumnAt(int position) const;
+
 signals:
     void documentChanged();
     void lineCountChanged();

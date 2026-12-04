@@ -64,6 +64,13 @@ public:
     Q_INVOKABLE bool saveAs(const QUrl &url);
     Q_INVOKABLE void quitApplication();
 
+    // Вопросы к языковому серверу про место в активном документе.
+    // position — смещение в QTextDocument (то же, что cursorPosition в TextEdit);
+    // перевод в LSP-координаты (строка и колонка с нуля) — здесь, потому что
+    // только документ знает границы блоков.
+    Q_INVOKABLE void requestHover(int position);
+    Q_INVOKABLE void requestDefinition(int position);
+
 signals:
     void activeDocumentChanged();
     void activeIndexChanged();
@@ -73,6 +80,12 @@ signals:
     void documentRemoved(int index);
     void statusMessage(const QString &text);
     void statusTextChanged();
+    // Подсказка наведения по активному документу. text пустой — сервер ничего
+    // не сказал; line/character (с нуля) — место, о котором спрашивали, чтобы
+    // интерфейс не показал подсказку не там.
+    void hoverInfo(const QString &text, int line, int character);
+    // Переход к определению: путь и строка (с нуля), к которым надо перейти.
+    void definitionTarget(const QString &path, int line);
 
 private:
     int indexOf(CodeDocument *doc) const;
@@ -84,6 +97,12 @@ private:
     CodeDocument *documentByPath(const QString &path) const;
     // Связка документа с языковым сервером: открыть, следить за правками.
     void attachLsp(CodeDocument *document);
+    // Место в активном документе в LSP-координатах: {path, line, character}.
+    // Пустой результат — активного документа нет.
+    QVariantMap lspPosition(int position) const;
+    // Диагностика в подсветку документа: волнистые подчёркивания в редакторе.
+    // Пустой список — файл чист, волны снимаются.
+    void applyDiagnostics(CodeDocument *document, const QVariantList &items);
 
     FileTreeModel *m_fileTree = nullptr;
     // Результаты поиска по проекту для панели Ctrl+Shift+F. Свой экземпляр на

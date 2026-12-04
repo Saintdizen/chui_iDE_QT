@@ -9,6 +9,8 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QTextBlock>
+#include <QTextDocument>
 
 ApplicationController::ApplicationController(QObject *parent)
     : QObject(parent)
@@ -36,6 +38,9 @@ ApplicationController::ApplicationController(QObject *parent)
     connect(m_lsp, &LspManager::diagnostics, this,
             [this](const QString &path, const QVariantList &items) {
                 m_diagnostics->setFileDiagnostics(path, items);
+                // Панель и редактор — одно и то же событие: без этого волны
+                // в документе отставали бы на один приход сервера.
+                applyDiagnostics(documentByPath(path), items);
             });
     // Семантические токены — поверх подсветки документа. Документа может уже
     // не быть: ответ пришёл после закрытия вкладки — молча забываем.
@@ -56,6 +61,31 @@ ApplicationController::ApplicationController(QObject *parent)
                     tokens.append(token);
                 }
                 doc->highlighter()->setSemanticTokens(tokens);
+            });
+    // Наведение и переход к определению — только по активной вкладке: ответ по
+    // другому файлу всплывал бы над чужим текстом.
+    connect(m_lsp, &LspManager::hover, this,
+            [this](const QString &path, int line, int character, const QString &text) {
+                if (m_activeDocument && m_activeDocument->filePath() == path)
+                    emit hoverInfo(text, line, character);
+            });
+    connect(m_lsp, &LspManager::definition, this,
+            [this](const QString &path, int line, int character,
+                   const QVariantList &locations) {
+                Q_UNUSED(line)
+                Q_UNUSED(character)
+                if (!m_activeDocument || m_activeDocument->filePath() != path
+                    || locations.isEmpty()) {
+                    return;
+                }
+                // Целей может быть несколько (объявление и определение,
+                // перегрузки): идём к первой — это та, что в самом ответе.
+                const QVariantMap target = locations.first().toMap();
+                const QString targetPath = target.value(QStringLiteral("path")).toString();
+                if (targetPath.isEmpty())
+                    return;
+                emit definitionTarget(targetPath,
+                                      target.value(QStringLiteral("line")).toInt());
             });
     // Статус сервера — в строку состояния: без этого «почему нет диагностики»
     // не отличить от «всё чисто».
@@ -81,6 +111,9 @@ void ApplicationController::attachLsp(CodeDocument *document)
         return;
     const QString path = document->filePath();
     m_lsp->openDocument(path, document->contents());
+    // Файл открывают после того, как сервер уже прислал по нему диагностику
+    // (переключение вкладок): рисуем волны сразу, а не ждём следующей паузы.
+    applyDiagnostics(document, m_diagnostics->diagnosticsFor(path));
     // Правки уходят с паузой внутри менеджера: сервер разбирает целый документ,
     // и didChange на каждый символ был бы лишней работой.
     // Путь берём у документа, а не из захваченной переменной: «Сохранить как…»
@@ -91,6 +124,69 @@ void ApplicationController::attachLsp(CodeDocument *document)
     connect(document, &CodeDocument::saved, this, [this, document]() {
         m_lsp->saveDocument(document->filePath());
     });
+}
+
+void ApplicationController::applyDiagnostics(CodeDocument *document, const QVariantList &items)
+{
+    if (!document)
+        return;
+    CppHighlighter *highlighter = document->highlighter();
+    if (!highlighter)
+        return;
+
+    QVector<CppHighlighter::DiagnosticSpan> spans;
+    spans.reserve(items.size());
+    for (const QVariant &value : items) {
+        const QVariantMap item = value.toMap();
+        CppHighlighter::DiagnosticSpan span;
+        span.line = item.value(QStringLiteral("line")).toInt();
+        span.character = item.value(QStringLiteral("character")).toInt();
+        span.endLine = item.value(QStringLiteral("endLine"), span.line).toInt();
+        span.endCharacter = item.value(QStringLiteral("endCharacter"), span.character).toInt();
+        span.severity = item.value(QStringLiteral("severity"), 3).toInt();
+        spans.append(span);
+    }
+    // setDiagnostics с пустым списком сам снимет прежние волны.
+    highlighter->setDiagnostics(spans);
+}
+
+QVariantMap ApplicationController::lspPosition(int position) const
+{
+    if (!m_activeDocument)
+        return {};
+    QTextDocument *document = m_activeDocument->textDocument();
+    if (!document)
+        return {};
+    // characterCount включает служебный параграф в конце: за его край не пускаем.
+    const int clamped = qBound(0, position, qMax(0, document->characterCount() - 1));
+    const QTextBlock block = document->findBlock(clamped);
+    if (!block.isValid())
+        return {};
+    return {
+        {QStringLiteral("path"), m_activeDocument->filePath()},
+        {QStringLiteral("line"), block.blockNumber()},
+        {QStringLiteral("character"), clamped - block.position()},
+    };
+}
+
+void ApplicationController::requestHover(int position)
+{
+    const QVariantMap at = lspPosition(position);
+    if (at.isEmpty())
+        return;
+    m_lsp->requestHover(at.value(QStringLiteral("path")).toString(),
+                        at.value(QStringLiteral("line")).toInt(),
+                        at.value(QStringLiteral("character")).toInt());
+}
+
+void ApplicationController::requestDefinition(int position)
+{
+    const QVariantMap at = lspPosition(position);
+    if (at.isEmpty())
+        return;
+    m_lsp->requestDefinition(at.value(QStringLiteral("path")).toString(),
+                             at.value(QStringLiteral("line")).toInt(),
+                             at.value(QStringLiteral("character")).toInt());
 }
 
 ApplicationController::~ApplicationController() = default;

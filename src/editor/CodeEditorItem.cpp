@@ -352,6 +352,21 @@ void CodeEditorItem::clearHighlights()
         document->markContentsDirty(block.position(), block.length());
 }
 
+QVariantMap CodeEditorItem::lineColumnAt(int position) const
+{
+    QTextDocument *document = m_document ? m_document->textDocument() : nullptr;
+    if (!document)
+        return {};
+    const int clamped = qBound(0, position, qMax(0, document->characterCount() - 1));
+    const QTextBlock block = document->findBlock(clamped);
+    if (!block.isValid())
+        return {};
+    return {
+        {QStringLiteral("line"), block.blockNumber()},
+        {QStringLiteral("character"), clamped - block.position()},
+    };
+}
+
 bool CodeEditorItem::isUndoAvailable() const
 {
     QTextDocument *document = m_document ? m_document->textDocument() : nullptr;

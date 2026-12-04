@@ -33,6 +33,10 @@ public:
         PathRole,
         LineRole,       // с нуля, как в LSP
         ColumnRole,     // с нуля
+        // Конец диапазона: в панели не нужен, а редактору нужен — по нему
+        // рисуется волна на всё слово, а не на один символ.
+        EndLineRole,
+        EndCharacterRole,
         SeverityRole,   // 1 ошибка, 2 предупреждение, 3 информация, 4 подсказка
         MessageRole,
         SourceRole,     // чей это сервер: qmllint, clangd…
@@ -61,6 +65,11 @@ public:
     // severity, message, source}.
     Q_INVOKABLE QVariantMap rowInfo(int row) const;
 
+    // Диагностика одного файла в том же виде, в каком её прислал сервер.
+    // Нужна тому, кто открывает файл позже прихода диагностики: модель хранит
+    // её и после закрытия вкладки (до clearFile).
+    QVariantList diagnosticsFor(const QString &path) const;
+
 signals:
     void rootPathChanged();
     void countChanged();
@@ -71,6 +80,8 @@ private:
         QString path;
         int line = 0;
         int column = 0;
+        int endLine = 0;
+        int endCharacter = 0;
         int severity = 3;
         QString message;
         QString source;

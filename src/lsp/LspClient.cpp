@@ -25,6 +25,67 @@ const char *const kSemanticTokenModifiers[] = {
     "abstract",    "async",      "modification", "documentation", "defaultLibrary",
 };
 
+// contents у hover — либо строка, либо MarkedString {language, value}, либо
+// MarkupContent {kind, value}, либо массив того и другого. В любом случае
+// показываем текст: подсказка — это Text в QML, подсветки Markdown нет.
+QString hoverTextFrom(const QJsonValue &contents)
+{
+    if (contents.isString())
+        return contents.toString();
+    if (contents.isObject()) {
+        const QJsonObject object = contents.toObject();
+        // У MarkedString и MarkupContent поле называется одинаково — value.
+        return object.value(QStringLiteral("value")).toString();
+    }
+    if (contents.isArray()) {
+        QStringList parts;
+        const QJsonArray items = contents.toArray();
+        for (const QJsonValue &item : items) {
+            const QString part = hoverTextFrom(item);
+            if (!part.isEmpty())
+                parts.append(part);
+        }
+        return parts.join(QLatin1Char('\n'));
+    }
+    return {};
+}
+
+// definition отдаёт Location, Location[] или LocationLink[] (а может и null).
+// Всё сводим к {path, line, character}.
+QVariantList locationsFrom(const QJsonValue &value)
+{
+    QVariantList locations;
+    const auto addLocation = [&locations](const QJsonObject &location) {
+        // Location: uri + range, LocationLink: targetUri + targetRange.
+        QString uri = location.value(QStringLiteral("uri")).toString();
+        QJsonObject range = location.value(QStringLiteral("range")).toObject();
+        if (uri.isEmpty()) {
+            uri = location.value(QStringLiteral("targetUri")).toString();
+            range = location.value(QStringLiteral("targetRange")).toObject();
+        }
+        const QString path = QUrl(uri).toLocalFile();
+        if (path.isEmpty())
+            return;
+        const QJsonObject start = range.value(QStringLiteral("start")).toObject();
+        locations.append(QVariantMap{
+            {QStringLiteral("path"), path},
+            {QStringLiteral("line"), start.value(QStringLiteral("line")).toInt()},
+        {QStringLiteral("character"), start.value(QStringLiteral("character")).toInt()},
+        });
+    };
+
+    if (value.isArray()) {
+        const QJsonArray items = value.toArray();
+        for (const QJsonValue &item : items) {
+            if (item.isObject())
+                addLocation(item.toObject());
+        }
+    } else if (value.isObject()) {
+        addLocation(value.toObject());
+    }
+    return locations;
+}
+
 } // namespace
 
 LspClient::LspClient(QObject *parent)
@@ -112,7 +173,7 @@ void LspClient::stop()
     m_status.clear();
     m_versions.clear();
     m_requests.clear();
-    m_tokenRequests.clear();
+    clearPendingRequests();
 }
 
 void LspClient::sendInitialize()
@@ -254,8 +315,62 @@ void LspClient::requestSemanticTokens(const QString &path)
     params.insert(QStringLiteral("textDocument"), textDocument);
     const int id = m_nextId++;
     m_requests.insert(id, QStringLiteral("textDocument/semanticTokens/full"));
-    m_tokenRequests.insert(id, path);
+    m_requestPaths.insert(id, path);
+    m_requestVersions.insert(id, m_versions.value(path));
     sendRequest(QStringLiteral("textDocument/semanticTokens/full"), params, id);
+}
+
+// Общий путь для запросов с позицией: hover и definition отличаются только
+// методом, параметры у них одинаковые.
+void LspClient::requestAtPosition(const QString &method, const QString &path, int line,
+                                  int character)
+{
+    if (!m_ready || path.isEmpty() || !m_versions.contains(path))
+        return;
+    QJsonObject textDocument;
+    textDocument.insert(QStringLiteral("uri"), QUrl::fromLocalFile(path).toString());
+    QJsonObject position;
+    position.insert(QStringLiteral("line"), line);
+    position.insert(QStringLiteral("character"), character);
+    QJsonObject params;
+    params.insert(QStringLiteral("textDocument"), textDocument);
+    params.insert(QStringLiteral("position"), position);
+
+    const int id = m_nextId++;
+    m_requests.insert(id, method);
+    m_requestPaths.insert(id, path);
+    m_requestVersions.insert(id, m_versions.value(path));
+    m_requestContexts.insert(id, QVariantMap{
+                                        {QStringLiteral("line"), line},
+                                        {QStringLiteral("character"), character},
+                                    });
+    sendRequest(method, params, id);
+}
+
+void LspClient::requestHover(const QString &path, int line, int character)
+{
+    requestAtPosition(QStringLiteral("textDocument/hover"), path, line, character);
+}
+
+void LspClient::requestDefinition(const QString &path, int line, int character)
+{
+    requestAtPosition(QStringLiteral("textDocument/definition"), path, line, character);
+}
+
+bool LspClient::responseIsFresh(int id, const QString &path) const
+{
+    // Документ закрыли или переписали, пока сервер думал: координаты ответа
+    // уже не про то, что сейчас на экране.
+    if (!m_versions.contains(path))
+        return false;
+    return m_versions.value(path) == m_requestVersions.value(id);
+}
+
+void LspClient::clearPendingRequests()
+{
+    m_requestPaths.clear();
+    m_requestVersions.clear();
+    m_requestContexts.clear();
 }
 
 void LspClient::sendMessage(const QJsonObject &message)
@@ -373,7 +488,8 @@ void LspClient::handleResponse(const QJsonObject &response)
         return;
     }
 
-    const QJsonObject result = response.value(QStringLiteral("result")).toObject();
+    const QJsonValue resultValue = response.value(QStringLiteral("result"));
+    const QJsonObject result = resultValue.toObject();
     if (method == QLatin1String("initialize")) {
         handleInitializeResult(result);
         // initialized — уведомление, после которого сервер начинает работать
@@ -386,6 +502,10 @@ void LspClient::handleResponse(const QJsonObject &response)
         emit ready();
     } else if (method == QLatin1String("textDocument/semanticTokens/full")) {
         handleSemanticTokensResponse(id, result);
+    } else if (method == QLatin1String("textDocument/hover")) {
+        handleHoverResponse(id, resultValue);
+    } else if (method == QLatin1String("textDocument/definition")) {
+        handleDefinitionResponse(id, resultValue);
     }
 }
 
@@ -507,7 +627,8 @@ void LspClient::handleDiagnostics(const QJsonObject &params)
 
 void LspClient::handleSemanticTokensResponse(int id, const QJsonObject &result)
 {
-    const QString path = m_tokenRequests.take(id);
+    const QString path = m_requestPaths.take(id);
+    m_requestVersions.remove(id);
     if (path.isEmpty())
         return;
 
@@ -553,6 +674,35 @@ void LspClient::handleSemanticTokensResponse(int id, const QJsonObject &result)
     emit semanticTokens(path, tokens);
 }
 
+void LspClient::handleHoverResponse(int id, const QJsonValue &result)
+{
+    const QString path = m_requestPaths.take(id);
+    const bool fresh = responseIsFresh(id, path);
+    m_requestVersions.remove(id);
+    if (path.isEmpty() || !fresh)
+        return;
+    // Позицию возвращаем ту, о которой спрашивали: QML по ней решает,
+    // показывать ли подсказку (мышь уже могла уехать).
+    const QVariantMap context = m_requestContexts.take(id);
+    const int line = context.value(QStringLiteral("line")).toInt();
+    const int character = context.value(QStringLiteral("character")).toInt();
+    const QString text = hoverTextFrom(result.toObject().value(QStringLiteral("contents")));
+    emit hoverResult(path, line, character, text);
+}
+
+void LspClient::handleDefinitionResponse(int id, const QJsonValue &result)
+{
+    const QString path = m_requestPaths.take(id);
+    const bool fresh = responseIsFresh(id, path);
+    m_requestVersions.remove(id);
+    if (path.isEmpty() || !fresh)
+        return;
+    const QVariantMap context = m_requestContexts.take(id);
+    const int line = context.value(QStringLiteral("line")).toInt();
+    const int character = context.value(QStringLiteral("character")).toInt();
+    emit definitionResult(path, line, character, locationsFrom(result));
+}
+
 void LspClient::onProcessError(QProcess::ProcessError error)
 {
     if (!m_process)
@@ -582,7 +732,7 @@ void LspClient::fail(const QString &reason)
     m_status = reason;
     m_ready = false;
     m_versions.clear();
-    m_tokenRequests.clear();
+    clearPendingRequests();
     m_requests.clear();
     qWarning("[WARN] LSP %s: %s", qUtf8Printable(m_config.languageId), qUtf8Printable(reason));
     emit failed(reason);

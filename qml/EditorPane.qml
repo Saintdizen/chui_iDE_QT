@@ -48,6 +48,9 @@ Rectangle {
         anchors.fill: parent
         anchors.margins: 4
         document: pane.controller ? pane.controller.activeDocument : null
+        // Наведение и переход к определению спрашивают у языкового сервера
+        // через контроллер (он знает пути и активную вкладку).
+        controller: pane.controller
         visible: pane.controller && pane.controller.tabCount > 0
     }
 

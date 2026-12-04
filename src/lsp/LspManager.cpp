@@ -198,6 +198,8 @@ LspClient *LspManager::ensureSession(const QString &language)
     });
     connect(client, &LspClient::diagnostics, this, &LspManager::diagnostics);
     connect(client, &LspClient::semanticTokens, this, &LspManager::semanticTokens);
+    connect(client, &LspClient::hoverResult, this, &LspManager::hover);
+    connect(client, &LspClient::definitionResult, this, &LspManager::definition);
     connect(client, &LspClient::message, this, [this, language](const QString &text) {
         emit statusChanged(QStringLiteral("LSP %1: %2").arg(language, text));
     });
@@ -268,6 +270,32 @@ void LspManager::saveDocument(const QString &path)
 {
     if (LspClient *client = m_sessions.value(m_openLanguage.value(path)))
         client->saveDocument(path);
+}
+
+LspClient *LspManager::sessionForPath(const QString &path)
+{
+    LspClient *client = m_sessions.value(m_openLanguage.value(path));
+    if (!client || !client->isReady())
+        return nullptr;
+    return client;
+}
+
+void LspManager::requestHover(const QString &path, int line, int character)
+{
+    // Файл, о котором сервер не знает (закрыт, расширение без сервера), — не
+    // наша забота: подсказки просто не будет.
+    if (!m_openText.contains(path))
+        return;
+    if (LspClient *client = sessionForPath(path))
+        client->requestHover(path, line, character);
+}
+
+void LspManager::requestDefinition(const QString &path, int line, int character)
+{
+    if (!m_openText.contains(path))
+        return;
+    if (LspClient *client = sessionForPath(path))
+        client->requestDefinition(path, line, character);
 }
 
 void LspManager::scheduleUpdate(const QString &path)

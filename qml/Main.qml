@@ -858,5 +858,12 @@ ApplicationWindow {
     Connections {
         target: root.ctrl
         function onStatusTextChanged() { root.statusText = root.ctrl ? root.ctrl.statusText : "" }
+        // Языковой сервер ответил, куда ведёт имя под кареткой (F12/Ctrl+клик).
+        // Строка в LSP считается с нуля, gotoLine — с единицы.
+        function onDefinitionTarget(path, line) {
+            if (root.ctrl)
+                root.ctrl.openPath(path)
+            editorPane.gotoLine(line + 1)
+        }
     }
 }

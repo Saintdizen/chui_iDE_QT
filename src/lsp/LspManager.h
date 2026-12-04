@@ -40,6 +40,12 @@ public:
     void closeDocument(const QString &path);
     void saveDocument(const QString &path);
 
+    // Вопросы к серверу про место в файле: наведение и переход к определению.
+    // Позиция — LSP: строка и колонка с нуля. Ответ — сигналом; если сервер
+    // для языка не поднят, ответа не будет вовсе.
+    void requestHover(const QString &path, int line, int character);
+    void requestDefinition(const QString &path, int line, int character);
+
     void stopAll();
 
     // Язык сервера для файла ("" — сервера нет). static: нужно тестам и
@@ -59,6 +65,10 @@ signals:
     void diagnostics(const QString &path, const QVariantList &items);
     // {line, character, length, type, modifiers}
     void semanticTokens(const QString &path, const QVariantList &items);
+    // Подсказка наведения: text пустой — сервер ничего не сказал.
+    void hover(const QString &path, int line, int character, const QString &text);
+    // Цели перехода: {path, line, character} — может быть несколько.
+    void definition(const QString &path, int line, int character, const QVariantList &locations);
     // Для статусбара: «clangd: 3 ошибки» и т.п. Решает вызывающий.
     void statusChanged(const QString &text);
 
@@ -77,6 +87,8 @@ private:
     LspClient *ensureSession(const QString &language);
     void flushPendingDocuments(LspClient *client, const QString &language);
     void scheduleUpdate(const QString &path);
+    // Клиент, который уже открыл этот документ: по нему и спрашиваем.
+    LspClient *sessionForPath(const QString &path);
 
     QString m_root;
     QHash<QString, LspClient *> m_sessions;      // languageId → клиент

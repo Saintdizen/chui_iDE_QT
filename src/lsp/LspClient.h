@@ -8,6 +8,7 @@
 #include <QString>
 #include <QStringList>
 #include <QVariantList>
+#include <QVariantMap>
 
 // LspClient — транспорт и протокол Language Server Protocol поверх stdio
 // сервера: рамки Content-Length, JSON-RPC, рукопожатие initialize/initialized,
@@ -63,6 +64,13 @@ public:
     // сигналом semanticTokens().
     void requestSemanticTokens(const QString &path);
 
+    // Наведение и переход к определению. Позиция — LSP: строка и колонка
+    // с нуля, в UTF-16. Ответ приходит сигналом; если документ успел
+    // измениться (версия не та), ответ молча отбрасывается: координаты уже
+    // съехали, и подсказка оказалась бы про другое место.
+    void requestHover(const QString &path, int line, int character);
+    void requestDefinition(const QString &path, int line, int character);
+
     // Для тестов и лога.
     int receivedCount() const { return m_received; }
     int sentCount() const { return m_sent; }
@@ -77,6 +85,13 @@ signals:
     // Семантические токены: {line, character, length, type, modifiers} —
     // type уже имя из легенды, а не индекс.
     void semanticTokens(const QString &path, const QVariantList &tokens);
+    // Наведение: text — содержимое contents, уже склеенное в обычный текст.
+    // Пустая строка — сервер ничего не сказал (или ответ устарел).
+    void hoverResult(const QString &path, int line, int character, const QString &text);
+    // Определение: {path, line, character} — целей может быть несколько
+    // (перегрузки, объявления в разных файлах).
+    void definitionResult(const QString &path, int line, int character,
+                          const QVariantList &locations);
     void message(const QString &text);
 
 private:
@@ -94,7 +109,15 @@ private:
     void handleServerRequest(const QJsonObject &request);
     void handleInitializeResult(const QJsonObject &result);
     void handleSemanticTokensResponse(int id, const QJsonObject &result);
+    void handleHoverResponse(int id, const QJsonValue &result);
+    void handleDefinitionResponse(int id, const QJsonValue &result);
     void handleDiagnostics(const QJsonObject &params);
+    // Общий путь запросов с позицией: textDocument/{hover,definition}.
+    void requestAtPosition(const QString &method, const QString &path, int line, int character);
+    // Версия документа та же, что была при запросе: иначе ответ устарел.
+    bool responseIsFresh(int id, const QString &path) const;
+    // Забыть всё, что в полёте: сервер остановлен или упал.
+    void clearPendingRequests();
 
     void sendInitialize();
     void fail(const QString &reason);
@@ -122,6 +145,13 @@ private:
     QHash<QString, int> m_versions;
     // Запросы в полёте: id → метод. По методу решается, что делать с ответом.
     QHash<int, QString> m_requests;
-    // Запросы семантических токенов в полёте: id → путь файла.
-    QHash<int, QString> m_tokenRequests;
+    // Запросы в полёте: id → путь файла и версия документа на момент запроса.
+    // Путь нужен всем ответам (токены, наведение, определение), версия — для
+    // отбрасывания устаревших.
+    QHash<int, QString> m_requestPaths;
+    QHash<int, int> m_requestVersions;
+    // Позиция запроса (line, character): ответ несёт её обратно, чтобы QML
+    // сопоставил подсказку с тем местом, где сейчас мышь, а не с тем, где она
+    // была на момент отправки.
+    QHash<int, QVariantMap> m_requestContexts;
 };

@@ -59,6 +59,20 @@ bool semanticFormat(const QString &type, QTextCharFormat *format)
     *format = it.value();
     return true;
 }
+
+// Цвет волны по важности LSP: ошибка, предупреждение, всё остальное —
+// информация и подсказка. Оттенки те же, что у панели «Проблемы».
+QColor diagnosticColor(int severity)
+{
+    switch (severity) {
+    case 1:
+        return QColor(QStringLiteral("#f14c4c"));
+    case 2:
+        return QColor(QStringLiteral("#cca700"));
+    default:
+        return QColor(QStringLiteral("#3794ff"));
+    }
+}
 } // namespace
 
 CppHighlighter::CppHighlighter(QTextDocument *parent)
@@ -136,17 +150,29 @@ void CppHighlighter::highlightBlock(const QString &text)
     const int len = text.length();
     // Участки, занятые литералами и комментариями: правила слов к ним не применяем.
     QVector<QPair<int, int>> protectedRanges;
+    // Что уже покрашено в этом блоке — в порядке применения. QSyntaxHighlighter
+    // форматы не сливает: перекрывающий setFormat заменяет цвет участка
+    // целиком (последний побеждает). Диагностике нужен выигравший цвет — иначе
+    // подчёркивание стёрло бы цвет букв.
+    QVector<QTextLayout::FormatRange> applied;
+    const auto putFormat = [this, &applied](int start, int count, const QTextCharFormat &format) {
+        if (count <= 0)
+            return;
+        setFormat(start, count, format);
+        applied.append(QTextLayout::FormatRange{start, count, format});
+    };
     int i = 0;
 
     // Продолжение блочного комментария с предыдущей строки.
     if (previousBlockState() == StateInBlockComment) {
         const int end = text.indexOf(QStringLiteral("*/"));
         if (end < 0) {
-            setFormat(0, len, m_commentFormat);
+            putFormat(0, len, m_commentFormat);
             setCurrentBlockState(StateInBlockComment);
+            applyDiagnostics(len, applied);
             return;
         }
-        setFormat(0, end + 2, m_commentFormat);
+        putFormat(0, end + 2, m_commentFormat);
         protectedRanges.append(qMakePair(0, end + 2));
         i = end + 2;
     }
@@ -170,7 +196,7 @@ void CppHighlighter::highlightBlock(const QString &text)
             }
             if (j > len)
                 j = len;
-            setFormat(i, j - i, m_stringFormat);
+            putFormat(i, j - i, m_stringFormat);
             protectedRanges.append(qMakePair(i, j));
             i = j;
             continue;
@@ -178,19 +204,19 @@ void CppHighlighter::highlightBlock(const QString &text)
 
         if (c == QLatin1Char('/') && i + 1 < len) {
             if (text.at(i + 1) == QLatin1Char('/')) {
-                setFormat(i, len - i, m_commentFormat);
+                putFormat(i, len - i, m_commentFormat);
                 protectedRanges.append(qMakePair(i, len));
                 break;
             }
             if (text.at(i + 1) == QLatin1Char('*')) {
                 const int end = text.indexOf(QStringLiteral("*/"), i + 2);
                 if (end < 0) {
-                    setFormat(i, len - i, m_commentFormat);
+                    putFormat(i, len - i, m_commentFormat);
                     protectedRanges.append(qMakePair(i, len));
                     setCurrentBlockState(StateInBlockComment);
                     break;
                 }
-                setFormat(i, end + 2 - i, m_commentFormat);
+                putFormat(i, end + 2 - i, m_commentFormat);
                 protectedRanges.append(qMakePair(i, end + 2));
                 i = end + 2;
                 continue;
@@ -202,7 +228,7 @@ void CppHighlighter::highlightBlock(const QString &text)
             while (k >= 0 && (text.at(k) == QLatin1Char(' ') || text.at(k) == QLatin1Char('\t')))
                 --k;
             if (k < 0) { // директива начинается с начала строки — до конца строки
-                setFormat(i, len - i, m_preprocessorFormat);
+                putFormat(i, len - i, m_preprocessorFormat);
                 protectedRanges.append(qMakePair(i, len));
                 break;
             }
@@ -225,28 +251,32 @@ void CppHighlighter::highlightBlock(const QString &text)
                 }
             }
             if (!overlaps)
-                setFormat(start, end - start, rule.format);
+                putFormat(start, end - start, rule.format);
         }
     }
 
-    // Семантический слой — последним: он уточняет то, что правила угадали по
-    // форме (тип переменной, объявление против использования).
-    if (m_semantic.isEmpty())
-        return;
-    const int blockNumber = currentBlock().blockNumber();
-    auto token = std::lower_bound(m_semantic.cbegin(), m_semantic.cend(), blockNumber,
-                                  [](const SemanticToken &value, int line) {
-                                      return value.line < line;
-                                  });
-    for (; token != m_semantic.cend() && token->line == blockNumber; ++token) {
-        const int start = qBound(0, token->character, len);
-        const int count = qMin(token->length, len - start);
-        if (count <= 0)
-            continue;
-        QTextCharFormat format;
-        if (semanticFormat(token->type, &format))
-            setFormat(start, count, format);
+    // Семантический слой — последним из цветов: он уточняет то, что правила
+    // угадали по форме (тип переменной, объявление против использования).
+    if (!m_semantic.isEmpty()) {
+        const int blockNumber = currentBlock().blockNumber();
+        auto token = std::lower_bound(m_semantic.cbegin(), m_semantic.cend(), blockNumber,
+                                      [](const SemanticToken &value, int line) {
+                                          return value.line < line;
+                                      });
+        for (; token != m_semantic.cend() && token->line == blockNumber; ++token) {
+            const int start = qBound(0, token->character, len);
+            const int count = qMin(token->length, len - start);
+            if (count <= 0)
+                continue;
+            QTextCharFormat format;
+            if (semanticFormat(token->type, &format))
+                putFormat(start, count, format);
+        }
     }
+
+    // Диагностика — совсем последней: цвет для неё берём из уже покрашенного,
+    // чтобы волна не стёрла подсветку.
+    applyDiagnostics(len, applied);
 }
 
 void CppHighlighter::setSemanticTokens(const QVector<SemanticToken> &tokens)
@@ -282,4 +312,122 @@ void CppHighlighter::clearSemanticTokens()
     if (m_semantic.isEmpty())
         return;
     setSemanticTokens({});
+}
+
+void CppHighlighter::applyDiagnostics(int textLength,
+                                      const QVector<QTextLayout::FormatRange> &applied)
+{
+    if (m_diagnostics.isEmpty())
+        return;
+    const int blockNumber = currentBlock().blockNumber();
+    // Все диагностики кончились выше — дальше по документу делать нечего.
+    if (blockNumber > m_diagnosticLastLine)
+        return;
+
+    for (const DiagnosticSpan &span : std::as_const(m_diagnostics)) {
+        // Записи отсортированы по началу: дошли до следующей строки — выходим.
+        if (span.line > blockNumber)
+            break;
+        if (span.endLine < blockNumber)
+            continue;
+
+        // Хвост строки-начала и голова строки-конца обрезаются по колонкам,
+        // средние строки диапазона подчёркиваются целиком.
+        int start = (span.line == blockNumber) ? span.character : 0;
+        int end = (span.endLine == blockNumber) ? span.endCharacter : textLength;
+        start = qBound(0, start, textLength);
+        end = qBound(0, end, textLength);
+        if (end <= start) {
+            // Пустой диапазон (сервер указал точку, а не слово) — подчёркиваем
+            // соседний символ, иначе ошибка была бы невидимой.
+            if (textLength == 0)
+                continue;
+            start = qBound(0, start, textLength - 1);
+            end = start + 1;
+        }
+
+        // Режем диапазон по краям уже покрашенных участков: между соседними
+        // границами набор накрывающих форматов не меняется, значит и цвет
+        // постоянен — его достаточно вычислить один раз на кусок.
+        QVector<int> cuts;
+        cuts.reserve(2 + applied.size() * 2);
+        cuts.append(start);
+        cuts.append(end);
+        for (const QTextLayout::FormatRange &range : applied) {
+            const int rangeEnd = range.start + range.length;
+            if (range.start > start && range.start < end)
+                cuts.append(range.start);
+            if (rangeEnd > start && rangeEnd < end)
+                cuts.append(rangeEnd);
+        }
+        std::sort(cuts.begin(), cuts.end());
+        cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
+
+        for (int c = 0; c + 1 < cuts.size(); ++c) {
+            const int from = cuts.at(c);
+            const int to = cuts.at(c + 1);
+            if (to <= from)
+                continue;
+            // Цвет — как его нарисует QTextLayout: свойства более позднего
+            // диапазона перекрывают ранние (иначе подчёркивание убьёт цвет
+            // букв, так как перекрывающий setFormat заменяет, а не сливает).
+            QTextCharFormat format;
+            for (const QTextLayout::FormatRange &range : applied) {
+                if (range.start <= from && from < range.start + range.length)
+                    format.merge(range.format);
+            }
+            format.setUnderlineStyle(QTextCharFormat::WaveUnderline);
+            format.setUnderlineColor(diagnosticColor(span.severity));
+            setFormat(from, to - from, format);
+        }
+    }
+}
+
+void CppHighlighter::setDiagnostics(const QVector<DiagnosticSpan> &spans)
+{
+    // Строки, подсвеченные раньше и не попавшие в новый набор, тоже нужно
+    // пересчитать: иначе волна от старой ошибки останется на экране.
+    QSet<int> lines;
+    const auto collect = [&lines](const QVector<DiagnosticSpan> &list) {
+        for (const DiagnosticSpan &span : list) {
+            const int last = qMax(span.line, span.endLine);
+            for (int line = span.line; line <= last; ++line)
+                lines.insert(line);
+        }
+    };
+    collect(m_diagnostics);
+
+    m_diagnostics = spans;
+    std::stable_sort(m_diagnostics.begin(), m_diagnostics.end(),
+                     [](const DiagnosticSpan &left, const DiagnosticSpan &right) {
+                         if (left.line != right.line)
+                             return left.line < right.line;
+                         return left.character < right.character;
+                     });
+    m_diagnosticLastLine = -1;
+    for (const DiagnosticSpan &span : std::as_const(m_diagnostics))
+        m_diagnosticLastLine = qMax(m_diagnosticLastLine, qMax(span.line, span.endLine));
+    collect(m_diagnostics);
+
+    QTextDocument *doc = document();
+    if (!doc)
+        return;
+    // Диагностика на пол-файла: звать rehighlightBlock на каждую строку дороже,
+    // чем пересчитать документ один раз.
+    if (lines.size() > doc->blockCount()) {
+        rehighlight();
+        return;
+    }
+    for (const int line : std::as_const(lines)) {
+        const QTextBlock block = doc->findBlockByNumber(line);
+        if (block.isValid())
+            rehighlightBlock(block);
+    }
+}
+
+void CppHighlighter::clearDiagnostics()
+{
+    if (m_diagnostics.isEmpty())
+        return;
+    setDiagnostics({});
 }
