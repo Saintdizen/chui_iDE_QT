@@ -4387,6 +4387,7 @@ private slots:
     void workingDirectoryReachesNewSessions();
     void sessionIgnoresFullScreenApps();
     void sessionCommandsReachHistory();
+    void inputReturnsToLiveBottom();
 };
 
 void TestTerminalTabs::addAndSwitch()
@@ -4489,6 +4490,27 @@ void TestTerminalTabs::sessionCommandsReachHistory()
     QCOMPARE(reopened.history(), QStringList{QStringLiteral("ctest")});
 
     qunsetenv("CHUI_TERMINAL_INI");
+}
+
+void TestTerminalTabs::inputReturnsToLiveBottom()
+{
+    TerminalSession session;
+    VtScreen *screen = session.screen();
+    // Экран в две строки, а вывод — в четыре: лишнее уходит в историю.
+    screen->resize(10, 2);
+    screen->feedText(QStringLiteral("one\r\ntwo\r\nthree\r\nfour\r\n"));
+    screen->scrollBy(5);
+    QVERIFY(screen->scrollOffset() > 0);
+
+    // Ввод с клавиатуры возвращает экран к живому низу: без этого набранное
+    // уходит оболочке, а видно по-прежнему прошлое.
+    session.write(QByteArrayLiteral("a"));
+    QCOMPARE(screen->scrollOffset(), 0);
+
+    // Само колесо экран назад не возвращает: читать историю можно, пока
+    // не начал печатать.
+    screen->scrollBy(5);
+    QVERIFY(screen->scrollOffset() > 0);
 }
 
 #if defined(Q_OS_UNIX)

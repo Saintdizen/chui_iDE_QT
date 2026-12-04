@@ -392,6 +392,21 @@ void TerminalItem::paint(QPainter *painter)
                               QString::fromUcs4(&codepoint, 1));
         }
     }
+
+    // 5. Экран прокручен в историю — ползунок у правого края. Без него не видно,
+    // что показано прошлое, а не живой низ: курсор в этот момент уже скрыт
+    // (VtScreen::cursorVisible), и экран выглядит «замершим».
+    const int history = screen->scrollbackCount();
+    if (offset > 0 && history > 0) {
+        const qreal track = height();
+        // Ползунок не короче 24 px: на длинной истории иначе получилась бы
+        // нитка в один пиксель.
+        const qreal thumbHeight = std::max(24.0, track * qreal(rows) / qreal(history + rows));
+        const qreal thumbTop = (track - thumbHeight) * (1.0 - qreal(offset) / qreal(history));
+        QColor thumb = m_foreground;
+        thumb.setAlpha(90);
+        painter->fillRect(QRectF(width() - 3, thumbTop, 3, thumbHeight), thumb);
+    }
 }
 
 // ---------------------------------------------------------------------------
