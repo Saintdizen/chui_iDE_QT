@@ -128,8 +128,14 @@ Rectangle {
                 ToolTip.text: qsTr("Обновить")
                 ToolTip.visible: hovered
                 enabled: !!panel.treeModel && !!panel.controller
-                onClicked: if (panel.controller.projectPath)
-                               panel.controller.setProjectPath(panel.controller.projectPath)
+                onClicked: {
+                    if (panel.controller.projectPath)
+                        panel.controller.setProjectPath(panel.controller.projectPath)
+                    // Дерево и git — разные источники: «обновить» обновляет оба,
+                    // иначе после ручной правки буква статуса отставала бы.
+                    if (panel.treeModel)
+                        panel.treeModel.refreshGitStatus()
+                }
                 contentItem: Text {
                     text: refreshButton.text
                     font.pixelSize: 13
@@ -144,6 +150,23 @@ Rectangle {
                          ? Theme.control : "transparent"
                 }
             }
+        }
+
+        // Сводка git-статуса: «изменено 3 · новых 1». Строка занимает место
+        // только когда есть что показать, — в чистом репозитории её нет.
+        Label {
+            Layout.fillWidth: true
+            Layout.leftMargin: 8
+            Layout.rightMargin: 8
+            Layout.bottomMargin: 2
+            visible: text.length > 0
+            text: panel.treeModel ? panel.treeModel.gitSummary : ""
+            color: Theme.warning
+            font.pixelSize: 10
+            elide: Text.ElideRight
+            HoverHandler { id: gitSummaryHover }
+            ToolTip.text: qsTr("Состояние рабочего дерева git")
+            ToolTip.visible: gitSummaryHover.hovered && text.length > 0
         }
 
         // Дерево файлов
@@ -185,28 +208,27 @@ Rectangle {
                 required property int row
                 required property int column
 
-                // Свойства узла приходят из модели (TreeView их реифицирует).
+                // Свойства узла приходят из вида (TreeView их реифицирует).
                 required property bool isTreeNode
                 required property bool expanded
                 required property int hasChildren
                 required property int depth
 
-                // Модель-индекс узла. TreeView.index(row, 0) строится от
-                // rootIndex, а видимые строки нумеруются тем же порядком,
-                // поэтому индекс верен для любой вложенности.
-                readonly property var qi: treeView.index(row, 0)
+                // Данные строки — ролями модели (см. FileTreeModel::roleNames):
+                // fileName и filePath отдаёт QFileSystemModel, gitStatus, isDir
+                // и sizeText добавляет прокси. Индекс вида (TreeView.index)
+                // здесь не годится: QFileSystemModel шлёт layoutChanged на
+                // каждое изменение на диске, и в момент перестройки дерева
+                // этот индекс указывал не на ту строку — делегат залипал на
+                // чужом имени, и проводник показывал не тот каталог.
+                required property string fileName
+                required property string filePath
+                required property bool isDir
+                required property string gitStatus
+                required property string sizeText
 
-                // indexPath строится ОТ rootIndex, а visible-строки TreeView
-                // нумеруются тоже от него, — поэтому индекс корректен для любого
-                // уровня вложенности. Колонка всегда 0: модель одно­колоночная.
-                readonly property var info: panel.treeModel && qi && qi.valid
-                    ? panel.treeModel.rowInfo(qi)
-                    : ({ valid: false, isDir: false, path: "", name: "" })
-                readonly property bool isDir: info.valid ? info.isDir : false
-                readonly property string itemPath: info.valid ? info.path : ""
-                readonly property string name: info.valid ? info.name : ""
-                readonly property bool current: info.valid && info.path.length > 0
-                                                 && info.path === panel.selectedPath
+                readonly property bool current: filePath.length > 0
+                                                 && filePath === panel.selectedPath
 
                 // Подложка строки — пилюлей в стиле вкладок: скруглённая
                 // и с отступом от кромок островка.
@@ -255,16 +277,35 @@ Rectangle {
 
                     Label {
                         Layout.fillWidth: true
-                        text: rowItem.name
+                        text: rowItem.fileName
                         color: rowItem.current ? Theme.textHover : Theme.text
                         font.pixelSize: 12
                         elide: Text.ElideRight
                         verticalAlignment: Text.AlignVCenter
                     }
 
+                    // Git-статус: буква у файла, точка у каталога с изменениями
+                    // внутри. * — не буква, а пометка «внутри есть что-то»:
+                    // сам каталог git не отслеживает.
+                    Label {
+                        Layout.preferredWidth: 10
+                        visible: rowItem.gitStatus.length > 0
+                        text: rowItem.gitStatus === "*" ? "•" : rowItem.gitStatus
+                        color: rowItem.gitStatus === "M" ? Theme.modified
+                             : rowItem.gitStatus === "A" ? Theme.added
+                             : rowItem.gitStatus === "D" ? Theme.deleted
+                             : rowItem.gitStatus === "R" ? Theme.renamed
+                             : rowItem.gitStatus === "U" ? Theme.conflicted
+                             : Theme.textDim
+                        font.pixelSize: 11
+                        font.bold: true
+                        horizontalAlignment: Text.AlignHCenter
+                        verticalAlignment: Text.AlignVCenter
+                    }
+
                     Label {
                         Layout.preferredWidth: 54
-                        text: (rowItem.isDir || !panel.treeModel) ? "" : panel.treeModel.sizeText(rowItem.qi)
+                        text: rowItem.isDir ? "" : rowItem.sizeText
                         color: rowItem.current ? Theme.textSecondary : Theme.textDim
                         font.pixelSize: 10
                         horizontalAlignment: Text.AlignRight
@@ -277,17 +318,14 @@ Rectangle {
                     anchors.fill: parent
                     acceptedButtons: Qt.LeftButton | Qt.RightButton
                     onClicked: (m) => {
-                        if (!rowItem.info.valid)
+                        if (!rowItem.filePath.length)
                             return
-                        panel.selectedPath = rowItem.info.path
-                        panel.selectedIsDir = rowItem.info.isDir
-                        // rowItem.qi НЕЛЬЗЯ отдавать в selectionModel: TreeView
-                        // с rootIndex строит индексы в пространстве видимых строк,
-                        // их model() — не прокси, и .valid про это не говорит.
-                        // setCurrentIndex принимает такой индекс за настоящий и
-                        // падает в QSortFilterProxyModel::parent(). Путь известен
-                        // из rowInfo — берём свежий индекс у модели по нему.
-                        const sel = panel.treeModel.indexForPath(rowItem.info.path)
+                        panel.selectedPath = rowItem.filePath
+                        panel.selectedIsDir = rowItem.isDir
+                        // Индекс строки берём у модели по пути: у вида он
+                        // живёт в пространстве видимых строк, и отдавать его
+                        // в selectionModel нельзя — прокси падает в parent().
+                        const sel = panel.treeModel.indexForPath(rowItem.filePath)
                         if (sel && sel.valid)
                             treeView.selectionModel.setCurrentIndex(sel,
                                 ItemSelectionModel.Select | ItemSelectionModel.Current)
@@ -295,12 +333,12 @@ Rectangle {
                             contextMenu.popup()
                     }
                     onDoubleClicked: (m) => {
-                        if (m.button !== Qt.LeftButton || !rowItem.info.valid)
+                        if (m.button !== Qt.LeftButton || !rowItem.filePath.length)
                             return
                         if (rowItem.hasChildren > 0)
                             treeView.toggleExpanded(row)
                         else
-                            panel.treeModel.activatePath(rowItem.info.path)
+                            panel.treeModel.activatePath(rowItem.filePath)
                     }
                 }
             }

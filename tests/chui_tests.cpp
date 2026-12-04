@@ -4,6 +4,7 @@
 //  * ChatImages::parts — правила vision-частей content (тип, data URL, число
 //    картинок, бюджет байтов и токенов);
 //  * ChatUsage — разбор usage у разных провайдеров и строка индикатора;
+//  * AiBalance — остаток на счёте из /user/balance (только явные данные);
 //  * ModelCaps — возможности моделей из /models (только явные).
 //
 // Ничего не требует: ни сети, ни модели, ни экрана. QClipboard в Qt работает
@@ -11,6 +12,7 @@
 // буфер здесь настоящий, а не заглушка.
 
 #include "ai/ChatController.h"
+#include "ai/AiBalance.h"
 #include "ai/ChatImages.h"
 #include "ai/ChatUsage.h"
 #include "ai/FileTools.h"
@@ -26,9 +28,15 @@
 #include "lsp/LspClient.h"
 #include "lsp/LspManager.h"
 #include "lsp/LspSettings.h"
+#include "project/FileTreeModel.h"
+#include "project/GitStatus.h"
+#include "project/ProjectReplace.h"
 #include "project/ProjectSearchModel.h"
+#include "terminal/CommandLineTracker.h"
+#include "terminal/TerminalHistory.h"
 #include "terminal/TerminalProcess.h"
 #include "terminal/TerminalSession.h"
+#include "terminal/TerminalTabs.h"
 #include "terminal/VtScreen.h"
 
 #include <QBuffer>
@@ -46,6 +54,9 @@
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QProcess>
+#include <QSignalSpy>
+#include <QStandardPaths>
 #include <QTextBlock>
 #include <QTextDocument>
 
@@ -535,6 +546,9 @@ private slots:
     void editWithoutBaseAcceptsFreshRead();
     void editUpdatesJournal();
     void writeOverwriteRejectsCommandChange();
+    void globFilesByMask();
+    void readFilesByMask();
+    void detectsTestCommand();
 };
 
 namespace {
@@ -1305,6 +1319,146 @@ void TestFileTools::writeOverwriteRejectsCommandChange()
     QCOMPARE(file.readAll(), QByteArrayLiteral("two\n"));
 }
 
+namespace {
+// Файл по вложенному пути: каталоги создаются сами (writeFile пишет только
+// в корень временного каталога).
+bool putFile(const QString &path, const QByteArray &bytes)
+{
+    QDir().mkpath(QFileInfo(path).absolutePath());
+    QFile file(path);
+    if (!file.open(QIODevice::WriteOnly))
+        return false;
+    return file.write(bytes) == bytes.size();
+}
+} // namespace
+
+// Маска файлов: «**/» — на любую глубину, без неё — только свой каталог.
+// Каталоги сборки и зависимостей пропускаются, за корень инструмент не выходит.
+void TestFileTools::globFilesByMask()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString src = dir.path() + QStringLiteral("/src");
+    const QString deep = src + QStringLiteral("/deep");
+    QVERIFY(putFile(src + QStringLiteral("/a.h"), QByteArrayLiteral("// a")));
+    QVERIFY(putFile(deep + QStringLiteral("/b.h"), QByteArrayLiteral("// b")));
+    QVERIFY(putFile(dir.path() + QStringLiteral("/build/gen.h"), QByteArrayLiteral("// gen")));
+    QVERIFY(putFile(dir.path() + QStringLiteral("/root.qml"), QByteArrayLiteral("Item {}")));
+
+    QCOMPARE(FileTools::globFiles(dir.path(), QStringLiteral("**/*.h"), 50),
+             (QStringList{src + QStringLiteral("/a.h"), deep + QStringLiteral("/b.h")}));
+    QCOMPARE(FileTools::globFiles(dir.path(), QStringLiteral("src/*.h"), 50),
+             QStringList{src + QStringLiteral("/a.h")});
+    QCOMPARE(FileTools::globFiles(dir.path(), QStringLiteral("*.qml"), 50),
+             QStringList{dir.path() + QStringLiteral("/root.qml")});
+    // Потолок: маска на весь проект не должна тянуть всё в один ответ.
+    QCOMPARE(FileTools::globFiles(dir.path(), QStringLiteral("**/*.h"), 1).size(), 1);
+    // Абсолютный путь и «..» — пусто: инструмент работает только в проекте.
+    QVERIFY(FileTools::globFiles(dir.path(), QStringLiteral("/etc/*.conf"), 10).isEmpty());
+    QVERIFY(FileTools::globFiles(dir.path(), QStringLiteral("../*.h"), 10).isEmpty());
+}
+
+// read_files: обзор нескольких файлов одним вызовом, номера строк как у
+// read_file, и честное напоминание, что для правки нужно точное чтение.
+void TestFileTools::readFilesByMask()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(putFile(dir.path() + QStringLiteral("/src/one.cpp"),
+                    QByteArrayLiteral("int one() {}\nint two() {}\n")));
+    QVERIFY(putFile(dir.path() + QStringLiteral("/src/deep/two.cpp"),
+                    QByteArrayLiteral("// второй\n")));
+
+    const FileTools::Context context{dir.path(), QStringLiteral("full")};
+    const QJsonObject arguments{{QStringLiteral("pattern"), QStringLiteral("src/*.cpp")}};
+    const FileTools::Result result =
+        FileTools::run(context, QStringLiteral("read_files"), arguments);
+    QVERIFY(result.ok);
+    QVERIFY(result.output.contains(QStringLiteral("one.cpp")));
+    QVERIFY(result.output.contains(QStringLiteral("int one() {}")));
+    QVERIFY(result.output.contains(QStringLiteral("(2 строк")));
+    QVERIFY(result.output.contains(QStringLiteral("1|int one")));
+    // Обзор не заменяет точное чтение — об этом сказано прямо.
+    QVERIFY(result.output.contains(QStringLiteral("read_file")));
+
+    // Но sha1 в шапке настоящий: он совпадает с отпечатком read_file и годится
+    // для edit_file.base_sha1 — иначе найденное обзором пришлось бы перечитывать
+    // только ради отпечатка.
+    const FileTools::Result full =
+        FileTools::run(context, QStringLiteral("read_file"),
+                       QJsonObject{{QStringLiteral("path"), QStringLiteral("src/one.cpp")}});
+    QVERIFY(full.ok);
+    QVERIFY(!full.stamp.isEmpty());
+    QVERIFY(result.output.contains(QStringLiteral("sha1=") + full.stamp));
+    const QJsonObject edit{{QStringLiteral("path"), QStringLiteral("src/one.cpp")},
+                           {QStringLiteral("find"), QStringLiteral("int one() {}")},
+                           {QStringLiteral("replace"), QStringLiteral("int one(int x) {}")},
+                           {QStringLiteral("base_sha1"), full.stamp}};
+    QVERIFY(FileTools::run(context, QStringLiteral("edit_file"), edit).ok);
+
+    // Длинный файл обрезается по lines с подсказкой, с какой строки продолжать.
+    QStringList many;
+    for (int i = 0; i < 60; ++i)
+        many.append(QStringLiteral("line %1").arg(i));
+    QVERIFY(putFile(dir.path() + QStringLiteral("/src/long.cpp"),
+                    many.join(QLatin1Char('\n')).toUtf8()));
+    const QJsonObject cut{{QStringLiteral("pattern"), QStringLiteral("src/long.cpp")},
+                          {QStringLiteral("lines"), 10}};
+    const FileTools::Result short_ = FileTools::run(context, QStringLiteral("read_files"), cut);
+    QVERIFY(short_.ok);
+    QVERIFY(short_.output.contains(QStringLiteral("start_line=11")));
+
+    // Ничего не нашлось — ошибка с маской, а не пустой ответ.
+    const QJsonObject empty{{QStringLiteral("pattern"), QStringLiteral("src/*.h")}};
+    QVERIFY(!FileTools::run(context, QStringLiteral("read_files"), empty).ok);
+}
+
+// test_command: способ запуска тестов по маркерам в проекте. Не опознан —
+// пустая строка (и ошибка инструмента), а не догадка: пусть модель спросит.
+void TestFileTools::detectsTestCommand()
+{
+    QTemporaryDir empty;
+    QVERIFY(empty.isValid());
+    QVERIFY(FileTools::testCommand(empty.path()).isEmpty());
+    const FileTools::Context context{empty.path(), QStringLiteral("full")};
+    QVERIFY(!FileTools::run(context, QStringLiteral("test_command"), QJsonObject()).ok);
+
+    // CMake/CTest: каталог сборки с CTestTestfile.cmake.
+    QTemporaryDir cmake;
+    QVERIFY(putFile(cmake.path() + QStringLiteral("/build/CTestTestfile.cmake"),
+                    QByteArrayLiteral("# testfile")));
+    QCOMPARE(FileTools::testCommand(cmake.path()),
+             QStringLiteral("ctest --test-dir build --output-on-failure"));
+    const FileTools::Context cmakeContext{cmake.path(), QStringLiteral("full")};
+    const FileTools::Result result =
+        FileTools::run(cmakeContext, QStringLiteral("test_command"), QJsonObject());
+    QVERIFY(result.ok);
+    QVERIFY(result.output.contains(QStringLiteral("ctest --test-dir build")));
+
+    // Python: каталог tests/ — повод звать pytest.
+    QTemporaryDir python;
+    QVERIFY(QDir().mkpath(python.path() + QStringLiteral("/tests")));
+    QCOMPARE(FileTools::testCommand(python.path()), QStringLiteral("python3 -m pytest -q"));
+
+    // npm: только если в package.json есть скрипт test.
+    QTemporaryDir node;
+    QVERIFY(putFile(node.path() + QStringLiteral("/package.json"),
+                    QByteArrayLiteral("{\"scripts\":{\"test\":\"jest\"}}")));
+    QCOMPARE(FileTools::testCommand(node.path()), QStringLiteral("npm test --silent"));
+    QTemporaryDir nodeNoScript;
+    QVERIFY(putFile(nodeNoScript.path() + QStringLiteral("/package.json"),
+                    QByteArrayLiteral("{\"scripts\":{\"build\":\"tsc\"}}")));
+    QVERIFY(FileTools::testCommand(nodeNoScript.path()).isEmpty());
+
+    // Rust и Go опознаются по манифесту.
+    QTemporaryDir cargo;
+    QVERIFY(putFile(cargo.path() + QStringLiteral("/Cargo.toml"), QByteArrayLiteral("[package]")));
+    QCOMPARE(FileTools::testCommand(cargo.path()), QStringLiteral("cargo test --quiet"));
+    QTemporaryDir go;
+    QVERIFY(putFile(go.path() + QStringLiteral("/go.mod"), QByteArrayLiteral("module m")));
+    QCOMPARE(FileTools::testCommand(go.path()), QStringLiteral("go test ./..."));
+}
+
 // usage в ответах разных серверов: OpenAI и DeepSeek, прокси с input_tokens,
 // Ollama со счётчиками в корне. Разбор должен быть терпимым, а «нет данных»
 // оставаться «нет данных», а не нулём стоимости.
@@ -1451,6 +1605,89 @@ void TestUsage::emptyStaysEmpty()
 }
 
 // Ход — сумма шагов: каждый шаг приезжает отдельным ответом.
+// ── Остаток на счёте провайдера (/user/balance) ──────────────────────────────
+// Цену за миллион токенов сами не считаем: провайдер знает остаток точнее.
+// Ответ DeepSeek — единственный источник цифры; молчание сервера остаётся
+// молчанием, а не «0.00».
+class TestAiBalance : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void liveDeepSeekShape();
+    void emptyStaysEmpty();
+    void numbersAndFlatShape();
+    void zeroAvailableFlag();
+};
+
+// Живая форма ответа: суммы строками, валюта отдельным полем.
+void TestAiBalance::liveDeepSeekShape()
+{
+    const AiBalance::Info info = AiBalance::parse(QJsonDocument::fromJson(R"({
+        "is_available": true,
+        "balance_infos": [
+            { "currency": "CNY", "total_balance": "110.00",
+              "granted_balance": "10.00", "topped_up_balance": "100.00" }
+        ]
+    })").object());
+    QVERIFY(!info.isEmpty());
+    QVERIFY(info.available);
+    QCOMPARE(info.currency, QStringLiteral("CNY"));
+    QCOMPARE(info.total, QStringLiteral("110.00"));
+    QCOMPARE(info.granted, QStringLiteral("10.00"));
+    QCOMPARE(info.toppedUp, QStringLiteral("100.00"));
+    QCOMPARE(AiBalance::format(info),
+             QStringLiteral("остаток: 110.00 CNY (пополнено 100.00 · грант 10.00)"));
+}
+
+// Сервер не знает такого запроса (Ollama/llama.cpp/OpenAI) или суммы
+// не прислал — это «неизвестно», а не ноль денег.
+void TestAiBalance::emptyStaysEmpty()
+{
+    QVERIFY(AiBalance::parse(QJsonObject()).isEmpty());
+    QVERIFY(AiBalance::format(AiBalance::Info()).isEmpty());
+
+    const AiBalance::Info empty = AiBalance::parse(QJsonDocument::fromJson(
+        R"({ "is_available": true, "balance_infos": [ { "currency": "USD" } ] })").object());
+    QVERIFY(empty.isEmpty());
+    QVERIFY(AiBalance::format(empty).isEmpty());
+}
+
+// Часть прокси отдаёт суммы числами и без массива — читаем оба вида. Две
+// валюты одного счёта не складываются: берётся первая с суммой.
+void TestAiBalance::numbersAndFlatShape()
+{
+    const AiBalance::Info flat = AiBalance::parse(QJsonDocument::fromJson(
+        R"({ "is_available": true, "currency": "USD", "total_balance": 4.5,
+             "topped_up_balance": 5 })").object());
+    QCOMPARE(flat.total, QStringLiteral("4.50"));
+    QCOMPARE(flat.toppedUp, QStringLiteral("5.00"));
+    QCOMPARE(AiBalance::format(flat), QStringLiteral("остаток: 4.50 USD (пополнено 5.00)"));
+
+    const AiBalance::Info both = AiBalance::parse(QJsonDocument::fromJson(R"({
+        "is_available": true,
+        "balance_infos": [
+            { "currency": "USD", "total_balance": "1.00" },
+            { "currency": "CNY", "total_balance": "7.00" }
+        ]
+    })").object());
+    QCOMPARE(both.total, QStringLiteral("1.00"));
+    QCOMPARE(both.currency, QStringLiteral("USD"));
+}
+
+// is_available = false: ключ живой, а платить нечем — сумма остаётся, но
+// оговорка в строке обязательна.
+void TestAiBalance::zeroAvailableFlag()
+{
+    const AiBalance::Info info = AiBalance::parse(QJsonDocument::fromJson(R"({
+        "is_available": false,
+        "balance_infos": [ { "currency": "CNY", "total_balance": "0.00" } ]
+    })").object());
+    QCOMPARE(info.total, QStringLiteral("0.00"));
+    QCOMPARE(AiBalance::format(info),
+             QStringLiteral("остаток: 0.00 CNY · сервер считает, что платить нечем"));
+}
+
 // ── Индекс файлов проекта (search_text) ─────────────────────────────────────
 class TestProjectIndex : public QObject
 {
@@ -1470,6 +1707,9 @@ private slots:
     void watcherCapsAreVisible();
     void segmentCoversFilesOutsideBudget();
     void segmentSurvivesIndexReset();
+    void regexSearchUsesIndexToo();
+    void regexPrefilterKeepsMatches();
+    void regexPrefilterUsesSegment();
 };
 
 namespace {
@@ -1552,6 +1792,143 @@ void TestProjectIndex::searchSeesNewFileAfterInvalidate()
         FileTools::run(context, QStringLiteral("search_text"), arguments);
     QVERIFY(second.ok);
     QVERIFY(second.output.contains(QStringLiteral("b.cpp:1:")));
+}
+
+// Регулярка: целиком шаблон триграммами не отбирается, поэтому проверяются все
+// файлы списка — но текст берётся из индекса, а не с диска, пока он свежий.
+void TestProjectIndex::regexSearchUsesIndexToo()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(!writeFile(dir, QStringLiteral("a.cpp"),
+                       QByteArrayLiteral("int value42 = 1;\n// nothing\n"))
+                 .isEmpty());
+    QVERIFY(!writeFile(dir, QStringLiteral("b.h"), QByteArrayLiteral("#pragma once\n"))
+                 .isEmpty());
+    ProjectIndex::invalidate(dir.path());
+
+    const QRegularExpression pattern(QStringLiteral("value\\d+"),
+                                     QRegularExpression::CaseInsensitiveOption);
+    const ProjectIndex::Search found = ProjectIndex::searchRegex(dir.path(), pattern);
+    QCOMPARE(found.matches.size(), 1);
+    QCOMPARE(found.matches.first().file, QStringLiteral("a.cpp"));
+    QCOMPARE(found.matches.first().line, 1);
+    QVERIFY(found.matches.first().text.contains(QStringLiteral("value42")));
+    // Проверено по индексу, а не чтением с диска: индекс здесь уже собран.
+    QVERIFY(found.indexed > 0);
+    QCOMPARE(found.fromDisk, 0);
+
+    // Шаблон, которого нет ни в одном файле, — пустой результат, а не всё подряд.
+    QVERIFY(ProjectIndex::searchRegex(
+                dir.path(), QRegularExpression(QStringLiteral("zzz\\d{3}")))
+                .matches.isEmpty());
+    // Битый шаблон — тоже пусто: панель скажет причину сама.
+    QVERIFY(ProjectIndex::searchRegex(dir.path(), QRegularExpression("(unclosed"))
+                .matches.isEmpty());
+}
+
+// Обязательные литералы шаблона — только фильтр: файл без них не читается и не
+// скармливается движку, но ни одно совпадение из-за них пропасть не может.
+// Проверка идёт по шаблонам, где обязательность куска как раз под вопросом:
+// альтернация, `?`/`*`/`{0,3}`, негативный lookaround, инлайн-флаги.
+void TestProjectIndex::regexPrefilterKeepsMatches()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(!writeFile(dir, QStringLiteral("literal.cpp"),
+                       QByteArrayLiteral("int findNeedle(1);\n"))
+                 .isEmpty());
+    QVERIFY(!writeFile(dir, QStringLiteral("plain.cpp"), QByteArrayLiteral("nothing here\n"))
+                 .isEmpty());
+    QVERIFY(!writeFile(dir, QStringLiteral("bar.cpp"), QByteArrayLiteral("here bar\n"))
+                 .isEmpty());
+    QVERIFY(!writeFile(dir, QStringLiteral("y.cpp"), QByteArrayLiteral("yz\n")).isEmpty());
+    QVERIFY(!writeFile(dir, QStringLiteral("away.cpp"), QByteArrayLiteral("away\n")).isEmpty());
+    QVERIFY(!writeFile(dir, QStringLiteral("beta.cpp"), QByteArrayLiteral("beta\n")).isEmpty());
+    QVERIFY(!writeFile(dir, QStringLiteral("quant.cpp"),
+                       QByteArrayLiteral("int buffer_400_0_7 = 921;\n"))
+                 .isEmpty());
+    ProjectIndex::invalidate(dir.path());
+
+    // Литералы шаблона отсеивают посторонние файлы: по ним регулярка не
+    // запускалась, а совпадение все равно нашлось.
+    ProjectIndex::Search found = ProjectIndex::searchRegex(
+        dir.path(), QRegularExpression(QStringLiteral("find\\s*Needle\\(")));
+    QCOMPARE(hitFiles(found), QStringList{QStringLiteral("literal.cpp")});
+    QVERIFY(found.filtered > 0);
+
+    // Регистр: шаблон ищет в другом регистре — фильтр обязан это учитывать.
+    found = ProjectIndex::searchRegex(dir.path(),
+                                       QRegularExpression(QStringLiteral("FINDNEEDLE"),
+                                                          QRegularExpression::CaseInsensitiveOption));
+    QCOMPARE(hitFiles(found), QStringList{QStringLiteral("literal.cpp")});
+
+    // `?`, `*`, `{0,3}`: кусок перед квантором не обязателен — файл без него
+    // обязан найтись.
+    QCOMPARE(hitFiles(ProjectIndex::searchRegex(dir.path(),
+                                                QRegularExpression(QStringLiteral("(foo)?bar")))),
+             QStringList{QStringLiteral("bar.cpp")});
+    QCOMPARE(hitFiles(ProjectIndex::searchRegex(dir.path(),
+                                                QRegularExpression(QStringLiteral("(foo)*bar")))),
+             QStringList{QStringLiteral("bar.cpp")});
+    QCOMPARE(hitFiles(ProjectIndex::searchRegex(dir.path(),
+                                                QRegularExpression(QStringLiteral("x{0,3}yz")))),
+             QStringList{QStringLiteral("y.cpp")});
+    // `+` — квантор, а не символ шаблона: иначе в обязательные куски попало бы
+    // «+_7» и файл с совпадением был бы отсеян ещё до регулярки.
+    QCOMPARE(hitFiles(ProjectIndex::searchRegex(
+                 dir.path(), QRegularExpression(QStringLiteral("int\\sbuffer_4\\d\\d_\\d+_7")))),
+             QStringList{QStringLiteral("quant.cpp")});
+    // Негативный lookaround: то, что в нём, встречаться как раз НЕ должно.
+    QCOMPARE(hitFiles(ProjectIndex::searchRegex(dir.path(),
+                                                QRegularExpression(QStringLiteral("(?!skip)away")))),
+             QStringList{QStringLiteral("away.cpp")});
+    // Верхняя альтернация и инлайн-флаги: обязательного куска нет вовсе.
+    QCOMPARE(hitFiles(ProjectIndex::searchRegex(dir.path(),
+                                                QRegularExpression(QStringLiteral("alpha|beta")))),
+             QStringList{QStringLiteral("beta.cpp")});
+    QCOMPARE(hitFiles(ProjectIndex::searchRegex(dir.path(),
+                                                QRegularExpression(QStringLiteral("(?i)BETA")))),
+             QStringList{QStringLiteral("beta.cpp")});
+
+    ProjectIndex::invalidate();
+}
+
+// Файлы вне бюджета текста отбираются по сегменту постингов и по литералам
+// шаблона: без обязательного куска файл не читается с диска вовсе.
+void TestProjectIndex::regexPrefilterUsesSegment()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QTemporaryDir cache;
+    QVERIFY(cache.isValid());
+    qputenv("CHUI_INDEX_CACHE", QFile::encodeName(cache.path()));
+    QVERIFY(!writeFile(dir, QStringLiteral("a.cpp"), QByteArrayLiteral("int alpha = 1;\n"))
+                 .isEmpty());
+    QVERIFY(!writeFile(dir, QStringLiteral("b.cpp"), QByteArrayLiteral("int beta = 2;\n"))
+                 .isEmpty());
+
+    // Бюджет меньше любого файла: оба живут постингами на диске.
+    ProjectIndex::setTextBudget(1);
+    ProjectIndex::invalidate(dir.path());
+
+    // Литерала «zzz» нет ни в одном файле сегмента — читать нечего.
+    const ProjectIndex::Search empty = ProjectIndex::searchRegex(
+        dir.path(), QRegularExpression(QStringLiteral("zzz\\d+")));
+    QVERIFY(empty.matches.isEmpty());
+    QCOMPARE(empty.fromDisk, 0);
+    QCOMPARE(empty.filtered, 2);
+    QVERIFY(ProjectIndex::stats(dir.path()).segment);
+
+    // А литерал «alp» есть только в одном — второй файл не читается.
+    const ProjectIndex::Search found = ProjectIndex::searchRegex(
+        dir.path(), QRegularExpression(QStringLiteral("alp(ha)\\b")));
+    QCOMPARE(hitFiles(found), QStringList{QStringLiteral("a.cpp")});
+    QCOMPARE(found.fromDisk, 1);
+
+    ProjectIndex::setTextBudget(0);
+    ProjectIndex::invalidate();
+    qunsetenv("CHUI_INDEX_CACHE");
 }
 
 // path у search_text — не второй обход, а фильтр по префиксу индекса.
@@ -1985,6 +2362,565 @@ void TestModelCaps::textOnlyIsExplicit()
     QVERIFY(!caps.contains(QStringLiteral("mystery")));
 }
 
+// ── Git-статус рабочего дерева ───────────────────────────────────────────────
+// Разбор `git status --porcelain=v1 -z` — чистая функция, поэтому проверяется
+// без репозитория: пути в -z не экранируются, у переименования СЛЕДУЮЩАЯ
+// запись — старый путь (фантом в дереве недопустим), а у каталогов статуса
+// нет вовсе — пометку «внутри есть изменения» дорисовываем сами.
+namespace {
+
+bool runGit(const QString &dir, const QStringList &arguments)
+{
+    QProcess git;
+    git.setWorkingDirectory(dir);
+    git.start(QStringLiteral("git"), arguments);
+    if (!git.waitForStarted(1000) || !git.waitForFinished(15000))
+        return false;
+    return git.exitStatus() == QProcess::NormalExit && git.exitCode() == 0;
+}
+
+} // namespace
+
+class TestGitStatus : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void porcelainParse();
+    void summaryText();
+    void liveRepository();
+    void treeModelShowsStatus();
+    void gitDirAndWorktree();
+    void watcherNoticesGitCommands();
+    void treeModelSeesExternalGit();
+};
+
+void TestGitStatus::porcelainParse()
+{
+    const QByteArray porcelain = QByteArrayLiteral(" M src/a.cpp\0"
+                                                   "?? new.txt\0"
+                                                   "R  src/new_name.cpp\0src/old_name.cpp\0"
+                                                   "A  staged.h\0"
+                                                   "UU src/conflict.cpp\0"
+                                                   "D  gone.txt\0"
+                                                   " M src/deep/nested/c.cpp\0");
+    const QHash<QString, QString> statuses =
+        GitStatus::parse(porcelain, QStringLiteral("/proj/"));
+
+    QCOMPARE(statuses.value(QStringLiteral("/proj/src/a.cpp")), QStringLiteral("M"));
+    QCOMPARE(statuses.value(QStringLiteral("/proj/new.txt")), QStringLiteral("?"));
+    QCOMPARE(statuses.value(QStringLiteral("/proj/src/new_name.cpp")), QStringLiteral("R"));
+    // Старый путь переименования — не файл: разбери его как запись, в дереве
+    // появилась бы строка-фантом.
+    QVERIFY(!statuses.contains(QStringLiteral("/proj/src/old_name.cpp")));
+    QCOMPARE(statuses.value(QStringLiteral("/proj/staged.h")), QStringLiteral("A"));
+    QCOMPARE(statuses.value(QStringLiteral("/proj/src/conflict.cpp")), QStringLiteral("U"));
+    QCOMPARE(statuses.value(QStringLiteral("/proj/gone.txt")), QStringLiteral("D"));
+    QCOMPARE(statuses.value(QStringLiteral("/proj/src/deep/nested/c.cpp")), QStringLiteral("M"));
+
+    // Каталоги: svёрнутое дерево иначе ничего бы не показало.
+    QCOMPARE(statuses.value(QStringLiteral("/proj/src")), QStringLiteral("*"));
+    QCOMPARE(statuses.value(QStringLiteral("/proj/src/deep")), QStringLiteral("*"));
+    QCOMPARE(statuses.value(QStringLiteral("/proj/src/deep/nested")), QStringLiteral("*"));
+    QVERIFY(!statuses.contains(QStringLiteral("/proj")));
+    QCOMPARE(statuses.size(), 10);
+
+    // Пустой вывод — « не репозиторий»/«чисто»: подсвечивать нечего.
+    QVERIFY(GitStatus::parse(QByteArray(), QStringLiteral("/proj")).isEmpty());
+}
+
+void TestGitStatus::summaryText()
+{
+    const QHash<QString, QString> statuses = GitStatus::parse(
+        QByteArrayLiteral(" M a.cpp\0 M b.cpp\0?? c.txt\0D  d.h\0"), QStringLiteral("/p"));
+    QCOMPARE(GitStatus::summary(statuses),
+             QStringLiteral("изменено 2 · удалено 1 · не отслеживается 1"));
+    // Каталоги в счёт не идут: они лишь повторяют изменения своих файлов.
+    QVERIFY(GitStatus::summary(GitStatus::parse(QByteArrayLiteral(" M src/a.cpp\0"),
+                                                QStringLiteral("/p")))
+                .contains(QStringLiteral("изменено 1")));
+    QVERIFY(GitStatus::summary({}).isEmpty());
+}
+
+// Живой репозиторий во временном каталоге: проверяется сам вызов git и
+// превращение относительных путей в абсолютные (делегат сверяет их с деревом).
+void TestGitStatus::liveRepository()
+{
+    if (QStandardPaths::findExecutable(QStringLiteral("git")).isEmpty())
+        QSKIP("git не установлен");
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(runGit(dir.path(), {QStringLiteral("init"), QStringLiteral("-q")}));
+    // Чистый репозиторий: git молчит — и дерево ничего не подсвечивает.
+    QVERIFY(GitStatus::read(dir.path()).isEmpty());
+
+    const QString tracked = dir.path() + QStringLiteral("/tracked.txt");
+    {
+        QFile file(tracked);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write("one\n");
+    }
+    QVERIFY(runGit(dir.path(), {QStringLiteral("add"), QStringLiteral("tracked.txt")}));
+    QVERIFY(runGit(dir.path(), {QStringLiteral("-c"), QStringLiteral("user.email=t@t"),
+                               QStringLiteral("-c"), QStringLiteral("user.name=t"),
+                               QStringLiteral("commit"), QStringLiteral("-qm"),
+                               QStringLiteral("init")}));
+    QVERIFY(GitStatus::read(dir.path()).isEmpty());
+
+    {
+        QFile file(tracked);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write("two\n");
+    }
+    QFile untracked(dir.path() + QStringLiteral("/new.txt"));
+    QVERIFY(untracked.open(QIODevice::WriteOnly));
+    untracked.close();
+
+    const QHash<QString, QString> statuses = GitStatus::read(dir.path());
+    QCOMPARE(statuses.value(tracked), QStringLiteral("M"));
+    QCOMPARE(statuses.value(dir.path() + QStringLiteral("/new.txt")), QStringLiteral("?"));
+    QVERIFY(GitStatus::summary(statuses).contains(QStringLiteral("изменено 1")));
+}
+
+// Проводник: ответ git приходит из рабочего потока, а строка дерева берёт
+// статус через rowInfo — значит счётчик обновлений обязан вырасти.
+void TestGitStatus::treeModelShowsStatus()
+{
+    if (QStandardPaths::findExecutable(QStringLiteral("git")).isEmpty())
+        QSKIP("git не установлен");
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(runGit(dir.path(), {QStringLiteral("init"), QStringLiteral("-q")}));
+    const QString fresh = dir.path() + QStringLiteral("/fresh.txt");
+    {
+        QFile file(fresh);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write("x");
+    }
+
+    FileTreeModel model;
+    model.setRootPath(dir.path());
+    model.refreshGitStatus();
+    QTRY_VERIFY_WITH_TIMEOUT(
+        model.rowInfoByPath(fresh).value(QStringLiteral("gitStatus")).toString()
+            == QLatin1String("?"),
+        15000);
+    // Сам корень в дереве не рисуется (это rootIndex), поэтому его git не
+    // помечает: у строки-корня пометки нет, пометки — у файлов и папок внутри.
+    QCOMPARE(model.rowInfoByPath(dir.path()).value(QStringLiteral("gitStatus")).toString(),
+             QString());
+    QVERIFY(model.gitSummary().contains(QStringLiteral("не отслеживается")));
+    QVERIFY(model.gitRevision() > 0);
+
+    // Делегат дерева берёт строку РОЛЯМИ модели, а не через TreeView.index(row):
+    // индекс вида в момент перестройки дерева (layoutChanged от QFileSystemModel)
+    // указывал не на ту строку, и проводник показывал чужой каталог.
+    const QList<QByteArray> roles = model.roleNames().values();
+    QVERIFY(roles.contains(QByteArrayLiteral("gitStatus")));
+    QVERIFY(roles.contains(QByteArrayLiteral("isDir")));
+    QVERIFY(roles.contains(QByteArrayLiteral("sizeText")));
+
+    QTRY_VERIFY_WITH_TIMEOUT(model.indexForPath(fresh).isValid(), 15000);
+    const QModelIndex freshRow = model.indexForPath(fresh);
+    QCOMPARE(model.data(freshRow, FileTreeModel::GitStatusRole).toString(),
+             QStringLiteral("?"));
+    QCOMPARE(model.data(freshRow, FileTreeModel::IsDirRole).toBool(), false);
+    QVERIFY(!model.data(freshRow, FileTreeModel::SizeTextRole).toString().isEmpty());
+}
+
+// `.git` бывает и файлом (worktree, подмодуль), а его отсутствие — это не
+// «наблюдать не за чем»: за корнем всё равно надо смотреть, иначе `git init`
+// в открытой папке останется незамеченным.
+void TestGitStatus::gitDirAndWorktree()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(GitStatus::gitDir(dir.path()).isEmpty());
+
+    const QString worktree = dir.path() + QStringLiteral("/wt");
+    QVERIFY(QDir().mkpath(worktree));
+    const QString dotGitPath = worktree + QStringLiteral("/.git");
+
+    // Абсолютный gitdir: так его пишет `git worktree add` для внешнего пути.
+    {
+        QFile dotGit(dotGitPath);
+        QVERIFY(dotGit.open(QIODevice::WriteOnly));
+        dotGit.write("gitdir: " + (dir.path() + QStringLiteral("/main/.git")).toUtf8() + "\n");
+    }
+    QCOMPARE(GitStatus::gitDir(worktree),
+             QDir::cleanPath(dir.path() + QStringLiteral("/main/.git")));
+
+    // Относительный — путь считается от корня проекта, а не от cwd.
+    {
+        QFile dotGit(dotGitPath);
+        QVERIFY(dotGit.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        dotGit.write("gitdir: ../main/.git\n");
+    }
+    QCOMPARE(GitStatus::gitDir(worktree),
+             QDir::cleanPath(worktree + QStringLiteral("/../main/.git")));
+
+    // Мусор в файле — не репозиторий: любой .git подряд брать нельзя.
+    {
+        QFile dotGit(dotGitPath);
+        QVERIFY(dotGit.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        dotGit.write("nonsense\n");
+    }
+    QVERIFY(GitStatus::gitDir(worktree).isEmpty());
+}
+
+// Внешние команды git не проходят через модель: `git add` переписывает индекс,
+// коммит — ссылку ветки. Наблюдение за .git обязано это заметить, иначе
+// проводник показывал бы состояние на момент открытия проекта.
+void TestGitStatus::watcherNoticesGitCommands()
+{
+    if (QStandardPaths::findExecutable(QStringLiteral("git")).isEmpty())
+        QSKIP("git не установлен");
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(runGit(dir.path(), {QStringLiteral("init"), QStringLiteral("-q")}));
+    const QString git = dir.path() + QStringLiteral("/.git");
+
+    GitStatus::Watcher watcher;
+    // Хвостовой слэш нормализуется: иначе сравнение путей в модели расходится.
+    watcher.setRoot(dir.path() + QLatin1Char('/'));
+    QCOMPARE(watcher.root(), QDir::cleanPath(dir.path()));
+    QVERIFY(watcher.watchedPaths().contains(git));
+    QVERIFY(watcher.watchedPaths().contains(git + QStringLiteral("/HEAD")));
+
+    const QString tracked = dir.path() + QStringLiteral("/tracked.txt");
+    {
+        QFile file(tracked);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write("one\n");
+    }
+
+    // Событие о правке, сделанной ДО подписки, ждать нечего: spy создаётся
+    // сразу после setRoot и до команд — а они идут после.
+    QSignalSpy changed(&watcher, &GitStatus::Watcher::changed);
+    QVERIFY(runGit(dir.path(), {QStringLiteral("add"), QStringLiteral("tracked.txt")}));
+    QTRY_VERIFY_WITH_TIMEOUT(changed.count() > 0, 15000);
+
+    // git переписывает индекс переименованием (tmp + rename), а наблюдение за
+    // переименованным файлом QFileSystemWatcher снимает: если его не
+    // переустановить, вторая команда пройдёт мимо.
+    const int afterAdd = changed.count();
+    QVERIFY(runGit(dir.path(), {QStringLiteral("-c"), QStringLiteral("user.email=t@t"),
+                               QStringLiteral("-c"), QStringLiteral("user.name=t"),
+                               QStringLiteral("commit"), QStringLiteral("-qm"),
+                               QStringLiteral("init")}));
+    QTRY_VERIFY_WITH_TIMEOUT(changed.count() > afterAdd, 15000);
+
+    // Репозиторий, созданный в уже открытой папке: пока его не было, следили
+    // за корнем — и появление .git тоже обязано дойти до вызывающего.
+    QTemporaryDir plain;
+    QVERIFY(plain.isValid());
+    GitStatus::Watcher late;
+    late.setRoot(plain.path());
+    QCOMPARE(late.watchedPaths(), QStringList{QDir::cleanPath(plain.path())});
+    QSignalSpy lateSpy(&late, &GitStatus::Watcher::changed);
+    QVERIFY(runGit(plain.path(), {QStringLiteral("init"), QStringLiteral("-q")}));
+    QTRY_VERIFY_WITH_TIMEOUT(lateSpy.count() > 0, 15000);
+}
+
+// Связка целиком: `git add` из терминала меняет строку под фильтром без
+// единого действия в дереве.
+void TestGitStatus::treeModelSeesExternalGit()
+{
+    if (QStandardPaths::findExecutable(QStringLiteral("git")).isEmpty())
+        QSKIP("git не установлен");
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(runGit(dir.path(), {QStringLiteral("init"), QStringLiteral("-q")}));
+
+    FileTreeModel model;
+    model.setRootPath(dir.path());
+    QTRY_VERIFY_WITH_TIMEOUT(model.gitRevision() > 0, 15000);
+    QVERIFY(model.gitSummary().isEmpty()); // репозиторий пуст — подсвечивать нечего
+
+    const QString staged = dir.path() + QStringLiteral("/staged.txt");
+    {
+        QFile file(staged);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write("x");
+    }
+    QVERIFY(runGit(dir.path(), {QStringLiteral("add"), QStringLiteral("staged.txt")}));
+    QTRY_VERIFY_WITH_TIMEOUT(model.gitSummary().contains(QStringLiteral("новых 1")), 15000);
+}
+
+// ── Замена по файлам проекта ─────────────────────────────────────────────────
+// Самое опасное место панели поиска: массовая правка файлов. Проверяется во
+// временном каталоге — кодировки (BOM, CRLF, чужой charset), «целое слово»
+// с кириллицей, защита несохранённых правок и то, что между показом плана и
+// записью файл мог измениться.
+class TestProjectReplace : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void caseAndWholeWord();
+    void planCountsAndPreview();
+    void applyKeepsEncoding();
+    void planSkipsUnsafeFiles();
+    void applyNoticesChangedFile();
+    void undoRefusesLaterChanges();
+    void regexWithCaptures();
+};
+
+namespace {
+
+QString writeFileText(const QString &dir, const QString &name, const QByteArray &bytes)
+{
+    const QString path = dir + QLatin1Char('/') + name;
+    QFile file(path);
+    if (file.open(QIODevice::WriteOnly))
+        file.write(bytes);
+    return path;
+}
+
+} // namespace
+
+void TestProjectReplace::caseAndWholeWord()
+{
+    ProjectReplace::Options plain;
+    QCOMPARE(ProjectReplace::countMatches(QStringLiteral("Foo foo FOO"),
+                                          QStringLiteral("foo"), plain),
+             3);
+    // Кириллица сравнивается средствами QString: в байтах регистр не смешать.
+    QCOMPARE(ProjectReplace::countMatches(QStringLiteral("Найти найти НАЙТИ"),
+                                          QStringLiteral("найти"), plain),
+             3);
+
+    ProjectReplace::Options strict;
+    strict.caseSensitive = true;
+    QCOMPARE(ProjectReplace::countMatches(QStringLiteral("Foo foo FOO"),
+                                          QStringLiteral("foo"), strict),
+             1);
+
+    // Целое слово: внутри concat и рядом с подчёркиванием — не совпадение.
+    ProjectReplace::Options word;
+    word.wholeWord = true;
+    QCOMPARE(ProjectReplace::countMatches(QStringLiteral("cat concat cat_x (cat)"),
+                                          QStringLiteral("cat"), word),
+             2);
+    QCOMPARE(ProjectReplace::countMatches(QStringLiteral("кот котик (кот)"),
+                                          QStringLiteral("кот"), word),
+             2);
+}
+
+// Регулярка: needle — шаблон, а в replacement работают захваты. Литерал с
+// обратным слэшем по-прежнему никак не толкуется — это отдельный режим.
+void TestProjectReplace::regexWithCaptures()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path =
+        writeFileText(dir.path(), QStringLiteral("calls.txt"),
+                      QByteArrayLiteral("log(one, 1)\nsave(two, 2)\nlog(three, 3)\n"));
+
+    ProjectReplace::Options options;
+    options.regex = true;
+    QCOMPARE(ProjectReplace::countMatches(
+                 QStringLiteral("log(one, 1) log(three, 3)"),
+                 QStringLiteral("log\\((\\w+), (\\d)\\)"), options),
+             2);
+
+    const ProjectReplace::Plan plan = ProjectReplace::plan(
+        dir.path(), {path}, QStringLiteral("log\\((\\w+), (\\d)\\)"),
+        QStringLiteral("write(\\2, \\1)"), options);
+    QCOMPARE(plan.files.size(), 1);
+    QCOMPARE(plan.total, 2);
+    QCOMPARE(plan.files.first().before, QStringLiteral("log(one, 1)"));
+    QCOMPARE(plan.files.first().after, QStringLiteral("write(1, one)"));
+
+    const ProjectReplace::Report report = ProjectReplace::apply(plan);
+    QCOMPARE(report.files, 1);
+    QCOMPARE(report.replaced, 2);
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    QCOMPARE(QString::fromUtf8(file.readAll()),
+             QStringLiteral("write(1, one)\nsave(two, 2)\nwrite(3, three)\n"));
+
+    // «Целое слово» у регулярки — те же границы: \blog() совпадает, xlog — нет.
+    ProjectReplace::Options word;
+    word.regex = true;
+    word.wholeWord = true;
+    QCOMPARE(ProjectReplace::countMatches(QStringLiteral("log xlog log2"),
+                                          QStringLiteral("log"), word),
+             1);
+    // Битый шаблон — ни одного совпадения, а не ошибка на весь проект.
+    QCOMPARE(ProjectReplace::countMatches(QStringLiteral("log(1)"),
+                                          QStringLiteral("log("), options),
+             0);
+}
+
+void TestProjectReplace::planCountsAndPreview()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString first = writeFileText(dir.path(), QStringLiteral("a.txt"),
+                                        QByteArrayLiteral("one two\nthree two\n"));
+    const QString second = writeFileText(dir.path(), QStringLiteral("b.txt"),
+                                         QByteArrayLiteral("two\n"));
+
+    ProjectReplace::Options options;
+    const ProjectReplace::Plan plan = ProjectReplace::plan(
+        dir.path(), {first, second}, QStringLiteral("two"), QStringLiteral("2"), options);
+
+    QCOMPARE(plan.files.size(), 2);
+    QCOMPARE(plan.total, 3);
+    // Путь от корня — так файл показывает панель; путь абсолютный — для записи.
+    QCOMPARE(plan.files.at(0).file, QStringLiteral("a.txt"));
+    QCOMPARE(plan.files.at(0).path, first);
+    QCOMPARE(plan.files.at(0).count, 2);
+    QCOMPARE(plan.files.at(0).line, 1);
+    QCOMPARE(plan.files.at(0).before, QStringLiteral("one two"));
+    QCOMPARE(plan.files.at(0).after, QStringLiteral("one 2"));
+    QCOMPARE(plan.files.at(1).line, 1);
+
+    // Один и тот же путь дважды (разные строки результата) — один файл плана.
+    const ProjectReplace::Plan once = ProjectReplace::plan(
+        dir.path(), {first, first}, QStringLiteral("two"), QStringLiteral("2"), options);
+    QCOMPARE(once.files.size(), 1);
+}
+
+void TestProjectReplace::applyKeepsEncoding()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    // BOM и CRLF — часть файла: после замены они обязаны остаться на месте.
+    const QString path = writeFileText(
+        dir.path(), QStringLiteral("crlf.txt"),
+        QByteArray("\xEF\xBB\xBF" "line one\r\nline two\r\n"));
+
+    ProjectReplace::Options options;
+    const ProjectReplace::Plan plan = ProjectReplace::plan(
+        dir.path(), {path}, QStringLiteral("two"), QStringLiteral("2"), options);
+    QCOMPARE(plan.total, 1);
+
+    const ProjectReplace::Report report = ProjectReplace::apply(plan);
+    QCOMPARE(report.files, 1);
+    QCOMPARE(report.replaced, 1);
+    QCOMPARE(report.written, QStringList{path});
+    QVERIFY(report.failed.isEmpty());
+
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    const QByteArray saved = file.readAll();
+    QVERIFY(saved.startsWith(QByteArray("\xEF\xBB\xBF")));
+    QCOMPARE(saved, QByteArray("\xEF\xBB\xBF" "line one\r\nline 2\r\n"));
+
+    // Откат: снимок хранит байты «до» и отпечаток записанного, поэтому файл
+    // возвращается байт в байт — вместе с BOM и CRLF.
+    QCOMPARE(report.snapshots.size(), 1);
+    QCOMPARE(report.snapshots.first().path, path);
+    QVERIFY(report.snapshots.first().before.startsWith(QByteArray("\xEF\xBB\xBF")));
+
+    const ProjectReplace::UndoReport undone = ProjectReplace::undo(report.snapshots);
+    QCOMPARE(undone.files, 1);
+    QCOMPARE(undone.restored, QStringList{path});
+    file.close();
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    QCOMPARE(file.readAll(), QByteArray("\xEF\xBB\xBF" "line one\r\nline two\r\n"));
+}
+
+void TestProjectReplace::planSkipsUnsafeFiles()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString clean = writeFileText(dir.path(), QStringLiteral("clean.txt"),
+                                        QByteArrayLiteral("needle\n"));
+    // Длина задана явно: QByteArray(const char*) обрезал бы строку на NUL,
+    // и «двоичный» файл оказался бы обычным текстом.
+    const QString binary = writeFileText(dir.path(), QStringLiteral("bin.dat"),
+                                         QByteArray("needle\0\x01", 8));
+    // Не UTF-8 (битая последовательность cp1251): перекодировать — испортить.
+    const QString legacy = writeFileText(dir.path(), QStringLiteral("old.txt"),
+                                         QByteArray("\xC0\xC1 needle"));
+    const QString protectedFile = writeFileText(dir.path(), QStringLiteral("open.txt"),
+                                                QByteArrayLiteral("needle\n"));
+
+    ProjectReplace::Options options;
+    const ProjectReplace::Plan plan = ProjectReplace::plan(
+        dir.path(), {clean, binary, legacy, protectedFile, QStringLiteral("/etc/passwd")},
+        QStringLiteral("needle"), QStringLiteral("x"), options,
+        QStringList{protectedFile});
+
+    QCOMPARE(plan.files.size(), 1);
+    QCOMPARE(plan.files.first().file, QStringLiteral("clean.txt"));
+    QCOMPARE(plan.skipped.size(), 4);
+    QVERIFY(plan.skipped.join(QLatin1Char(';')).contains(QStringLiteral("двоичный")));
+    QVERIFY(plan.skipped.join(QLatin1Char(';')).contains(QStringLiteral("не UTF-8")));
+    QVERIFY(plan.skipped.join(QLatin1Char(';')).contains(QStringLiteral("несохранёнными")));
+    QVERIFY(plan.skipped.join(QLatin1Char(';')).contains(QStringLiteral("вне проекта")));
+}
+
+void TestProjectReplace::applyNoticesChangedFile()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = writeFileText(dir.path(), QStringLiteral("a.txt"),
+                                       QByteArrayLiteral("needle\n"));
+
+    ProjectReplace::Options options;
+    const ProjectReplace::Plan plan = ProjectReplace::plan(
+        dir.path(), {path}, QStringLiteral("needle"), QStringLiteral("x"), options);
+    QCOMPARE(plan.total, 1);
+
+    // Между планом и подтверждением файл правили снаружи: записывать старое
+    // содержимое нельзя, а совпадений больше нет — честный отказ.
+    writeFileText(dir.path(), QStringLiteral("a.txt"), QByteArrayLiteral("changed\n"));
+    const ProjectReplace::Report report = ProjectReplace::apply(plan);
+    QCOMPARE(report.files, 0);
+    QCOMPARE(report.replaced, 0);
+    QCOMPARE(report.failed.size(), 1);
+    QVERIFY(report.failed.first().contains(QStringLiteral("совпадений больше нет")));
+
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    QCOMPARE(file.readAll(), QByteArrayLiteral("changed\n"));
+}
+
+// Откат последней замены: файл, который после неё правили (сохранили в
+// редакторе, переключили ветку), не трогается — отмена не должна затирать
+// работу, сделанную уже после замены.
+void TestProjectReplace::undoRefusesLaterChanges()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString changed = writeFileText(dir.path(), QStringLiteral("changed.txt"),
+                                          QByteArrayLiteral("needle\n"));
+    const QString busy = writeFileText(dir.path(), QStringLiteral("busy.txt"),
+                                       QByteArrayLiteral("needle\n"));
+
+    ProjectReplace::Options options;
+    const ProjectReplace::Plan plan = ProjectReplace::plan(
+        dir.path(), {changed, busy}, QStringLiteral("needle"), QStringLiteral("x"), options);
+    const ProjectReplace::Report report = ProjectReplace::apply(plan);
+    QCOMPARE(report.files, 2);
+
+    // Один файл поправили снаружи, второй открыт с несохранёнными правками:
+    // откат обязан промолчать по обоим, а не затереть чужую работу.
+    writeFileText(dir.path(), QStringLiteral("changed.txt"), QByteArrayLiteral("x later\n"));
+    const ProjectReplace::UndoReport undone =
+        ProjectReplace::undo(report.snapshots, QStringList{busy});
+    QCOMPARE(undone.files, 0);
+    QCOMPARE(undone.skipped.size(), 2);
+    QVERIFY(undone.skipped.join(QLatin1Char(';')).contains(QStringLiteral("изменился после")));
+    QVERIFY(undone.skipped.join(QLatin1Char(';')).contains(QStringLiteral("несохранёнными")));
+
+    QFile file(changed);
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    QCOMPARE(file.readAll(), QByteArrayLiteral("x later\n"));
+    file.close();
+    file.setFileName(busy);
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    QCOMPARE(file.readAll(), QByteArrayLiteral("x\n"));
+}
+
 // ── ask_user: карточка вопроса, ответ и таймаут ─────────────────────────────
 // Контроллер чата проверяется без сети: транспорт подменяется менеджером,
 // который на каждый запрос отдаёт заранее заготовленный ответ сервера, а
@@ -2170,6 +3106,8 @@ private slots:
     void staleTimeoutDoesNotCloseQuestion();
     void toolCallsAfterQuestionWaitTheirTurn();
     void staleClickAndNewTurn();
+    void balanceFromServer();
+    void gitDiffGoesThroughCommand();
 };
 
 // Вопрос — пауза шага: busy = false, второй запрос не уходит, карточка ждёт.
@@ -2435,6 +3373,83 @@ void TestChatController::staleClickAndNewTurn()
         QStringLiteral("снят")));
     QVERIFY(!f.chat->promptPending());
     QTRY_VERIFY(!f.chat->busy());
+}
+
+// Остаток на счёте: окно «Информация о сессии» спрашивает его по требованию
+// (GET /user/balance), а строку собирает AiBalance, а не QML.
+void TestChatController::balanceFromServer()
+{
+    ChatFixture f;
+    // До первого запроса остатка нет — окно рисует «неизвестен».
+    QCOMPARE(f.chat->balanceText(), QString());
+    QVERIFY(!f.chat->balanceBusy());
+
+    const QJsonObject reply{
+        {QStringLiteral("is_available"), true},
+        {QStringLiteral("balance_infos"),
+         QJsonArray{QJsonObject{{QStringLiteral("currency"), QStringLiteral("CNY")},
+                                {QStringLiteral("total_balance"), QStringLiteral("110.00")}}}}};
+    f.network.replies = {QString::fromUtf8(QJsonDocument(reply).toJson(QJsonDocument::Compact))};
+
+    f.chat->refreshBalance();
+    QVERIFY(f.chat->balanceBusy());
+    QTRY_VERIFY(!f.chat->balanceBusy());
+    QCOMPARE(f.chat->balanceText(), QStringLiteral("остаток: 110.00 CNY"));
+    QCOMPARE(f.chat->balanceNote(), QString());
+
+    // Сервер ответил, но остатка не прислал (так делают чужие
+    // OpenAI-совместимые прокси): цифра остаётся прежней, а пояснение
+    // говорит, почему она не обновилась.
+    f.network.replies = {QStringLiteral("{}")};
+    f.chat->refreshBalance();
+    QTRY_VERIFY(!f.chat->balanceBusy());
+    QCOMPARE(f.chat->balanceText(), QStringLiteral("остаток: 110.00 CNY"));
+    QVERIFY(f.chat->balanceNote().contains(QStringLiteral("остатка в ответе нет")));
+}
+
+// git_diff — не файловый инструмент, а готовая команда: карточка должна
+// получить настоящий diff из репозитория проекта, а не отказ «неизвестный
+// инструмент».
+void TestChatController::gitDiffGoesThroughCommand()
+{
+    if (QStandardPaths::findExecutable(QStringLiteral("git")).isEmpty())
+        QSKIP("git не установлен");
+
+    ChatFixture f;
+    QVERIFY(runGit(f.project.path(), {QStringLiteral("init"), QStringLiteral("-q")}));
+    const QString file = f.project.path() + QStringLiteral("/a.txt");
+    QFile a(file);
+    QVERIFY(a.open(QIODevice::WriteOnly));
+    a.write("one\n");
+    a.close();
+    QVERIFY(runGit(f.project.path(), {QStringLiteral("add"), QStringLiteral("a.txt")}));
+    QVERIFY(runGit(f.project.path(), {QStringLiteral("-c"), QStringLiteral("user.email=t@t"),
+                                     QStringLiteral("-c"), QStringLiteral("user.name=t"),
+                                     QStringLiteral("commit"), QStringLiteral("-qm"),
+                                     QStringLiteral("init")}));
+    QVERIFY(a.open(QIODevice::WriteOnly));
+    a.write("two\n");
+    a.close();
+
+    f.network.replies = {chatReply("", {toolCall(QStringLiteral("call_diff"),
+                                                QStringLiteral("git_diff"), QJsonObject())}),
+                         chatReply(QStringLiteral("готово"))};
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("что изменилось?")}});
+    QTRY_VERIFY_WITH_TIMEOUT(!f.chat->busy(), 15000);
+
+    int row = -1;
+    for (int i = f.chat->rowCount() - 1; i >= 0; --i) {
+        if (f.role(i, ChatController::KindRole).toString() == QLatin1String("tool")) {
+            row = i;
+            break;
+        }
+    }
+    QVERIFY(row >= 0);
+    QCOMPARE(f.role(row, ChatController::ToolNameRole).toString(), QStringLiteral("git_diff"));
+    QCOMPARE(f.role(row, ChatController::ToolOkRole).toBool(), true);
+    const QString card = f.role(row, ChatController::TextRole).toString();
+    QVERIFY(card.contains(QStringLiteral("-one")));
+    QVERIFY(card.contains(QStringLiteral("+two")));
 }
 
 // ── ask_user: вёрстка карточки вопроса ───────────────────────────────────────
@@ -2878,6 +3893,270 @@ void TestVtScreen::tabStopsMoveCursor()
     QVERIFY(screen.cellAt(0, 8).ch == U'X');
 }
 
+// ---------------------------------------------------------------------------
+// История команд терминала: накопитель строки ввода (байты — без PTY),
+// список по проектам (файл — во временном каталоге) и вкладки панели.
+// ---------------------------------------------------------------------------
+
+class TestTerminalHistory : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void trackerCollectsTypedLine();
+    void trackerBackspaceKeepsUtf8();
+    void trackerForgetsEditedLine();
+    void trackerAcceptsBracketedPaste();
+    void trackerCtrlCClearsLine();
+    void historyDedupesAndCaps();
+    void historyIsPerProject();
+    void historyRoundTripsThroughFile();
+    void historyForgetsAndClears();
+};
+
+void TestTerminalHistory::trackerCollectsTypedLine()
+{
+    CommandLineTracker tracker;
+    QCOMPARE(tracker.feed(QByteArrayLiteral("cmake --build build\r")),
+             QStringList{QStringLiteral("cmake --build build")});
+    QCOMPARE(tracker.buffer(), QString());
+    // Пустой Enter (и вторая половина CRLF) команду не рождает.
+    QVERIFY(tracker.feed(QByteArrayLiteral("\r\n")).isEmpty());
+}
+
+void TestTerminalHistory::trackerBackspaceKeepsUtf8()
+{
+    CommandLineTracker tracker;
+    // Две кириллические буквы подряд: Backspace должен снять их целиком,
+    // а не по байту, иначе в истории окажется обрывок UTF-8.
+    tracker.feed(QStringLiteral("сборка").toUtf8());
+    const QStringList commands = tracker.feed(QByteArrayLiteral("\x7f\x7f\r"));
+    QCOMPARE(commands, QStringList{QStringLiteral("сбор")});
+}
+
+void TestTerminalHistory::trackerForgetsEditedLine()
+{
+    CommandLineTracker tracker;
+    tracker.feed(QByteArrayLiteral("git st"));
+    // Стрелка вверх подменила строку историей оболочки: что в ней было,
+    // накопитель не знает, поэтому команда не записывается вовсе.
+    QCOMPARE(tracker.feed(QByteArrayLiteral("\x1b[A\r")), QStringList());
+    QVERIFY(tracker.feed(QByteArrayLiteral("\r")).isEmpty());
+
+    // Следующая набранная строка снова попадает в историю: порча относится
+    // только к одной строке.
+    QCOMPARE(tracker.feed(QByteArrayLiteral("ls\r")),
+             QStringList{QStringLiteral("ls")});
+}
+
+void TestTerminalHistory::trackerAcceptsBracketedPaste()
+{
+    CommandLineTracker tracker;
+    // Вставка двух команд: маркеры bracketed paste строку не портят.
+    const QStringList commands = tracker.feed(QByteArrayLiteral(
+        "\x1b[200~ls -la\rgit status\r\x1b[201~"));
+    QCOMPARE(commands, QStringList({QStringLiteral("ls -la"), QStringLiteral("git status")}));
+    // После вставки набор продолжается с чистой строки.
+    QCOMPARE(tracker.feed(QByteArrayLiteral("make\r")),
+             QStringList{QStringLiteral("make")});
+}
+
+void TestTerminalHistory::trackerCtrlCClearsLine()
+{
+    CommandLineTracker tracker;
+    QCOMPARE(tracker.feed(QByteArrayLiteral("rm -rf \x03ls\r")),
+             QStringList{QStringLiteral("ls")});
+}
+
+void TestTerminalHistory::historyDedupesAndCaps()
+{
+    TerminalHistory history;
+    QVERIFY(history.add(QStringLiteral("/p"), QStringLiteral("ls")));
+    QVERIFY(history.add(QStringLiteral("/p"), QStringLiteral("make")));
+    // Повтор последней команды историю не меняет.
+    QVERIFY(!history.add(QStringLiteral("/p"), QStringLiteral("make")));
+    // А повтор не последней — переезжает в конец, как в оболочке.
+    QVERIFY(history.add(QStringLiteral("/p"), QStringLiteral("ls")));
+    QCOMPARE(history.commands(QStringLiteral("/p")),
+             QStringList({QStringLiteral("make"), QStringLiteral("ls")}));
+    // recent() — новые сначала: так список показывается в панели.
+    QCOMPARE(history.recent(QStringLiteral("/p")),
+             QStringList({QStringLiteral("ls"), QStringLiteral("make")}));
+
+    for (int i = 0; i < TerminalHistory::kMaxCommands + 5; ++i)
+        history.add(QStringLiteral("/p"), QStringLiteral("cmd%1").arg(i));
+    QCOMPARE(history.commands(QStringLiteral("/p")).size(), TerminalHistory::kMaxCommands);
+    QCOMPARE(history.commands(QStringLiteral("/p")).last(),
+             QStringLiteral("cmd%1").arg(TerminalHistory::kMaxCommands + 4));
+}
+
+void TestTerminalHistory::historyIsPerProject()
+{
+    TerminalHistory history;
+    history.add(QStringLiteral("/one"), QStringLiteral("make"));
+    history.add(QStringLiteral("/two"), QStringLiteral("ctest"));
+    QCOMPARE(history.commands(QStringLiteral("/one")), QStringList{QStringLiteral("make")});
+    QCOMPARE(history.commands(QStringLiteral("/two")), QStringList{QStringLiteral("ctest")});
+    QVERIFY(history.commands(QStringLiteral("/three")).isEmpty());
+}
+
+void TestTerminalHistory::historyRoundTripsThroughFile()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    qputenv("CHUI_TERMINAL_INI", QFile::encodeName(dir.filePath(QStringLiteral("terminal.ini"))));
+
+    // Ключ проекта — путь с пробелом и кириллицей: в ini он живёт hex-ом,
+    // иначе QSettings заведёт группы по «/».
+    const QString project = dir.filePath(QStringLiteral("проект с пробелом"));
+    {
+        TerminalHistory history;
+        QVERIFY(history.add(project, QStringLiteral("cmake --build build")));
+        QVERIFY(history.add(project, QStringLiteral("echo \"a, b\"")));
+        QString error;
+        QVERIFY2(history.save(&error), qPrintable(error));
+    }
+
+    QVERIFY(QFile::exists(TerminalHistory::filePath()));
+    TerminalHistory loaded;
+    QString error;
+    QVERIFY2(loaded.load(&error), qPrintable(error));
+    // Запятая и кавычки в команде переживают ini: значения — JSON-массив.
+    QCOMPARE(loaded.commands(project),
+             QStringList({QStringLiteral("cmake --build build"),
+                          QStringLiteral("echo \"a, b\"")}));
+
+    qunsetenv("CHUI_TERMINAL_INI");
+}
+
+void TestTerminalHistory::historyForgetsAndClears()
+{
+    TerminalHistory history;
+    history.add(QStringLiteral("/p"), QStringLiteral("ls"));
+    history.add(QStringLiteral("/p"), QStringLiteral("make"));
+    QVERIFY(history.remove(QStringLiteral("/p"), QStringLiteral("ls")));
+    QVERIFY(!history.remove(QStringLiteral("/p"), QStringLiteral("ls")));
+    QCOMPARE(history.commands(QStringLiteral("/p")), QStringList{QStringLiteral("make")});
+    history.clear(QStringLiteral("/p"));
+    QVERIFY(history.commands(QStringLiteral("/p")).isEmpty());
+}
+
+// Вкладки панели: сессии создаются без запуска оболочки, история команд
+// складывается в файл (CHUI_TERMINAL_INI — во временном каталоге).
+class TestTerminalTabs : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void addAndSwitch();
+    void closeKeepsCurrentValid();
+    void workingDirectoryReachesNewSessions();
+    void sessionIgnoresFullScreenApps();
+    void sessionCommandsReachHistory();
+};
+
+void TestTerminalTabs::addAndSwitch()
+{
+    TerminalTabs tabs;
+    QCOMPARE(tabs.count(), 0);
+    QVERIFY(tabs.current() == nullptr);
+
+    QCOMPARE(tabs.addTab(), 0);
+    QCOMPARE(tabs.addTab(), 1);
+    QCOMPARE(tabs.count(), 2);
+    QCOMPARE(tabs.currentIndex(), 1);
+    QVERIFY(tabs.current() == tabs.sessionAt(1));
+    // Заголовок без OSC-титула — имя оболочки с номером вкладки.
+    QCOMPARE(tabs.titles().size(), 2);
+    QVERIFY(tabs.titles().at(0) != tabs.titles().at(1));
+
+    tabs.setCurrentIndex(0);
+    QCOMPARE(tabs.currentIndex(), 0);
+    tabs.setCurrentIndex(99);
+    QCOMPARE(tabs.currentIndex(), 1);
+}
+
+void TestTerminalTabs::closeKeepsCurrentValid()
+{
+    TerminalTabs tabs;
+    tabs.addTab();
+    tabs.addTab();
+    tabs.addTab();
+    tabs.setCurrentIndex(1);
+    tabs.closeTab(1);
+    QCOMPARE(tabs.count(), 2);
+    // Текущей стала вкладка, вставшая на место закрытой.
+    QCOMPARE(tabs.currentIndex(), 1);
+    tabs.closeTab(0);
+    QCOMPARE(tabs.count(), 1);
+    QCOMPARE(tabs.currentIndex(), 0);
+    tabs.closeTab(0);
+    QCOMPARE(tabs.count(), 0);
+    QCOMPARE(tabs.currentIndex(), -1);
+    QVERIFY(tabs.current() == nullptr);
+}
+
+void TestTerminalTabs::workingDirectoryReachesNewSessions()
+{
+    TerminalTabs tabs;
+    tabs.setWorkingDirectory(QStringLiteral("/tmp/project"));
+    tabs.addTab();
+    QCOMPARE(tabs.current()->workingDirectory(), QStringLiteral("/tmp/project"));
+    // Уже запущенную сессию каталог не меняем, у незапущенной — меняем.
+    tabs.setWorkingDirectory(QStringLiteral("/tmp/other"));
+    QCOMPARE(tabs.current()->workingDirectory(), QStringLiteral("/tmp/other"));
+    tabs.addTab();
+    QCOMPARE(tabs.current()->workingDirectory(), QStringLiteral("/tmp/other"));
+}
+
+void TestTerminalTabs::sessionIgnoresFullScreenApps()
+{
+    // На альтернативном экране (vim, htop, less) клавиши — команды приложения,
+    // а не оболочки: в историю они не попадают.
+    TerminalSession session;
+    session.screen()->feedText(QStringLiteral("\x1b[?1049h"));
+    QVERIFY(session.screen()->alternateScreen());
+    QSignalSpy spy(&session, &TerminalSession::commandSubmitted);
+    session.write(QByteArrayLiteral("ihello\x1b:wq\r"));
+    QCOMPARE(spy.count(), 0);
+
+    session.screen()->feedText(QStringLiteral("\x1b[?1049l"));
+    QVERIFY(!session.screen()->alternateScreen());
+    session.write(QByteArrayLiteral("ls\r"));
+    QCOMPARE(spy.count(), 1);
+    QCOMPARE(spy.at(0).at(0).toString(), QStringLiteral("ls"));
+}
+
+void TestTerminalTabs::sessionCommandsReachHistory()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    qputenv("CHUI_TERMINAL_INI", QFile::encodeName(dir.filePath(QStringLiteral("terminal.ini"))));
+
+    const QString project = dir.filePath(QStringLiteral("project"));
+    {
+        TerminalTabs tabs;
+        tabs.setWorkingDirectory(project);
+        tabs.addTab();
+        QSignalSpy historySpy(&tabs, &TerminalTabs::historyChanged);
+        tabs.current()->write(QByteArrayLiteral("cmake --build build\r"));
+        QCOMPARE(historySpy.count(), 1);
+        QCOMPARE(tabs.history(), QStringList{QStringLiteral("cmake --build build")});
+
+        // Забыть команду можно из панели — история и файл обновляются.
+        tabs.forgetCommand(QStringLiteral("cmake --build build"));
+        QVERIFY(tabs.history().isEmpty());
+        tabs.current()->write(QByteArrayLiteral("ctest\r"));
+    }
+
+    // История пережила закрытие панели: следующий TerminalTabs читает файл.
+    TerminalTabs reopened;
+    reopened.setWorkingDirectory(project);
+    QCOMPARE(reopened.history(), QStringList{QStringLiteral("ctest")});
+
+    qunsetenv("CHUI_TERMINAL_INI");
+}
+
 #if defined(Q_OS_UNIX)
 
 // ---------------------------------------------------------------------------
@@ -2891,6 +4170,7 @@ class TestTerminalPty : public QObject
 private slots:
     void processStreamsOutput();
     void sessionEchoesTypedCommand();
+    void sessionReportsTypedCommand();
 };
 
 void TestTerminalPty::processStreamsOutput()
@@ -2933,6 +4213,25 @@ void TestTerminalPty::sessionEchoesTypedCommand()
     session.sendText(QStringLiteral("exit\n"));
     QTRY_VERIFY_WITH_TIMEOUT(!session.running(), 10000);
     QCOMPARE(session.exitCode(), 0);
+}
+
+// Та же живая сессия, но проверяется накопитель: строка, ушедшая в PTY,
+// возвращается командой для истории панели.
+void TestTerminalPty::sessionReportsTypedCommand()
+{
+    TerminalSession session;
+    session.setShell(QStringLiteral("/bin/sh"));
+    session.setWorkingDirectory(QDir::tempPath());
+    QSignalSpy spy(&session, &TerminalSession::commandSubmitted);
+    session.start();
+    QVERIFY2(session.running(), qPrintable(session.statusText()));
+
+    session.sendText(QStringLiteral("printf chui-hist\\n\n"));
+    QTRY_VERIFY_WITH_TIMEOUT(spy.count() > 0, 10000);
+    QCOMPARE(spy.at(0).at(0).toString(), QStringLiteral("printf chui-hist\\n"));
+
+    session.sendText(QStringLiteral("exit\n"));
+    QTRY_VERIFY_WITH_TIMEOUT(!session.running(), 10000);
 }
 
 #endif // Q_OS_UNIX
@@ -4356,6 +5655,18 @@ int main(int argc, char **argv)
         failed += QTest::qExec(&usage, argc, argv);
     }
     {
+        TestAiBalance balance;
+        failed += QTest::qExec(&balance, argc, argv);
+    }
+    {
+        TestGitStatus gitStatus;
+        failed += QTest::qExec(&gitStatus, argc, argv);
+    }
+    {
+        TestProjectReplace replace;
+        failed += QTest::qExec(&replace, argc, argv);
+    }
+    {
         TestProjectSearchModel search;
         failed += QTest::qExec(&search, argc, argv);
     }
@@ -4398,6 +5709,14 @@ int main(int argc, char **argv)
     {
         TestVtScreen screen;
         failed += QTest::qExec(&screen, argc, argv);
+    }
+    {
+        TestTerminalHistory history;
+        failed += QTest::qExec(&history, argc, argv);
+    }
+    {
+        TestTerminalTabs tabs;
+        failed += QTest::qExec(&tabs, argc, argv);
     }
 #if defined(Q_OS_UNIX)
     {

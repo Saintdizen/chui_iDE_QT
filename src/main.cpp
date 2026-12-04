@@ -126,17 +126,26 @@ int main(int argc, char *argv[])
     // запросом: вёрстку списка результатов в offscreen мышью не набрать (без
     // запроса панель показывает только подсказку о Ctrl+Shift+F).
     const QString debugSearch = qEnvironmentVariable("CHUI_DEBUG_SEARCH");
+    // CHUI_DEBUG_REPLACE="найти|заменить" — открыть панель поиска с запросом и
+    // диалог замены по найденному: дифф и подсказки проверяются глазами только
+    // на снимке (в offscreen мышью не кликнуть).
+    const QString debugReplace = qEnvironmentVariable("CHUI_DEBUG_REPLACE");
     // CHUI_DEBUG_PROBLEMS=1 — открыть нижнюю панель «Проблемы» перед снимком:
     // диагностику языкового сервера в offscreen мышью не увидеть.
     const bool debugProblems = qEnvironmentVariableIsSet("CHUI_DEBUG_PROBLEMS");
     // CHUI_DEBUG_LSP=1 — открыть лист «Языковые серверы»: строки листа
     // строятся из lsp.ini, и вёрстку в offscreen мышью не проверить.
     const bool debugLsp = qEnvironmentVariableIsSet("CHUI_DEBUG_LSP");
+    // CHUI_DEBUG_SESSION=1 — открыть окно «Информация о сессии» перед снимком:
+    // строки окна собираются из настроек и ответа /user/balance, а в offscreen
+    // кнопку в статусбаре мышью не нажать. Кнопка та же (openSessionInfo).
+    const bool debugSession = qEnvironmentVariableIsSet("CHUI_DEBUG_SESSION");
 
     // CHUI_DEBUG_SHOT=<файл.png>: снять окно после отрисовки и выйти — для
     // пиксельных проверок верстки без ручного скриншота.
     if (qEnvironmentVariableIsSet("CHUI_DEBUG_SHOT") || debugMenu || debugCtx || debugQuit
-        || debugTerminal || !debugSearch.isEmpty() || debugProblems || debugLsp) {
+        || debugTerminal || !debugSearch.isEmpty() || !debugReplace.isEmpty() || debugProblems
+        || debugLsp || debugSession) {
         QString shotPath = qEnvironmentVariable("CHUI_DEBUG_SHOT");
         if (shotPath.isEmpty())
             shotPath = QStringLiteral("/tmp/chui_menu.png");
@@ -180,6 +189,14 @@ int main(int argc, char *argv[])
                 }
             });
         }
+        if (debugSession) {
+            QTimer::singleShot(700, &app, [&engine]() {
+                for (QObject *root : engine.rootObjects()) {
+                    if (root->metaObject()->indexOfMethod("openSessionInfo()") >= 0)
+                        QMetaObject::invokeMethod(root, "openSessionInfo");
+                }
+            });
+        }
         if (!debugSearch.isEmpty()) {
             QTimer::singleShot(700, &app, [&engine, debugSearch]() {
                 for (QObject *root : engine.rootObjects()) {
@@ -212,8 +229,29 @@ int main(int argc, char *argv[])
                 }
             });
         }
-        // С поиском ждём дольше: пауза-дребезг плюс сам проход по дереву.
-        const int shotDelay = debugSearch.isEmpty() ? 1500 : 2400;
+        if (!debugReplace.isEmpty()) {
+            const QStringList parts = debugReplace.split(QLatin1Char('|'));
+            const QVariant needle = parts.value(0);
+            const QVariant replacement = parts.value(1);
+            QTimer::singleShot(700, &app, [&engine, needle]() {
+                for (QObject *root : engine.rootObjects()) {
+                    if (root->metaObject()->indexOfMethod("openProjectSearchWith(QVariant)") >= 0)
+                        QMetaObject::invokeMethod(root, "openProjectSearchWith",
+                                                  Q_ARG(QVariant, needle));
+                }
+            });
+            // Пауза-дребезг плюс проход по дереву: к этому моменту строки уже есть.
+            QTimer::singleShot(1900, &app, [&engine, replacement]() {
+                for (QObject *root : engine.rootObjects()) {
+                    if (root->metaObject()->indexOfMethod("openReplacePreviewWith(QVariant)") >= 0)
+                        QMetaObject::invokeMethod(root, "openReplacePreviewWith",
+                                                  Q_ARG(QVariant, replacement));
+                }
+            });
+        }
+        // С поиском и заменой ждём дольше: пауза-дребезг, проход по дереву,
+        // а у замены ещё и диалог с диффом.
+        const int shotDelay = (debugSearch.isEmpty() && debugReplace.isEmpty()) ? 1500 : 2400;
         QTimer::singleShot(shotDelay, &app, [&engine, &app, shotPath]() {
             for (QObject *root : engine.rootObjects()) {
                 if (auto *window = qobject_cast<QQuickWindow *>(root)) {

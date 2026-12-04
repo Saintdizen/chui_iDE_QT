@@ -24,8 +24,6 @@ ApplicationWindow {
     // переопределяет тип окна и сбрасывает хинты.
     flags: Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint
 
-    property string statusText: ""
-
     // Выход подтверждён в диалоге-предупреждении: второй раз onClosing вопрос
     // не задаёт, иначе «Выйти» в диалоге открывало бы его заново.
     property bool quitConfirmed: false
@@ -349,6 +347,12 @@ ApplicationWindow {
         lspSheet.open()
     }
 
+    // Окно «Информация о сессии»: та же кнопка, что в статусбаре. Отдельной
+    // функцией — чтобы открыть его из смоук-теста (CHUI_DEBUG_SESSION).
+    function openSessionInfo() {
+        sessionSheet.open()
+    }
+
     // Хук для скриншот-тестов (main.cpp, CHUI_DEBUG_SEARCH): открыть панель
     // поиска по проекту с готовым запросом — в offscreen мышью его не набрать.
     function openProjectSearchWith(query) {
@@ -429,6 +433,13 @@ ApplicationWindow {
     // Настройки языковых серверов (lsp.ini): путь, аргументы, корень, включённость.
     LspSettingsSheet {
         id: lspSheet
+    }
+
+    // «Информация о сессии»: модель, сервер, режим, токены хода и остаток
+    // на счёте провайдера. Остаток спрашивается при открытии окна.
+    SessionInfoSheet {
+        id: sessionSheet
+        chat: ChatController
     }
 
     FileDialog {
@@ -830,8 +841,10 @@ ApplicationWindow {
             }
         }
 
-        // Нижняя панель — терминал проекта. Рабочий каталог совпадает с
-        // корнем проекта: команды сборки запускаются там же, где файлы.
+        // Нижняя панель — терминал проекта: сессии вкладками, история
+        // команд у каждого проекта своя. Рабочий каталог новых сессий
+        // совпадает с корнем проекта: команды сборки запускаются там же,
+        // где файлы.
         TerminalPanel {
             id: terminalIsland
             visible: root.terminalVisible
@@ -865,12 +878,11 @@ ApplicationWindow {
         id: statusBar
         height: 24
         controller: root.ctrl
-        message: root.statusText
+        onSessionInfoRequested: root.openSessionInfo()
     }
 
     Connections {
         target: root.ctrl
-        function onStatusTextChanged() { root.statusText = root.ctrl ? root.ctrl.statusText : "" }
         // Языковой сервер ответил, куда ведёт имя под кареткой (F12/Ctrl+клик).
         // Строка в LSP считается с нуля, gotoLine — с единицы.
         function onDefinitionTarget(path, line) {

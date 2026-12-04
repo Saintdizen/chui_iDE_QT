@@ -171,6 +171,10 @@ qt_add_executable(chui_ide
     src/project/FileTreeModel.cpp
     src/project/ProjectSearchModel.h
     src/project/ProjectSearchModel.cpp
+    src/project/ProjectReplace.h
+    src/project/ProjectReplace.cpp
+    src/project/GitStatus.h
+    src/project/GitStatus.cpp
     src/lsp/LspClient.h
     src/lsp/LspClient.cpp
     src/lsp/LspManager.h
@@ -181,6 +185,8 @@ qt_add_executable(chui_ide
     src/lsp/DiagnosticsModel.cpp
     src/ai/AiSettings.h
     src/ai/AiSettings.cpp
+    src/ai/AiBalance.h
+    src/ai/AiBalance.cpp
     src/ai/ChatImages.h
     src/ai/ChatImages.cpp
     src/ai/ChatUsage.h
@@ -201,8 +207,14 @@ qt_add_executable(chui_ide
     src/terminal/VtScreen.cpp
     src/terminal/TerminalProcess.h
     src/terminal/TerminalProcess.cpp
+    src/terminal/CommandLineTracker.h
+    src/terminal/CommandLineTracker.cpp
+    src/terminal/TerminalHistory.h
+    src/terminal/TerminalHistory.cpp
     src/terminal/TerminalSession.h
     src/terminal/TerminalSession.cpp
+    src/terminal/TerminalTabs.h
+    src/terminal/TerminalTabs.cpp
     src/terminal/TerminalItem.h
     src/terminal/TerminalItem.cpp
 )
@@ -254,11 +266,13 @@ qt_add_qml_module(chui_ide
         qml/ChatPanel.qml
         qml/TerminalPanel.qml
         qml/LspSettingsSheet.qml
+        qml/SessionInfoSheet.qml
         qml/PromptCard.qml
         qml/AiSettingsSheet.qml
         qml/Island.qml
         qml/TabStrip.qml
         qml/StatusBar.qml
+        qml/PhaseIcon.qml
         qml/WindowControls.qml
         qml/AppButton.qml
         qml/AppTextField.qml

@@ -11,12 +11,19 @@ add_executable(chui_tests
     ${CMAKE_SOURCE_DIR}/src/ai/Markdown.cpp
     ${CMAKE_SOURCE_DIR}/src/ai/ChatImages.cpp
     ${CMAKE_SOURCE_DIR}/src/ai/ChatUsage.cpp
+    ${CMAKE_SOURCE_DIR}/src/ai/AiBalance.cpp
     ${CMAKE_SOURCE_DIR}/src/ai/ModelCaps.cpp
     ${CMAKE_SOURCE_DIR}/src/ai/FileTools.cpp
     ${CMAKE_SOURCE_DIR}/src/ai/ProjectIndex.cpp
     # Панель поиска по проекту: обёртка над индексом проверяется без QML —
     # роли строк, путь для перехода, победа последнего запроса.
     ${CMAKE_SOURCE_DIR}/src/project/ProjectSearchModel.cpp
+    # Git-статус рабочего дерева: разбор `git status --porcelain=v1 -z`
+    # и проводник (пометки строк, счётчик обновлений).
+    ${CMAKE_SOURCE_DIR}/src/project/GitStatus.cpp
+    ${CMAKE_SOURCE_DIR}/src/project/FileTreeModel.cpp
+    # Замена по файлам проекта: план, кодировки, атомарная запись.
+    ${CMAKE_SOURCE_DIR}/src/project/ProjectReplace.cpp
     # Языковые серверы: протокол проверяется на заглушке, которая говорит с
     # клиентом теми же рамками Content-Length (бинарник тестов сам себя
     # перезапускает с CHUI_LSP_STUB=1).
@@ -35,7 +42,13 @@ add_executable(chui_tests
     # Терминал: парсер экрана проверяется без PTY, процесс — с ним.
     ${CMAKE_SOURCE_DIR}/src/terminal/VtScreen.cpp
     ${CMAKE_SOURCE_DIR}/src/terminal/TerminalProcess.cpp
+    # Накопитель команды из ввода и история команд по проектам: чистые
+    # классы без PTY — проверяются байтами и файлом во временном каталоге.
+    ${CMAKE_SOURCE_DIR}/src/terminal/CommandLineTracker.cpp
+    ${CMAKE_SOURCE_DIR}/src/terminal/TerminalHistory.cpp
     ${CMAKE_SOURCE_DIR}/src/terminal/TerminalSession.cpp
+    # Вкладки: сессии панели и их заголовки (оболочку поднимает QML).
+    ${CMAKE_SOURCE_DIR}/src/terminal/TerminalTabs.cpp
 )
 
 target_include_directories(chui_tests PRIVATE

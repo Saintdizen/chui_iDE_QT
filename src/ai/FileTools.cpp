@@ -5,6 +5,7 @@
 
 #include <QCryptographicHash>
 #include <QDir>
+#include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
@@ -266,6 +267,43 @@ Result failure(const QString &output)
     return result;
 }
 
+// Каталоги сборки и зависимостей: там тысячи сгенерированных файлов, и маска
+// «**/*.h» тянула бы их вместо кода. Те же имена, что пропускает палитра.
+bool inSkippedDir(const QString &path)
+{
+    static const QStringList skipped = {
+        QStringLiteral("build"), QStringLiteral(".git"), QStringLiteral("node_modules"),
+        QStringLiteral("__pycache__"), QStringLiteral(".cache"),
+        QStringLiteral("target"), QStringLiteral("dist")};
+    const QStringList parts = path.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+    for (const QString &part : parts) {
+        if (skipped.contains(part))
+            return true;
+    }
+    return false;
+}
+
+// Есть ли файл в каталоге проекта (прямо, без рекурсии).
+bool hasFile(const QString &root, const QString &name)
+{
+    return QFileInfo::exists(root + QLatin1Char('/') + name);
+}
+
+// Каталог сборки с CTestTestfile.cmake — первый из типичных.
+QString ctestDir(const QString &root)
+{
+    static const QStringList names = {
+        QStringLiteral("build"), QStringLiteral("build/cmake"), QStringLiteral("out/build"),
+        QStringLiteral("cmake-build-debug"), QStringLiteral("cmake-build-release")};
+    if (hasFile(root, QStringLiteral("CTestTestfile.cmake")))
+        return QStringLiteral(".");
+    for (const QString &name : names) {
+        if (hasFile(root, name + QStringLiteral("/CTestTestfile.cmake")))
+            return name;
+    }
+    return QString();
+}
+
 } // namespace
 
 QString resolveInProject(const QString &root, const QString &path, bool *ok)
@@ -365,6 +403,94 @@ QString skeleton(const QString &path, const QString &text)
         .arg(path)
         .arg(lines.size())
         .arg(found.join(QLatin1Char('\n')));
+}
+
+QStringList globFiles(const QString &root, const QString &pattern, int limit)
+{
+    QStringList files;
+    if (root.isEmpty() || pattern.trimmed().isEmpty() || limit <= 0)
+        return files;
+
+    QString mask = pattern.trimmed();
+    // Абсолютный путь и «..» — повод сразу ответить «пусто»: инструмент
+    // работает только внутри проекта, как и остальные.
+    if (mask.startsWith(QLatin1Char('/')) || mask.contains(QStringLiteral("..")))
+        return files;
+    while (mask.startsWith(QLatin1String("./")))
+        mask = mask.mid(2);
+
+    QString dir = root;
+    bool recursive = false;
+    // «**/» — на любую глубину. Всё остальное — обычная маска в одном каталоге.
+    if (mask.startsWith(QLatin1String("**/"))) {
+        recursive = true;
+        mask = mask.mid(3);
+    }
+    const int slash = mask.lastIndexOf(QLatin1Char('/'));
+    if (slash >= 0) {
+        dir = QDir::cleanPath(root + QLatin1Char('/') + mask.left(slash));
+        mask = mask.mid(slash + 1);
+    }
+    if (mask.isEmpty())
+        mask = QStringLiteral("*");
+    if (!dir.startsWith(root))
+        return files;
+
+    QDirIterator it(dir, {mask}, QDir::Files | QDir::NoDotAndDotDot,
+                    recursive ? QDirIterator::Subdirectories : QDirIterator::NoIteratorFlags);
+    while (it.hasNext()) {
+        const QString path = it.next();
+        if (inSkippedDir(path.mid(root.size())))
+            continue;
+        files.append(path);
+        if (files.size() >= limit)
+            break;
+    }
+    files.sort();
+    return files;
+}
+
+QString testCommand(const QString &root)
+{
+    if (root.isEmpty())
+        return QString();
+
+    // CMake/CTest — свой случай первым: проект может быть на C++ и не иметь
+    // ни package.json, ни Cargo.toml, а промах по каталогу сборки стоит шага.
+    const QString buildDir = ctestDir(root);
+    if (!buildDir.isEmpty()) {
+        return QStringLiteral("ctest --test-dir %1 --output-on-failure").arg(buildDir);
+    }
+    // pytest: маркеры конфигурации или сам каталог tests/.
+    if (hasFile(root, QStringLiteral("pytest.ini")) || hasFile(root, QStringLiteral("tox.ini"))
+        || hasFile(root, QStringLiteral("conftest.py"))
+        || QFileInfo(root + QStringLiteral("/tests")).isDir()) {
+        return QStringLiteral("python3 -m pytest -q");
+    }
+    if (hasFile(root, QStringLiteral("package.json"))) {
+        QFile file(root + QStringLiteral("/package.json"));
+        if (file.open(QIODevice::ReadOnly)) {
+            const QByteArray text = file.readAll();
+            // Ловим именно скрипт "test": иначе npm test молча напишет
+            // «нет скрипта test» и шаг потерян.
+            if (text.contains("\"test\""))
+                return QStringLiteral("npm test --silent");
+        }
+    }
+    if (hasFile(root, QStringLiteral("Cargo.toml")))
+        return QStringLiteral("cargo test --quiet");
+    if (hasFile(root, QStringLiteral("go.mod")))
+        return QStringLiteral("go test ./...");
+    // Makefile с целью test: правило ставится двоеточием в начале строки.
+    QFile makefile(root + QStringLiteral("/Makefile"));
+    if (makefile.open(QIODevice::ReadOnly)) {
+        const QStringList lines = QString::fromUtf8(makefile.readAll()).split(QLatin1Char('\n'));
+        for (const QString &line : lines) {
+            if (line.startsWith(QLatin1String("test:")))
+                return QStringLiteral("make test");
+        }
+    }
+    return QString();
 }
 
 Result run(const Context &context, const QString &name, const QJsonObject &arguments)
@@ -717,6 +843,98 @@ Result run(const Context &context, const QString &name, const QJsonObject &argum
         result.stampPath = key;
         result.stamp = fingerprint(content);
         return result;
+    }
+
+    if (name == QLatin1String("read_files")) {
+        // Чтение по маске: «src/**/*.h» вместо десяти read_file подряд. Строки
+        // нумерованы как у read_file, но диапазон здесь не задаётся: цель —
+        // быстро понять, где что лежит, а не читать файл целиком.
+        const QString pattern = arguments.value(QStringLiteral("pattern")).toString();
+        const int limit = qBound(1, arguments.value(QStringLiteral("limit"))
+                                       .toInt(kGlobFileLimit), 20);
+        const QStringList found = globFiles(context.root, pattern, limit);
+        if (found.isEmpty())
+            return failure(QStringLiteral("по маске %1 ничего не нашлось").arg(pattern));
+
+        int perFile = arguments.value(QStringLiteral("lines")).toInt(kGlobLinesPerFile);
+        perFile = qBound(5, perFile, kReadWholeFileLimit);
+
+        QStringList chunks;
+        for (const QString &filePath : found) {
+            QFile file(filePath);
+            if (!file.open(QIODevice::ReadOnly)) {
+                chunks.append(QStringLiteral("== %1: не открылся").arg(filePath));
+                continue;
+            }
+            // Отпечаток в шапке — по тем же байтам на диске, что и у read_file:
+            // его модель вернёт в edit_file.base_sha1, и правка сверит его с
+            // диском. Поэтому файл в пределах потолка читается целиком, а уже
+            // потом режется по бюджету: sha1 по первым 12 КБ был бы
+            // отпечатком другого файла и отверг бы верную правку.
+            const bool hashed = file.size() <= kGlobHashLimit;
+            const QByteArray raw = hashed ? file.readAll() : file.read(kToolClipLimit);
+            QStringList lines = toLf(QString::fromUtf8(raw)).split(QLatin1Char('\n'));
+            // Хвостовой перевод строки не считается строкой: иначе «(3 строк)»
+            // у двустрочного файла, и модель ищет несуществующую строку.
+            if (!lines.isEmpty() && lines.last().isEmpty())
+                lines.removeLast();
+            QString chunk =
+                hashed ? QStringLiteral("== %1 (%2 строк, sha1=%3)")
+                             .arg(filePath)
+                             .arg(lines.size())
+                             .arg(fingerprint(raw))
+                       : QStringLiteral("== %1 (%2 строк, sha1 нет: файл больше %3 КБ)")
+                             .arg(filePath)
+                             .arg(lines.size())
+                             .arg(kGlobHashLimit / 1024);
+            const int take = qMin(perFile, int(lines.size()));
+            for (int i = 0; i < take; ++i) {
+                QString line = lines.at(i);
+                // Строка минифицированного файла бывает длиннее всего бюджета:
+                // режем её сами, иначе один файл вытеснил бы остальные из обзора.
+                if (line.size() > kToolClipLimit)
+                    line = line.left(kToolClipLimit) + QStringLiteral(" …");
+                chunk += QStringLiteral("\n%1|%2").arg(i + 1, 4).arg(line);
+            }
+            if (lines.size() > take)
+                chunk += QStringLiteral("\n… дальше read_file с start_line=%1").arg(take + 1);
+            chunks.append(chunk);
+        }
+        Result result;
+        // sha1 в шапке — настоящий: его можно отдать в edit_file.base_sha1, и
+        // правка сверит его с диском. Но текст обзора неполный (первые lines
+        // строк), поэтому искать по нему «что заменить» нельзя — про это и
+        // говорит хвост, а не про мнимый отпечаток, как раньше.
+        result.output = clip(chunks.join(QStringLiteral("\n\n"))
+                                 + QStringLiteral("\n\n(sha1 в шапке годится для "
+                                                  "edit_file.base_sha1, но текст обзора "
+                                                  "неполный: для точечной правки — read_file "
+                                                  "с start_line)"),
+                             kToolClipLimit);
+        return result;
+    }
+
+    if (name == QLatin1String("test_command")) {
+        // Только определение, без запуска: запуск — дело run_command, у него
+        // свои таймауты и права. Модель получает готовую строку и может её
+        // сузить (один тест, фильтр по имени).
+        const QString command = testCommand(context.root);
+        if (command.isEmpty()) {
+            return failure(QStringLiteral("не нашёл, как запускать тесты: нет CTest, pytest, "
+                                          "npm test, cargo, go или make test — запусти "
+                                          "run_command вручную"));
+        }
+        Result result;
+        result.output = QStringLiteral("тесты проекта: %1"
+                                       "\n(запуск — run_command с этой строкой)")
+                            .arg(command);
+        return result;
+    }
+
+    if (name == QLatin1String("git_diff")) {
+        // Здесь только страховка: git_diff уходит своим путём ещё в runNextCall
+        // (он выполняется как команда, с её таймаутом и обрезкой вывода).
+        return failure(QStringLiteral("git_diff запускается отдельным путём (см. runNextCall)"));
     }
 
     if (name == QLatin1String("run_command")) {

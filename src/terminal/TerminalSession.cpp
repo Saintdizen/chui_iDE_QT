@@ -4,6 +4,8 @@
 
 #include <QtCore/QProcessEnvironment>
 
+#include <utility>
+
 TerminalSession::TerminalSession(QObject *parent)
     : QObject(parent)
 {
@@ -95,6 +97,9 @@ void TerminalSession::start()
 
     m_exitCode = -1;
     emit exitCodeChanged();
+    // У новой оболочки строка ввода пустая: хвост прошлой не должен попасть
+    // в историю команд как отдельная команда.
+    m_tracker.reset();
     setRunning(true);
     setStatus(QString());
     emit titleChanged();
@@ -131,7 +136,20 @@ void TerminalSession::sendText(const QString &text)
 
 void TerminalSession::write(const QByteArray &data)
 {
-    if (!m_process || data.isEmpty())
+    if (data.isEmpty())
+        return;
+
+    // Команды разбираются до отправки и независимо от процесса: вкладка,
+    // процесс которой уже умер, тоже не должна терять набранное. На
+    // альтернативном экране (vim, htop, less) клавиши — команды приложения,
+    // а не оболочки: такой ввод в историю не идёт.
+    if (!m_screen.alternateScreen()) {
+        const QStringList commands = m_tracker.feed(data);
+        for (const QString &command : std::as_const(commands))
+            emit commandSubmitted(command);
+    }
+
+    if (!m_process)
         return;
     m_process->write(data);
 }
@@ -183,6 +201,13 @@ void TerminalSession::applyOutput(const QByteArray &data)
     if (m_screen.title() != m_lastTitle) {
         m_lastTitle = m_screen.title();
         emit titleChanged();
+    }
+
+    // Переход на альтернативный экран и обратно стирает строку ввода в
+    // неизвестное состояние: накопитель начинает с чистого листа.
+    if (m_screen.alternateScreen() != m_lastAlternateScreen) {
+        m_lastAlternateScreen = m_screen.alternateScreen();
+        m_tracker.reset();
     }
     emit screenChanged();
 }

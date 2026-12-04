@@ -27,6 +27,12 @@ class ProjectSearchModel : public QAbstractListModel
     QML_UNCREATABLE("Provided by ApplicationController")
     Q_PROPERTY(QString rootPath READ rootPath WRITE setRootPath NOTIFY rootPathChanged)
     Q_PROPERTY(QString query READ query WRITE setQuery NOTIFY queryChanged)
+    // Искать регуляркой: в query тогда шаблон, а не подстрока. Регистр не важен —
+    // так же, как у обычного поиска (флаг — только в замене, Options::caseSensitive).
+    Q_PROPERTY(bool regex READ regex WRITE setRegex NOTIFY regexChanged)
+    // Шаблон не разобрался. Панель говорит причину, а не «ничего не найдено»:
+    // иначе человек правит не то место.
+    Q_PROPERTY(QString regexError READ regexError NOTIFY resultChanged)
     Q_PROPERTY(int limit READ limit WRITE setLimit NOTIFY limitChanged)
     Q_PROPERTY(int count READ count NOTIFY countChanged)
     // Совпадений больше, чем влезло в limit: панель пишет «есть ещё».
@@ -62,6 +68,10 @@ public:
     QString query() const { return m_query; }
     void setQuery(const QString &query);
 
+    bool regex() const { return m_regex; }
+    void setRegex(bool on);
+    QString regexError() const { return m_regexError; }
+
     int limit() const { return m_limit; }
     void setLimit(int limit);
 
@@ -76,6 +86,10 @@ public:
     // когда результат выбирают не делегатом, а клавишей — Enter в поле запроса.
     // Номера ролей через границу QML тянуть не надо.
     Q_INVOKABLE QVariantMap rowInfo(int row) const;
+    // Уникальные абсолютные пути файлов текущего результата: по ним работает
+    // «Заменить в найденном» (qml/ProjectSearchPanel.qml) — заменять по всему
+    // проекту без списка страшнее, чем кажется.
+    Q_INVOKABLE QStringList resultPaths() const;
 
 public slots:
     // Перезапустить поиск для текущего query (QML зовёт после паузы).
@@ -86,6 +100,7 @@ public slots:
 signals:
     void rootPathChanged();
     void queryChanged();
+    void regexChanged();
     void limitChanged();
     void countChanged();
     void resultChanged();
@@ -98,6 +113,8 @@ private:
 
     QString m_root;
     QString m_query;
+    bool m_regex = false;
+    QString m_regexError;
     int m_limit = 200;
 
     QVector<ProjectIndex::Match> m_matches;

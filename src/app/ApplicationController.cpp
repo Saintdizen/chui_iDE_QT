@@ -12,6 +12,7 @@
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QProcess>
+#include <QRegularExpression>
 #include <QTextBlock>
 #include <QTextDocument>
 
@@ -319,6 +320,192 @@ bool ApplicationController::saveLspServers(const QVariantList &rows)
 QString ApplicationController::lspSettingsPath() const
 {
     return LspSettings::filePath();
+}
+
+QStringList ApplicationController::dirtyPaths() const
+{
+    QStringList paths;
+    if (!m_documents)
+        return paths;
+    for (int row = 0; row < m_documents->count(); ++row) {
+        const CodeDocument *document = m_documents->documentAt(row);
+        if (document && document->isModified() && !document->filePath().isEmpty())
+            paths.append(document->filePath());
+    }
+    return paths;
+}
+
+// Область замены: либо весь текущий результат поиска, либо один файл
+// («только в этом файле» в панели — обычно активный документ).
+QStringList ApplicationController::replaceScope(const QString &onlyPath) const
+{
+    if (!onlyPath.isEmpty())
+        return {onlyPath};
+    return m_projectSearch ? m_projectSearch->resultPaths() : QStringList();
+}
+
+QVariantMap ApplicationController::replacePreview(const QString &needle,
+                                                  const QString &replacement,
+                                                  bool caseSensitive, bool wholeWord,
+                                                  bool regex, const QString &onlyPath) const
+{
+    QVariantMap answer;
+    if (!m_projectSearch || needle.isEmpty())
+        return answer;
+
+    ProjectReplace::Options options;
+    options.caseSensitive = caseSensitive;
+    options.wholeWord = wholeWord;
+    options.regex = regex;
+
+    // Битый шаблон — пустой план и причина в skipped: панель покажет её вместо
+    // «заменять нечего», иначе человек правит не тот тумблер.
+    if (regex && !QRegularExpression(needle).isValid()) {
+        answer.insert(QStringLiteral("rows"), QVariantList());
+        answer.insert(QStringLiteral("skipped"),
+                      QStringList{QStringLiteral("битый шаблон: %1")
+                                      .arg(QRegularExpression(needle).errorString())});
+        answer.insert(QStringLiteral("files"), 0);
+        answer.insert(QStringLiteral("total"), 0);
+        return answer;
+    }
+
+    // Файлы — из текущего результата поиска, а не обход проекта заново:
+    // человек видит список до замены и точно знает, что попадает под неё.
+    const ProjectReplace::Plan plan =
+        ProjectReplace::plan(m_projectPath, replaceScope(onlyPath), needle,
+                             replacement, options, dirtyPaths());
+
+    QVariantList rows;
+    rows.reserve(plan.files.size());
+    for (const ProjectReplace::FileChange &change : plan.files) {
+        rows.append(QVariantMap{
+            {QStringLiteral("file"), change.file},
+            {QStringLiteral("path"), change.path},
+            {QStringLiteral("line"), change.line},
+            {QStringLiteral("count"), change.count},
+            {QStringLiteral("before"), change.before},
+            {QStringLiteral("after"), change.after},
+        });
+    }
+
+    answer.insert(QStringLiteral("rows"), rows);
+    answer.insert(QStringLiteral("skipped"), QStringList(plan.skipped));
+    answer.insert(QStringLiteral("files"), int(plan.files.size()));
+    answer.insert(QStringLiteral("total"), plan.total);
+    return answer;
+}
+
+QVariantMap ApplicationController::replaceInFound(const QString &needle,
+                                                  const QString &replacement,
+                                                  bool caseSensitive, bool wholeWord,
+                                                  bool regex, const QString &onlyPath)
+{
+    QVariantMap answer;
+    if (!m_projectSearch || needle.isEmpty())
+        return answer;
+
+    ProjectReplace::Options options;
+    options.caseSensitive = caseSensitive;
+    options.wholeWord = wholeWord;
+    options.regex = regex;
+
+    const ProjectReplace::Plan plan =
+        ProjectReplace::plan(m_projectPath, replaceScope(onlyPath), needle,
+                             replacement, options, dirtyPaths());
+    const ProjectReplace::Report report = ProjectReplace::apply(plan);
+
+    // Индекс держит текст файлов в памяти: без сброса следующий поиск
+    // показывал бы строки, которых на диске уже нет.
+    ProjectIndex::invalidate(m_projectPath);
+
+    // Журнал отката — снимки записанных файлов. Пустой ответ журнал не трогает:
+    // если писать было нечего, откатывать всё ещё есть что (прошлую пачку).
+    if (!report.snapshots.isEmpty()) {
+        m_replaceUndo = report.snapshots;
+        emit canUndoReplaceChanged();
+    }
+
+    // Открытые вкладки: в план не попали файлы с несохранёнными правками, поэтому
+    // перечитать остальные безопасно — иначе редактор показывал бы старый текст.
+    for (const QString &path : report.written) {
+        if (CodeDocument *document = documentByPath(path))
+            document->reload();
+    }
+    // Запись файлов меняет рабочее дерево — буквы в проводнике должны совпасть.
+    if (m_fileTree)
+        m_fileTree->refreshGitStatus();
+
+    QString summary;
+    if (report.replaced == 0 && report.failed.isEmpty())
+        summary = QStringLiteral("заменять было нечего");
+    else
+        summary = QStringLiteral("заменено %1 в %2 файлах")
+                      .arg(report.replaced)
+                      .arg(report.files);
+    if (!report.failed.isEmpty()) {
+        summary += QStringLiteral(" · не вышло: %1")
+                       .arg(report.failed.join(QStringLiteral("; ")));
+    }
+    postStatus(summary);
+
+    answer.insert(QStringLiteral("files"), report.files);
+    answer.insert(QStringLiteral("replaced"), report.replaced);
+    answer.insert(QStringLiteral("failed"), QStringList(report.failed));
+    answer.insert(QStringLiteral("summary"), summary);
+
+    // Строки результата после замены устарели: свежий проход покажет, что
+    // действительно осталось в файлах.
+    m_projectSearch->search();
+    return answer;
+}
+
+QVariantMap ApplicationController::undoReplace()
+{
+    QVariantMap answer;
+    if (m_replaceUndo.isEmpty()) {
+        answer.insert(QStringLiteral("files"), 0);
+        answer.insert(QStringLiteral("restored"), QStringList());
+        answer.insert(QStringLiteral("skipped"), QStringList());
+        answer.insert(QStringLiteral("summary"), QStringLiteral("отменять нечего"));
+        return answer;
+    }
+
+    const ProjectReplace::UndoReport report = ProjectReplace::undo(m_replaceUndo, dirtyPaths());
+    // Журнал одноразовый: после откатa файлы снова «до», и повторный откат
+    // вернул бы «до» поверх чего-то другого — это уже не отмена.
+    m_replaceUndo.clear();
+    emit canUndoReplaceChanged();
+
+    // Индекс держит текст файлов в памяти — без сброса следующий поиск
+    // показывал бы строки, которых на диске уже нет.
+    ProjectIndex::invalidate(m_projectPath);
+    for (const QString &path : report.restored) {
+        if (CodeDocument *document = documentByPath(path))
+            document->reload();
+    }
+    if (m_fileTree)
+        m_fileTree->refreshGitStatus();
+
+    QString summary;
+    if (report.files == 0)
+        summary = QStringLiteral("откат невозможен: файлы изменились после замены");
+    else
+        summary = QStringLiteral("откат: возвращено файлов — %1").arg(report.files);
+    if (!report.skipped.isEmpty())
+        summary += QStringLiteral(" · не тронуто: %1")
+                       .arg(report.skipped.join(QStringLiteral("; ")));
+    postStatus(summary);
+
+    answer.insert(QStringLiteral("files"), report.files);
+    answer.insert(QStringLiteral("restored"), QStringList(report.restored));
+    answer.insert(QStringLiteral("skipped"), QStringList(report.skipped));
+    answer.insert(QStringLiteral("summary"), summary);
+
+    // Строки результата после отката устарели.
+    if (m_projectSearch)
+        m_projectSearch->search();
+    return answer;
 }
 
 ApplicationController::~ApplicationController() = default;

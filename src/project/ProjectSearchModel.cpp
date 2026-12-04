@@ -2,6 +2,7 @@
 
 #include <QDir>
 #include <QFutureWatcher>
+#include <QRegularExpression>
 #include <QtConcurrent/QtConcurrentRun>
 
 ProjectSearchModel::ProjectSearchModel(QObject *parent)
@@ -60,6 +61,18 @@ QVariantMap ProjectSearchModel::rowInfo(int row) const
     };
 }
 
+QStringList ProjectSearchModel::resultPaths() const
+{
+    // Один файл — один путь: совпадений в нём обычно несколько, а замена
+    // идёт по файлу целиком, не по строке.
+    QStringList paths;
+    for (const QString &path : m_paths) {
+        if (!paths.contains(path))
+            paths.append(path);
+    }
+    return paths;
+}
+
 void ProjectSearchModel::setRootPath(const QString &path)
 {
     const QString clean = path.isEmpty() ? QString() : QDir(path).absolutePath();
@@ -88,12 +101,37 @@ void ProjectSearchModel::setLimit(int limit)
     emit limitChanged();
 }
 
+void ProjectSearchModel::setRegex(bool on)
+{
+    if (on == m_regex)
+        return;
+    m_regex = on;
+    m_regexError.clear();
+    emit regexChanged();
+}
+
 void ProjectSearchModel::search()
 {
     const QString query = m_query.trimmed();
     if (m_root.isEmpty() || query.isEmpty()) {
         clear();
         return;
+    }
+
+    // Битый шаблон: говорим причину и не идём по дереву — поиск всё равно
+    // ничего бы не нашёл, а проход стоит секунды.
+    if (m_regex && !QRegularExpression(query).isValid()) {
+        const QString why = QRegularExpression(query).errorString();
+        clear();
+        if (m_regexError != why) {
+            m_regexError = why;
+            emit resultChanged();
+        }
+        return;
+    }
+    if (!m_regexError.isEmpty()) {
+        m_regexError.clear();
+        emit resultChanged();
     }
 
     // Новый запрос делает прежний результат устаревшим, даже если старый поиск
@@ -133,6 +171,9 @@ void ProjectSearchModel::launch(const QString &query)
     const int generation = m_generation;
     const QString root = m_root;
     const int limit = m_limit;
+    // Флаг берётся сейчас: переключённый во время прохода тумблер относится
+    // к следующему запуску, а не к этому.
+    const bool regex = m_regex;
 
     m_searching = true;
     m_pendingRestart = false;
@@ -159,8 +200,14 @@ void ProjectSearchModel::launch(const QString &query)
             });
     // Проход идёт вне UI-потока: индексация холодного дерева занимает секунды,
     // а окно всё это время должно рисоваться.
-    watcher->setFuture(QtConcurrent::run([root, query, limit]() {
-        return ProjectIndex::search(root, query, QString(), limit);
+    watcher->setFuture(QtConcurrent::run([root, query, limit, regex]() {
+        if (!regex)
+            return ProjectIndex::search(root, query, QString(), limit);
+        // Регистр не важен по умолчанию: так же ведут себя подстрочный поиск
+        // и замена (там это отдельный тумблер).
+        return ProjectIndex::searchRegex(
+            root, QRegularExpression(query, QRegularExpression::CaseInsensitiveOption),
+            QString(), limit);
     }));
 }
 

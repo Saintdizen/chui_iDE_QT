@@ -4,6 +4,7 @@
 #include <QtCore/QObject>
 #include <QtCore/QString>
 
+#include "CommandLineTracker.h"
 #include "VtScreen.h"
 
 class TerminalProcess;
@@ -71,6 +72,9 @@ signals:
     void statusTextChanged();
     void screenChanged();
     void bell();
+    // Набранная и отправленная Enter команда: панель кладёт её в историю.
+    // Источник — write(), поэтому вставка из буфера тоже попадает сюда.
+    void commandSubmitted(const QString &command);
 
 private:
     void applyOutput(const QByteArray &data);
@@ -79,6 +83,10 @@ private:
     void setRunning(bool running);
 
     VtScreen m_screen;
+    // Накопитель строки ввода: оболочка по своей истории не спросится.
+    CommandLineTracker m_tracker;
+    // Был ли прошлый вывод на альтернативном экране: переход его сбрасывает.
+    bool m_lastAlternateScreen = false;
     TerminalProcess *m_process = nullptr;
     QString m_workingDirectory;
     QString m_shell;

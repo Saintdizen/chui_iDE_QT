@@ -13,6 +13,7 @@
 // выбором модели, а глубина ограничивается max_tokens (пресеты в настройках).
 // Без ключа и без своей базы панель не молчит: на вопрос приходит подсказка,
 // как её подключить.
+#include "ai/AiBalance.h"
 #include "ai/AiSettings.h"
 #include "ai/ChatUsage.h"
 
@@ -73,11 +74,12 @@ class ChatController : public QAbstractListModel
     // Id моделей, которые реально ответил {base}/models — заполняется проверкой связи.
     Q_PROPERTY(QStringList availableModels READ availableModels NOTIFY availableModelsChanged)
     Q_PROPERTY(QString statusText READ statusText NOTIFY statusTextChanged)
-    // Стадия агентского хода для селектора в композере: idle | thinking |
-    // tool | answer. statusText — свободный текст («шаг 3 · edit_file»),
-    // а стадия нужна структурой: по ней видно, чем ход занят сейчас, и не
-    // встал ли он на паузе ask_user. Живёт в модели, а не в QML: стадию
-    // ставят те же места, что и busy, иначе они бы разъезжались.
+    // Стадия агентского хода для статусбара (qml/StatusBar.qml): idle |
+    // thinking | tool | answer. statusText — свободный текст («edit_file ·
+    // 1200 ток.») без номера шага: номер остался в ленте. Стадия нужна
+    // структурой: по ней видно, чем ход занят сейчас, и не встал ли он на
+    // паузе ask_user. Живёт в модели, а не в QML: стадию ставят те же
+    // места, что и busy, иначе они бы разъезжались.
     Q_PROPERTY(QString turnPhase READ turnPhase NOTIFY turnPhaseChanged)
     // true, пока агент ждёт ответа на ask_user: ход приостановлен, busy = false,
     // а композер подсказывает, что ответ можно дать в карточке вопроса.
@@ -89,6 +91,15 @@ class ChatController : public QAbstractListModel
     // вложения ≈ 170». Считается в ChatUsage, а не в QML: формат должен
     // совпадать с строкой шага и с логом.
     Q_PROPERTY(QString turnUsageText READ turnUsageText NOTIFY turnUsageChanged)
+    // Остаток на счёте провайдера (GET {base}/user/balance — так умеет DeepSeek).
+    // Пустая строка — сервер такого запроса не знает или его ещё не спрашивали.
+    // Цену за миллион токенов не считаем: провайдер уже посчитал её сам, а
+    // выдуманные ставки разошлись бы с его счётом.
+    Q_PROPERTY(QString balanceText READ balanceText NOTIFY balanceChanged)
+    // Пояснение к остатку: «спрашиваю…», ошибка связи или «сервер не отдаёт
+    // остаток». Пустая строка — всё в порядке.
+    Q_PROPERTY(QString balanceNote READ balanceNote NOTIFY balanceChanged)
+    Q_PROPERTY(bool balanceBusy READ balanceBusy NOTIFY balanceChanged)
 
 public:
     enum Roles {
@@ -174,6 +185,11 @@ public:
     Q_INVOKABLE void setSettingsNote(const QString &note);
     QString statusText() const { return m_statusText; }
     QString turnPhase() const { return m_turnPhase; }
+    // Готовая строка остатка (см. AiBalance::format) — в окне «Информация
+    // о сессии» рядом с токенами хода.
+    QString balanceText() const { return AiBalance::format(m_balance); }
+    QString balanceNote() const { return m_balanceNote; }
+    bool balanceBusy() const { return m_balanceBusy; }
 
     // Одна точка сохранения: диалог настроек собирает поля и отдаёт разом,
     // чтобы ключ не писался на диск на каждый символ.
@@ -184,6 +200,10 @@ public:
                                    double temperature);
     // GET {base}/models — дешёвый способ узнать, что ключ и URL живые.
     Q_INVOKABLE void testConnection();
+    // GET {base}/user/balance — остаток на счёте. Спрашивается по требованию
+    // (окно «Информация о сессии» открыли, кнопка «Обновить»), а не фоном:
+    // у Ollama и llama.cpp такого запроса нет, и каждый ход давал бы 404.
+    Q_INVOKABLE void refreshBalance();
 
     // contextName/contextText — активный файл: уходит перед вопросом отдельным
     // блоком, чтобы модель видела код. Пустые строки — вопрос без контекста.
@@ -241,6 +261,7 @@ signals:
     void projectRootChanged();
     void promptPendingChanged();
     void turnUsageChanged();
+    void balanceChanged();
 
 private:
     struct Message
@@ -364,6 +385,7 @@ private:
     void removeEmptyAnswerRow();
     void finishAnswerRow();
     void handleProbe(QNetworkReply *reply);
+    void handleBalance(QNetworkReply *reply);
 
     // Вызовы инструментов одного шага идут по очереди: run_command асинхронный,
     // поэтому следующий стартует уже из его finished, а UI-поток не блокируется.
@@ -467,6 +489,13 @@ private:
     QNetworkAccessManager *m_network = nullptr;
     QNetworkReply *m_reply = nullptr;
     QNetworkReply *m_probe = nullptr;
+    // Остаток на счёте: последний удачный ответ, пояснение к нему (ошибка
+    // связи пишется сюда, а не в settingsNote: окно про сессию, не про ключ)
+    // и признак «запрос в полёте» — кнопка «Обновить» по нему гаснет.
+    QNetworkReply *m_balanceReply = nullptr;
+    AiBalance::Info m_balance;
+    QString m_balanceNote;
+    bool m_balanceBusy = false;
     QVector<Message> m_messages;
     AiSettings m_settings;
     QString m_statusText;

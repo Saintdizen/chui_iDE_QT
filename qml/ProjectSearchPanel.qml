@@ -20,6 +20,22 @@ Rectangle {
     property var controller: null
     property var searchModel: controller ? controller.projectSearch : null
 
+    // ── Замена по найденному ────────────────────────────────────────────────
+    // Список файлов — текущий результат поиска, а не обход проекта заново:
+    // человек видит, куда попадёт замена, ещё до подтверждения (диалог с
+    // диффом). Всё опасное — кодировки, права, атомарность — в C++
+    // (ProjectReplace).
+    property string replaceText: ""
+    property bool replaceCaseSensitive: false
+    property bool replaceWholeWord: false
+    // «Только в этом файле»: область замены — активный документ, а не весь
+    // текущий результат поиска.
+    property bool replaceOnlyThisFile: false
+    property var previewRows: []
+    property var previewSkipped: []
+    // Итог последней замены: «заменено 12 в 3 файлах» — живёт под сводкой.
+    property string replaceNote: ""
+
     // Совпадение выбрано: абсолютный путь и номер строки с 1.
     signal activated(string path, int line)
     // Панель просят закрыть (×, Esc) — вернуть дерево проекта.
@@ -36,6 +52,14 @@ Rectangle {
             searchModel.search()
     }
 
+    // Путь активного документа — область для «только в этом файле». Пустой —
+    // нет открытого файла, и тогда область остаётся шириной в результат поиска.
+    function activeFilePath() {
+        if (!panel.controller || !panel.controller.activeDocument)
+            return ""
+        return panel.controller.activeDocument.filePath || ""
+    }
+
     function activateRow(row) {
         if (!searchModel || row < 0 || row >= searchModel.count)
             return
@@ -49,6 +73,56 @@ Rectangle {
     // курсор в нём, а строки остались с прошлого поиска. Отдельный запуск тут
     // не нужен: на изменение text сработает свой же дребезг (а если запрос не
     // менялся, строки и так на месте — лишний проход по индексу не нужен).
+    // План замены: что и в каких строках поменяется. Возвращает количество
+    // замен — диалог по нему решает, есть ли что подтверждать.
+    function openReplacePreview() {
+        if (!panel.controller || !panel.searchModel
+                || panel.searchModel.query.trim().length === 0)
+            return 0
+        const preview = panel.controller.replacePreview(panel.searchModel.query,
+                                                        panel.replaceText,
+                                                        panel.replaceCaseSensitive,
+                                                        panel.replaceWholeWord,
+                                                        panel.searchModel.regex,
+                                                        panel.replaceOnlyThisFile
+                                                            ? panel.activeFilePath() : "")
+        panel.previewRows = preview.rows || []
+        panel.previewSkipped = preview.skipped || []
+        panel.replaceNote = ""
+        const total = preview.total || 0
+        if (total > 0)
+            replaceDialog.open()
+        else
+            panel.replaceNote = panel.previewSkipped.length > 0
+                ? qsTr("Заменять нечего: %1").arg(panel.previewSkipped[0])
+                : qsTr("В найденном нет этого текста")
+        return total
+    }
+
+    // Подтвердили — пишем. План на сервере строится заново (между показом и
+    // подтверждением файл мог измениться), поэтому счёт замен может отличаться.
+    function applyReplace() {
+        if (!panel.controller || !panel.searchModel)
+            return
+        const result = panel.controller.replaceInFound(panel.searchModel.query,
+                                                       panel.replaceText,
+                                                       panel.replaceCaseSensitive,
+                                                       panel.replaceWholeWord,
+                                                       panel.searchModel.regex,
+                                                       panel.replaceOnlyThisFile
+                                                           ? panel.activeFilePath() : "")
+        panel.replaceNote = result.summary || ""
+        panel.previewRows = []
+        panel.previewSkipped = []
+    }
+
+    function previewTotal() {
+        let total = 0
+        for (let i = 0; i < panel.previewRows.length; ++i)
+            total += panel.previewRows[i].count
+        return total
+    }
+
     function openPanel() {
         if (!searchModel)
             return
@@ -158,6 +232,40 @@ Rectangle {
                 }
             }
 
+            // Регулярка: запрос — это шаблон, а не подстрока. Тот же тумблер
+            // работает и для замены (захваты \1…\9 в поле «Заменить на…»).
+            ToolButton {
+                id: regexButton
+                implicitWidth: 24
+                implicitHeight: 24
+                Layout.alignment: Qt.AlignVCenter
+                checkable: true
+                checked: panel.searchModel ? panel.searchModel.regex : false
+                onToggled: {
+                    if (!panel.searchModel)
+                        return
+                    panel.searchModel.regex = checked
+                    panel.runSearch()
+                }
+                ToolTip.text: qsTr("Регулярное выражение")
+                ToolTip.visible: hovered
+                contentItem: Text {
+                    text: ".*"
+                    font.pixelSize: 11
+                    font.bold: regexButton.checked
+                    color: regexButton.checked ? Theme.textHover : Theme.textDim
+                    horizontalAlignment: Text.AlignHCenter
+                    verticalAlignment: Text.AlignVCenter
+                }
+                background: Rectangle {
+                    radius: Theme.radius
+                    color: regexButton.checked ? Theme.control
+                         : (regexButton.hovered ? Theme.hover : "transparent")
+                    border.width: 1
+                    border.color: regexButton.checked ? Theme.accent : Theme.border
+                }
+            }
+
             // Закрыть панель и вернуться к дереву проекта.
             ToolButton {
                 id: closeButton
@@ -182,6 +290,159 @@ Rectangle {
             }
         }
 
+        // Строка замены: нужна только когда есть что искать — пустое поле
+        // на каждом поиске только отвлекало бы.
+        RowLayout {
+            Layout.fillWidth: true
+            Layout.leftMargin: 6
+            Layout.rightMargin: 6
+            Layout.bottomMargin: 2
+            spacing: 4
+            visible: panel.searchModel && panel.searchModel.query.trim().length > 0
+
+            TextField {
+                id: replaceField
+                Layout.fillWidth: true
+                Layout.alignment: Qt.AlignVCenter
+                Layout.preferredHeight: 24
+                placeholderText: qsTr("Заменить на…")
+                placeholderTextColor: Theme.placeholderText
+                color: Theme.text
+                font.pixelSize: 12
+                selectByMouse: true
+                leftPadding: 8
+                rightPadding: 8
+                topPadding: 0
+                bottomPadding: 0
+                verticalAlignment: TextInput.AlignVCenter
+                text: panel.replaceText
+                onTextChanged: panel.replaceText = text
+
+                background: Rectangle {
+                    radius: Theme.radius
+                    color: Theme.surface
+                    border.width: 1
+                    border.color: replaceField.activeFocus ? Theme.accent : Theme.border
+                }
+            }
+
+            // Два тумблера в стиле пилюль: регистр и целое слово. Значение
+            // применяется к плану, а не к уже показанному результату поиска:
+            // искать по проекту регистр не учитывает всегда.
+            ToolButton {
+                id: caseButton
+                implicitWidth: 24
+                implicitHeight: 24
+                Layout.alignment: Qt.AlignVCenter
+                checkable: true
+                checked: panel.replaceCaseSensitive
+                onToggled: panel.replaceCaseSensitive = checked
+                ToolTip.text: qsTr("Учитывать регистр")
+                ToolTip.visible: hovered
+                contentItem: Text {
+                    text: "Aa"
+                    font.pixelSize: 11
+                    font.bold: caseButton.checked
+                    color: caseButton.checked ? Theme.textHover : Theme.textDim
+                    horizontalAlignment: Text.AlignHCenter
+                    verticalAlignment: Text.AlignVCenter
+                }
+                background: Rectangle {
+                    radius: Theme.radius
+                    color: caseButton.checked ? Theme.control
+                         : (caseButton.hovered ? Theme.hover : "transparent")
+                    border.width: 1
+                    border.color: caseButton.checked ? Theme.accent : Theme.border
+                }
+            }
+
+            ToolButton {
+                id: wordButton
+                implicitWidth: 24
+                implicitHeight: 24
+                Layout.alignment: Qt.AlignVCenter
+                checkable: true
+                checked: panel.replaceWholeWord
+                onToggled: panel.replaceWholeWord = checked
+                ToolTip.text: qsTr("Только целые слова")
+                ToolTip.visible: hovered
+                contentItem: Text {
+                    text: "W"
+                    font.pixelSize: 11
+                    font.bold: wordButton.checked
+                    color: wordButton.checked ? Theme.textHover : Theme.textDim
+                    horizontalAlignment: Text.AlignHCenter
+                    verticalAlignment: Text.AlignVCenter
+                }
+                background: Rectangle {
+                    radius: Theme.radius
+                    color: wordButton.checked ? Theme.control
+                         : (wordButton.hovered ? Theme.hover : "transparent")
+                    border.width: 1
+                    border.color: wordButton.checked ? Theme.accent : Theme.border
+                }
+            }
+
+            // «Только в этом файле»: пачка правок в один файл — самый частый
+            // случай после «поправить здесь». Без открытого файла тумблер
+            // неактивен: сужать не до чего.
+            CheckBox {
+                id: onlyFileBox
+                implicitHeight: 24
+                padding: 0
+                spacing: 4
+                text: qsTr("в файле")
+                font.pixelSize: 10
+                checked: panel.replaceOnlyThisFile
+                enabled: panel.activeFilePath().length > 0
+                onToggled: panel.replaceOnlyThisFile = checked
+                ToolTip.text: qsTr("Заменить только в открытом файле")
+                ToolTip.visible: hovered
+            }
+
+            AppButton {
+                text: qsTr("Заменить…")
+                implicitHeight: 24
+                enabled: !!panel.controller && panel.searchModel
+                         && panel.searchModel.count > 0
+                onClicked: panel.openReplacePreview()
+            }
+
+            // Откат последней замены: журнал «до» живёт в памяти сеанса
+            // (ApplicationController), поэтому кнопка есть только пока есть что
+            // откатывать. Ctrl+Z в редакторе здесь не помог бы: пачка пишется
+            // в файлы, минуя историю вкладок.
+            AppButton {
+                id: undoReplaceButton
+                text: qsTr("Отменить")
+                implicitHeight: 24
+                visible: !!panel.controller && panel.controller.canUndoReplace
+                ToolTip.text: qsTr("Вернуть файлы к тексту до последней замены")
+                ToolTip.visible: hovered
+                onClicked: {
+                    if (!panel.controller)
+                        return
+                    const result = panel.controller.undoReplace()
+                    panel.replaceNote = result.summary || ""
+                    panel.previewRows = []
+                    panel.previewSkipped = []
+                }
+            }
+        }
+
+        // Итог последней замены: «заменено 12 в 3 файлах · не вышло: …».
+        Label {
+            Layout.fillWidth: true
+            Layout.leftMargin: 10
+            Layout.rightMargin: 10
+            Layout.bottomMargin: 4
+            visible: text.length > 0
+            text: panel.replaceNote
+            color: Theme.textSecondary
+            font.pixelSize: 10
+            wrapMode: Text.WordWrap
+        }
+
         // Строка состояния поиска: сколько нашлось / что происходит. Без неё
         // пустой список не отличить от «ещё ищу» и «совпадений больше лимита».
         Label {
@@ -201,6 +462,8 @@ Rectangle {
                     return qsTr("Ищу…")
                 if (panel.searchModel.query.trim().length === 0)
                     return qsTr("Ctrl+Shift+F — поиск по проекту")
+                if (panel.searchModel.regexError.length > 0)
+                    return qsTr("Шаблон не разобрался: %1").arg(panel.searchModel.regexError)
                 if (panel.searchModel.count === 0)
                     return qsTr("Ничего не найдено")
                 let text = qsTr("Совпадений: %1").arg(panel.searchModel.count)
@@ -301,6 +564,118 @@ Rectangle {
                 wrapMode: Text.WordWrap
             }
         }
+    }
+
+    // Подтверждение замены: до записи видно «до → после» и что останется
+    // нетронутым. Ctrl+Z в редакторе пачку не откатит — для неё есть кнопка
+    // «Отменить» в панели (журнал снимков в ApplicationController).
+    AppDialog {
+        id: replaceDialog
+        title: qsTr("Заменить в найденном?")
+        acceptText: qsTr("Заменить")
+        cancelText: qsTr("Отмена")
+        danger: true
+        implicitWidth: 560
+        implicitHeight: 460
+        acceptEnabled: panel.previewRows.length > 0
+
+        ColumnLayout {
+            anchors.fill: parent
+            anchors.margins: 12
+            spacing: 8
+
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("%1 замен в %2 файлах. Файлы пишутся на диск: Ctrl+Z в редакторе "
+                           + "это не откатит, но последнюю замену можно вернуть кнопкой "
+                           + "«Отменить» в панели.")
+                          .arg(panel.previewTotal())
+                          .arg(panel.previewRows.length)
+                color: Theme.textSecondary
+                font.pixelSize: 11
+                wrapMode: Text.WordWrap
+            }
+
+            ListView {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                clip: true
+                spacing: 6
+                model: panel.previewRows
+                boundsBehavior: Flickable.StopAtBounds
+                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+                delegate: Rectangle {
+                    id: changeCard
+                    required property var modelData
+                    width: ListView.view ? ListView.view.width : 0
+                    implicitHeight: cardColumn.implicitHeight + 14
+                    radius: Theme.radius
+                    color: Theme.panel
+                    border.width: 1
+                    border.color: Theme.border
+
+                    ColumnLayout {
+                        id: cardColumn
+                        anchors.fill: parent
+                        anchors.margins: 7
+                        spacing: 2
+
+                        Label {
+                            Layout.fillWidth: true
+                            text: changeCard.modelData.file + ":" + changeCard.modelData.line
+                                  + " · " + qsTr("замен: %1").arg(changeCard.modelData.count)
+                            color: Theme.textTertiary
+                            font.pixelSize: 10
+                            elide: Text.ElideMiddle
+                        }
+
+                        Label {
+                            Layout.fillWidth: true
+                            text: "- " + changeCard.modelData.before
+                            color: Theme.deleted
+                            font.family: Theme.monoFont
+                            font.pixelSize: 11
+                            elide: Text.ElideRight
+                            textFormat: Text.PlainText
+                        }
+
+                        Label {
+                            Layout.fillWidth: true
+                            text: "+ " + changeCard.modelData.after
+                            color: Theme.added
+                            font.family: Theme.monoFont
+                            font.pixelSize: 11
+                            elide: Text.ElideRight
+                            textFormat: Text.PlainText
+                        }
+                    }
+                }
+            }
+
+            // Строки результата обрезаны лимитом панели: об этом честно сказано,
+            // иначе «заменил во всём проекте» оказалось бы неправдой.
+            Label {
+                Layout.fillWidth: true
+                visible: panel.searchModel && panel.searchModel.more
+                text: qsTr("Показаны не все совпадения: заменятся только файлы из списка — "
+                           + "сузьте запрос.")
+                color: Theme.warning
+                font.pixelSize: 10
+                wrapMode: Text.WordWrap
+            }
+
+            Label {
+                Layout.fillWidth: true
+                visible: panel.previewSkipped.length > 0
+                text: qsTr("Не будет тронуто: ") + panel.previewSkipped.join("; ")
+                color: Theme.warning
+                font.pixelSize: 10
+                wrapMode: Text.WordWrap
+            }
+        }
+
+        onAccepted: panel.applyReplace()
     }
 
     // Пауза набора: проход по дереву стоит секунды на холодном индексе.

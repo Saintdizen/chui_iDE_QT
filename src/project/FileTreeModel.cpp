@@ -1,11 +1,17 @@
 #include "project/FileTreeModel.h"
 
+#include "project/GitStatus.h"
+
 #include <QDir>
 #include <QDirIterator>
 #include <QFileInfo>
+#include <QFutureWatcher>
 #include <QThread>
+#include <QTimer>
+#include <QtConcurrent/QtConcurrentRun>
 #include <QFile>
 #include <QDesktopServices>
+#include <QSet>
 #include <QUrl>
 #include <QLocale>
 
@@ -15,6 +21,11 @@ namespace {
 // нажатие клавиши — интерфейс замирает.
 constexpr int kFilterVisitBudget = 2000;
 constexpr int kFilterMaxDepth = 8;
+// Пауза перед пересчётом статуса по событию от .git: checkout трогает index,
+// HEAD и ссылку ветки по очереди, а таймер с одним выстрелом гасит серию
+// в один `git status`. git пишет index одним переименованием, так что дольше
+// этой паузы ждать нечего.
+constexpr int kGitWatchDelay = 150;
 } // namespace
 
 FileTreeModel::FileTreeModel(QObject *parent)
@@ -70,6 +81,13 @@ void FileTreeModel::setRootPath(const QString &path)
     if (m_rootPath == path)
         return;
     m_rootPath = path;
+    // Пометки прошлого проекта к новому корню отношения не имеют: до ответа
+    // git в дереве не должно быть чужих букв.
+    m_gitStatus.clear();
+    m_gitSummary.clear();
+    ++m_gitRevision;
+    emit gitStatusChanged();
+
     // setRootPath асинхронный: строки придут после directoryLoaded.
     m_fs->setRootPath(path);
 
@@ -77,6 +95,87 @@ void FileTreeModel::setRootPath(const QString &path)
     endFilterChange(QSortFilterProxyModel::Direction::Rows);
     emit rootPathChanged();
     emit projectIndexChanged();
+    scheduleGitRefresh(0);
+
+    // Внешние правки репозитория (git add/checkout/commit из терминала) не
+    // проходят через модель — о них сообщает наблюдение за .git.
+    if (!m_gitWatcher) {
+        m_gitWatcher = new GitStatus::Watcher(this);
+        connect(m_gitWatcher, &GitStatus::Watcher::changed, this,
+                [this] { scheduleGitRefresh(kGitWatchDelay); });
+    }
+    m_gitWatcher->setRoot(path);
+}
+
+void FileTreeModel::scheduleGitRefresh(int delayMs)
+{
+    if (!m_gitDelay) {
+        m_gitDelay = new QTimer(this);
+        m_gitDelay->setSingleShot(true);
+        connect(m_gitDelay, &QTimer::timeout, this, &FileTreeModel::refreshGitStatus);
+    }
+    m_gitDelay->start(delayMs);
+}
+
+void FileTreeModel::refreshGitStatus()
+{
+    if (m_rootPath.isEmpty())
+        return;
+    // Состав наблюдений сверяется с диском и здесь: пока модель жила без
+    // репозитория, смотреть надо было за корнем, а теперь, возможно, за .git.
+    if (m_gitWatcher)
+        m_gitWatcher->setRoot(m_rootPath);
+    // git уже думает: второй процесс не запускаем, но после ответа нужен
+    // ещё один проход — иначе правка, сделанная во время счёта, потерялась бы.
+    if (m_gitBusy) {
+        m_gitPending = true;
+        return;
+    }
+
+    m_gitBusy = true;
+    const QString root = m_rootPath;
+    auto *watcher = new QFutureWatcher<QHash<QString, QString>>(this);
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, root] {
+        const QHash<QString, QString> statuses = watcher->result();
+        watcher->deleteLater();
+        m_gitBusy = false;
+        // Пока git считал, проект могли сменить: чужой ответ не применяем.
+        if (root == m_rootPath) {
+            // Ответ git меняет только буквы у строк, поэтому видам хватает
+            // dataChanged по затронутым путям (роль gitStatus): так строки
+            // перерисовываются без пересчёта всех привязок делегата — а
+            // пересчёт в момент перестройки дерева (layoutChanged от
+            // QFileSystemModel) и давал чужие строки в проводнике.
+            QSet<QString> touched;
+            touched.reserve(m_gitStatus.size() + statuses.size());
+            for (auto it = m_gitStatus.cbegin(); it != m_gitStatus.cend(); ++it)
+                touched.insert(it.key());
+            for (auto it = statuses.cbegin(); it != statuses.cend(); ++it) {
+                if (m_gitStatus.value(it.key()) != it.value())
+                    touched.insert(it.key());
+            }
+
+            m_gitStatus = statuses;
+            m_gitSummary = GitStatus::summary(statuses);
+            ++m_gitRevision;
+            emit gitStatusChanged();
+
+            for (const QString &path : touched) {
+                const QModelIndex src = m_fs->index(path);
+                if (!src.isValid())
+                    continue;
+                const QModelIndex row = mapFromSource(src);
+                if (!row.isValid())
+                    continue;
+                emit dataChanged(row, row, {GitStatusRole});
+            }
+        }
+        if (m_gitPending) {
+            m_gitPending = false;
+            refreshGitStatus();
+        }
+    });
+    watcher->setFuture(QtConcurrent::run([root] { return GitStatus::read(root); }));
 }
 
 void FileTreeModel::setFilterText(const QString &text)
@@ -157,6 +256,34 @@ int FileTreeModel::columnCount(const QModelIndex &parent) const
 {
     Q_UNUSED(parent);
     return 1;
+}
+
+QHash<int, QByteArray> FileTreeModel::roleNames() const
+{
+    // Роли источника (fileName, filePath, fileIcon…) сохраняются: по ним
+    // делегат берёт имя и путь, а git-пометку, признак папки и размер
+    // добавляет эта модель.
+    QHash<int, QByteArray> roles = QSortFilterProxyModel::roleNames();
+    roles.insert(GitStatusRole, QByteArrayLiteral("gitStatus"));
+    roles.insert(IsDirRole, QByteArrayLiteral("isDir"));
+    roles.insert(SizeTextRole, QByteArrayLiteral("sizeText"));
+    return roles;
+}
+
+QVariant FileTreeModel::data(const QModelIndex &index, int role) const
+{
+    if (!index.isValid())
+        return {};
+    switch (role) {
+    case GitStatusRole:
+        return m_gitStatus.value(pathOf(index));
+    case IsDirRole:
+        return isDir(index);
+    case SizeTextRole:
+        return sizeText(index);
+    default:
+        return QSortFilterProxyModel::data(index, role);
+    }
 }
 
 QModelIndex FileTreeModel::sourceOf(const QModelIndex &proxyIndex) const
@@ -240,6 +367,9 @@ QVariantMap FileTreeModel::rowInfoByPath(const QString &path) const
         return m;
     m.insert(QStringLiteral("valid"), true);
     m.insert(QStringLiteral("isDir"), QFileInfo(path).isDir());
+    // Статус git берём тем же путём, что и дерево: QML вправе спросить
+    // строку по пути, не вытаскивая индекс из TreeView.
+    m.insert(QStringLiteral("gitStatus"), m_gitStatus.value(path));
     return m;
 }
 
@@ -363,6 +493,9 @@ void FileTreeModel::createFolder(const QModelIndex &parentIndex, const QString &
 
     refreshDir(dir);
     emit itemCreated(target);
+    // Новый файл — неотслеживаемый: буква «?» в дереве должна появиться без
+    // ручного обновления (пауза — чтобы пачка правок не стоила пачки git).
+    scheduleGitRefresh(300);
 }
 
 void FileTreeModel::createFile(const QModelIndex &parentIndex, const QString &name)
@@ -386,6 +519,7 @@ void FileTreeModel::createFile(const QModelIndex &parentIndex, const QString &na
 
     refreshDir(dir);
     emit itemCreated(target);
+    scheduleGitRefresh(300);
 }
 
 bool FileTreeModel::lessThan(const QModelIndex &left, const QModelIndex &right) const
@@ -412,10 +546,16 @@ QVariantMap FileTreeModel::rowInfo(const QModelIndex &idx) const
     if (!src.isValid())
         return m;
 
+    const bool isDir = m_fs->isDir(src);
+    const QString path = m_fs->filePath(src);
+
     m.insert(QStringLiteral("valid"), true);
-    m.insert(QStringLiteral("isDir"), m_fs->isDir(src));
-    m.insert(QStringLiteral("path"), m_fs->filePath(src));
+    m.insert(QStringLiteral("isDir"), isDir);
+    m.insert(QStringLiteral("path"), path);
     m.insert(QStringLiteral("name"), m_fs->fileName(src));
+    // Git-статус строки: буква у файла, «*» у каталога с изменениями внутри.
+    // Пустая строка — чисто (или не репозиторий) — делегат ничего не рисует.
+    m.insert(QStringLiteral("gitStatus"), m_gitStatus.value(path));
     return m;
 }
 
@@ -465,6 +605,7 @@ void FileTreeModel::rename(const QModelIndex &item, const QString &newName)
         refreshDir(QFileInfo(newPath).absolutePath());
 
     emit itemRenamed(oldPath, newPath);
+    scheduleGitRefresh(300);
 }
 
 bool FileTreeModel::removeItem(const QModelIndex &item)
@@ -482,6 +623,7 @@ bool FileTreeModel::removeItem(const QModelIndex &item)
     refreshDir(QFileInfo(path).absolutePath());
 
     emit itemRemoved(path);
+    scheduleGitRefresh(300);
     return true;
 }
 

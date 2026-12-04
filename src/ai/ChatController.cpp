@@ -128,6 +128,15 @@ constexpr int kSyncMarkdownLimit = 1024;
 constexpr int kCommandDefaultTimeoutMs = 60000;
 constexpr int kCommandMaxTimeoutMs = 120000;
 
+// Путь в shell-команде: одинарные кавычки, внутренняя кавычка — через '\''.
+// Именно поэтому git_diff собирает команду сам, а не ждёт строку от модели.
+QString shellQuote(const QString &text)
+{
+    QString quoted = text;
+    quoted.replace(QLatin1String("'"), QLatin1String("'\\''"));
+    return QLatin1Char('\'') + quoted + QLatin1Char('\'');
+}
+
 // Подсказка по коду ответа DeepSeek: 401 — ключ, 402 — баланс, 429 — лимит и т.д.
 QString statusHint(int status)
 {
@@ -282,6 +291,8 @@ ChatController::~ChatController()
 {
     if (m_reply)
         m_reply->abort();
+    if (m_balanceReply)
+        m_balanceReply->abort();
     abortCommand();
 }
 
@@ -644,6 +655,97 @@ void ChatController::setSettingsNote(const QString &note)
         return;
     m_settingsNote = note;
     emit settingsNoteChanged();
+}
+
+// Остаток на счёте. Ставки за токены не считаются: провайдер знает свой счёт
+// точнее любой арифметики по usage, а у локальных баз цена всё равно нулевая.
+void ChatController::refreshBalance()
+{
+    if (m_balanceReply) {
+        m_balanceReply->abort();
+        m_balanceReply = nullptr;
+    }
+
+    const QString base = m_settings.baseUrl;
+    const bool keyless = m_settings.apiKey.isEmpty();
+    if (keyless && !m_settings.isCustomBase()) {
+        // Без ключа запрос заведомо 401: подсказка полезнее, чем ошибка сети.
+        m_balanceBusy = false;
+        m_balanceNote = QStringLiteral("ключ не задан: остаток спросить не у кого");
+        emit balanceChanged();
+        return;
+    }
+
+    QNetworkRequest request{QUrl(base + QStringLiteral("/user/balance"))};
+    if (!keyless)
+        request.setRawHeader("Authorization", "Bearer " + m_settings.apiKey.toUtf8());
+    request.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("chui_iDE"));
+
+    QNetworkReply *reply = m_network->get(request);
+    m_balanceReply = reply;
+    m_balanceBusy = true;
+    m_balanceNote = QStringLiteral("спрашиваю %1/user/balance…").arg(base);
+    emit balanceChanged();
+
+    // Устаревший ответ (его прервали новым запросом) игнорируется: у aborted-
+    // реплая устройство закрыто, а его число всё равно уже неактуально.
+    connect(reply, &QNetworkReply::finished, this, [this, reply] {
+        if (reply != m_balanceReply) {
+            reply->deleteLater();
+            return;
+        }
+        handleBalance(reply);
+    });
+}
+
+void ChatController::handleBalance(QNetworkReply *reply)
+{
+    if (!reply)
+        return;
+    reply->deleteLater();
+    if (reply == m_balanceReply)
+        m_balanceReply = nullptr;
+    m_balanceBusy = false;
+
+    if (!reply->isReadable()) {
+        emit balanceChanged();
+        return;
+    }
+    const QByteArray payload = reply->readAll();
+    if (reply->error() != QNetworkReply::NoError) {
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        if (status == 404) {
+            // Штатный случай для Ollama/llama.cpp/OpenAI: такого запроса у них нет.
+            m_balanceNote = QStringLiteral("сервер не отдаёт остаток: /user/balance "
+                                           "есть у DeepSeek, у остальных — нет");
+        } else if (status == 401 || status == 403) {
+            // Ключ живой, но счёта не видит: часть прокси пускает к чату и
+            // закрывает служебные ручки — это не повод менять ключ.
+            m_balanceNote = QStringLiteral("остаток закрыт: %1 — %2")
+                                .arg(status)
+                                .arg(reply->errorString());
+        } else {
+            m_balanceNote = QStringLiteral("нет связи: %1%2")
+                                .arg(status > 0 ? statusHint(status) + ": " : QString(),
+                                     reply->errorString());
+        }
+        // Прежний остаток остаётся на месте: он был верен на момент ответа,
+        // а пояснение выше говорит, почему он не обновился.
+        emit balanceChanged();
+        return;
+    }
+
+    const AiBalance::Info info = AiBalance::parse(QJsonDocument::fromJson(payload).object());
+    if (info.isEmpty()) {
+        m_balanceNote = QStringLiteral("сервер ответил, но остатка в ответе нет");
+        emit balanceChanged();
+        return;
+    }
+
+    m_balance = info;
+    // is_available = false уже сказано в самой строке остатка (AiBalance::format).
+    m_balanceNote.clear();
+    emit balanceChanged();
 }
 
 void ChatController::send(const QString &text, const QString &contextName,
@@ -1670,6 +1772,52 @@ QJsonArray ChatController::toolsSchema() const
                      QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}}},
                     {QStringLiteral("path"), pathProperty}},
         QJsonArray{QStringLiteral("query")}));
+    tools.append(makeTool(
+        QStringLiteral("read_files"),
+        QStringLiteral("Прочитать несколько файлов по маске за один вызов: «src/*.cpp», "
+                       "«**/*.h», «*.qml». Без «**/» маска смотрит только в свой каталог; "
+                       "каталоги сборки и зависимостей пропускаются. По умолчанию до 12 "
+                       "файлов по 40 строк (limit, lines): это обзор, а не чтение целиком. "
+                       "sha1 в шапке файла годен для edit_file.base_sha1, но текст неполный — "
+                       "для точечной правки перечитай нужные строки через read_file."),
+        QJsonObject{{QStringLiteral("pattern"),
+                     QJsonObject{{QStringLiteral("type"), QStringLiteral("string")},
+                                 {QStringLiteral("description"),
+                                  QStringLiteral("маска относительного корня проекта")}}},
+                    {QStringLiteral("limit"),
+                     QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")},
+                                 {QStringLiteral("description"),
+                                  QStringLiteral("сколько файлов максимум (по умолчанию 12, "
+                                                 "потолок 20)")}}},
+                    {QStringLiteral("lines"),
+                     QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")},
+                                 {QStringLiteral("description"),
+                                  QStringLiteral("сколько строк из каждого файла (по "
+                                                 "умолчанию 40, потолок 200)")}}}},
+        QJsonArray{QStringLiteral("pattern")}));
+    tools.append(makeTool(
+        QStringLiteral("test_command"),
+        QStringLiteral("Чем в проекте запускаются тесты: CTest, pytest, npm test, cargo, "
+                       "go, make test. Возвращает готовую строку для run_command — сам "
+                       "ничего не запускает."),
+        QJsonObject{}, QJsonArray{}));
+    // git_diff — фиксированная команда, а не произвольный код: доступен и в
+    // режиме «Спрашивать», как чтение файлов.
+    tools.append(makeTool(
+        QStringLiteral("git_diff"),
+        QStringLiteral("git diff рабочего дерева: --stat для сводки, staged — только "
+                       "подготовленное, path — только этот путь. Вывод обрезается, как у "
+                       "run_command."),
+        QJsonObject{{QStringLiteral("path"), pathProperty},
+                    {QStringLiteral("staged"),
+                     QJsonObject{{QStringLiteral("type"), QStringLiteral("boolean")},
+                                 {QStringLiteral("description"),
+                                  QStringLiteral("только подготовленное к коммиту (--cached)")}}},
+                    {QStringLiteral("stat"),
+                     QJsonObject{{QStringLiteral("type"), QStringLiteral("boolean")},
+                                 {QStringLiteral("description"),
+                                  QStringLiteral("сводка по файлам вместо диффа (--stat)")}}}},
+        QJsonArray{}));
 
     // Вопрос пользователю доступен при любом доступе: это не правка файлов,
     // а пауза хода. Цикл останавливается до ответа (см. startAskUser).
@@ -2115,18 +2263,48 @@ void ChatController::runNextCall()
         QJsonDocument::fromJson(function.value(QStringLiteral("arguments")).toString().toUtf8())
             .object();
 
-    // Статус: имя вызова и цена запроса, который его попросил. Та же строка
-    // остаётся в ленте (см. handleStep), а здесь она видна, пока ход идёт.
+    // Статус: имя вызова и цена запроса, который его попросил. Номер шага
+    // сюда не входит: он есть в ленте (`ChatUsage::formatStep`), а строка
+    // статусбара должна быть короткой (qml/StatusBar.qml).
     const QString cost = m_stepUsage.isEmpty()
                              ? QString()
                              : QStringLiteral(" · %1 ток.").arg(m_stepUsage.total());
-    setStatus(QStringLiteral("шаг %1 · %2%3").arg(m_step).arg(name, cost));
+    setStatus(name + cost);
     m_toolClock.start();
 
     if (name == QLatin1String("ask_user")) {
         // Не в пул потоков и не в команду: вопрос — это пауза шага, а вывод
         // инструмента появится только после ответа пользователя.
         startAskUser(call, arguments);
+        return;
+    }
+    if (name == QLatin1String("git_diff")) {
+        // Команда собирается здесь, а не берётся у модели: инструмент делает
+        // ровно git diff, поэтому он доступен и в режиме «Спрашивать» (в
+        // отличие от run_command — там исполняется чужой код).
+        QStringList args{QStringLiteral("git"), QStringLiteral("--no-pager"),
+                         QStringLiteral("diff"), QStringLiteral("--no-color")};
+        if (arguments.value(QStringLiteral("staged")).toBool())
+            args.append(QStringLiteral("--cached"));
+        if (arguments.value(QStringLiteral("stat")).toBool())
+            args.append(QStringLiteral("--stat"));
+
+        const QString path = arguments.value(QStringLiteral("path")).toString().trimmed();
+        if (!path.isEmpty()) {
+            bool inside = false;
+            const QString absolute = FileTools::resolveInProject(m_projectRoot, path, &inside);
+            if (!inside) {
+                completeCallAsync(call, QStringLiteral("путь вне проекта: %1").arg(path), 0,
+                                  false);
+                return;
+            }
+            QString relative = absolute;
+            if (relative.startsWith(m_projectRoot + QLatin1Char('/')))
+                relative = relative.mid(m_projectRoot.size() + 1);
+            args.append(QStringLiteral("--"));
+            args.append(shellQuote(relative));
+        }
+        startCommand(args.join(QLatin1Char(' ')), call, kCommandDefaultTimeoutMs);
         return;
     }
     if (name == QLatin1String("run_command")) {

@@ -11,6 +11,7 @@
 #include <QHash>
 #include <QMetaObject>
 #include <QMutex>
+#include <QRegularExpression>
 #include <QMutexLocker>
 #include <QSaveFile>
 #include <QSet>
@@ -848,6 +849,285 @@ bool appendMatches(const QString &relative, const QString &text, const QString &
     return false;
 }
 
+// ── обязательные литералы шаблона ───────────────────────────────────────────
+// Регулярку триграммами не отобрать, но почти в любом шаблоне есть куски,
+// которые обязаны встретиться в совпадении: у `foo\s*bar` это «foo» и «bar»,
+// у `\bfindNeedle\(` — «findNeedle(». Такой кусок и работает фильтром: файл
+// без него даже не читается, а движок регулярки по нему не запускается.
+//
+// Разбор намеренно неполный и осторожный: как только обязательность куска под
+// сомнением (альтернация, `?`/`*`/`{0,3}` у атома, негативный lookaround,
+// инлайн-флаги вроде `(?i)`, `(?x)`), кусок перестаёт считаться обязательным.
+// Фильтр от этого слабеет, а совпадение потеряться не может.
+struct LiteralPrefilter
+{
+    QStringList required; // каждый обязан встретиться; длинные — первыми
+    bool ignoreCase = false;
+    bool usable() const { return !required.isEmpty(); }
+};
+
+// Квантор `{…}`: 1 — атом обязателен, 0 — опционален, -1 — это не квантор
+// (тогда `{` — обычный литерал, как его и понимает PCRE).
+int braceQuantifier(const QString &source, int pos, int *next)
+{
+    int i = pos + 1;
+    const int digitsStart = i;
+    while (i < source.size() && source.at(i).isDigit())
+        ++i;
+    if (i == digitsStart)
+        return -1;
+    const int minimum = source.mid(digitsStart, i - digitsStart).toInt();
+    if (i < source.size() && source.at(i) == QLatin1Char(',')) {
+        ++i;
+        while (i < source.size() && source.at(i).isDigit())
+            ++i;
+    }
+    if (i >= source.size() || source.at(i) != QLatin1Char('}'))
+        return -1;
+    *next = i + 1;
+    return minimum > 0 ? 1 : 0;
+}
+
+LiteralPrefilter patternLiterals(const QRegularExpression &pattern)
+{
+    LiteralPrefilter filter;
+    if (!pattern.isValid())
+        return filter;
+    filter.ignoreCase =
+        pattern.patternOptions().testFlag(QRegularExpression::CaseInsensitiveOption);
+    const QString source = pattern.pattern();
+
+    // Открытые группы: сколько литералов было собрано до неё (чтобы выбросить
+    // содержимое необязательной или альтернативной группы) и надо ли выбрасывать.
+    struct Frame
+    {
+        int literals = 0;
+        bool drop = false;
+    };
+    QVector<Frame> stack;
+    QStringList collected;
+    QString run;          // текущий литеральный кусок
+    int atomLiterals = 0; // сколько собрано до текущего атома
+    bool bail = false;
+
+    // У QList нет truncate: лишние куски снимаются с конца (их немного).
+    auto forgetFrom = [&](int count) {
+        while (collected.size() > count)
+            collected.removeLast();
+    };
+    auto flush = [&] {
+        if (run.size() >= 2)
+            collected.append(run);
+        run.clear();
+    };
+    // Квантор «ноль и больше»: последний атом не обязателен. Внутри куска это
+    // последний символ, после группы или класса — всё, что группа добавила.
+    auto dropAtom = [&] {
+        if (!run.isEmpty())
+            run.chop(1);
+        else
+            forgetFrom(atomLiterals);
+    };
+
+    for (int i = 0; i < source.size() && !bail; ++i) {
+        const QChar ch = source.at(i);
+        if (ch == QLatin1Char('\\')) {
+            if (++i >= source.size()) {
+                flush();
+                break;
+            }
+            const QChar escaped = source.at(i);
+            if (escaped == QLatin1Char('Q')) {
+                // \Q…\E — литерал целиком, шаблон в нём не действует.
+                const int end = source.indexOf(QLatin1String("\\E"), i + 1);
+                run += source.mid(i + 1, end < 0 ? -1 : end - i - 1);
+                i = end < 0 ? source.size() : end + 1;
+                continue;
+            }
+            if (escaped.isLetterOrNumber()) {
+                // \d, \w, \b, \1, \x41 — не литерал: кусок на этом кончается.
+                flush();
+                atomLiterals = int(collected.size());
+                continue;
+            }
+            switch (escaped.unicode()) {
+            case 'n': run += QLatin1Char('\n'); break;
+            case 'r': run += QLatin1Char('\r'); break;
+            case 't': run += QLatin1Char('\t'); break;
+            case 'f': run += QLatin1Char('\f'); break;
+            default: run += escaped; break; // \. \\ \/ \$ …
+            }
+            continue;
+        }
+        if (ch == QLatin1Char('[')) {
+            // Класс символов: один из них, поэтому литералом не становится.
+            flush();
+            atomLiterals = int(collected.size());
+            ++i;
+            if (i < source.size() && source.at(i) == QLatin1Char('^'))
+                ++i;
+            if (i < source.size() && source.at(i) == QLatin1Char(']'))
+                ++i; // первый ] сразу после [ или [^ — литерал
+            for (; i < source.size(); ++i) {
+                const QChar inside = source.at(i);
+                if (inside == QLatin1Char('\\')) {
+                    ++i;
+                    continue;
+                }
+                if (inside == QLatin1Char('[') && i + 1 < source.size()
+                    && (source.at(i + 1) == QLatin1Char(':') || source.at(i + 1) == QLatin1Char('.')
+                        || source.at(i + 1) == QLatin1Char('='))) {
+                    // [[:alpha:]], [[.ch.]] — закрывающая скобка своя, не внешняя.
+                    const QChar closing(source.at(i + 1));
+                    const int end = source.indexOf(QString(closing) + QLatin1Char(']'), i + 2);
+                    i = end < 0 ? source.size() : end + 1;
+                    continue;
+                }
+                if (inside == QLatin1Char(']'))
+                    break;
+            }
+            continue;
+        }
+        if (ch == QLatin1Char('(')) {
+            flush();
+            Frame frame;
+            frame.literals = int(collected.size());
+            if (i + 1 < source.size() && source.at(i + 1) == QLatin1Char('?')) {
+                const QChar kind = i + 2 < source.size() ? source.at(i + 2) : QChar();
+                if (kind == QLatin1Char('<') && i + 3 < source.size()
+                    && (source.at(i + 3) == QLatin1Char('=') || source.at(i + 3) == QLatin1Char('!')))
+                    frame.drop = source.at(i + 3) == QLatin1Char('!');
+                else if (kind == QLatin1Char('!'))
+                    frame.drop = true;
+
+                if (kind == QLatin1Char(':') || kind == QLatin1Char('=') || kind == QLatin1Char('!'))
+                    i += 2;
+                else if (kind == QLatin1Char('<') && (i + 3 >= source.size()
+                                                      || source.at(i + 3) == QLatin1Char('=')
+                                                      || source.at(i + 3) == QLatin1Char('!')))
+                    i += 3;
+                else if (kind == QLatin1Char('<')) {
+                    // (?<name>…): имя группы в шаблон не входит, содержимое — входит.
+                    const int close = source.indexOf(QLatin1Char('>'), i + 3);
+                    if (close < 0)
+                        bail = true;
+                    else
+                        i = close;
+                    if (bail)
+                        break;
+                } else {
+                    // (?i), (?x), (?| …: угадывать, что из этого следует, не будем.
+                    bail = true;
+                    break;
+                }
+            }
+            stack.append(frame);
+            atomLiterals = int(collected.size());
+            continue;
+        }
+        if (ch == QLatin1Char(')')) {
+            flush();
+            if (stack.isEmpty()) {
+                bail = true;
+                break;
+            }
+            const Frame frame = stack.takeLast();
+            if (frame.drop)
+                forgetFrom(frame.literals);
+            atomLiterals = frame.literals;
+            continue;
+        }
+        if (ch == QLatin1Char('|')) {
+            flush();
+            if (stack.isEmpty()) {
+                bail = true; // верхняя альтернация: обязательного куска нет
+                break;
+            }
+            // Ветви одной группы: общее у них бывает разным, проще забыть группу.
+            stack.last().drop = true;
+            atomLiterals = int(collected.size());
+            continue;
+        }
+        if (ch == QLatin1Char('?') || ch == QLatin1Char('*')) {
+            dropAtom();
+            continue;
+        }
+        if (ch == QLatin1Char('{')) {
+            int next = i;
+            const int kind = braceQuantifier(source, i, &next);
+            if (kind < 0) {
+                run += ch; // не квантор — обычный литерал
+                continue;
+            }
+            if (kind == 0)
+                dropAtom();
+            i = next - 1;
+            continue;
+        }
+        if (ch == QLatin1Char('.') || ch == QLatin1Char('^') || ch == QLatin1Char('$')) {
+            flush();
+            atomLiterals = int(collected.size());
+            continue;
+        }
+        if (ch == QLatin1Char('+'))
+            continue; // квантор «хотя бы один»: атом остаётся обязательным
+        run += ch;
+    }
+    flush();
+
+    if (bail || !stack.isEmpty()) {
+        filter.required.clear();
+        return filter;
+    }
+
+    // Длинные — первыми: они отсеивают раньше. Кусок, который целиком лежит
+    // в другом обязательном куске, ничего не добавляет к фильтру.
+    std::sort(collected.begin(), collected.end(), [](const QString &left, const QString &right) {
+        return left.size() != right.size() ? left.size() > right.size() : left < right;
+    });
+    const Qt::CaseSensitivity cs = filter.ignoreCase ? Qt::CaseInsensitive : Qt::CaseSensitive;
+    for (const QString &literal : std::as_const(collected)) {
+        bool redundant = false;
+        for (const QString &kept : std::as_const(filter.required)) {
+            if (kept.contains(literal, cs)) {
+                redundant = true;
+                break;
+            }
+        }
+        // Хвост списка не отсеивает почти ничего, а стоит столько же проверок.
+        if (!redundant && filter.required.size() < 8)
+            filter.required.append(literal);
+    }
+    return filter;
+}
+
+// Совпадения строк файла по регулярке. Шаблон может захватить несколько строк,
+// поэтому проверяется весь текст сразу, а номер строки считается по смещению
+// начала совпадения.
+bool appendRegexMatches(const QString &relative, const QString &text,
+                        const QRegularExpression &pattern, int limit, Search *result)
+{
+    auto matches = pattern.globalMatch(text);
+    while (matches.hasNext()) {
+        const QRegularExpressionMatch match = matches.next();
+        const int start = match.capturedStart();
+        // Совпадение с нулевой позиции: lastIndexOf с from = -1 ищет С КОНЦА
+        // строки, и текст строки вышел бы пустым.
+        const int lineStart = start <= 0 ? 0 : text.lastIndexOf(QLatin1Char('\n'), start - 1) + 1;
+        int lineEnd = text.indexOf(QLatin1Char('\n'), start);
+        if (lineEnd < 0)
+            lineEnd = text.size();
+        const int line = int(text.left(start).count(QLatin1Char('\n'))) + 1;
+        const QString lineText = text.mid(lineStart, lineEnd - lineStart);
+        result->matches.append(Match{relative, line, lineText.trimmed().left(kMatchLineLimit)});
+        if (result->matches.size() >= limit) {
+            result->more = true;
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 QStringList files(const QString &root, bool *truncated)
@@ -1015,6 +1295,123 @@ Search search(const QString &root, const QString &query, const QString &subdir, 
     qInfo("[INFO] INDEX search hits=%d indexed=%d disk=%d ms=%lld query=\"%s\"",
           int(result.matches.size()), result.indexed, result.fromDisk,
           qlonglong(clock.elapsed()), qUtf8Printable(query));
+    return result;
+}
+
+// Регулярка: целиком шаблон триграммами не отобрать (в нём может не быть ни
+// одного литерала), поэтому проверяются все файлы списка — текст из индекса,
+// а не влезший в бюджет с диска. Зато от шаблона остаются обязательные куски
+// (`patternLiterals`): по ним файл отсеивается до чтения и до запуска движка
+// регулярки, а для файлов вне бюджета текста работает ещё и сегмент постингов —
+// как у подстрочного поиска.
+Search searchRegex(const QString &root, const QRegularExpression &pattern, const QString &subdir,
+                   int limit)
+{
+    Search result;
+    if (root.isEmpty() || !pattern.isValid() || limit <= 0)
+        return result;
+
+    const QString key = QDir(root).absolutePath();
+    const QDir base(key);
+    QMutexLocker lock(&mutex());
+    Cached &entry = cache()[key];
+    if (!snapshotFresh(entry))
+        scanLocked(key, entry);
+    else if (entry.rebuild)
+        reindexLocked(key, entry);
+    result.listTruncated = entry.truncated;
+
+    QElapsedTimer clock;
+    clock.start();
+
+    // ── фильтр по обязательным литералам ─────────────────────────────────
+    // Файл без обязательного куска совпасть не может: его не надо ни читать,
+    // ни скармливать движку регулярки.
+    const LiteralPrefilter filter = patternLiterals(pattern);
+    const Qt::CaseSensitivity cs =
+        filter.ignoreCase ? Qt::CaseInsensitive : Qt::CaseSensitive;
+    auto mayMatch = [&filter, cs](const QString &text) {
+        for (const QString &literal : filter.required) {
+            if (!text.contains(literal, cs))
+                return false;
+        }
+        return true;
+    };
+
+    // Те же литералы триграммами — для сегмента: файлы вне бюджета текста
+    // отбираются по нему и без литерала не читаются с диска вовсе.
+    QVector<quint32> literalKeys;
+    for (const QString &literal : std::as_const(filter.required)) {
+        const QString folded = literal.toCaseFolded();
+        for (int i = 0; i + 2 < folded.size() && literalKeys.size() < 64; ++i) {
+            const quint32 key3 = trigramKey(folded.at(i), folded.at(i + 1), folded.at(i + 2));
+            if (!literalKeys.contains(key3))
+                literalKeys.append(key3);
+        }
+    }
+    QVector<quint32> diskCandidates;
+    const bool diskNarrowed =
+        !literalKeys.isEmpty() && segmentCandidates(entry.disk, literalKeys, &diskCandidates);
+
+    const QString prefix = subdir.isEmpty() || subdir == QLatin1String(".")
+                               ? QString()
+                               : (subdir.endsWith(QLatin1Char('/')) ? subdir
+                                                                   : subdir + QLatin1Char('/'));
+    int diskPos = 0;
+    for (int index = 0; index < entry.files.size(); ++index) {
+        const QString &relative = entry.files.at(index);
+        if (!prefix.isEmpty() && !relative.startsWith(prefix))
+            continue;
+
+        // Текст — тем же порядком, что у подстрочного поиска: свежий индекс
+        // читать с диска не заставляет, а изменённый в обход файл — заставляет
+        // и просит пересобрать индексацию.
+        const QString absolute = base.absoluteFilePath(relative);
+        QString text;
+        const auto idIt = entry.ids.constFind(relative);
+        if (idIt != entry.ids.constEnd()) {
+            const IndexedText &cached = entry.indexed.at(*idIt);
+            const QFileInfo info(absolute);
+            if (info.size() == cached.size
+                && info.lastModified().toMSecsSinceEpoch() == cached.mtime) {
+                text = cached.text;
+                ++result.indexed;
+            } else {
+                entry.rebuild = true;
+                QFile file(absolute);
+                if (!file.open(QIODevice::ReadOnly))
+                    continue;
+                text = normalizeText(QString::fromUtf8(file.readAll()));
+                ++result.fromDisk;
+            }
+        } else {
+            // Файл вне бюджета текста: сегмент покрывает его постингами, и без
+            // обязательного литерала его даже не открываем.
+            if (diskNarrowed && index < entry.disk.fileCount) {
+                while (diskPos < diskCandidates.size() && int(diskCandidates.at(diskPos)) < index)
+                    ++diskPos;
+                if (diskPos >= diskCandidates.size() || int(diskCandidates.at(diskPos)) != index) {
+                    ++result.filtered;
+                    continue;
+                }
+            }
+            QFile file(absolute);
+            if (!file.open(QIODevice::ReadOnly))
+                continue;
+            text = normalizeText(QString::fromUtf8(file.readAll()));
+            ++result.fromDisk;
+        }
+        if (!mayMatch(text)) {
+            ++result.filtered;
+            continue;
+        }
+        if (appendRegexMatches(relative, text, pattern, limit, &result))
+            break;
+    }
+
+    qInfo("[INFO] INDEX search hits=%d indexed=%d disk=%d filtered=%d ms=%lld pattern=\"%s\"",
+          int(result.matches.size()), result.indexed, result.fromDisk, result.filtered,
+          qlonglong(clock.elapsed()), qUtf8Printable(pattern.pattern()));
     return result;
 }
 

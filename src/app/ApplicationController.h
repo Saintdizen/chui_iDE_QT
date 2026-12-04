@@ -10,6 +10,7 @@
 #include "document/DocumentModel.h"
 #include "lsp/DiagnosticsModel.h"
 #include "project/FileTreeModel.h"
+#include "project/ProjectReplace.h"
 #include "project/ProjectSearchModel.h"
 
 class LspManager;
@@ -35,6 +36,9 @@ class ApplicationController : public QObject
     Q_PROPERTY(int activeIndex READ activeIndex NOTIFY activeIndexChanged)
     Q_PROPERTY(QString statusText READ statusText NOTIFY statusTextChanged)
     Q_PROPERTY(QString activeFileName READ activeFileName NOTIFY activeDocumentChanged)
+    // Есть что откатывать: журнал последней замены по проекту не пуст.
+    // Кнопка «Отменить» в панели поиска видна только при нём.
+    Q_PROPERTY(bool canUndoReplace READ canUndoReplace NOTIFY canUndoReplaceChanged)
 
 public:
     explicit ApplicationController(QObject *parent = nullptr);
@@ -50,6 +54,7 @@ public:
     int activeIndex() const { return m_activeIndex; }
     QString statusText() const { return m_statusText; }
     QString activeFileName() const { return m_activeDocument ? m_activeDocument->fileName() : QString(); }
+    bool canUndoReplace() const { return !m_replaceUndo.isEmpty(); }
 
     Q_INVOKABLE void openFile(const QUrl &url);
     Q_INVOKABLE void openPath(const QString &path);
@@ -83,6 +88,34 @@ public:
     Q_INVOKABLE bool saveLspServers(const QVariantList &rows);
     Q_INVOKABLE QString lspSettingsPath() const;
 
+    // «Заменить в найденном» (панель Ctrl+Shift+F). План строится по файлам
+    // ТЕКУЩЕГО результата: заменять по всему проекту без списка страшнее,
+    // чем кажется. regex — needle это шаблон (захваты \1…\9 в replacement);
+    // onlyPath — сузить область до одного файла (обычно активного документа),
+    // пустой — весь текущий результат. Ключи ответа: rows (file, path, line,
+    // count, before, after), skipped (что не тронуто и почему), files, total.
+    Q_INVOKABLE QVariantMap replacePreview(const QString &needle,
+                                           const QString &replacement,
+                                           bool caseSensitive = false,
+                                           bool wholeWord = false,
+                                           bool regex = false,
+                                           const QString &onlyPath = QString()) const;
+    // Применение подтверждённого плана: атомарная запись (QSaveFile), сброс
+    // индекса, перечитывание открытых вкладок, обновление git-статуса дерева.
+    // Ключи ответа: files, replaced, failed, summary.
+    Q_INVOKABLE QVariantMap replaceInFound(const QString &needle,
+                                           const QString &replacement,
+                                           bool caseSensitive = false,
+                                           bool wholeWord = false,
+                                           bool regex = false,
+                                           const QString &onlyPath = QString());
+    // Откат последней замены: возвращает на диск байты «до» (журнал живёт
+    // в памяти сеанса — после перезапуска откатывать нечего). Файлы, которые
+    // после замены изменили или которые открыты с несохранёнными правками,
+    // не трогаются: причина — в skipped. Ключи ответа: files, restored,
+    // skipped, summary.
+    Q_INVOKABLE QVariantMap undoReplace();
+
 signals:
     void activeDocumentChanged();
     void activeIndexChanged();
@@ -102,6 +135,7 @@ signals:
     // каретки, с которого начат набор (по нему попап считает префикс и решает,
     // не устарел ли ответ); пустой список — вариантов нет, попап закрывается.
     void completionReady(int position, const QVariantList &items);
+    void canUndoReplaceChanged();
 
 private:
     int indexOf(CodeDocument *doc) const;
@@ -111,6 +145,12 @@ private:
     // Документ по абсолютному пути: семантические токены и диагностика приходят
     // от сервера именно путём файла, а вкладок может и не быть.
     CodeDocument *documentByPath(const QString &path) const;
+    // Область замены: пустой onlyPath — весь текущий результат поиска, иначе —
+    // ровно один файл («только в этом файле» в панели).
+    QStringList replaceScope(const QString &onlyPath) const;
+    // Файлы, открытые с несохранёнными правками: замену по ним делать нельзя —
+    // пачка байтов с диска молча съела бы правки человека.
+    QStringList dirtyPaths() const;
     // Связка документа с языковым сервером: открыть, следить за правками.
     void attachLsp(CodeDocument *document);
     // Место в активном документе в LSP-координатах: {path, line, character}.
@@ -138,4 +178,8 @@ private:
     CodeDocument *m_activeDocument = nullptr;
     QString m_projectPath;
     int m_untitledCounter = 0;
+    // Журнал последней замены по проекту: снимки «до» для отката. Хранится
+    // только последняя пачка — undo-стека глубже у приложения нет, а память
+    // растёт на размер файлов (потолок одного файла — kMaxFileSize).
+    QVector<ProjectReplace::Snapshot> m_replaceUndo;
 };

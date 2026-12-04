@@ -6,17 +6,18 @@ import ChuiIde
 // Нижняя панель рабочей области — интерактивный терминал.
 //
 // Экран и разбор escape-последовательностей живут в C++ (VtScreen),
-// псевдотерминал — в TerminalProcess, а QML даёт рамку островка, шапку
-// и кнопки. Ввод с клавиатуры и отрисовку сетки ведёт TerminalItem.
+// псевдотерминал — в TerminalProcess, сессии и история команд — в TerminalTabs,
+// а QML даёт рамку островка, шапку с вкладками и кнопки. Ввод с клавиатуры и
+// отрисовку сетки ведёт TerminalItem: он показывает текущую сессию, поэтому
+// вкладок может быть сколько угодно, а экран один.
 Island {
     id: panel
 
-    // Каталог, в котором стартует оболочка: обычно корень проекта.
+    // Каталог, в котором стартуют новые оболочки: обычно корень проекта.
+    // Он же ключ истории команд — у каждого проекта свой список.
     property string workingDirectory: ""
     // Панель показана: при первом показе терминал запускается сам.
     property bool active: false
-    // Просили ли уже запуск: после выхода оболочки сам не перезапускаемся.
-    property bool startRequested: false
 
     signal closeRequested()
 
@@ -24,36 +25,108 @@ Island {
     headerVisible: true
     headerSeparator: false
 
+    // Оболочка поднимается сама только у нетронутой сессии: у завершившейся
+    // statusText занят причиной («процесс завершён, код 1»), и перезапуск
+    // остаётся за пользователем — как и было с одной сессией.
     function ensureStarted() {
-        if (active && !terminal.running && !startRequested) {
-            startRequested = true
-            terminal.start()
+        if (!active)
+            return
+        if (tabs.count === 0)
+            tabs.addTab()
+        const session = tabs.current
+        if (session && !session.running && session.statusText.length === 0)
+            session.start()
+    }
+
+    function newTab() {
+        tabs.addTab()
+        ensureStarted()
+        Qt.callLater(focusTerminal)
+    }
+
+    // Последняя вкладка закрывает панель целиком: пустой островок без
+    // терминала только отнимает высоту у редактора.
+    function closeTab(index) {
+        if (tabs.count <= 1) {
+            closeRequested()
+            return
         }
+        tabs.closeTab(index)
+        ensureStarted()
+        Qt.callLater(focusTerminal)
     }
 
     function restartSession() {
-        startRequested = true
-        terminal.restart()
+        if (tabs.count === 0)
+            tabs.addTab()
+        if (tabs.current)
+            tabs.current.restart()
+        Qt.callLater(focusTerminal)
     }
 
     function focusTerminal() {
         view.focusTerminal()
     }
 
+    // Пункт истории вставляет команду в строку ввода, но не запускает её:
+    // так же ведут себя подсказки в обычном терминале — Enter остаётся за
+    // пользователем.
+    function useHistory(command) {
+        if (tabs.current)
+            tabs.current.sendText(command)
+        focusTerminal()
+    }
+
+    function openHistory(anchor) {
+        if (historyPopup.visible) {
+            historyPopup.close()
+            return
+        }
+        const point = anchor.mapToItem(historyPopup.parent, 0, anchor.height)
+        historyPopup.x = Math.max(4, point.x + anchor.width - historyPopup.width)
+        historyPopup.y = point.y + 2
+        historyPopup.open()
+    }
+
     onActiveChanged: {
         if (active)
             Qt.callLater(ensureStarted)
     }
+    // Панель ушла (Ctrl+` или крестик) — список истории не должен остаться
+    // висеть над окном: он живёт в Overlay, а не в островке.
+    onVisibleChanged: if (!visible && historyPopup.visible) historyPopup.close()
     Component.onCompleted: if (active) Qt.callLater(ensureStarted)
 
-    // ── Сессия ────────────────────────────────────────────────────────
-    TerminalSession {
-        id: terminal
+    // ── Сессии и история ──────────────────────────────────────────────
+    TerminalTabs {
+        id: tabs
+        objectName: "terminalTabs"
         workingDirectory: panel.workingDirectory
 
         // Оболочка стартовала — клавиатура сразу в терминале, как в обычном
         // терминале IDE: печатать можно, не кликая.
-        onRunningChanged: if (running) view.focusTerminal()
+        onCurrentChanged: {
+            if (current && current.running && panel.active)
+                Qt.callLater(panel.focusTerminal)
+        }
+    }
+
+    // Ctrl+Shift+T — новая вкладка, Ctrl+PageUp/PageDown — переключение.
+    // Панель скрыта — клавиши не перехватываем.
+    Shortcut {
+        sequences: ["Ctrl+Shift+T"]
+        enabled: panel.active
+        onActivated: panel.newTab()
+    }
+    Shortcut {
+        sequences: ["Ctrl+PageUp"]
+        enabled: panel.active && tabs.count > 1
+        onActivated: tabs.currentIndex = Math.max(0, tabs.currentIndex - 1)
+    }
+    Shortcut {
+        sequences: ["Ctrl+PageDown"]
+        enabled: panel.active && tabs.count > 1
+        onActivated: tabs.currentIndex = Math.min(tabs.count - 1, tabs.currentIndex + 1)
     }
 
     // ── Шапка островка ────────────────────────────────────────────────
@@ -89,38 +162,119 @@ Island {
     titleBar: Component {
         RowLayout {
             anchors.fill: parent
-            anchors.leftMargin: 10
+            anchors.leftMargin: 6
             anchors.rightMargin: 4
-            spacing: 4
+            spacing: 2
 
-            Text {
-                text: qsTr("Терминал")
-                color: Theme.textDim
-                font.pixelSize: 11
-                font.bold: true
-                verticalAlignment: Text.AlignVCenter
-            }
-            Text {
+            // Вкладки сессий: заголовок из терминала (OSC), иначе имя оболочки
+            // с номером. Полоса прокручивается, когда вкладок много.
+            ListView {
+                id: tabList
                 Layout.fillWidth: true
                 Layout.minimumWidth: 0
-                text: terminal.statusText
+                Layout.preferredHeight: 22
+                Layout.alignment: Qt.AlignVCenter
+                orientation: ListView.Horizontal
+                clip: true
+                spacing: 2
+                model: tabs.titles
+                currentIndex: tabs.currentIndex
+
+                delegate: Item {
+                    readonly property bool current: tabList.currentIndex === index
+
+                    // Потолок ширины: заголовок оболочки бывает длинным
+                    // («user@host: ~/длинный/путь»), и одна вкладка не должна
+                    // занимать всю полосу.
+                    width: Math.min(200, Math.max(64, label.implicitWidth + 32))
+                    height: tabList.height
+
+                    Rectangle {
+                        anchors.fill: parent
+                        anchors.topMargin: 2
+                        anchors.bottomMargin: 2
+                        radius: height / 2
+                        color: current ? Theme.surface
+                                       : (tabMouse.containsMouse ? Theme.control : "transparent")
+                    }
+
+                    Text {
+                        id: label
+                        anchors.left: parent.left
+                        anchors.leftMargin: 9
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: parent.width - 30
+                        text: modelData
+                        elide: Text.ElideMiddle
+                        color: current ? Theme.text : Theme.textDim
+                        font.pixelSize: 11
+                    }
+
+                    // MouseArea, а не TapHandler: нажатие на крестик не должно
+                    // заодно выбирать вкладку (дочерняя MouseArea съедает клик).
+                    MouseArea {
+                        id: tabMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        onClicked: tabs.currentIndex = index
+                    }
+
+                    Item {
+                        anchors.right: parent.right
+                        anchors.rightMargin: 2
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 18
+                        height: 18
+
+                        Text {
+                            anchors.centerIn: parent
+                            text: "\u00d7"
+                            color: closeMouse.containsMouse ? Theme.text : Theme.textDim
+                            font.pixelSize: 12
+                        }
+                        MouseArea {
+                            id: closeMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            onClicked: panel.closeTab(index)
+                        }
+                    }
+                }
+            }
+
+            Text {
+                Layout.maximumWidth: 160
+                Layout.minimumWidth: 0
+                visible: text.length > 0
+                text: tabs.current ? tabs.current.statusText : ""
                 color: Theme.textTertiary
                 font.pixelSize: 11
                 elide: Text.ElideRight
                 verticalAlignment: Text.AlignVCenter
             }
             HeaderButton {
-                glyph: "↻"
+                glyph: "+"
+                tip: qsTr("Новая вкладка (Ctrl+Shift+T)")
+                onClicked: panel.newTab()
+            }
+            HeaderButton {
+                id: historyButton
+                glyph: "\u25f4"
+                tip: qsTr("История команд проекта")
+                onClicked: panel.openHistory(historyButton)
+            }
+            HeaderButton {
+                glyph: "\u21bb"
                 tip: qsTr("Перезапустить оболочку")
                 onClicked: panel.restartSession()
             }
             HeaderButton {
-                glyph: "⌫"
+                glyph: "\u232b"
                 tip: qsTr("Очистить экран")
-                onClicked: terminal.clear()
+                onClicked: if (tabs.current) tabs.current.clear()
             }
             HeaderButton {
-                glyph: "✕"
+                glyph: "\u2715"
                 tip: qsTr("Скрыть терминал (Ctrl+`)")
                 onClicked: panel.closeRequested()
             }
@@ -132,7 +286,8 @@ Island {
         id: view
         anchors.fill: parent
         anchors.margins: 6
-        session: terminal
+        visible: !!tabs.current
+        session: tabs.current
         fontFamily: Theme.monoFont
         pixelSize: 13
         backgroundColor: Theme.islandBg
@@ -144,7 +299,7 @@ Island {
     // Оболочка не запущена (вышла или не стартовала) — поверх экрана
     // предложение запустить заново с причиной из statusText.
     Rectangle {
-        visible: !terminal.running
+        visible: !tabs.current || !tabs.current.running
         anchors.fill: parent
         color: Qt.rgba(0, 0, 0, 0.45)
 
@@ -155,8 +310,9 @@ Island {
 
             Text {
                 Layout.fillWidth: true
-                text: terminal.statusText.length > 0 ? terminal.statusText
-                                                     : qsTr("Терминал не запущен")
+                text: tabs.current && tabs.current.statusText.length > 0
+                      ? tabs.current.statusText
+                      : qsTr("Терминал не запущен")
                 color: Theme.textSecondary
                 font.pixelSize: Theme.fontSize
                 horizontalAlignment: Text.AlignHCenter
@@ -167,6 +323,145 @@ Island {
                 text: qsTr("Запустить заново")
                 primary: true
                 onClicked: panel.restartSession()
+            }
+        }
+    }
+
+    // ── История команд ────────────────────────────────────────────────
+    // Своя всплывающая панель, а не Menu: список приходит из C++ готовым
+    // (новые сначала) и растёт вместе с историей проекта.
+    Popup {
+        id: historyPopup
+        parent: Overlay.overlay
+        width: 340
+        padding: 6
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+
+        background: Rectangle {
+            color: Theme.popup
+            radius: Theme.radius
+            border.width: 1
+            border.color: Theme.border
+        }
+
+        contentItem: Column {
+            width: historyPopup.availableWidth
+            spacing: 2
+
+            Text {
+                width: parent.width
+                leftPadding: 6
+                text: qsTr("История команд: %1").arg(panel.workingDirectory)
+                color: Theme.textTertiary
+                font.pixelSize: 10
+                elide: Text.ElideMiddle
+            }
+
+            Text {
+                visible: tabs.history.length === 0
+                width: parent.width
+                leftPadding: 6
+                bottomPadding: 4
+                text: qsTr("Пока пусто: команда попадает сюда после Enter в этой панели.")
+                color: Theme.textDim
+                font.pixelSize: 11
+                wrapMode: Text.Wrap
+            }
+
+            ListView {
+                id: historyList
+                width: parent.width
+                // Высота по числу строк, но не выше разумного: история бывает
+                // длинной, и прокрутка остаётся внутри списка.
+                height: Math.min(260, contentHeight)
+                visible: tabs.history.length > 0
+                clip: true
+                model: tabs.history
+
+                delegate: Item {
+                    width: historyList.width
+                    height: 24
+
+                    Rectangle {
+                        anchors.fill: parent
+                        radius: Theme.radius
+                        color: entryMouse.containsMouse ? Theme.control : "transparent"
+                    }
+
+                    Text {
+                        anchors.left: parent.left
+                        anchors.leftMargin: 6
+                        anchors.right: parent.right
+                        anchors.rightMargin: 28
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: modelData
+                        color: Theme.textSecondary
+                        elide: Text.ElideRight
+                        font.family: Theme.monoFont
+                        font.pixelSize: Theme.fontSize - 1
+                    }
+
+                    // Клик по строке вставляет команду, крестик — забывает её;
+                    // вложенная MouseArea не даёт клику уйти в строку.
+                    MouseArea {
+                        id: entryMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        onClicked: {
+                            historyPopup.close()
+                            panel.useHistory(modelData)
+                        }
+                    }
+
+                    Item {
+                        anchors.right: parent.right
+                        anchors.rightMargin: 4
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 18
+                        height: 18
+
+                        Text {
+                            anchors.centerIn: parent
+                            text: "\u00d7"
+                            color: forgetMouse.containsMouse ? Theme.text : Theme.textDim
+                            font.pixelSize: 12
+                        }
+                        MouseArea {
+                            id: forgetMouse
+                            anchors.fill: parent
+                            anchors.margins: -2
+                            hoverEnabled: true
+                            onClicked: tabs.forgetCommand(modelData)
+                        }
+                    }
+                }
+            }
+
+            Item {
+                visible: tabs.history.length > 0
+                width: parent.width
+                height: 26
+
+                Rectangle {
+                    anchors.fill: parent
+                    radius: Theme.radius
+                    color: clearHover.hovered ? Theme.control : "transparent"
+                }
+                Text {
+                    anchors.left: parent.left
+                    anchors.leftMargin: 6
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: qsTr("Очистить историю проекта")
+                    color: Theme.textDim
+                    font.pixelSize: 11
+                }
+                HoverHandler { id: clearHover }
+                TapHandler {
+                    onTapped: {
+                        tabs.clearHistory()
+                        historyPopup.close()
+                    }
+                }
             }
         }
     }

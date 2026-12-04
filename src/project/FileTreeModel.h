@@ -2,8 +2,15 @@
 
 #include <atomic>
 #include <QFileSystemModel>
+#include <QHash>
 #include <QSortFilterProxyModel>
 #include <QQmlEngine>
+
+class QTimer;
+
+namespace GitStatus {
+class Watcher;
+}
 
 // FileTreeModel — прокси над QFileSystemModel для QML TreeView.
 //
@@ -19,6 +26,12 @@ class FileTreeModel : public QSortFilterProxyModel
     Q_PROPERTY(QString rootPath READ rootPath WRITE setRootPath NOTIFY rootPathChanged)
     Q_PROPERTY(QString filterText READ filterText WRITE setFilterText NOTIFY filterTextChanged)
     Q_PROPERTY(QModelIndex projectIndex READ projectIndex NOTIFY projectIndexChanged)
+    // Счётчик обновлений git-статуса (отладка и тесты). Вид перерисовывает
+    // буквы по dataChanged роли gitStatus — без пересчёта привязок делегата.
+    Q_PROPERTY(int gitRevision READ gitRevision NOTIFY gitStatusChanged)
+    // «изменено 3 · новых 1» — строка под фильтром. Пусто — либо чисто, либо
+    // не репозиторий: подсвечивать нечего.
+    Q_PROPERTY(QString gitSummary READ gitSummary NOTIFY gitStatusChanged)
 
 public:
     explicit FileTreeModel(QObject *parent = nullptr);
@@ -30,10 +43,31 @@ public:
     void setFilterText(const QString &text);
 
     QModelIndex projectIndex() const;
+    int gitRevision() const { return m_gitRevision; }
+    QString gitSummary() const { return m_gitSummary; }
+    // Перечитать git-статус в фоне (QtConcurrent): `git status` на большом
+    // дереве думает секунды, а вызывается он из UI-потока — и при открытии
+    // проекта, и после каждой правки файла из дерева.
+    Q_INVOKABLE void refreshGitStatus();
 
     // Дерево показывает только имена: у QFileSystemModel четыре колонки
     // (имя, размер, тип, дата), и TreeView рисовал делегат в каждой.
     int columnCount(const QModelIndex &parent = QModelIndex()) const override;
+
+    // Роли строки для делегата дерева. Данные приходят через модель, а НЕ
+    // через TreeView.index(row, 0): QFileSystemModel шлёт layoutChanged на
+    // каждое изменение на диске, и в момент перестройки дерева индекс,
+    // собранный видом, указывал не на ту строку. Делегат, спросивший его в
+    // этот момент (ответ git приходил ровно тогда), залипал на чужих
+    // строках — проводник показывал домашний каталог вместо проекта.
+    enum Role {
+        GitStatusRole = Qt::UserRole + 100,
+        IsDirRole,
+        SizeTextRole,
+    };
+    QHash<int, QByteArray> roleNames() const override;
+    QVariant data(const QModelIndex &index,
+                  int role = Qt::DisplayRole) const override;
 
     Q_INVOKABLE QModelIndex indexForPath(const QString &path) const;
     Q_INVOKABLE void activate(const QModelIndex &index);
@@ -69,6 +103,7 @@ signals:
     void rootPathChanged();
     void filterTextChanged();
     void projectIndexChanged();
+    void gitStatusChanged();
     void fileActivated(const QString &path);
     void operationFailed(const QString &message);
     // Сообщают контроллеру, что открытый документ больше не соответствует диску.
@@ -89,6 +124,9 @@ private:
     QModelIndex proxyIndexAt(int row) const;
     bool rowMatchesRecursive(const QModelIndex &sourceIndex, int depth) const;
     void refreshDir(const QString &dir);
+    // Отложенный перезапуск: несколько правок подряд (создали файл, переименовали)
+    // не должны значить три `git status` подряд.
+    void scheduleGitRefresh(int delayMs);
 
     QFileSystemModel *m_fs = nullptr;
     // Прокси-индекс корня НЕЛЬЗЯ хранить: invalidateFilter() его убивает,
@@ -96,6 +134,17 @@ private:
     // в QSortFilterProxyModel::parent(). Держим путь и считаем индекс на месте.
     QString m_rootPath;
     QString m_filterText;
+    // Абсолютный путь -> однобуквенный код (см. GitStatus). Пишется только из
+    // UI-потока (после finished watcher-а), поэтому rowInfo() читает без мьютекса.
+    QHash<QString, QString> m_gitStatus;
+    QString m_gitSummary;
+    int m_gitRevision = 0;
+    bool m_gitBusy = false;
+    bool m_gitPending = false;
+    QTimer *m_gitDelay = nullptr;
+    // Внешние правки репозитория (git add/checkout/commit из терминала)
+    // приходят не через модель, а наблюдением за .git — см. GitStatus::Watcher.
+    GitStatus::Watcher *m_gitWatcher = nullptr;
 
     // filterAcceptsRow — const, но обход папок нужно ограничивать по бюджету:
     // mutable, чтобы не заводить из-за счётчика неконстантный API.

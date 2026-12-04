@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QRegularExpression>
 #include <QString>
 #include <QStringList>
 #include <QVector>
@@ -65,6 +66,9 @@ struct Search
     bool listTruncated = false; // индекс путей упёрся в kMaxFiles
     int indexed = 0;            // сколько файлов проверено по индексу содержимого
     int fromDisk = 0;           // сколько пришлось прочитать с диска
+    // Сколько файлов отсеяно обязательными литералами шаблона (searchRegex):
+    // ни чтения с диска, ни запуска регулярки по ним не было.
+    int filtered = 0;
 };
 
 // Поиск подстроки без учёта регистра. Сначала отбираются кандидаты по
@@ -72,6 +76,15 @@ struct Search
 // как раньше. subdir — путь от корня ("" или "src") для сужения поиска.
 Search search(const QString &root, const QString &query, const QString &subdir = QString(),
               int limit = 60);
+
+// Поиск регулярным выражением (панель поиска, тумблер «.*»). Целиком шаблон
+// триграммами не отобрать, но обязательные литеральные куски в нём есть почти
+// всегда (`foo\s*bar` → «foo» и «bar»): файл без такого куска отсеивается
+// до чтения с диска и до запуска движка, а остальные проверяются по тексту из
+// индекса, а не влезшие в бюджет — с диска. Дороже подстрочного поиска, зато
+// результат честный: альтернация и `?`/`*` просто ослабляют фильтр.
+Search searchRegex(const QString &root, const QRegularExpression &pattern,
+                   const QString &subdir = QString(), int limit = 60);
 
 // Состояние индекса: для лога «сколько попало в бюджет» и для тестов.
 struct Stats
