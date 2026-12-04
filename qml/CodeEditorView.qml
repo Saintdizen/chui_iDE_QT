@@ -589,6 +589,10 @@ CodeEditorItem {
     // TextEdit создаётся раньше, чем приходит document из панели: в
     // onCompleted привязка ещё null. Перепривязываемся на изменение document.
     onDocumentChanged: {
+        // Каретку ставим в начало до подмены документа: TextEdit один на все
+        // вкладки, и позиция от прошлого файла к новому отношения не имеет.
+        // Настоящую позицию задаёт applyPendingLine ниже, когда текст на месте.
+        view.cursorPosition = 0
         attachTextDocument(view.textDocument)
         setEditorFont(view.font)
         findHits = []

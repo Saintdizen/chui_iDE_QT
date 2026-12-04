@@ -50,9 +50,16 @@ void CodeDocument::initDocument()
                 // а в тексте файла и в LSP — '\n'.
                 QString inserted;
                 if (added > 0) {
+                    // Границы зажимаем по последней допустимой позиции: при
+                    // загрузке файла в документ added равен всей длине, и
+                    // position + added попадает на characterCount(), то есть на
+                    // единицу дальше конца. Без зажима Qt пишет в лог
+                    // «QTextCursor::setPosition: Position N out of range».
+                    const int last = qMax(0, m_textDocument->characterCount() - 1);
                     QTextCursor cursor(m_textDocument);
-                    cursor.setPosition(position);
-                    cursor.setPosition(position + added, QTextCursor::KeepAnchor);
+                    cursor.setPosition(qBound(0, position, last));
+                    cursor.setPosition(qBound(0, position + added, last),
+                                       QTextCursor::KeepAnchor);
                     inserted = cursor.selection().toPlainText();
                     inserted.replace(QChar::ParagraphSeparator, QLatin1Char('\n'));
                 }
