@@ -1598,6 +1598,17 @@ ChatUsage::Usage ChatController::addUsage(const QJsonObject &root)
           "tools≈%d turn=%d",
           m_step + 1, step.prompt, step.completion, step.cached, step.reasoning, est,
           toolsTokens(), m_turnUsage.total());
+    // Калибровка оценки токенов по живому счёту: одна пара est/prompt шумит,
+    // а отношение накопленных сумм на десятке шагов и есть та поправка,
+    // которую стоит внести в ChatUsage::estimateTokens (TASKS.md). Считается
+    // за весь сеанс: ход — слишком короткая выборка для коэффициента.
+    if (est > 0 && step.prompt > 0) {
+        m_calibEst += est;
+        m_calibPrompt += step.prompt;
+        qInfo("[INFO] CALIB steps=%d est≈%lld prompt=%lld ratio=%lld%% cum=%lld%%",
+              m_step + 1, m_calibEst, m_calibPrompt, qint64(est) * 100 / step.prompt,
+              m_calibEst * 100 / m_calibPrompt);
+    }
     // Цена вывода инструментов по живому usage: prompt шага вырос на их
     // tool-сообщения (плюс ответ ассистента). delta и есть фактическая цена
     // вывода предыдущего шага — по ней подбираются пороги read_file,

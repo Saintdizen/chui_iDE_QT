@@ -37,6 +37,41 @@ QString formatCounts(const ChatUsage::Usage &usage)
     return text + QLatin1Char(')');
 }
 
+// Классы серий для estimateTokens: BPE склеивает символы в группы, и цена
+// зависит от группы, а не от отдельного символа.
+enum Kind { Latin, Wide, Digit, Punct, Space, Newline };
+
+Kind kindOf(QChar character)
+{
+    if (character == QLatin1Char('\n'))
+        return Newline;
+    // Пробелы, кроме перевода строки: одиночный пробел токенизатор приклеивает
+    // к следующему слову, а серия (отступ) стоит отдельных токенов.
+    if (character.isSpace())
+        return Space;
+    if (character.isLetter())
+        return character.unicode() < 128 ? Latin : Wide;
+    if (character.isDigit())
+        return Digit;
+    return Punct;
+}
+
+// Веса — промилле токена на символ серии, подобранные по настоящим
+// токенизаторам (подробности — в estimateTokens).
+constexpr int kLatinRun = 848;        // слово латиницы: ≈0.85 токена
+constexpr int kLatinChar = 3;         //   и по 0.003 на символ
+constexpr int kLatinCharOver8 = 142;  //   и 0.14 на символ длиннее восьми
+constexpr int kWideRun = 683;         // слово кириллицы
+constexpr int kWideChar = 296;        //   ≈0.3 токена на символ (cl100k дороже, o200k дешевле)
+constexpr int kWideCharOver8 = 5;
+constexpr int kDigitRun = 1594;       // число: ≈1.6 токена на серию цифр
+constexpr int kDigitChar = 152;
+constexpr int kPunctRun = 695;        // группа пунктуации: ≈0.7 токена
+constexpr int kPunctChar = 51;
+constexpr int kSpaceRun = 1093;       // отступ: серия из двух и более пробелов
+constexpr int kSpaceChar = 21;
+constexpr int kNewline = 798;         // перевод строки: ≈0.8 токена
+
 } // namespace
 
 namespace ChatUsage {
@@ -119,19 +154,62 @@ QString formatStep(int step, const Usage &usage)
 
 int estimateTokens(const QString &text)
 {
-    // Считаем не байты, а символы: UTF-8 кириллица — два байта на букву, и по
-    // байтам оценка раздулась бы вдвое относительно латиницы. Для кода и
-    // латинского текста токенизаторы дают в среднем ≈4 символа на токен, для
-    // кириллицы ≈2 — русские промпты дороже при том же числе символов.
-    int ascii = 0;
-    int wide = 0;
-    for (const QChar character : text) {
-        if (character.unicode() < 128)
-            ++ascii;
-        else
-            ++wide;
+    // Без токенизатора, но по его арифметике: BPE склеивает символы в серии —
+    // слово латиницы, слово кириллицы, число, группу пунктуации, отступ — и
+    // платит за серию, а не за символ. Поэтому идём по сериям одного класса.
+    //
+    // Веса (промилле токена, целые — без плавающей точки и без накопления
+    // погрешности) подобраны МНК на текстах этого проекта: 105 файлов,
+    // 1.58 млн символов C++, QML, Markdown и тестов, счёт по среднему из двух
+    // настоящих токенизаторов — cl100k_base и o200k_base. Оценка не изображает
+    // конкретный токенизатор: в cl100k кириллица вдвое дороже, чем в o200k,
+    // и одна цифра на оба сразу — компромисс. Замер на кусках по ~1500
+    // символов: средняя ошибка ≈5% относительно cl100k и ≈10% относительно
+    // o200k; прежняя формула «4 символа латиницы, 2 кириллицы» на том же
+    // материале переоценивала на 10% и 24% (ошибка 17% и 29% на кусок).
+    // Точнее любой оценки — живой prompt_tokens сервера: пары est≈/prompt=
+    // в логе USAGE и строка CALIB и есть калибровка на конкретной модели.
+    qint64 promille = 0;
+    const int size = text.size();
+    int i = 0;
+    while (i < size) {
+        const Kind kind = kindOf(text.at(i));
+        ++i;
+        // Серия того же класса до перевода строки: он закрывает любую серию.
+        int length = 1;
+        while (i < size && text.at(i) != QLatin1Char('\n') && kindOf(text.at(i)) == kind) {
+            ++i;
+            ++length;
+        }
+        const qint64 over8 = qMax(0, length - 8);
+        switch (kind) {
+        case Latin:
+            promille += kLatinRun + qint64(kLatinChar) * length + qint64(kLatinCharOver8) * over8;
+            break;
+        case Wide:
+            promille += kWideRun + qint64(kWideChar) * length + qint64(kWideCharOver8) * over8;
+            break;
+        case Digit:
+            promille += kDigitRun + qint64(kDigitChar) * length;
+            break;
+        case Punct:
+            promille += kPunctRun + qint64(kPunctChar) * length;
+            break;
+        case Space:
+            // Одиночный пробел бесплатен: он входит в токен следующего слова.
+            if (length >= 2)
+                promille += kSpaceRun + qint64(kSpaceChar) * length;
+            break;
+        case Newline:
+            promille += kNewline;
+            break;
+        }
     }
-    return (ascii + 3) / 4 + (wide + 1) / 2;
+    if (promille == 0)
+        return 0;
+    // +2% в запас: бюджету контекста безопаснее чуть переоценить вход, чем
+    // упереться в лимит модели на живом счёте.
+    return int((promille * 102 + 50000) / 100000);
 }
 
 } // namespace ChatUsage

@@ -497,6 +497,11 @@ private:
     int m_toolOutBytes = 0;
     int m_toolOutTokens = 0;
     int m_prevPrompt = 0;
+    // Калибровка оценки токенов по живому счёту: накопленные за сеанс est и
+    // prompt сервера. Отношение в логе CALIB — поправка для
+    // ChatUsage::estimateTokens на десятке шагов, а не на одной паре (TASKS.md).
+    qint64 m_calibEst = 0;
+    qint64 m_calibPrompt = 0;
 
     // Бюджет контекста (ai/ContextBudget.h). Окно — по id модели, а окружение
     // (CHUI_AI_CONTEXT_TOKENS) перекрывает: у локального сервера окно задано
