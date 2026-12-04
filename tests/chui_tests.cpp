@@ -22,6 +22,7 @@
 #include "ai/ProjectIndex.h"
 #include "ai/PromptOptions.h"
 #include "ai/Skeleton.h"
+#include "ai/ToolSchema.h"
 #include "app/ClipboardHelper.h"
 #include "ast/AstTokens.h"
 #include "document/CodeDocument.h"
@@ -3195,6 +3196,126 @@ protected:
     }
 };
 
+// Цена схемы инструментов: она едет в каждом запросе шагового цикла, поэтому
+// её размер — предмет замера, а не вкуса (см. TASKS.md). Правила (диапазоны
+// чтения, base_sha1, edit_file против write_file) держатся одним блоком в
+// system, а в описаниях инструментов остаётся назначение одной строкой.
+namespace {
+int schemaTokens(const QJsonArray &schema)
+{
+    return ChatUsage::estimateTokens(
+        QString::fromUtf8(QJsonDocument(schema).toJson(QJsonDocument::Compact)));
+}
+
+QStringList toolNames(const QJsonArray &schema)
+{
+    QStringList names;
+    for (const QJsonValue &value : schema)
+        names.append(value.toObject().value(QStringLiteral("function")).toObject()
+                         .value(QStringLiteral("name")).toString());
+    return names;
+}
+
+QJsonObject toolByName(const QJsonArray &schema, const QString &name)
+{
+    for (const QJsonValue &value : schema) {
+        const QJsonObject function = value.toObject().value(QStringLiteral("function")).toObject();
+        if (function.value(QStringLiteral("name")).toString() == name)
+            return function;
+    }
+    return {};
+}
+} // namespace
+
+class TestToolSchema : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void accessGatesWriteTools();
+    void everyToolHasNameArgsAndOneLine();
+    void schemaAndRulesFitBudget();
+};
+
+void TestToolSchema::accessGatesWriteTools()
+{
+    const QStringList full = toolNames(ToolSchema::definitions(QStringLiteral("full")));
+    const QStringList ask = toolNames(ToolSchema::definitions(QStringLiteral("ask")));
+    // Чтение и вопрос — при любом доступе; правка и запуск команд — только полные.
+    for (const QString &name : {QStringLiteral("list_dir"), QStringLiteral("read_file"),
+                                QStringLiteral("file_skeleton"), QStringLiteral("search_text"),
+                                QStringLiteral("read_files"), QStringLiteral("test_command"),
+                                QStringLiteral("git_diff"), QStringLiteral("ask_user")}) {
+        QVERIFY2(full.contains(name), qPrintable(name));
+        QVERIFY2(ask.contains(name), qPrintable(name));
+    }
+    for (const QString &name : {QStringLiteral("edit_file"), QStringLiteral("write_file"),
+                                QStringLiteral("run_command")}) {
+        QVERIFY2(full.contains(name), qPrintable(name));
+        QVERIFY2(!ask.contains(name), qPrintable(name));
+    }
+}
+
+// Правила держатся одним блоком в system: в схеме остаются имена и аргументы,
+// поэтому описание каждого инструмента — одна короткая строка.
+void TestToolSchema::everyToolHasNameArgsAndOneLine()
+{
+    for (const QString &access : {QStringLiteral("full"), QStringLiteral("ask")}) {
+        const QJsonArray schema = ToolSchema::definitions(access);
+        QVERIFY(!schema.isEmpty());
+        for (const QJsonValue &value : schema) {
+            const QJsonObject entry = value.toObject();
+            const QJsonObject function =
+                entry.value(QStringLiteral("function")).toObject();
+            const QString name = function.value(QStringLiteral("name")).toString();
+            const QString description = function.value(QStringLiteral("description")).toString();
+            QVERIFY2(!name.isEmpty(), "у инструмента нет имени");
+            QVERIFY2(!description.isEmpty(), qPrintable(name));
+            QVERIFY2(description.size() <= 110,
+                     qPrintable(QStringLiteral("%1: описание %2 символов — это уже правило, "
+                                               "ему место в ToolSchema::rules()")
+                                    .arg(name)
+                                    .arg(description.size())));
+            // Аргументы: описан каждый и требуется только описанный.
+            const QJsonObject parameters =
+                function.value(QStringLiteral("parameters")).toObject();
+            QCOMPARE(parameters.value(QStringLiteral("type")).toString(),
+                     QStringLiteral("object"));
+            const QJsonObject properties =
+                parameters.value(QStringLiteral("properties")).toObject();
+            const QJsonArray required =
+                parameters.value(QStringLiteral("required")).toArray();
+            for (const QJsonValue &argument : required)
+                QVERIFY2(properties.contains(argument.toString()), qPrintable(name));
+        }
+    }
+}
+
+// Потолки из замера: схема 11 инструментов — 1247 токенов, правила — 224.
+// До выноса правил одна схема стоила ≈ 2195 токенов на каждом шаге цикла.
+// Запас у потолков небольшой намеренно: рост описаний — повод пересмотреть
+// текст, а не повод поднять цифру в тесте.
+void TestToolSchema::schemaAndRulesFitBudget()
+{
+    const QJsonArray full = ToolSchema::definitions(QStringLiteral("full"));
+    const QString rules = ToolSchema::rules(QStringLiteral("full"));
+    const int tokens = schemaTokens(full);
+    const int ruleTokens = ChatUsage::estimateTokens(rules);
+    qInfo("[INFO] SCHEMA tools=%d tokens≈%d rules≈%d together≈%d", int(full.size()), tokens,
+          ruleTokens, tokens + ruleTokens);
+    QVERIFY(!rules.isEmpty());
+    QVERIFY(tokens > 0);
+    QVERIFY2(tokens <= 1400, qPrintable(QStringLiteral("схема %1 токенов").arg(tokens)));
+    QVERIFY2(ruleTokens <= 280, qPrintable(QStringLiteral("правила %1 токенов").arg(ruleTokens)));
+    QVERIFY2(tokens + ruleTokens <= 1600,
+             qPrintable(QStringLiteral("вместе %1 токенов").arg(tokens + ruleTokens)));
+
+    // Доступ без правки — схема короче: описаний записи в ней нет.
+    const int askTokens = schemaTokens(ToolSchema::definitions(QStringLiteral("ask")));
+    QVERIFY(askTokens < tokens);
+    QVERIFY(!ToolSchema::rules(QStringLiteral("ask")).isEmpty());
+}
+
 namespace {
 // Ответ сервера: текст и/или вызовы инструментов.
 QString chatReply(const QString &content, const QJsonArray &calls = QJsonArray())
@@ -3332,6 +3453,7 @@ private slots:
     void gitDiffGoesThroughCommand();
     void autoCompactsOverBudget();
     void compactNowSummarizesHistory();
+    void toolRulesTravelInSystem();
 };
 
 // Вопрос — пауза шага: busy = false, второй запрос не уходит, карточка ждёт.
@@ -3784,6 +3906,36 @@ void TestChatController::compactNowSummarizesHistory()
     }
     QVERIFY(hasSummary);
     QVERIFY(!hasFirstQuestion);
+}
+
+// Правила работы с инструментами едут в system, а не повторяются в описаниях
+// схемы: именно это сократило её цену (см. TestToolSchema). Проверка здесь —
+// потому что собирает запрос ChatController, а не ToolSchema.
+void TestChatController::toolRulesTravelInSystem()
+{
+    ChatFixture f;
+    f.network.replies = {chatReply(QStringLiteral("готово"))};
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("посмотри проект")}});
+    QTRY_VERIFY(!f.chat->busy());
+
+    const QJsonArray messages = f.lastMessages();
+    QVERIFY(!messages.isEmpty());
+    const QJsonObject system = messages.first().toObject();
+    QCOMPARE(system.value(QStringLiteral("role")).toString(), QStringLiteral("system"));
+    const QString systemText = system.value(QStringLiteral("content")).toString();
+    QVERIFY(systemText.contains(QStringLiteral("Как работать инструментами")));
+    // Полный доступ — значит и правила правки на месте.
+    QVERIFY(systemText.contains(QStringLiteral("base_sha1")));
+
+    // Схема в запросе есть, а правил в ней нет: только назначение одной строкой.
+    const QJsonArray tools = f.lastRequest().value(QStringLiteral("tools")).toArray();
+    QVERIFY(!tools.isEmpty());
+    for (const QJsonValue &value : tools) {
+        const QString description = value.toObject()
+                                        .value(QStringLiteral("function")).toObject()
+                                        .value(QStringLiteral("description")).toString();
+        QVERIFY2(!description.contains(QStringLiteral("base_sha1")), qPrintable(description));
+    }
 }
 
 // ── ask_user: вёрстка карточки вопроса ───────────────────────────────────────
@@ -6333,6 +6485,10 @@ int main(int argc, char **argv)
     {
         TestFileTools tools;
         failed += QTest::qExec(&tools, argc, argv);
+    }
+    {
+        TestToolSchema schema;
+        failed += QTest::qExec(&schema, argc, argv);
     }
     {
         TestProjectIndex index;

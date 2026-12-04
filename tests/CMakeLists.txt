@@ -42,6 +42,8 @@ add_executable(chui_tests
     # проверяются на настоящем файле во временном каталоге.
     ${CMAKE_SOURCE_DIR}/src/document/CodeDocument.cpp
     ${CMAKE_SOURCE_DIR}/src/ai/PromptOptions.cpp
+    # Схема инструментов и правила к ней: цена в токенах замеряется тестом.
+    ${CMAKE_SOURCE_DIR}/src/ai/ToolSchema.cpp
     # Терминал: парсер экрана проверяется без PTY, процесс — с ним.
     ${CMAKE_SOURCE_DIR}/src/terminal/VtScreen.cpp
     ${CMAKE_SOURCE_DIR}/src/terminal/TerminalProcess.cpp

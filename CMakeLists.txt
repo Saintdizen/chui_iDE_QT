@@ -203,6 +203,8 @@ qt_add_executable(chui_ide
     src/ai/PromptOptions.cpp
     src/ai/Markdown.h
     src/ai/Markdown.cpp
+    src/ai/ToolSchema.h
+    src/ai/ToolSchema.cpp
     src/ai/ChatController.h
     src/ai/ChatController.cpp
     src/terminal/VtScreen.h

@@ -1,0 +1,187 @@
+#include "ai/ToolSchema.h"
+
+#include <QJsonObject>
+
+namespace {
+// Свойство схемы; пустое описание не пишем вовсе — это лишние токены в каждом
+// запросе шагового цикла, а имя аргумента говорит само за себя.
+QJsonObject typed(const QString &type, const QString &description)
+{
+    QJsonObject property{{QStringLiteral("type"), type}};
+    if (!description.isEmpty())
+        property.insert(QStringLiteral("description"), description);
+    return property;
+}
+
+} // namespace
+
+namespace ToolSchema {
+
+QJsonArray definitions(const QString &access)
+{
+    const auto makeTool = [](const QString &name, const QString &description,
+                             const QJsonObject &properties, const QJsonArray &required) {
+        return QJsonObject{
+            {QStringLiteral("type"), QStringLiteral("function")},
+            {QStringLiteral("function"),
+             QJsonObject{
+                 {QStringLiteral("name"), name},
+                 {QStringLiteral("description"), description},
+                 {QStringLiteral("parameters"),
+                  QJsonObject{{QStringLiteral("type"), QStringLiteral("object")},
+                              {QStringLiteral("properties"), properties},
+                              {QStringLiteral("required"), required}}}}}};
+    };
+
+    const auto stringProperty = [](const QString &description) {
+        return typed(QStringLiteral("string"), description);
+    };
+    const auto intProperty = [](const QString &description) {
+        return typed(QStringLiteral("integer"), description);
+    };
+    const auto boolProperty = [](const QString &description) {
+        return typed(QStringLiteral("boolean"), description);
+    };
+
+    const QJsonObject pathProperty = stringProperty(QStringLiteral("путь от корня проекта"));
+
+    QJsonArray tools;
+    tools.append(makeTool(
+        QStringLiteral("list_dir"),
+        QStringLiteral("Список файлов и каталогов проекта (без рекурсии)."),
+        QJsonObject{{QStringLiteral("path"), pathProperty}}, QJsonArray{}));
+    tools.append(makeTool(
+        QStringLiteral("read_file"),
+        QStringLiteral("Прочитать диапазон строк файла (до 400 строк и 12 КБ за ответ)."),
+        QJsonObject{{QStringLiteral("path"), pathProperty},
+                    {QStringLiteral("start_line"),
+                     intProperty(QStringLiteral("с какой строки (с 1)"))},
+                    {QStringLiteral("end_line"), intProperty(QStringLiteral("по какую строку"))}},
+        QJsonArray{QStringLiteral("path")}));
+    tools.append(makeTool(
+        QStringLiteral("file_skeleton"),
+        QStringLiteral("Карта файла: классы, функции, свойства с номерами строк "
+                       "(C++, QML, Python, JS/TS, Markdown)."),
+        QJsonObject{{QStringLiteral("path"), pathProperty}},
+        QJsonArray{QStringLiteral("path")}));
+    tools.append(makeTool(
+        QStringLiteral("search_text"),
+        QStringLiteral("Найти подстроку в файлах проекта без учёта регистра."),
+        QJsonObject{{QStringLiteral("query"), stringProperty(QString())},
+                    {QStringLiteral("path"), pathProperty}},
+        QJsonArray{QStringLiteral("query")}));
+    tools.append(makeTool(
+        QStringLiteral("read_files"),
+        QStringLiteral("Обзор нескольких файлов по маске («src/*.cpp», «**/*.h») — не целиком."),
+        QJsonObject{{QStringLiteral("pattern"),
+                     stringProperty(QStringLiteral("маска от корня проекта; без «**/» — "
+                                                  "только свой каталог"))},
+                    {QStringLiteral("limit"),
+                     intProperty(QStringLiteral("файлов (12, потолок 20)"))},
+                    {QStringLiteral("lines"),
+                     intProperty(QStringLiteral("строк из файла (40, потолок 200)"))}},
+        QJsonArray{QStringLiteral("pattern")}));
+    tools.append(makeTool(
+        QStringLiteral("test_command"),
+        QStringLiteral("Готовая строка запуска тестов проекта для run_command."),
+        QJsonObject{}, QJsonArray{}));
+    // git_diff — фиксированная команда, а не произвольный код: доступен и в
+    // режиме «Спрашивать», как чтение файлов.
+    tools.append(makeTool(
+        QStringLiteral("git_diff"),
+        QStringLiteral("git diff рабочего дерева: staged (--cached), stat (--stat), path."),
+        QJsonObject{{QStringLiteral("path"), pathProperty},
+                    {QStringLiteral("staged"),
+                     boolProperty(QStringLiteral("только подготовленное (--cached)"))},
+                    {QStringLiteral("stat"),
+                     boolProperty(QStringLiteral("сводка по файлам (--stat)"))}},
+        QJsonArray{}));
+
+    // Вопрос пользователю доступен при любом доступе: это не правка файлов,
+    // а пауза хода. Цикл останавливается до ответа (см. startAskUser).
+    tools.append(makeTool(
+        QStringLiteral("ask_user"),
+        QStringLiteral("Спросить пользователя и дождаться ответа (ход встаёт на паузу)."),
+        QJsonObject{{QStringLiteral("question"), stringProperty(QStringLiteral("что уточнить"))},
+                    {QStringLiteral("options"),
+                     QJsonObject{{QStringLiteral("type"), QStringLiteral("array")},
+                                 {QStringLiteral("description"),
+                                  QStringLiteral("2–4 коротких варианта ответа")},
+                                 {QStringLiteral("items"),
+                                  QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}}}}}},
+        QJsonArray{QStringLiteral("question")}));
+
+    // Запись — только при доступе «Полный»: в режиме «Спрашивать» модель объясняет текстом.
+    if (access == QLatin1String("full")) {
+        const QJsonObject shaProperty =
+            stringProperty(QStringLiteral("sha1 из шапки read_file этого файла"));
+        tools.append(makeTool(
+            QStringLiteral("edit_file"),
+            QStringLiteral("Заменить фрагмент find на replace, не переписывая файл целиком."),
+            QJsonObject{
+                {QStringLiteral("path"), pathProperty},
+                {QStringLiteral("base_sha1"), shaProperty},
+                {QStringLiteral("find"),
+                 stringProperty(
+                     QStringLiteral("дословный фрагмент файла как он есть, с отступами"))},
+                {QStringLiteral("replace"), stringProperty(QString())},
+                {QStringLiteral("all"),
+                 boolProperty(QStringLiteral("все вхождения (по умолчанию — однозначное)"))},
+                {QStringLiteral("edits"),
+                 QJsonObject{{QStringLiteral("type"), QStringLiteral("array")},
+                             {QStringLiteral("description"),
+                              QStringLiteral("пакет правок: [{find, replace, all}]")},
+                             {QStringLiteral("items"),
+                              QJsonObject{
+                                  {QStringLiteral("type"), QStringLiteral("object")},
+                                  {QStringLiteral("properties"),
+                                   QJsonObject{
+                                       {QStringLiteral("find"), stringProperty(QString())},
+                                       {QStringLiteral("replace"), stringProperty(QString())},
+                                       {QStringLiteral("all"), boolProperty(QString())}}}}}}}},
+            QJsonArray{QStringLiteral("path")}));
+        tools.append(makeTool(
+            QStringLiteral("write_file"),
+            QStringLiteral("Записать файл целиком (создаёт каталоги)."),
+            QJsonObject{{QStringLiteral("path"), pathProperty},
+                        {QStringLiteral("content"), stringProperty(QString())},
+                        {QStringLiteral("base_sha1"), shaProperty},
+                        {QStringLiteral("overwrite"),
+                         boolProperty(
+                             QStringLiteral("писать поверх без base_sha1 — только осознанно"))}},
+            QJsonArray{QStringLiteral("path"), QStringLiteral("content")}));
+        // Запуск команд — только при полном доступе: это выполнение произвольного
+        // кода на машине пользователя, к тому же класс прав не меньше, чем у записи.
+        tools.append(makeTool(
+            QStringLiteral("run_command"),
+            QStringLiteral("Выполнить shell-команду в корне проекта и вернуть вывод."),
+            QJsonObject{{QStringLiteral("command"), stringProperty(QString())},
+                        {QStringLiteral("timeout_sec"),
+                         intProperty(QStringLiteral("таймаут, с (до 120)"))}},
+            QJsonArray{QStringLiteral("command")}));
+    }
+    return tools;
+}
+
+QString rules(const QString &access)
+{
+    // Один блок вместо повторения в каждом описании: диапазоны чтения, sha1
+    // и выбор между edit_file и write_file — это правила работы, а не свойства
+    // отдельного инструмента. Формулировки короткие намеренно: блок едет в
+    // system на каждом шаге цикла (см. замер в тесте TestToolSchema).
+    QString text = QStringLiteral(
+        "Как работать инструментами: файл читай частями — сначала list_dir, file_skeleton "
+        "или search_text, потом read_file с start_line/end_line (до 400 строк и 12 КБ за "
+        "ответ; в конце ответа сказано, откуда продолжать). read_files — только обзор "
+        "по маске, полного текста оттуда не жди.");
+    if (access == QLatin1String("full")) {
+        text += QStringLiteral(
+            " В edit_file find бери дословно из read_file (одно вхождение), base_sha1 — из "
+            "шапки того же чтения; файл, изменённый после чтения (в том числе run_command), "
+            "сначала перечитай. Несколько правок одного файла — одним вызовом через edits; "
+            "write_file — для нового файла или перезаписи целиком.");
+    }
+    return text;
+}
+
+} // namespace ToolSchema
