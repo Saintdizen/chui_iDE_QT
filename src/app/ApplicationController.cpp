@@ -1,6 +1,8 @@
 #include "app/ApplicationController.h"
 #include "ai/ProjectIndex.h"
 #include "document/CodeDocument.h"
+#include "editor/CppHighlighter.h"
+#include "lsp/LspManager.h"
 #include "project/FileTreeModel.h"
 
 #include <QCoreApplication>
@@ -12,6 +14,8 @@ ApplicationController::ApplicationController(QObject *parent)
     : QObject(parent)
     , m_fileTree(new FileTreeModel(this))
     , m_projectSearch(new ProjectSearchModel(this))
+    , m_lsp(new LspManager(this))
+    , m_diagnostics(new DiagnosticsModel(this))
     , m_documents(new DocumentModel(this))
 {
     connect(m_fileTree, &FileTreeModel::fileActivated, this, [this](const QString &path) {
@@ -26,7 +30,67 @@ ApplicationController::ApplicationController(QObject *parent)
         emit projectPathChanged();
     });
     connect(m_documents, &DocumentModel::countChanged, this, &ApplicationController::tabsChanged);
+
+    // Диагностика сервера — в модель панели «Проблемы». Пустой список по файлу
+    // означает «файл чист»: сервер сам присылает его после исправления.
+    connect(m_lsp, &LspManager::diagnostics, this,
+            [this](const QString &path, const QVariantList &items) {
+                m_diagnostics->setFileDiagnostics(path, items);
+            });
+    // Семантические токены — поверх подсветки документа. Документа может уже
+    // не быть: ответ пришёл после закрытия вкладки — молча забываем.
+    connect(m_lsp, &LspManager::semanticTokens, this,
+            [this](const QString &path, const QVariantList &items) {
+                CodeDocument *doc = documentByPath(path);
+                if (!doc || !doc->highlighter())
+                    return;
+                QVector<CppHighlighter::SemanticToken> tokens;
+                tokens.reserve(items.size());
+                for (const QVariant &value : items) {
+                    const QVariantMap item = value.toMap();
+                    CppHighlighter::SemanticToken token;
+                    token.line = item.value(QStringLiteral("line")).toInt();
+                    token.character = item.value(QStringLiteral("character")).toInt();
+                    token.length = item.value(QStringLiteral("length")).toInt();
+                    token.type = item.value(QStringLiteral("type")).toString();
+                    tokens.append(token);
+                }
+                doc->highlighter()->setSemanticTokens(tokens);
+            });
+    // Статус сервера — в строку состояния: без этого «почему нет диагностики»
+    // не отличить от «всё чисто».
+    connect(m_lsp, &LspManager::statusChanged, this, [this](const QString &text) {
+        postStatus(text);
+    });
+
     loadStartingProject();
+}
+
+CodeDocument *ApplicationController::documentByPath(const QString &path) const
+{
+    for (CodeDocument *doc : m_ownedDocuments) {
+        if (doc && doc->filePath() == path)
+            return doc;
+    }
+    return nullptr;
+}
+
+void ApplicationController::attachLsp(CodeDocument *document)
+{
+    if (!document || document->filePath().isEmpty())
+        return;
+    const QString path = document->filePath();
+    m_lsp->openDocument(path, document->contents());
+    // Правки уходят с паузой внутри менеджера: сервер разбирает целый документ,
+    // и didChange на каждый символ был бы лишней работой.
+    // Путь берём у документа, а не из захваченной переменной: «Сохранить как…»
+    // переименовывает файл, и правки должны уходить уже под новым путём.
+    connect(document, &CodeDocument::contentsChanged, this, [this, document]() {
+        m_lsp->updateDocument(document->filePath(), document->contents());
+    });
+    connect(document, &CodeDocument::saved, this, [this, document]() {
+        m_lsp->saveDocument(document->filePath());
+    });
 }
 
 ApplicationController::~ApplicationController() = default;
@@ -86,6 +150,8 @@ void ApplicationController::openPath(const QString &path)
     connect(doc, &CodeDocument::saved, this, [this, doc]() {
         postStatus(QStringLiteral("Сохранено: %1").arg(doc->filePath()));
     });
+    // Языковой сервер узнаёт о файле только сейчас: до этого документа нет.
+    attachLsp(doc);
 
     emit documentAdded(index);
     setActiveIndexInternal(index);
@@ -103,6 +169,9 @@ void ApplicationController::setProjectPath(const QString &path)
     // узнаёт о новых файлах только по запасному TTL (3 с). Зовётся из UI-потока
     // (контроллер живёт в нём), поэтому QFileSystemWatcher создать можно.
     ProjectIndex::attachWatcher();
+    // Корень — и для языковых серверов (rootUri), и для путей в диагностике.
+    m_lsp->setProjectRoot(abs);
+    m_diagnostics->setRootPath(abs);
     emit projectPathChanged();
 }
 
@@ -114,6 +183,10 @@ void ApplicationController::closeTab(int index)
     if (!doc)
         return;
     const bool wasActive = (doc == m_activeDocument);
+    // Сервер должен узнать о закрытии до того, как документ исчезнет: иначе
+    // он будет держать в памяти его текст, а диагностика останется в панели.
+    m_lsp->closeDocument(doc->filePath());
+    m_diagnostics->clearFile(doc->filePath());
     m_ownedDocuments.removeAll(doc);
     doc->deleteLater();
 
@@ -208,9 +281,17 @@ bool ApplicationController::saveAs(const QUrl &url)
     const QString local = url.isLocalFile() ? url.toLocalFile() : url.toString();
     if (local.isEmpty())
         return false;
+    const QString before = doc->filePath();
     if (!doc->saveAs(local)) {
         postStatus(QStringLiteral("Не удалось сохранить: %1").arg(local));
         return false;
+    }
+    // Файл переехал: для сервера это другой документ — старый закрываем,
+    // новый открываем ровно в тот момент, когда он появился на диске.
+    if (doc->filePath() != before) {
+        m_lsp->closeDocument(before);
+        m_lsp->openDocument(doc->filePath(), doc->contents());
+        m_diagnostics->clearFile(before);
     }
     return true;
 }

@@ -1,0 +1,589 @@
+#include "lsp/LspClient.h"
+
+#include <QCoreApplication>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QUrl>
+
+namespace {
+
+// Типы токенов, которые клиент готов раскрасить. Список — обещание серверу:
+// он присылает индексы своей легенды, а имена мы знаем из ответа initialize.
+// Здесь только то, для чего у LspManager есть цвет; остальное приходит как есть
+// и просто не подсвечивается.
+const char *const kSemanticTokenTypes[] = {
+    "namespace",    "type",        "class",      "enum",       "interface",
+    "struct",       "typeParameter", "parameter", "variable",   "property",
+    "enumMember",   "event",       "function",   "method",     "macro",
+    "keyword",      "modifier",    "comment",    "string",     "number",
+    "regexp",       "operator",    "decorator",
+};
+
+const char *const kSemanticTokenModifiers[] = {
+    "declaration", "definition", "readonly", "static", "deprecated",
+    "abstract",    "async",      "modification", "documentation", "defaultLibrary",
+};
+
+} // namespace
+
+LspClient::LspClient(QObject *parent)
+    : QObject(parent)
+{
+}
+
+LspClient::~LspClient()
+{
+    // Процесс — ребёнок клиента, но вежливое завершение (shutdown/exit) здесь
+    // уже не сделать: объект разрушается. Убиваем сразу, иначе QProcess
+    // предупредит о живом процессе в деструкторе.
+    if (m_process && m_process->state() != QProcess::NotRunning) {
+        m_stopping = true;
+        m_process->kill();
+        m_process->waitForFinished(1000);
+    }
+}
+
+bool LspClient::running() const
+{
+    return m_process && m_process->state() != QProcess::NotRunning;
+}
+
+bool LspClient::start(const ServerConfig &config, const QString &rootPath)
+{
+    if (running())
+        return true;
+
+    m_config = config;
+    m_rootPath = QFileInfo(rootPath).absoluteFilePath();
+    m_rootUri = QUrl::fromLocalFile(m_rootPath).toString();
+    m_ready = false;
+    m_buffer.clear();
+
+    m_process = new QProcess(this);
+    m_process->setProgram(config.program);
+    m_process->setArguments(config.arguments);
+    m_process->setWorkingDirectory(m_rootPath);
+    m_process->setProcessChannelMode(QProcess::SeparateChannels);
+    connect(m_process, &QProcess::readyReadStandardOutput, this, &LspClient::onReadyRead);
+    // stderr сервера — в лог приложения: без него «сервер молчит» не отличить
+    // от «сервер упал на старте».
+    connect(m_process, &QProcess::readyReadStandardError, this, [this]() {
+        const QByteArray text = m_process->readAllStandardError().trimmed();
+        if (!text.isEmpty())
+            qInfo("[INFO] LSP %s stderr: %s", qUtf8Printable(m_config.languageId),
+                  text.constData());
+    });
+    connect(m_process, &QProcess::errorOccurred, this, &LspClient::onProcessError);
+    connect(m_process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
+            &LspClient::onFinished);
+
+    m_status = QStringLiteral("запуск %1").arg(QFileInfo(config.program).fileName());
+    m_process->start();
+    if (!m_process->waitForStarted(5000)) {
+        fail(QStringLiteral("не удалось запустить %1: %2")
+                 .arg(config.program, m_process->errorString()));
+        return false;
+    }
+
+    sendInitialize();
+    qInfo("[INFO] LSP %s started program=%s pid=%lld", qUtf8Printable(config.languageId),
+          qUtf8Printable(config.program), qlonglong(m_process->processId()));
+    return true;
+}
+
+void LspClient::stop()
+{
+    if (!m_process)
+        return;
+    m_stopping = true;
+    if (m_process->state() != QProcess::NotRunning) {
+        // Вежливое завершение по протоколу, чтобы сервер убрал за собой
+        // (индексы, сокеты): shutdown (запрос) → exit (уведомление) → kill по
+        // таймауту. Ответ на shutdown ждать нечем — клиент уже закрывается.
+        sendRequest(QStringLiteral("shutdown"), QJsonObject(), m_nextId++);
+        sendNotification(QStringLiteral("exit"));
+        if (!m_process->waitForFinished(1500))
+            m_process->kill();
+    }
+    m_process->deleteLater();
+    m_process = nullptr;
+    m_ready = false;
+    m_status.clear();
+    m_versions.clear();
+    m_requests.clear();
+    m_tokenRequests.clear();
+}
+
+void LspClient::sendInitialize()
+{
+    QJsonObject semantic;
+    semantic.insert(QStringLiteral("dynamicRegistration"), false);
+    QJsonObject full;
+    full.insert(QStringLiteral("delta"), false);
+    QJsonObject requests;
+    requests.insert(QStringLiteral("range"), false);
+    requests.insert(QStringLiteral("full"), full);
+    semantic.insert(QStringLiteral("requests"), requests);
+    QJsonArray types;
+    for (const char *name : kSemanticTokenTypes)
+        types.append(QString::fromLatin1(name));
+    semantic.insert(QStringLiteral("tokenTypes"), types);
+    QJsonArray modifiers;
+    for (const char *name : kSemanticTokenModifiers)
+        modifiers.append(QString::fromLatin1(name));
+    semantic.insert(QStringLiteral("tokenModifiers"), modifiers);
+    QJsonArray formats;
+    formats.append(QStringLiteral("relative"));
+    semantic.insert(QStringLiteral("formats"), formats);
+
+    QJsonObject synchronization;
+    synchronization.insert(QStringLiteral("dynamicRegistration"), false);
+    // Полная синхронизация: в редакторе и так есть итоговый текст, а дифф на
+    // каждый символ стоил бы дороже, чем один didChange на паузу набора.
+    synchronization.insert(QStringLiteral("didSave"), true);
+    synchronization.insert(QStringLiteral("willSave"), false);
+    synchronization.insert(QStringLiteral("willSaveWaitUntil"), false);
+
+    QJsonObject publish;
+    publish.insert(QStringLiteral("relatedInformation"), false);
+    publish.insert(QStringLiteral("versionSupport"), true);
+
+    QJsonObject textDocument;
+    textDocument.insert(QStringLiteral("synchronization"), synchronization);
+    textDocument.insert(QStringLiteral("publishDiagnostics"), publish);
+    textDocument.insert(QStringLiteral("semanticTokens"), semantic);
+
+    QJsonObject workspace;
+    workspace.insert(QStringLiteral("configuration"), true);
+    workspace.insert(QStringLiteral("workspaceFolders"), true);
+
+    QJsonObject capabilities;
+    capabilities.insert(QStringLiteral("textDocument"), textDocument);
+    capabilities.insert(QStringLiteral("workspace"), workspace);
+
+    QJsonObject clientInfo;
+    clientInfo.insert(QStringLiteral("name"), QStringLiteral("chui_iDE"));
+    clientInfo.insert(QStringLiteral("version"), QCoreApplication::applicationVersion());
+
+    QJsonObject folder;
+    folder.insert(QStringLiteral("uri"), m_rootUri);
+    folder.insert(QStringLiteral("name"), QFileInfo(m_rootPath).fileName());
+    QJsonArray folders;
+    folders.append(folder);
+
+    QJsonObject params;
+    params.insert(QStringLiteral("processId"), QCoreApplication::applicationPid());
+    params.insert(QStringLiteral("clientInfo"), clientInfo);
+    params.insert(QStringLiteral("rootUri"), m_rootUri);
+    params.insert(QStringLiteral("capabilities"), capabilities);
+    params.insert(QStringLiteral("workspaceFolders"), folders);
+
+    const int id = m_nextId++;
+    m_requests.insert(id, QStringLiteral("initialize"));
+    sendRequest(QStringLiteral("initialize"), params, id);
+}
+
+void LspClient::openDocument(const QString &path, const QString &text)
+{
+    if (!m_ready)
+        return;
+    const int version = 1;
+    m_versions.insert(path, version);
+    QJsonObject textDocument;
+    textDocument.insert(QStringLiteral("uri"), QUrl::fromLocalFile(path).toString());
+    textDocument.insert(QStringLiteral("languageId"), m_config.languageId);
+    textDocument.insert(QStringLiteral("version"), version);
+    textDocument.insert(QStringLiteral("text"), text);
+    QJsonObject params;
+    params.insert(QStringLiteral("textDocument"), textDocument);
+    sendNotification(QStringLiteral("textDocument/didOpen"), params);
+}
+
+void LspClient::changeDocument(const QString &path, const QString &text)
+{
+    if (!m_ready || !m_versions.contains(path))
+        return;
+    const int version = m_versions.value(path) + 1;
+    m_versions.insert(path, version);
+    QJsonObject textDocument;
+    textDocument.insert(QStringLiteral("uri"), QUrl::fromLocalFile(path).toString());
+    textDocument.insert(QStringLiteral("version"), version);
+    // Полная замена содержимого: сервер объявил синхронизацию Full, поэтому
+    // content — весь текст, а не набор правок.
+    QJsonObject change;
+    change.insert(QStringLiteral("text"), text);
+    QJsonArray changes;
+    changes.append(change);
+    QJsonObject params;
+    params.insert(QStringLiteral("textDocument"), textDocument);
+    params.insert(QStringLiteral("contentChanges"), changes);
+    sendNotification(QStringLiteral("textDocument/didChange"), params);
+}
+
+void LspClient::closeDocument(const QString &path)
+{
+    if (!m_versions.contains(path))
+        return;
+    m_versions.remove(path);
+    QJsonObject textDocument;
+    textDocument.insert(QStringLiteral("uri"), QUrl::fromLocalFile(path).toString());
+    QJsonObject params;
+    params.insert(QStringLiteral("textDocument"), textDocument);
+    sendNotification(QStringLiteral("textDocument/didClose"), params);
+}
+
+void LspClient::saveDocument(const QString &path)
+{
+    if (!m_ready || !m_versions.contains(path))
+        return;
+    QJsonObject textDocument;
+    textDocument.insert(QStringLiteral("uri"), QUrl::fromLocalFile(path).toString());
+    QJsonObject params;
+    params.insert(QStringLiteral("textDocument"), textDocument);
+    sendNotification(QStringLiteral("textDocument/didSave"), params);
+}
+
+void LspClient::requestSemanticTokens(const QString &path)
+{
+    if (!m_ready || m_tokenTypes.isEmpty())
+        return;
+    QJsonObject textDocument;
+    textDocument.insert(QStringLiteral("uri"), QUrl::fromLocalFile(path).toString());
+    QJsonObject params;
+    params.insert(QStringLiteral("textDocument"), textDocument);
+    const int id = m_nextId++;
+    m_requests.insert(id, QStringLiteral("textDocument/semanticTokens/full"));
+    m_tokenRequests.insert(id, path);
+    sendRequest(QStringLiteral("textDocument/semanticTokens/full"), params, id);
+}
+
+void LspClient::sendMessage(const QJsonObject &message)
+{
+    if (!m_process || m_process->state() == QProcess::NotRunning)
+        return;
+    QJsonObject envelope = message;
+    if (!envelope.contains(QStringLiteral("jsonrpc")))
+        envelope.insert(QStringLiteral("jsonrpc"), QStringLiteral("2.0"));
+    const QByteArray body = QJsonDocument(envelope).toJson(QJsonDocument::Compact);
+    QByteArray frame = "Content-Length: " + QByteArray::number(body.size()) + "\r\n\r\n";
+    frame += body;
+    // QProcess копит запись и отдаёт её циклу событий сам: flush() у него нет.
+    m_process->write(frame);
+    ++m_sent;
+}
+
+void LspClient::sendNotification(const QString &method, const QJsonObject &params)
+{
+    QJsonObject message;
+    message.insert(QStringLiteral("method"), method);
+    if (!params.isEmpty())
+        message.insert(QStringLiteral("params"), params);
+    sendMessage(message);
+}
+
+void LspClient::sendRequest(const QString &method, const QJsonObject &params, int id)
+{
+    QJsonObject message;
+    message.insert(QStringLiteral("id"), id);
+    message.insert(QStringLiteral("method"), method);
+    if (!params.isEmpty())
+        message.insert(QStringLiteral("params"), params);
+    sendMessage(message);
+}
+
+void LspClient::onReadyRead()
+{
+    if (!m_process)
+        return;
+    m_buffer += m_process->readAllStandardOutput();
+
+    // Рамки: заголовки до пустой строки, дальше ровно Content-Length байт тела.
+    // Читать «по сообщению» нельзя: поток режется произвольно, и в буфере может
+    // оказаться половина тела или сразу три сообщения.
+    while (true) {
+        const int headerEnd = m_buffer.indexOf("\r\n\r\n");
+        if (headerEnd < 0)
+            return;
+
+        int length = -1;
+        const QByteArray header = m_buffer.left(headerEnd);
+        for (const QByteArray &rawLine : header.split('\n')) {
+            const QByteArray line = rawLine.trimmed();
+            const int colon = line.indexOf(':');
+            if (colon <= 0)
+                continue;
+            if (line.left(colon).toLower() == QByteArrayLiteral("content-length"))
+                length = line.mid(colon + 1).trimmed().toInt();
+        }
+        if (length < 0) {
+            fail(QStringLiteral("ответ сервера без Content-Length"));
+            return;
+        }
+        if (m_buffer.size() < headerEnd + 4 + length)
+            return;
+
+        const QByteArray body = m_buffer.mid(headerEnd + 4, length);
+        m_buffer.remove(0, headerEnd + 4 + length);
+
+        QJsonParseError error{};
+        const QJsonDocument document = QJsonDocument::fromJson(body, &error);
+        if (error.error != QJsonParseError::NoError) {
+            qWarning("[WARN] LSP %s: битый JSON (%s)", qUtf8Printable(m_config.languageId),
+                     qUtf8Printable(error.errorString()));
+            continue;
+        }
+        if (!document.isObject())
+            continue;
+        ++m_received;
+        handleMessage(document.object());
+    }
+}
+
+void LspClient::handleMessage(const QJsonObject &message)
+{
+    const QString method = message.value(QStringLiteral("method")).toString();
+    const QJsonValue id = message.value(QStringLiteral("id"));
+
+    if (!method.isEmpty()) {
+        // Запрос сервера (есть id) или уведомление (без id).
+        if (id.isUndefined() || id.isNull())
+            handleNotification(message);
+        else
+            handleServerRequest(message);
+        return;
+    }
+    handleResponse(message);
+}
+
+void LspClient::handleResponse(const QJsonObject &response)
+{
+    const int id = response.value(QStringLiteral("id")).toInt(-1);
+    const QString method = m_requests.take(id);
+    if (method.isEmpty())
+        return;
+
+    if (response.contains(QStringLiteral("error"))) {
+        const QJsonObject error = response.value(QStringLiteral("error")).toObject();
+        qWarning("[WARN] LSP %s: %s → %s", qUtf8Printable(m_config.languageId),
+                 qUtf8Printable(method), qUtf8Printable(error.value(QStringLiteral("message")).toString()));
+        if (method == QLatin1String("initialize"))
+            fail(QStringLiteral("initialize отклонён: %1")
+                     .arg(error.value(QStringLiteral("message")).toString()));
+        return;
+    }
+
+    const QJsonObject result = response.value(QStringLiteral("result")).toObject();
+    if (method == QLatin1String("initialize")) {
+        handleInitializeResult(result);
+        // initialized — уведомление, после которого сервер начинает работать
+        // с документами; только с этого момента didOpen имеет смысл.
+        sendNotification(QStringLiteral("initialized"));
+        m_ready = true;
+        m_status = QStringLiteral("работает");
+        qInfo("[INFO] LSP %s ready tokens=%d", qUtf8Printable(m_config.languageId),
+              int(m_tokenTypes.size()));
+        emit ready();
+    } else if (method == QLatin1String("textDocument/semanticTokens/full")) {
+        handleSemanticTokensResponse(id, result);
+    }
+}
+
+void LspClient::handleInitializeResult(const QJsonObject &result)
+{
+    const QJsonObject capabilities = result.value(QStringLiteral("capabilities")).toObject();
+    // Кодировка позиций: клиент не объявляет utf-8, поэтому сервер обязан
+    // считать в UTF-16 — тогда индексы совпадают с QString и QTextDocument.
+    const QString encoding = capabilities.value(QStringLiteral("positionEncoding")).toString();
+    if (!encoding.isEmpty() && encoding != QLatin1String("utf-16"))
+        qWarning("[WARN] LSP %s: positionEncoding=%s, ожидался utf-16",
+                 qUtf8Printable(m_config.languageId), qUtf8Printable(encoding));
+
+    const QJsonObject semantic = capabilities.value(QStringLiteral("semanticTokensProvider")).toObject();
+    const QJsonObject legend = semantic.value(QStringLiteral("legend")).toObject();
+    m_tokenTypes.clear();
+    const QJsonArray types = legend.value(QStringLiteral("tokenTypes")).toArray();
+    m_tokenTypes.reserve(types.size());
+    for (const QJsonValue &value : types)
+        m_tokenTypes.append(value.toString());
+    m_tokenModifiers.clear();
+    const QJsonArray modifiers = legend.value(QStringLiteral("tokenModifiers")).toArray();
+    m_tokenModifiers.reserve(modifiers.size());
+    for (const QJsonValue &value : modifiers)
+        m_tokenModifiers.append(value.toString());
+}
+
+void LspClient::handleNotification(const QJsonObject &notification)
+{
+    const QString method = notification.value(QStringLiteral("method")).toString();
+    const QJsonObject params = notification.value(QStringLiteral("params")).toObject();
+
+    if (method == QLatin1String("textDocument/publishDiagnostics")) {
+        handleDiagnostics(params);
+    } else if (method == QLatin1String("window/showMessage")) {
+        const QString text = params.value(QStringLiteral("message")).toString();
+        if (!text.isEmpty())
+            emit message(text);
+    } else if (method == QLatin1String("window/logMessage")) {
+        qInfo("[INFO] LSP %s log: %s", qUtf8Printable(m_config.languageId),
+              qUtf8Printable(params.value(QStringLiteral("message")).toString()));
+    }
+}
+
+void LspClient::handleServerRequest(const QJsonObject &request)
+{
+    // Запросы сервера: на часть из них нужен ответ, иначе он ждёт и не шлёт
+    // диагностику. Отвечаем пустым результатом, кроме тех, где спека требует
+    // форму ответа.
+    const QString method = request.value(QStringLiteral("method")).toString();
+    const QJsonValue id = request.value(QStringLiteral("id"));
+
+    QJsonObject reply;
+    reply.insert(QStringLiteral("id"), id);
+
+    if (method == QLatin1String("workspace/configuration")) {
+        // По одному значению на каждый запрошенный раздел. Настроек у нас нет —
+        // null означает «провайдер не отвечает», сервер возьмёт дефолты.
+        const QJsonArray items = request.value(QStringLiteral("params")).toObject()
+                                     .value(QStringLiteral("items")).toArray();
+        QJsonArray values;
+        for (int i = 0; i < items.size(); ++i)
+            values.append(QJsonValue::Null);
+        reply.insert(QStringLiteral("result"), values);
+    } else if (method == QLatin1String("workspace/workspaceFolders")) {
+        QJsonObject folder;
+        folder.insert(QStringLiteral("uri"), m_rootUri);
+        folder.insert(QStringLiteral("name"), QFileInfo(m_rootPath).fileName());
+        QJsonArray folders;
+        folders.append(folder);
+        reply.insert(QStringLiteral("result"), folders);
+    } else if (method == QLatin1String("client/registerCapability")
+               || method == QLatin1String("client/unregisterCapability")
+               || method == QLatin1String("window/workDoneProgress/create")) {
+        reply.insert(QStringLiteral("result"), QJsonValue::Null);
+    } else {
+        reply.insert(QStringLiteral("result"), QJsonValue::Null);
+    }
+
+    sendMessage(reply);
+}
+
+void LspClient::handleDiagnostics(const QJsonObject &params)
+{
+    const QString uri = params.value(QStringLiteral("uri")).toString();
+    const QString path = QUrl(uri).toLocalFile();
+    if (path.isEmpty())
+        return;
+
+    QVariantList items;
+    const QJsonArray entries = params.value(QStringLiteral("diagnostics")).toArray();
+    items.reserve(entries.size());
+    for (const QJsonValue &value : entries) {
+        const QJsonObject diagnostic = value.toObject();
+        const QJsonObject range = diagnostic.value(QStringLiteral("range")).toObject();
+        const QJsonObject start = range.value(QStringLiteral("start")).toObject();
+        const QJsonObject end = range.value(QStringLiteral("end")).toObject();
+        const QJsonValue code = diagnostic.value(QStringLiteral("code"));
+
+        QVariantMap item;
+        item.insert(QStringLiteral("line"), start.value(QStringLiteral("line")).toInt());
+        item.insert(QStringLiteral("character"), start.value(QStringLiteral("character")).toInt());
+        item.insert(QStringLiteral("endLine"), end.value(QStringLiteral("line")).toInt());
+        item.insert(QStringLiteral("endCharacter"), end.value(QStringLiteral("character")).toInt());
+        // severity по спеке: 1 ошибка, 2 предупреждение, 3 информация, 4 подсказка.
+        // Сервер вправе не прислать поле — тогда это информация.
+        const int severity = diagnostic.value(QStringLiteral("severity")).toInt(3);
+        item.insert(QStringLiteral("severity"), severity);
+        item.insert(QStringLiteral("message"), diagnostic.value(QStringLiteral("message")).toString());
+        item.insert(QStringLiteral("source"), diagnostic.value(QStringLiteral("source")).toString());
+        item.insert(QStringLiteral("code"), code.isString() ? code.toString()
+                                                            : QString::number(code.toInt()));
+        items.append(item);
+    }
+    qInfo("[INFO] LSP %s diagnostics=%d file=%s", qUtf8Printable(m_config.languageId),
+          int(items.size()), qUtf8Printable(QFileInfo(path).fileName()));
+    emit diagnostics(path, items);
+}
+
+void LspClient::handleSemanticTokensResponse(int id, const QJsonObject &result)
+{
+    const QString path = m_tokenRequests.take(id);
+    if (path.isEmpty())
+        return;
+
+    // data — плоский массив пятёрок: [Δline, Δstart, длина, тип, модификаторы].
+    // Δline и Δstart относительны предыдущего токена (start — от начала строки
+    // при Δline > 0), поэтому собираем по порядку.
+    QVariantList tokens;
+    const QJsonArray data = result.value(QStringLiteral("data")).toArray();
+    tokens.reserve(data.size() / 5);
+    int line = 0;
+    int character = 0;
+    for (int i = 0; i + 4 < data.size(); i += 5) {
+        const int deltaLine = data.at(i).toInt();
+        const int deltaStart = data.at(i + 1).toInt();
+        const int length = data.at(i + 2).toInt();
+        const int typeIndex = data.at(i + 3).toInt();
+        const int modifierBits = data.at(i + 4).toInt();
+        if (deltaLine == 0)
+            character += deltaStart;
+        else {
+            line += deltaLine;
+            character = deltaStart;
+        }
+        if (length <= 0 || typeIndex < 0 || typeIndex >= m_tokenTypes.size())
+            continue;
+
+        QStringList modifiers;
+        for (int bit = 0; bit < m_tokenModifiers.size(); ++bit) {
+            if (modifierBits & (1 << bit))
+                modifiers.append(m_tokenModifiers.at(bit));
+        }
+
+        QVariantMap token;
+        token.insert(QStringLiteral("line"), line);
+        token.insert(QStringLiteral("character"), character);
+        token.insert(QStringLiteral("length"), length);
+        token.insert(QStringLiteral("type"), m_tokenTypes.at(typeIndex));
+        token.insert(QStringLiteral("modifiers"), modifiers);
+        tokens.append(token);
+    }
+    qInfo("[INFO] LSP %s tokens=%d file=%s", qUtf8Printable(m_config.languageId),
+          int(tokens.size()), qUtf8Printable(QFileInfo(path).fileName()));
+    emit semanticTokens(path, tokens);
+}
+
+void LspClient::onProcessError(QProcess::ProcessError error)
+{
+    if (!m_process)
+        return;
+    if (error == QProcess::FailedToStart)
+        fail(QStringLiteral("не удалось запустить %1: %2")
+                 .arg(m_config.program, m_process->errorString()));
+}
+
+void LspClient::onFinished(int exitCode, QProcess::ExitStatus status)
+{
+    const bool crashed = status == QProcess::CrashExit;
+    const QString reason = crashed
+        ? QStringLiteral("сервер %1 упал").arg(QFileInfo(m_config.program).fileName())
+        : QStringLiteral("сервер %1 завершился (код %2)")
+              .arg(QFileInfo(m_config.program).fileName())
+              .arg(exitCode);
+    // Плановый stop() сам чистит состояние — здесь только неожиданный выход.
+    if (m_stopping)
+        return;
+    if (m_process)
+        fail(reason);
+}
+
+void LspClient::fail(const QString &reason)
+{
+    m_status = reason;
+    m_ready = false;
+    m_versions.clear();
+    m_tokenRequests.clear();
+    m_requests.clear();
+    qWarning("[WARN] LSP %s: %s", qUtf8Printable(m_config.languageId), qUtf8Printable(reason));
+    emit failed(reason);
+}

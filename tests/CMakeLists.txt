@@ -17,6 +17,15 @@ add_executable(chui_tests
     # Панель поиска по проекту: обёртка над индексом проверяется без QML —
     # роли строк, путь для перехода, победа последнего запроса.
     ${CMAKE_SOURCE_DIR}/src/project/ProjectSearchModel.cpp
+    # Языковые серверы: протокол проверяется на заглушке, которая говорит с
+    # клиентом теми же рамками Content-Length (бинарник тестов сам себя
+    # перезапускает с CHUI_LSP_STUB=1).
+    ${CMAKE_SOURCE_DIR}/src/lsp/LspClient.cpp
+    ${CMAKE_SOURCE_DIR}/src/lsp/LspManager.cpp
+    ${CMAKE_SOURCE_DIR}/src/lsp/DiagnosticsModel.cpp
+    # Семантические токены ложатся в подсветку документа — проверяется по
+    # форматам QTextLayout, а не глазами.
+    ${CMAKE_SOURCE_DIR}/src/editor/CppHighlighter.cpp
     ${CMAKE_SOURCE_DIR}/src/ai/PromptOptions.cpp
     # Терминал: парсер экрана проверяется без PTY, процесс — с ним.
     ${CMAKE_SOURCE_DIR}/src/terminal/VtScreen.cpp
@@ -29,6 +38,8 @@ target_include_directories(chui_tests PRIVATE
     ${CMAKE_SOURCE_DIR}/src/app
     ${CMAKE_SOURCE_DIR}/src/ai
     ${CMAKE_SOURCE_DIR}/src/project
+    ${CMAKE_SOURCE_DIR}/src/lsp
+    ${CMAKE_SOURCE_DIR}/src/editor
     ${CMAKE_SOURCE_DIR}/src/terminal
 )
 

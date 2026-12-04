@@ -1,0 +1,323 @@
+#include "lsp/LspManager.h"
+
+#include "lsp/LspClient.h"
+
+#include <QDir>
+#include <QFileInfo>
+#include <QJsonDocument>
+#include <QStandardPaths>
+#include <QTimer>
+
+namespace {
+
+// Пауза набора перед didChange: сервер разбирает весь документ, и на каждый
+// символ это была бы заметная нагрузка. 120 мс — между «строчит» и «видно
+// сразу после того, как руки остановились».
+constexpr int kUpdateDelayMs = 120;
+
+// Реестр по умолчанию: расширение → язык → сервер. Список программ — это
+// кандидаты: берётся первая, которая есть в PATH (у clangd бывают варианты с
+// суффиксом версии, qmlls в Qt 6 ставится как qmlls6).
+struct LanguageEntry
+{
+    QStringList extensions;
+    QString languageId;
+    QStringList programs;
+    QStringList arguments;
+};
+
+const LanguageEntry *registry()
+{
+    static const LanguageEntry entries[] = {
+        {{QStringLiteral("c"), QStringLiteral("h"), QStringLiteral("cc"), QStringLiteral("cpp"),
+          QStringLiteral("cxx"), QStringLiteral("hpp"), QStringLiteral("hh"), QStringLiteral("hxx")},
+         QStringLiteral("cpp"),
+         {QStringLiteral("clangd")},
+         {}},
+        {{QStringLiteral("qml")},
+         QStringLiteral("qml"),
+         {QStringLiteral("qmlls6"), QStringLiteral("qmlls")},
+         // Автоматические вызовы CMake из qmlls — это сборка проекта на каждую
+         // правку QML: инструменты проекта и так собираются отдельно.
+         {QStringLiteral("--no-cmake-calls")}},
+        {{QStringLiteral("py"), QStringLiteral("pyw")},
+         QStringLiteral("python"),
+         {QStringLiteral("pylsp")},
+         {}},
+        {{QStringLiteral("js"), QStringLiteral("mjs"), QStringLiteral("cjs"),
+          QStringLiteral("ts"), QStringLiteral("tsx")},
+         QStringLiteral("javascript"),
+         {QStringLiteral("typescript-language-server")},
+         {QStringLiteral("--stdio")}},
+        {{QStringLiteral("rs")},
+         QStringLiteral("rust"),
+         {QStringLiteral("rust-analyzer")},
+         {}},
+    };
+    return entries;
+}
+
+constexpr int kRegistrySize = 5;
+
+// Подмена реестра тестами: язык → программа и аргументы.
+QHash<QString, QStringList> &registryOverride()
+{
+    static QHash<QString, QStringList> override;
+    return override;
+}
+
+} // namespace
+
+LspManager::LspManager(QObject *parent)
+    : QObject(parent)
+{
+}
+
+LspManager::~LspManager() = default;
+
+QString LspManager::languageForPath(const QString &path)
+{
+    const QString suffix = QFileInfo(path).suffix().toLower();
+    if (suffix.isEmpty())
+        return QString();
+    const LanguageEntry *entries = registry();
+    for (int i = 0; i < kRegistrySize; ++i) {
+        if (entries[i].extensions.contains(suffix))
+            return entries[i].languageId;
+    }
+    return QString();
+}
+
+void LspManager::setServerOverride(const QHash<QString, QStringList> &servers)
+{
+    registryOverride() = servers;
+}
+
+void LspManager::clearServerOverride()
+{
+    registryOverride().clear();
+}
+
+LspManager::ServerSpec LspManager::specForLanguage(const QString &language)
+{
+    ServerSpec spec;
+    for (int i = 0; i < kRegistrySize; ++i) {
+        const LanguageEntry &entry = registry()[i];
+        if (entry.languageId != language)
+            continue;
+        spec.programs = entry.programs;
+        spec.arguments = entry.arguments;
+        spec.languageId = entry.languageId;
+        break;
+    }
+    // Подмена важнее реестра: ею тест подсовывает заглушку вместо clangd,
+    // а отладка — свой сервер с другим набором аргументов.
+    const QStringList override = programOverride(language);
+    if (!override.isEmpty()) {
+        spec.programs = {override.first()};
+        spec.arguments.clear();
+        if (override.size() > 1)
+            spec.arguments = override.mid(1);
+        if (spec.languageId.isEmpty())
+            spec.languageId = language;
+    }
+    return spec;
+}
+
+QStringList LspManager::programOverride(const QString &language)
+{
+    // CHUI_LSP_CPP="clangd-18 --log=error" — одна строка, аргументы через пробел.
+    const QByteArray key = "CHUI_LSP_" + language.toUpper().toUtf8();
+    const QString value = qEnvironmentVariable(key.constData()).trimmed();
+    if (value.isEmpty())
+        return {};
+    QStringList parts = value.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+    return parts;
+}
+
+int LspManager::runningCount() const
+{
+    int count = 0;
+    for (LspClient *client : m_sessions) {
+        if (client && client->running())
+            ++count;
+    }
+    return count;
+}
+
+void LspManager::setProjectRoot(const QString &path)
+{
+    const QString absolute = path.isEmpty() ? QString() : QDir(path).absolutePath();
+    if (absolute == m_root)
+        return;
+    // Сервер держит индекс конкретного дерева: с новым корнем его надо поднять
+    // заново, иначе он будет отвечать про старый проект.
+    stopAll();
+    m_root = absolute;
+}
+
+LspClient *LspManager::ensureSession(const QString &language)
+{
+    if (language.isEmpty() || m_root.isEmpty())
+        return nullptr;
+    if (qEnvironmentVariableIsSet("CHUI_LSP_OFF"))
+        return nullptr;
+    if (LspClient *existing = m_sessions.value(language))
+        return existing;
+    // Сервер, который уже не поднялся, второй раз не ищем: иначе каждый
+    // открытый файл стоил бы бесполезного поиска в PATH и записи в лог.
+    if (m_failed.contains(language))
+        return nullptr;
+
+    ServerSpec spec = specForLanguage(language);
+    QString program;
+    for (const QString &candidate : std::as_const(spec.programs)) {
+        // Абсолютный путь — это уже выбранный руками сервер (override).
+        program = candidate.contains(QLatin1Char('/'))
+                      ? candidate
+                      : QStandardPaths::findExecutable(candidate);
+        if (!program.isEmpty())
+            break;
+    }
+    if (program.isEmpty()) {
+        m_failed.insert(language);
+        qInfo("[INFO] LSP %s: сервер не найден (%s)", qUtf8Printable(language),
+              qUtf8Printable(spec.programs.join(QLatin1String("/"))));
+        emit statusChanged(QStringLiteral("LSP %1: сервер не найден").arg(language));
+        return nullptr;
+    }
+
+    auto *client = new LspClient(this);
+    connect(client, &LspClient::failed, this, [this, language](const QString &reason) {
+        m_failed.insert(language);
+        emit statusChanged(QStringLiteral("LSP %1: %2").arg(language, reason));
+    });
+    connect(client, &LspClient::ready, this, [this, client, language]() {
+        emit statusChanged(QStringLiteral("LSP %1: работает").arg(language));
+        flushPendingDocuments(client, language);
+    });
+    connect(client, &LspClient::diagnostics, this, &LspManager::diagnostics);
+    connect(client, &LspClient::semanticTokens, this, &LspManager::semanticTokens);
+    connect(client, &LspClient::message, this, [this, language](const QString &text) {
+        emit statusChanged(QStringLiteral("LSP %1: %2").arg(language, text));
+    });
+
+    // Каталог сборки qmlls сам не ищет: если он нужен для разбора собственных
+    // QML-модулей проекта, его передают руками через CHUI_LSP_QML
+    // ("qmlls6 --no-cmake-calls -b build", см. README): автоматическая
+    // подстановка проверялась и результата не изменила — зато обещает больше,
+    // чем делает.
+    LspClient::ServerConfig config;
+    config.program = program;
+    config.arguments = spec.arguments;
+    config.languageId = spec.languageId.isEmpty() ? language : spec.languageId;
+    if (!client->start(config, m_root)) {
+        m_failed.insert(language);
+        client->deleteLater();
+        return nullptr;
+    }
+    m_sessions.insert(language, client);
+    emit statusChanged(QStringLiteral("LSP %1: запускается").arg(language));
+    return client;
+}
+
+void LspManager::openDocument(const QString &path, const QString &text)
+{
+    if (path.isEmpty())
+        return;
+    const QString language = languageForPath(path);
+    if (language.isEmpty())
+        return;
+    m_openText.insert(path, text);
+    m_openLanguage.insert(path, language);
+
+    LspClient *client = ensureSession(language);
+    if (!client)
+        return;
+    if (!client->isReady()) {
+        // Сервер ещё поднимается: документ уйдёт didOpen-ом по сигналу ready.
+        return;
+    }
+    client->openDocument(path, text);
+    client->requestSemanticTokens(path);
+}
+
+void LspManager::updateDocument(const QString &path, const QString &text)
+{
+    if (!m_openText.contains(path))
+        return;
+    m_openText.insert(path, text);
+    scheduleUpdate(path);
+}
+
+void LspManager::closeDocument(const QString &path)
+{
+    if (!m_openText.contains(path))
+        return;
+    const QString language = m_openLanguage.take(path);
+    m_openText.remove(path);
+    if (QTimer *timer = m_updateTimers.take(path)) {
+        timer->stop();
+        timer->deleteLater();
+    }
+    if (LspClient *client = m_sessions.value(language))
+        client->closeDocument(path);
+}
+
+void LspManager::saveDocument(const QString &path)
+{
+    if (LspClient *client = m_sessions.value(m_openLanguage.value(path)))
+        client->saveDocument(path);
+}
+
+void LspManager::scheduleUpdate(const QString &path)
+{
+    QTimer *timer = m_updateTimers.value(path);
+    if (!timer) {
+        timer = new QTimer(this);
+        timer->setSingleShot(true);
+        timer->setInterval(kUpdateDelayMs);
+        connect(timer, &QTimer::timeout, this, [this, path]() {
+            LspClient *client = m_sessions.value(m_openLanguage.value(path));
+            if (!client || !client->isReady())
+                return;
+            client->changeDocument(path, m_openText.value(path));
+            // Токены приходят отдельным запросом: сервер пересчитывает их сам
+            // после didChange, а клиент забирает результат.
+            client->requestSemanticTokens(path);
+        });
+        m_updateTimers.insert(path, timer);
+    }
+    timer->start();
+}
+
+void LspManager::flushPendingDocuments(LspClient *client, const QString &language)
+{
+    if (!client)
+        return;
+    // Документы, открытые до готовности сервера: didOpen ушёл бы в пустоту,
+    // поэтому их открывает именно этот проход.
+    for (auto it = m_openLanguage.constBegin(); it != m_openLanguage.constEnd(); ++it) {
+        if (it.value() != language)
+            continue;
+        client->openDocument(it.key(), m_openText.value(it.key()));
+        client->requestSemanticTokens(it.key());
+    }
+}
+
+void LspManager::stopAll()
+{
+    for (QTimer *timer : std::as_const(m_updateTimers))
+        timer->deleteLater();
+    m_updateTimers.clear();
+    for (LspClient *client : std::as_const(m_sessions)) {
+        if (!client)
+            continue;
+        client->stop();
+        client->deleteLater();
+    }
+    m_sessions.clear();
+    m_failed.clear();
+    m_openText.clear();
+    m_openLanguage.clear();
+}

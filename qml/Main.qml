@@ -41,6 +41,9 @@ ApplicationWindow {
     // одном островке, видимая решает, что показывать — дерево или результаты.
     property bool projectSearchVisible: false
 
+    // Нижняя панель «Проблемы»: диагностика языковых серверов.
+    property bool problemsVisible: false
+
     // Имя проекта для шапки: последний сегмент projectPath.
     readonly property string projectName: {
         const p = root.ctrl ? root.ctrl.projectPath : "";
@@ -168,6 +171,7 @@ ApplicationWindow {
                     { t: qsTr("AI-чат"), k: "Ctrl+Shift+A", a: "chat" },
                     { t: qsTr("Терминал"), k: "Ctrl+`", a: "terminal" },
                     { t: qsTr("Поиск по проекту"), k: "Ctrl+Shift+F", a: "projectSearch" },
+                    { t: qsTr("Проблемы"), k: "Ctrl+Shift+M", a: "problems" },
                     { t: qsTr("Развернуть"), k: "", a: "maximize" },
                     { sep: true },
                     { header: true, t: qsTr("AI") },
@@ -316,6 +320,7 @@ ApplicationWindow {
                                 case "chat":     root.chatVisible = !root.chatVisible; break;
                                 case "terminal": root.toggleTerminal(); break;
                                 case "projectSearch": root.toggleProjectSearch(); break;
+                                case "problems": root.toggleProblems(); break;
                                 case "aiSettings": chatIsland.openSettings(); break;
                                 case "aiClear":    chatIsland.clearChat(); break;
                                 }
@@ -367,6 +372,13 @@ ApplicationWindow {
         root.projectSearchVisible = !root.projectSearchVisible
         if (root.projectSearchVisible)
             projectSearchPanel.openPanel()
+    }
+
+    // Панель диагностики: Ctrl+Shift+M и пункт меню «Вид».
+    function toggleProblems() {
+        root.problemsVisible = !root.problemsVisible
+        if (root.problemsVisible)
+            Qt.callLater(() => problemsIsland.focusList())
     }
 
     function saveActive() {
@@ -588,6 +600,8 @@ ApplicationWindow {
     Shortcut { sequences: ["Ctrl+F"]; onActivated: editorPane.openFind() }
     // Поиск по проекту — в отличие от Ctrl+F ищет по всем файлам (ProjectIndex).
     Shortcut { sequences: ["Ctrl+Shift+F"]; onActivated: root.toggleProjectSearch() }
+    // Диагностика языковых серверов — отдельная нижняя панель.
+    Shortcut { sequences: ["Ctrl+Shift+M"]; onActivated: root.toggleProblems() }
     // Палитра файлов — быстрый переход к файлу по части имени.
     Shortcut { sequences: ["Ctrl+P"]; onActivated: filePalette.open() }
     // Undo/Redo живут в QTextDocument: TextEdit ловит их только при фокусе
@@ -814,6 +828,23 @@ ApplicationWindow {
             workingDirectory: root.ctrl ? root.ctrl.projectPath : ""
             active: visible
             onCloseRequested: root.terminalVisible = false
+        }
+
+        // Диагностика серверов — своей панелью, а не в терминале: обе могут
+        // быть открыты одновременно и закрываются по отдельности.
+        DiagnosticsPanel {
+            id: problemsIsland
+            visible: root.problemsVisible
+            SplitView.fillWidth: true
+            SplitView.preferredHeight: 160
+            SplitView.minimumHeight: 80
+            model: root.ctrl ? root.ctrl.diagnostics : null
+            onCloseRequested: root.problemsVisible = false
+            onActivated: (path, line) => {
+                if (root.ctrl)
+                    root.ctrl.openPath(path)
+                editorPane.gotoLine(line)
+            }
         }
     }
 

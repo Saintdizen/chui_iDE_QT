@@ -126,11 +126,14 @@ int main(int argc, char *argv[])
     // запросом: вёрстку списка результатов в offscreen мышью не набрать (без
     // запроса панель показывает только подсказку о Ctrl+Shift+F).
     const QString debugSearch = qEnvironmentVariable("CHUI_DEBUG_SEARCH");
+    // CHUI_DEBUG_PROBLEMS=1 — открыть нижнюю панель «Проблемы» перед снимком:
+    // диагностику языкового сервера в offscreen мышью не увидеть.
+    const bool debugProblems = qEnvironmentVariableIsSet("CHUI_DEBUG_PROBLEMS");
 
     // CHUI_DEBUG_SHOT=<файл.png>: снять окно после отрисовки и выйти — для
     // пиксельных проверок верстки без ручного скриншота.
     if (qEnvironmentVariableIsSet("CHUI_DEBUG_SHOT") || debugMenu || debugCtx || debugQuit
-        || debugTerminal || !debugSearch.isEmpty()) {
+        || debugTerminal || !debugSearch.isEmpty() || debugProblems) {
         QString shotPath = qEnvironmentVariable("CHUI_DEBUG_SHOT");
         if (shotPath.isEmpty())
             shotPath = QStringLiteral("/tmp/chui_menu.png");
@@ -155,6 +158,14 @@ int main(int argc, char *argv[])
                 for (QObject *root : engine.rootObjects()) {
                     if (root->metaObject()->indexOfMethod("toggleTerminal()") >= 0)
                         QMetaObject::invokeMethod(root, "toggleTerminal");
+                }
+            });
+        }
+        if (debugProblems) {
+            QTimer::singleShot(700, &app, [&engine]() {
+                for (QObject *root : engine.rootObjects()) {
+                    if (root->metaObject()->indexOfMethod("toggleProblems()") >= 0)
+                        QMetaObject::invokeMethod(root, "toggleProblems");
                 }
             });
         }

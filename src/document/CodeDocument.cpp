@@ -37,8 +37,11 @@ void CodeDocument::initDocument()
                 if (!m_applyingContents)
                     setModified(modified);
             });
-    // Подсветка C/C++ живёт вместе с документом (parent = документ).
-    new CppHighlighter(m_textDocument);
+    // Подсветка C/C++ живёт вместе с документом (parent = документ). Указатель
+    // нужен снаружи: на неё же накладываются семантические токены LSP.
+    // Второй QSyntaxHighlighter на том же документе перетирал бы форматы
+    // первого, поэтому слой один, а источников цвета два.
+    m_highlighter = new CppHighlighter(m_textDocument);
 }
 
 void CodeDocument::onTextChanged()

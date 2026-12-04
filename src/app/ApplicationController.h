@@ -8,8 +8,11 @@
 
 #include "document/CodeDocument.h"
 #include "document/DocumentModel.h"
+#include "lsp/DiagnosticsModel.h"
 #include "project/FileTreeModel.h"
 #include "project/ProjectSearchModel.h"
+
+class LspManager;
 
 // ApplicationController — фасад приложения для QML: вкладки документов, модель
 // дерева проекта, активный документ.
@@ -24,6 +27,7 @@ class ApplicationController : public QObject
     Q_OBJECT
     Q_PROPERTY(FileTreeModel *fileTree READ fileTree CONSTANT)
     Q_PROPERTY(ProjectSearchModel *projectSearch READ projectSearch CONSTANT)
+    Q_PROPERTY(DiagnosticsModel *diagnostics READ diagnostics CONSTANT)
     Q_PROPERTY(DocumentModel *documents READ documents CONSTANT)
     Q_PROPERTY(CodeDocument *activeDocument READ activeDocument NOTIFY activeDocumentChanged)
     Q_PROPERTY(QString projectPath READ projectPath NOTIFY projectPathChanged)
@@ -38,6 +42,7 @@ public:
 
     FileTreeModel *fileTree() const { return m_fileTree; }
     ProjectSearchModel *projectSearch() const { return m_projectSearch; }
+    DiagnosticsModel *diagnostics() const { return m_diagnostics; }
     DocumentModel *documents() const { return m_documents; }
     CodeDocument *activeDocument() const { return m_activeDocument; }
     QString projectPath() const { return m_projectPath; }
@@ -74,11 +79,20 @@ private:
     void setActiveIndexInternal(int index);
     void postStatus(const QString &text);
     void loadStartingProject();
+    // Документ по абсолютному пути: семантические токены и диагностика приходят
+    // от сервера именно путём файла, а вкладок может и не быть.
+    CodeDocument *documentByPath(const QString &path) const;
+    // Связка документа с языковым сервером: открыть, следить за правками.
+    void attachLsp(CodeDocument *document);
 
     FileTreeModel *m_fileTree = nullptr;
     // Результаты поиска по проекту для панели Ctrl+Shift+F. Свой экземпляр на
     // контроллер: индекс общий (ProjectIndex), а строки и запрос — у панели.
     ProjectSearchModel *m_projectSearch = nullptr;
+    // Языковые серверы и их диагностика. Менеджер сам решает, есть ли сервер
+    // для расширения и установлен ли он; контроллер только передаёт документы.
+    LspManager *m_lsp = nullptr;
+    DiagnosticsModel *m_diagnostics = nullptr;
     DocumentModel *m_documents = nullptr;
     int m_activeIndex = -1;
     QString m_statusText;

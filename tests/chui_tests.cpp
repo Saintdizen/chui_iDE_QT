@@ -19,6 +19,10 @@
 #include "ai/PromptOptions.h"
 #include "ai/Skeleton.h"
 #include "app/ClipboardHelper.h"
+#include "editor/CppHighlighter.h"
+#include "lsp/DiagnosticsModel.h"
+#include "lsp/LspClient.h"
+#include "lsp/LspManager.h"
 #include "project/ProjectSearchModel.h"
 #include "terminal/TerminalProcess.h"
 #include "terminal/TerminalSession.h"
@@ -39,6 +43,9 @@
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QTextBlock>
+#include <QTextDocument>
+#include <QTextLayout>
 #include <QQmlComponent>
 #include <QQmlEngine>
 #include <QQuickItem>
@@ -3039,8 +3046,373 @@ void TestProjectSearchModel::clearDropsRowsAndInFlight()
     ProjectIndex::invalidate();
 }
 
+namespace {
+
+// Заглушка языкового сервера. Тест перезапускает сам себя с CHUI_LSP_STUB=1, и
+// этот процесс говорит с LspClient теми же рамками Content-Length, что и
+// clangd/qmlls. Так проверяется протокол без внешнего сервера и без сети.
+//
+// Поведение намеренно с перчинкой: на didOpen заглушка сначала сама спрашивает
+// клиента про workspace/configuration и шлёт диагностику только после ответа —
+// так видно, что клиент отвечает на запросы сервера (иначе тот ждёт и молчит).
+int runStubLspServer()
+{
+    QFile input;
+    if (!input.open(stdin, QIODevice::ReadOnly))
+        return 1;
+    QFile output;
+    if (!output.open(stdout, QIODevice::WriteOnly))
+        return 1;
+
+    auto send = [&output](const QJsonObject &message) {
+        const QByteArray body = QJsonDocument(message).toJson(QJsonDocument::Compact);
+        output.write("Content-Length: " + QByteArray::number(body.size()) + "\r\n\r\n");
+        output.write(body);
+        output.flush();
+    };
+
+    QString pendingUri;
+    while (true) {
+        QByteArray header;
+        while (!header.endsWith("\r\n\r\n")) {
+            const QByteArray line = input.readLine();
+            if (line.isEmpty())
+                return 0;
+            header += line;
+        }
+        const int marker = header.toLower().indexOf("content-length:");
+        if (marker < 0)
+            return 1;
+        const int length = header.mid(marker + 15).trimmed().split('\r').first().toInt();
+        QByteArray body;
+        while (body.size() < length) {
+            const QByteArray chunk = input.read(length - body.size());
+            if (chunk.isEmpty())
+                return 0;
+            body += chunk;
+        }
+
+        const QJsonObject message = QJsonDocument::fromJson(body).object();
+        const QString method = message.value(QStringLiteral("method")).toString();
+        const QJsonValue id = message.value(QStringLiteral("id"));
+
+        if (method == QLatin1String("initialize")) {
+            QJsonObject legend;
+            legend.insert(QStringLiteral("tokenTypes"),
+                          QJsonArray{QStringLiteral("keyword"), QStringLiteral("variable")});
+            legend.insert(QStringLiteral("tokenModifiers"), QJsonArray{});
+            QJsonObject semantic;
+            semantic.insert(QStringLiteral("legend"), legend);
+            QJsonObject capabilities;
+            capabilities.insert(QStringLiteral("semanticTokensProvider"), semantic);
+            capabilities.insert(QStringLiteral("positionEncoding"), QStringLiteral("utf-16"));
+            QJsonObject result;
+            result.insert(QStringLiteral("capabilities"), capabilities);
+            QJsonObject response;
+            response.insert(QStringLiteral("jsonrpc"), QStringLiteral("2.0"));
+            response.insert(QStringLiteral("id"), id);
+            response.insert(QStringLiteral("result"), result);
+            send(response);
+        } else if (method == QLatin1String("textDocument/didOpen")) {
+            pendingUri = message.value(QStringLiteral("params")).toObject()
+                             .value(QStringLiteral("textDocument")).toObject()
+                             .value(QStringLiteral("uri")).toString();
+            QJsonObject item;
+            item.insert(QStringLiteral("section"), QStringLiteral("chui"));
+            QJsonObject params;
+            params.insert(QStringLiteral("items"), QJsonArray{item});
+            QJsonObject request;
+            request.insert(QStringLiteral("jsonrpc"), QStringLiteral("2.0"));
+            request.insert(QStringLiteral("id"), 900);
+            request.insert(QStringLiteral("method"), QStringLiteral("workspace/configuration"));
+            request.insert(QStringLiteral("params"), params);
+            send(request);
+        } else if (method == QLatin1String("textDocument/semanticTokens/full")) {
+            // Один токен: строка 0, колонка 0, длина 3, тип 0 (keyword).
+            QJsonObject result;
+            result.insert(QStringLiteral("data"),
+                          QJsonArray{0, 0, 3, 0, 0});
+            QJsonObject response;
+            response.insert(QStringLiteral("jsonrpc"), QStringLiteral("2.0"));
+            response.insert(QStringLiteral("id"), id);
+            response.insert(QStringLiteral("result"), result);
+            send(response);
+        } else if (method == QLatin1String("shutdown")) {
+            QJsonObject response;
+            response.insert(QStringLiteral("jsonrpc"), QStringLiteral("2.0"));
+            response.insert(QStringLiteral("id"), id);
+            response.insert(QStringLiteral("result"), QJsonValue::Null);
+            send(response);
+        } else if (method == QLatin1String("exit")) {
+            return 0;
+        } else if (method.isEmpty() && id.toInt() == 900) {
+            // Клиент ответил на наш запрос — теперь диагностика.
+            QJsonObject start;
+            start.insert(QStringLiteral("line"), 0);
+            start.insert(QStringLiteral("character"), 0);
+            QJsonObject end;
+            end.insert(QStringLiteral("line"), 0);
+            end.insert(QStringLiteral("character"), 3);
+            QJsonObject range;
+            range.insert(QStringLiteral("start"), start);
+            range.insert(QStringLiteral("end"), end);
+            QJsonObject diagnostic;
+            diagnostic.insert(QStringLiteral("range"), range);
+            diagnostic.insert(QStringLiteral("severity"), 1);
+            diagnostic.insert(QStringLiteral("message"), QStringLiteral("заглушка: ошибка"));
+            diagnostic.insert(QStringLiteral("source"), QStringLiteral("stub"));
+            QJsonObject params;
+            params.insert(QStringLiteral("uri"), pendingUri);
+            params.insert(QStringLiteral("diagnostics"), QJsonArray{diagnostic});
+            QJsonObject notification;
+            notification.insert(QStringLiteral("jsonrpc"), QStringLiteral("2.0"));
+            notification.insert(QStringLiteral("method"),
+                                QStringLiteral("textDocument/publishDiagnostics"));
+            notification.insert(QStringLiteral("params"), params);
+            send(notification);
+        }
+    }
+}
+
+} // namespace
+
+// Языковой сервер: рамки, рукопожатие, ответы на запросы сервера, разбор
+// диагностики и семантических токенов — на заглушке, без внешних зависимостей.
+class TestLsp : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void handshakeAnswersServerRequests();
+    void semanticTokensDecodedByLegend();
+    void managerRoutesByExtension();
+};
+
+void TestLsp::handshakeAnswersServerRequests()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = writeFile(dir, QStringLiteral("a.qml"),
+                                   QByteArrayLiteral("BAD text\n"));
+    QVERIFY(!path.isEmpty());
+
+    qputenv("CHUI_LSP_STUB", QByteArrayLiteral("1"));
+    LspClient client;
+    LspClient::ServerConfig config;
+    config.program = QCoreApplication::applicationFilePath();
+    config.languageId = QStringLiteral("test");
+
+    QSignalSpy readySpy(&client, &LspClient::ready);
+    QSignalSpy diagnosticsSpy(&client, &LspClient::diagnostics);
+    QVERIFY(client.start(config, dir.path()));
+    QTRY_COMPARE_WITH_TIMEOUT(readySpy.count(), 1, 10000);
+    QVERIFY(client.isReady());
+    QCOMPARE(client.tokenTypes(), QStringList({QStringLiteral("keyword"),
+                                               QStringLiteral("variable")}));
+
+    // Диагностика приходит только после того, как клиент ответил на запрос
+    // сервера: молчащий клиент оставил бы заглушку ждать.
+    client.openDocument(path, QStringLiteral("BAD text\n"));
+    QTRY_COMPARE_WITH_TIMEOUT(diagnosticsSpy.count(), 1, 10000);
+    QCOMPARE(diagnosticsSpy.at(0).at(0).toString(), path);
+    const QVariantList items = diagnosticsSpy.at(0).at(1).toList();
+    QCOMPARE(items.size(), 1);
+    const QVariantMap item = items.at(0).toMap();
+    QCOMPARE(item.value(QStringLiteral("severity")).toInt(), 1);
+    QCOMPARE(item.value(QStringLiteral("line")).toInt(), 0);
+    QCOMPARE(item.value(QStringLiteral("message")).toString(),
+             QStringLiteral("заглушка: ошибка"));
+    QVERIFY(client.receivedCount() >= 3);
+    client.stop();
+    qunsetenv("CHUI_LSP_STUB");
+}
+
+void TestLsp::semanticTokensDecodedByLegend()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = writeFile(dir, QStringLiteral("b.qml"),
+                                   QByteArrayLiteral("Item {}\n"));
+    QVERIFY(!path.isEmpty());
+
+    qputenv("CHUI_LSP_STUB", QByteArrayLiteral("1"));
+    LspClient client;
+    LspClient::ServerConfig config;
+    config.program = QCoreApplication::applicationFilePath();
+    config.languageId = QStringLiteral("test");
+    QSignalSpy readySpy(&client, &LspClient::ready);
+    QSignalSpy tokensSpy(&client, &LspClient::semanticTokens);
+    QVERIFY(client.start(config, dir.path()));
+    QTRY_COMPARE_WITH_TIMEOUT(readySpy.count(), 1, 10000);
+
+    client.openDocument(path, QStringLiteral("Item {}\n"));
+    client.requestSemanticTokens(path);
+    QTRY_COMPARE_WITH_TIMEOUT(tokensSpy.count(), 1, 10000);
+    QCOMPARE(tokensSpy.at(0).at(0).toString(), path);
+    const QVariantList tokens = tokensSpy.at(0).at(1).toList();
+    QCOMPARE(tokens.size(), 1);
+    const QVariantMap token = tokens.at(0).toMap();
+    // Индексы легенды разворачиваются в имена: наружу отдаётся не число.
+    QCOMPARE(token.value(QStringLiteral("type")).toString(), QStringLiteral("keyword"));
+    QCOMPARE(token.value(QStringLiteral("line")).toInt(), 0);
+    QCOMPARE(token.value(QStringLiteral("character")).toInt(), 0);
+    QCOMPARE(token.value(QStringLiteral("length")).toInt(), 3);
+    client.stop();
+    qunsetenv("CHUI_LSP_STUB");
+}
+
+void TestLsp::managerRoutesByExtension()
+{
+    // Без сервера: путь по расширению решается без процессов.
+    QCOMPARE(LspManager::languageForPath(QStringLiteral("a.cpp")), QStringLiteral("cpp"));
+    QCOMPARE(LspManager::languageForPath(QStringLiteral("Main.qml")), QStringLiteral("qml"));
+    QCOMPARE(LspManager::languageForPath(QStringLiteral("README.md")), QString());
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = writeFile(dir, QStringLiteral("c.qml"),
+                                   QByteArrayLiteral("BAD text\n"));
+    QVERIFY(!path.isEmpty());
+
+    qputenv("CHUI_LSP_STUB", QByteArrayLiteral("1"));
+    qputenv("CHUI_LSP_QML", QCoreApplication::applicationFilePath().toUtf8());
+    LspManager manager;
+    manager.setProjectRoot(dir.path());
+    QSignalSpy diagnosticsSpy(&manager, &LspManager::diagnostics);
+    manager.openDocument(path, QStringLiteral("BAD text\n"));
+    QTRY_COMPARE_WITH_TIMEOUT(diagnosticsSpy.count(), 1, 10000);
+    QCOMPARE(diagnosticsSpy.at(0).at(0).toString(), path);
+    QCOMPARE(manager.runningCount(), 1);
+
+    // Файл без сервера ничего не запускает и никого не трогает.
+    const QString markdown = writeFile(dir, QStringLiteral("notes.md"),
+                                       QByteArrayLiteral("# text\n"));
+    manager.openDocument(markdown, QStringLiteral("# text\n"));
+    QCOMPARE(manager.runningCount(), 1);
+    manager.stopAll();
+    QCOMPARE(manager.runningCount(), 0);
+    qunsetenv("CHUI_LSP_STUB");
+    qunsetenv("CHUI_LSP_QML");
+}
+
+// Семантические токены сервера ложатся поверх подсветки по регуляркам:
+// проверяется цвет конкретного диапазона в QTextLayout, то есть то, что
+// реально увидит человек в редакторе.
+class TestSemanticHighlight : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void tokensOverrideRules();
+    void clearRestoresRules();
+};
+
+namespace {
+QColor colorAt(const QTextBlock &block, int position)
+{
+    const QVector<QTextLayout::FormatRange> formats = block.layout()->formats();
+    QColor color;
+    for (const QTextLayout::FormatRange &range : formats) {
+        if (range.start <= position && position < range.start + range.length)
+            color = range.format.foreground().color();
+    }
+    return color;
+}
+} // namespace
+
+void TestSemanticHighlight::tokensOverrideRules()
+{
+    QTextDocument document;
+    document.setPlainText(QStringLiteral("int value = 1;\n"));
+    CppHighlighter highlighter(&document);
+
+    // «int» красит правило-ключевое слово, а сервер говорит «type» — цвет
+    // сервера должен победить именно в этом диапазоне.
+    QVector<CppHighlighter::SemanticToken> tokens;
+    tokens.append({0, 0, 3, QStringLiteral("type")});
+    highlighter.setSemanticTokens(tokens);
+    QVERIFY(highlighter.hasSemanticTokens());
+    QCOMPARE(colorAt(document.firstBlock(), 0).name(), QStringLiteral("#4ec9b0"));
+
+    // Токен вне диапазона правил: «value» ничем не была покрашена, теперь есть.
+    tokens.append({0, 4, 5, QStringLiteral("variable")});
+    highlighter.setSemanticTokens(tokens);
+    QCOMPARE(colorAt(document.firstBlock(), 4).name(), QStringLiteral("#9cdcfe"));
+}
+
+void TestSemanticHighlight::clearRestoresRules()
+{
+    QTextDocument document;
+    document.setPlainText(QStringLiteral("int value = 1;\n"));
+    CppHighlighter highlighter(&document);
+    QVector<CppHighlighter::SemanticToken> tokens;
+    tokens.append({0, 0, 3, QStringLiteral("type")});
+    highlighter.setSemanticTokens(tokens);
+    QCOMPARE(colorAt(document.firstBlock(), 0).name(), QStringLiteral("#4ec9b0"));
+
+    // Сервер замолчал (документ закрыли/переключили) — возвращается правило.
+    highlighter.clearSemanticTokens();
+    QVERIFY(!highlighter.hasSemanticTokens());
+    QCOMPARE(colorAt(document.firstBlock(), 0).name(), QStringLiteral("#569cd6"));
+}
+
+// Модель панели «Проблемы»: приход по файлу заменяет его строки, счётчики и
+// путь от корня считаются на лету.
+class TestDiagnostics : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void groupsByFileAndCounts();
+};
+
+void TestDiagnostics::groupsByFileAndCounts()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = QFileInfo(dir.filePath(QStringLiteral("src/a.cpp"))).absoluteFilePath();
+
+    DiagnosticsModel model;
+    model.setRootPath(dir.path());
+
+    QVariantMap error;
+    error.insert(QStringLiteral("line"), 3);
+    error.insert(QStringLiteral("character"), 2);
+    error.insert(QStringLiteral("severity"), 1);
+    error.insert(QStringLiteral("message"), QStringLiteral("ошибка"));
+    error.insert(QStringLiteral("source"), QStringLiteral("clangd"));
+    QVariantMap warning = error;
+    warning.insert(QStringLiteral("severity"), 2);
+    warning.insert(QStringLiteral("message"), QStringLiteral("предупреждение"));
+
+    model.setFileDiagnostics(path, {error, warning});
+    QCOMPARE(model.count(), 2);
+    QCOMPARE(model.errorCount(), 1);
+    QCOMPARE(model.warningCount(), 1);
+    // Путь в панели — от корня проекта, а не абсолютный.
+    QCOMPARE(model.data(model.index(0, 0), DiagnosticsModel::FileRole).toString(),
+             QStringLiteral("src/a.cpp"));
+    QCOMPARE(model.data(model.index(0, 0), DiagnosticsModel::SeverityRole).toInt(), 1);
+    const QVariantMap info = model.rowInfo(1);
+    QCOMPARE(info.value(QStringLiteral("path")).toString(), path);
+    QCOMPARE(info.value(QStringLiteral("line")).toInt(), 3);
+    QCOMPARE(info.value(QStringLiteral("message")).toString(),
+             QStringLiteral("предупреждение"));
+
+    // Пустой список — файл стал чистым, строки исчезают вместе со счётчиками.
+    model.setFileDiagnostics(path, {});
+    QCOMPARE(model.count(), 0);
+    QCOMPARE(model.errorCount(), 0);
+    QVERIFY(model.rowInfo(0).isEmpty());
+}
+
 int main(int argc, char **argv)
 {
+    // Заглушка языкового сервера: тест сам себя перезапускает в этом режиме,
+    // и процесс говорит по протоколу LSP вместо запуска GUI.
+    if (qEnvironmentVariableIsSet("CHUI_LSP_STUB"))
+        return runStubLspServer();
+
     // Без экрана: QClipboard на offscreen-платформе держит mime-данные в памяти.
     qputenv("QT_QPA_PLATFORM", QByteArrayLiteral("offscreen"));
     QGuiApplication app(argc, argv);
@@ -3074,6 +3446,18 @@ int main(int argc, char **argv)
     {
         TestProjectSearchModel search;
         failed += QTest::qExec(&search, argc, argv);
+    }
+    {
+        TestLsp lsp;
+        failed += QTest::qExec(&lsp, argc, argv);
+    }
+    {
+        TestSemanticHighlight highlight;
+        failed += QTest::qExec(&highlight, argc, argv);
+    }
+    {
+        TestDiagnostics diagnostics;
+        failed += QTest::qExec(&diagnostics, argc, argv);
     }
     {
         TestModelCaps caps;

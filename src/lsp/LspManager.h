@@ -1,0 +1,87 @@
+#pragma once
+
+#include <QHash>
+#include <QObject>
+#include <QSet>
+#include <QString>
+#include <QStringList>
+#include <QVariantList>
+
+class LspClient;
+class QTimer;
+
+// LspManager — реестр серверов, их запуск и жизненный цикл.
+//
+// Клиент (LspClient) знает протокол, но не знает, что в проекте открывают
+// разные файлы; здесь решается: по расширению выбрать язык, найти программу
+// сервера в PATH, поднять его один раз на язык и дальше только гонять
+// didOpen/didChange/didClose. Сервера, которого нет в системе, просто нет:
+// ни ошибки, ни модального окна — в лог одна строка.
+//
+// Правки уходят с паузой (kUpdateDelayMs): сервер разбирает документ целиком,
+// и на каждый символ это была бы лишняя нагрузка. Семантические токены
+// запрашиваются после того же изменения, что и didChange.
+class LspManager : public QObject
+{
+    Q_OBJECT
+
+public:
+    explicit LspManager(QObject *parent = nullptr);
+    ~LspManager() override;
+
+    // Корень проекта: rootUri для серверов. Смена корня останавливает всё —
+    // серверы держат индексы именно того дерева, с которым запускались.
+    void setProjectRoot(const QString &path);
+    QString projectRoot() const { return m_root; }
+
+    // Документы. Путь — локальный файл; язык определяется по расширению.
+    void openDocument(const QString &path, const QString &text);
+    void updateDocument(const QString &path, const QString &text);
+    void closeDocument(const QString &path);
+    void saveDocument(const QString &path);
+
+    void stopAll();
+
+    // Язык сервера для файла ("" — сервера нет). static: нужно тестам и
+    // логу, чтобы объяснить, почему для .md ничего не запустилось.
+    static QString languageForPath(const QString &path);
+
+    // Подмена реестра (тесты и отладка): languageId → «программа арг1 арг2».
+    // Пустой список программ означает «сервера для языка нет».
+    static void setServerOverride(const QHash<QString, QStringList> &servers);
+    static void clearServerOverride();
+
+    // Сколько серверов поднято (тесты и статусбар).
+    int runningCount() const;
+
+signals:
+    // {line, character, endLine, endCharacter, severity, message, source, code}
+    void diagnostics(const QString &path, const QVariantList &items);
+    // {line, character, length, type, modifiers}
+    void semanticTokens(const QString &path, const QVariantList &items);
+    // Для статусбара: «clangd: 3 ошибки» и т.п. Решает вызывающий.
+    void statusChanged(const QString &text);
+
+private:
+    struct ServerSpec
+    {
+        QStringList programs;   // кандидаты в PATH, первый найденный побеждает
+        QStringList arguments;
+        QString languageId;
+    };
+
+    static ServerSpec specForLanguage(const QString &language);
+    // Переопределение из окружения: CHUI_LSP_<ЯЗЫК> = «программа аргументы».
+    static QStringList programOverride(const QString &language);
+
+    LspClient *ensureSession(const QString &language);
+    void flushPendingDocuments(LspClient *client, const QString &language);
+    void scheduleUpdate(const QString &path);
+
+    QString m_root;
+    QHash<QString, LspClient *> m_sessions;      // languageId → клиент
+    QSet<QString> m_failed;                      // язык, сервер которого не поднялся
+    QHash<QString, QString> m_openText;          // путь → последний текст
+    QHash<QString, QString> m_openLanguage;      // путь → язык
+    QHash<QString, QTimer *> m_updateTimers;     // путь → пауза перед didChange
+};

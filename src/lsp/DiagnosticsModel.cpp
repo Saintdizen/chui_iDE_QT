@@ -1,0 +1,145 @@
+#include "lsp/DiagnosticsModel.h"
+
+#include <QDir>
+
+#include <algorithm>
+
+DiagnosticsModel::DiagnosticsModel(QObject *parent)
+    : QAbstractListModel(parent)
+{
+}
+
+int DiagnosticsModel::rowCount(const QModelIndex &parent) const
+{
+    if (parent.isValid())
+        return 0;
+    return int(m_entries.size());
+}
+
+QVariant DiagnosticsModel::data(const QModelIndex &index, int role) const
+{
+    if (!index.isValid() || index.row() < 0 || index.row() >= m_entries.size())
+        return {};
+
+    const Entry &entry = m_entries.at(index.row());
+    switch (role) {
+    case FileRole:
+        // От корня: в панели нужен короткий путь, а не абсолютный.
+        return m_root.isEmpty() ? entry.path : QDir(m_root).relativeFilePath(entry.path);
+    case PathRole:
+        return entry.path;
+    case LineRole:
+        return entry.line;
+    case ColumnRole:
+        return entry.column;
+    case SeverityRole:
+        return entry.severity;
+    case MessageRole:
+        return entry.message;
+    case SourceRole:
+        return entry.source;
+    default:
+        return {};
+    }
+}
+
+QHash<int, QByteArray> DiagnosticsModel::roleNames() const
+{
+    return {
+        {FileRole, QByteArrayLiteral("file")},
+        {PathRole, QByteArrayLiteral("path")},
+        {LineRole, QByteArrayLiteral("line")},
+        {ColumnRole, QByteArrayLiteral("column")},
+        {SeverityRole, QByteArrayLiteral("severity")},
+        {MessageRole, QByteArrayLiteral("message")},
+        {SourceRole, QByteArrayLiteral("source")},
+    };
+}
+
+void DiagnosticsModel::setRootPath(const QString &path)
+{
+    const QString clean = path.isEmpty() ? QString() : QDir(path).absolutePath();
+    if (clean == m_root)
+        return;
+    m_root = clean;
+    emit rootPathChanged();
+    // Показ пути считается на лету, но модель всё равно сбрасываем: файлы
+    // прежнего корня к новому проекту отношения не имеют.
+    clearAll();
+}
+
+void DiagnosticsModel::setFileDiagnostics(const QString &path, const QVariantList &items)
+{
+    beginResetModel();
+    m_entries.erase(std::remove_if(m_entries.begin(), m_entries.end(),
+                                   [&path](const Entry &entry) { return entry.path == path; }),
+                    m_entries.end());
+
+    m_entries.reserve(m_entries.size() + items.size());
+    for (const QVariant &value : items) {
+        const QVariantMap item = value.toMap();
+        Entry entry;
+        entry.path = path;
+        entry.line = item.value(QStringLiteral("line")).toInt();
+        entry.column = item.value(QStringLiteral("character")).toInt();
+        entry.severity = item.value(QStringLiteral("severity")).toInt();
+        entry.message = item.value(QStringLiteral("message")).toString();
+        entry.source = item.value(QStringLiteral("source")).toString();
+        m_entries.append(entry);
+    }
+    // Порядок — по файлу и строке: так список читается сверху вниз по проекту,
+    // а не в порядке прихода ответов от сервера.
+    std::stable_sort(m_entries.begin(), m_entries.end(), [](const Entry &left, const Entry &right) {
+        if (left.path != right.path)
+            return left.path < right.path;
+        if (left.line != right.line)
+            return left.line < right.line;
+        return left.column < right.column;
+    });
+    rebuild();
+}
+
+void DiagnosticsModel::clearFile(const QString &path)
+{
+    setFileDiagnostics(path, {});
+}
+
+void DiagnosticsModel::clearAll()
+{
+    if (m_entries.isEmpty() && m_errors == 0 && m_warnings == 0)
+        return;
+    beginResetModel();
+    m_entries.clear();
+    rebuild();
+}
+
+QVariantMap DiagnosticsModel::rowInfo(int row) const
+{
+    if (row < 0 || row >= m_entries.size())
+        return {};
+    const Entry &entry = m_entries.at(row);
+    return {
+        {QStringLiteral("file"),
+         m_root.isEmpty() ? entry.path : QDir(m_root).relativeFilePath(entry.path)},
+        {QStringLiteral("path"), entry.path},
+        {QStringLiteral("line"), entry.line},
+        {QStringLiteral("column"), entry.column},
+        {QStringLiteral("severity"), entry.severity},
+        {QStringLiteral("message"), entry.message},
+        {QStringLiteral("source"), entry.source},
+    };
+}
+
+void DiagnosticsModel::rebuild()
+{
+    m_errors = 0;
+    m_warnings = 0;
+    for (const Entry &entry : std::as_const(m_entries)) {
+        if (entry.severity == 1)
+            ++m_errors;
+        else if (entry.severity == 2)
+            ++m_warnings;
+    }
+    endResetModel();
+    emit countChanged();
+}

@@ -1,0 +1,85 @@
+#pragma once
+
+#include <QAbstractListModel>
+#include <QQmlEngine>
+#include <QString>
+#include <QVariantList>
+#include <QVector>
+
+// DiagnosticsModel — диагностика языковых серверов для панели «Проблемы».
+//
+// Серверы присылают диагностику по файлу целиком (publishDiagnostics), поэтому
+// модель хранит её сгруппированной по файлам: приход по файлу заменяет прежние
+// строки этого файла, пустой список — «файл чист». Для интерфейса всё
+// разворачивается в один список, отсортированный по пути и строке.
+//
+// Строки и колонки — как их прислал сервер: с нуля (LSP-координаты). Перевод
+// в «человеческие» (с 1) делает только интерфейс.
+class DiagnosticsModel : public QAbstractListModel
+{
+    Q_OBJECT
+    QML_ELEMENT
+    QML_UNCREATABLE("Provided by ApplicationController")
+    Q_PROPERTY(QString rootPath READ rootPath WRITE setRootPath NOTIFY rootPathChanged)
+    Q_PROPERTY(int count READ count NOTIFY countChanged)
+    Q_PROPERTY(int errorCount READ errorCount NOTIFY countChanged)
+    Q_PROPERTY(int warningCount READ warningCount NOTIFY countChanged)
+
+public:
+    enum Roles {
+        // Путь от корня проекта — его видно в панели.
+        FileRole = Qt::UserRole + 1,
+        // Абсолютный путь: его получает openPath() при переходе.
+        PathRole,
+        LineRole,       // с нуля, как в LSP
+        ColumnRole,     // с нуля
+        SeverityRole,   // 1 ошибка, 2 предупреждение, 3 информация, 4 подсказка
+        MessageRole,
+        SourceRole,     // чей это сервер: qmllint, clangd…
+    };
+    Q_ENUM(Roles)
+
+    explicit DiagnosticsModel(QObject *parent = nullptr);
+
+    int rowCount(const QModelIndex &parent = {}) const override;
+    QVariant data(const QModelIndex &index, int role) const override;
+    QHash<int, QByteArray> roleNames() const override;
+
+    QString rootPath() const { return m_root; }
+    void setRootPath(const QString &path);
+
+    int count() const { return int(m_entries.size()); }
+    int errorCount() const { return m_errors; }
+    int warningCount() const { return m_warnings; }
+
+    // Замена диагностики одного файла. items — как их отдаёт LspClient.
+    void setFileDiagnostics(const QString &path, const QVariantList &items);
+    void clearFile(const QString &path);
+    void clearAll();
+
+    // Строка целиком для QML (Enter в панели): {file, path, line, column,
+    // severity, message, source}.
+    Q_INVOKABLE QVariantMap rowInfo(int row) const;
+
+signals:
+    void rootPathChanged();
+    void countChanged();
+
+private:
+    struct Entry
+    {
+        QString path;
+        int line = 0;
+        int column = 0;
+        int severity = 3;
+        QString message;
+        QString source;
+    };
+
+    void rebuild();
+
+    QString m_root;
+    QVector<Entry> m_entries;
+    int m_errors = 0;
+    int m_warnings = 0;
+};

@@ -1,5 +1,13 @@
 #include "editor/CppHighlighter.h"
 
+#include <QHash>
+#include <QSet>
+#include <QTextBlock>
+#include <QTextDocument>
+
+#include <algorithm>
+#include <utility>
+
 namespace
 {
 QTextCharFormat makeFormat(const QColor &color, bool bold = false, bool italic = false)
@@ -11,6 +19,45 @@ QTextCharFormat makeFormat(const QColor &color, bool bold = false, bool italic =
     if (italic)
         fmt.setFontItalic(italic);
     return fmt;
+}
+
+// Цвет по имени типа токена из легенды сервера. Палитра та же, что у правил
+// подсветки: два источника цвета не должны давать разные оттенки одного и того
+// же понятия. Неизвестный тип — false, такой токен просто не трогаем: сервер
+// вправе знать больше, чем мы умеем раскрасить.
+bool semanticFormat(const QString &type, QTextCharFormat *format)
+{
+    static const QHash<QString, QTextCharFormat> formats = {
+        {QStringLiteral("keyword"), makeFormat(QColor(QStringLiteral("#569cd6")), true)},
+        {QStringLiteral("modifier"), makeFormat(QColor(QStringLiteral("#569cd6")), true)},
+        {QStringLiteral("type"), makeFormat(QColor(QStringLiteral("#4ec9b0")))},
+        {QStringLiteral("class"), makeFormat(QColor(QStringLiteral("#4ec9b0")))},
+        {QStringLiteral("struct"), makeFormat(QColor(QStringLiteral("#4ec9b0")))},
+        {QStringLiteral("enum"), makeFormat(QColor(QStringLiteral("#4ec9b0")))},
+        {QStringLiteral("interface"), makeFormat(QColor(QStringLiteral("#4ec9b0")))},
+        {QStringLiteral("namespace"), makeFormat(QColor(QStringLiteral("#4ec9b0")))},
+        {QStringLiteral("typeParameter"), makeFormat(QColor(QStringLiteral("#4ec9b0")))},
+        {QStringLiteral("function"), makeFormat(QColor(QStringLiteral("#dcdcaa")))},
+        {QStringLiteral("method"), makeFormat(QColor(QStringLiteral("#dcdcaa")))},
+        {QStringLiteral("variable"), makeFormat(QColor(QStringLiteral("#9cdcfe")))},
+        {QStringLiteral("parameter"), makeFormat(QColor(QStringLiteral("#9cdcfe")))},
+        {QStringLiteral("property"), makeFormat(QColor(QStringLiteral("#9cdcfe")))},
+        {QStringLiteral("enumMember"), makeFormat(QColor(QStringLiteral("#9cdcfe")))},
+        {QStringLiteral("event"), makeFormat(QColor(QStringLiteral("#9cdcfe")))},
+        {QStringLiteral("number"), makeFormat(QColor(QStringLiteral("#b5cea8")))},
+        {QStringLiteral("string"), makeFormat(QColor(QStringLiteral("#ce9178")))},
+        {QStringLiteral("regexp"), makeFormat(QColor(QStringLiteral("#ce9178")))},
+        {QStringLiteral("comment"),
+         makeFormat(QColor(QStringLiteral("#6a9955")), false, true)},
+        {QStringLiteral("macro"), makeFormat(QColor(QStringLiteral("#c586c0")))},
+        {QStringLiteral("decorator"), makeFormat(QColor(QStringLiteral("#c586c0")))},
+        {QStringLiteral("operator"), makeFormat(QColor(QStringLiteral("#d4d4d4")))},
+    };
+    const auto it = formats.constFind(type);
+    if (it == formats.constEnd())
+        return false;
+    *format = it.value();
+    return true;
 }
 } // namespace
 
@@ -181,4 +228,58 @@ void CppHighlighter::highlightBlock(const QString &text)
                 setFormat(start, end - start, rule.format);
         }
     }
+
+    // Семантический слой — последним: он уточняет то, что правила угадали по
+    // форме (тип переменной, объявление против использования).
+    if (m_semantic.isEmpty())
+        return;
+    const int blockNumber = currentBlock().blockNumber();
+    auto token = std::lower_bound(m_semantic.cbegin(), m_semantic.cend(), blockNumber,
+                                  [](const SemanticToken &value, int line) {
+                                      return value.line < line;
+                                  });
+    for (; token != m_semantic.cend() && token->line == blockNumber; ++token) {
+        const int start = qBound(0, token->character, len);
+        const int count = qMin(token->length, len - start);
+        if (count <= 0)
+            continue;
+        QTextCharFormat format;
+        if (semanticFormat(token->type, &format))
+            setFormat(start, count, format);
+    }
+}
+
+void CppHighlighter::setSemanticTokens(const QVector<SemanticToken> &tokens)
+{
+    // Строки, которые были подсвечены раньше и могли остаться: их надо
+    // пересчитать, даже если новых токенов для них уже нет.
+    QSet<int> lines;
+    for (const SemanticToken &token : m_semantic)
+        lines.insert(token.line);
+
+    m_semantic = tokens;
+    std::stable_sort(m_semantic.begin(), m_semantic.end(),
+                     [](const SemanticToken &left, const SemanticToken &right) {
+                         if (left.line != right.line)
+                             return left.line < right.line;
+                         return left.character < right.character;
+                     });
+    for (const SemanticToken &token : std::as_const(m_semantic))
+        lines.insert(token.line);
+
+    QTextDocument *doc = document();
+    if (!doc)
+        return;
+    for (const int line : std::as_const(lines)) {
+        const QTextBlock block = doc->findBlockByNumber(line);
+        if (block.isValid())
+            rehighlightBlock(block);
+    }
+}
+
+void CppHighlighter::clearSemanticTokens()
+{
+    if (m_semantic.isEmpty())
+        return;
+    setSemanticTokens({});
 }

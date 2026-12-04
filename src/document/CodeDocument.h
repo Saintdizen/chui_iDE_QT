@@ -11,6 +11,7 @@
 #include <QString>
 #include <QUrl>
 
+class CppHighlighter;
 class QTextDocument;
 
 class CodeDocument : public QObject
@@ -48,6 +49,9 @@ public:
     // Документ Qt, общий для модели и редактора: подсветка и правки применяются
     // к нему напрямую, без пересылки содержимого между двумя копиями.
     QTextDocument *textDocument() const { return m_textDocument; }
+    // Подсветка документа: нужна, чтобы положить поверх неё семантические
+    // токены языкового сервера (LspManager → ApplicationController).
+    CppHighlighter *highlighter() const { return m_highlighter; }
     // Текущий текст — всегда берётся из общего QTextDocument.
     QString contents() const;
 
@@ -81,6 +85,9 @@ private:
     QString m_displayName;
     QString m_filePath;
     QTextDocument *m_textDocument = nullptr;
+    // Подсветка живёт вместе с документом (parent = m_textDocument), но
+    // указатель нужен снаружи: на неё накладываются семантические токены.
+    CppHighlighter *m_highlighter = nullptr;
     bool m_applyingContents = false;
     bool m_modified = false;
     bool m_readOnly = false;

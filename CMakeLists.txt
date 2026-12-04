@@ -155,6 +155,12 @@ qt_add_executable(chui_ide
     src/project/FileTreeModel.cpp
     src/project/ProjectSearchModel.h
     src/project/ProjectSearchModel.cpp
+    src/lsp/LspClient.h
+    src/lsp/LspClient.cpp
+    src/lsp/LspManager.h
+    src/lsp/LspManager.cpp
+    src/lsp/DiagnosticsModel.h
+    src/lsp/DiagnosticsModel.cpp
     src/ai/AiSettings.h
     src/ai/AiSettings.cpp
     src/ai/ChatImages.h
@@ -189,6 +195,7 @@ target_include_directories(chui_ide PRIVATE
     src/document
     src/editor
     src/project
+    src/lsp
     src/ai
     src/terminal
     ${CMAKE_CURRENT_BINARY_DIR}
@@ -223,6 +230,7 @@ qt_add_qml_module(chui_ide
         qml/EditorPane.qml
         qml/ProjectPanel.qml
         qml/ProjectSearchPanel.qml
+        qml/DiagnosticsPanel.qml
         qml/ChatPanel.qml
         qml/TerminalPanel.qml
         qml/PromptCard.qml
