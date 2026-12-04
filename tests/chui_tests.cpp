@@ -3071,6 +3071,34 @@ int runStubLspServer()
         output.flush();
     };
 
+    // Диагностика с произвольным текстом: тесты по ней видят, что долетело до
+    // сервера (эхо didChange), не залезая внутрь клиента.
+    auto publish = [&send](const QString &uri, const QString &text) {
+        QJsonObject start;
+        start.insert(QStringLiteral("line"), 0);
+        start.insert(QStringLiteral("character"), 0);
+        QJsonObject end;
+        end.insert(QStringLiteral("line"), 0);
+        end.insert(QStringLiteral("character"), 3);
+        QJsonObject range;
+        range.insert(QStringLiteral("start"), start);
+        range.insert(QStringLiteral("end"), end);
+        QJsonObject diagnostic;
+        diagnostic.insert(QStringLiteral("range"), range);
+        diagnostic.insert(QStringLiteral("severity"), 1);
+        diagnostic.insert(QStringLiteral("message"), text);
+        diagnostic.insert(QStringLiteral("source"), QStringLiteral("stub"));
+        QJsonObject params;
+        params.insert(QStringLiteral("uri"), uri);
+        params.insert(QStringLiteral("diagnostics"), QJsonArray{diagnostic});
+        QJsonObject notification;
+        notification.insert(QStringLiteral("jsonrpc"), QStringLiteral("2.0"));
+        notification.insert(QStringLiteral("method"),
+                            QStringLiteral("textDocument/publishDiagnostics"));
+        notification.insert(QStringLiteral("params"), params);
+        send(notification);
+    };
+
     QString pendingUri;
     while (true) {
         QByteArray header;
@@ -3101,9 +3129,17 @@ int runStubLspServer()
             legend.insert(QStringLiteral("tokenTypes"),
                           QJsonArray{QStringLiteral("keyword"), QStringLiteral("variable")});
             legend.insert(QStringLiteral("tokenModifiers"), QJsonArray{});
+            QJsonObject full;
+            full.insert(QStringLiteral("delta"), true);
             QJsonObject semantic;
             semantic.insert(QStringLiteral("legend"), legend);
+            semantic.insert(QStringLiteral("full"), full);
             QJsonObject capabilities;
+            // Инкрементальная синхронизация и delta-токены: заглушка ведёт себя
+            // как сервер, который всё это умеет.
+            capabilities.insert(QStringLiteral("textDocumentSync"),
+                                QJsonObject{{QStringLiteral("openClose"), true},
+                                            {QStringLiteral("change"), 2}});
             capabilities.insert(QStringLiteral("semanticTokensProvider"), semantic);
             capabilities.insert(QStringLiteral("positionEncoding"), QStringLiteral("utf-16"));
             QJsonObject result;
@@ -3127,11 +3163,49 @@ int runStubLspServer()
             request.insert(QStringLiteral("method"), QStringLiteral("workspace/configuration"));
             request.insert(QStringLiteral("params"), params);
             send(request);
+        } else if (method == QLatin1String("textDocument/didChange")) {
+            // Эхо правок: диапазоны (range:...) или полный текст (full).
+            const QJsonArray changes = message.value(QStringLiteral("params")).toObject()
+                                           .value(QStringLiteral("contentChanges")).toArray();
+            QStringList parts;
+            for (const QJsonValue &value : changes) {
+                const QJsonObject change = value.toObject();
+                const QJsonObject range = change.value(QStringLiteral("range")).toObject();
+                if (range.isEmpty()) {
+                    parts.append(QStringLiteral("full"));
+                    continue;
+                }
+                const QJsonObject start = range.value(QStringLiteral("start")).toObject();
+                const QJsonObject end = range.value(QStringLiteral("end")).toObject();
+                parts.append(QStringLiteral("range:%1:%2-%3:%4=%5")
+                                 .arg(start.value(QStringLiteral("line")).toInt())
+                                 .arg(start.value(QStringLiteral("character")).toInt())
+                                 .arg(end.value(QStringLiteral("line")).toInt())
+                                 .arg(end.value(QStringLiteral("character")).toInt())
+                                 .arg(change.value(QStringLiteral("text")).toString()));
+            }
+            publish(pendingUri, parts.join(QLatin1Char('|')));
         } else if (method == QLatin1String("textDocument/semanticTokens/full")) {
             // Один токен: строка 0, колонка 0, длина 3, тип 0 (keyword).
             QJsonObject result;
             result.insert(QStringLiteral("data"),
                           QJsonArray{0, 0, 3, 0, 0});
+            result.insert(QStringLiteral("resultId"), QStringLiteral("v1"));
+            QJsonObject response;
+            response.insert(QStringLiteral("jsonrpc"), QStringLiteral("2.0"));
+            response.insert(QStringLiteral("id"), id);
+            response.insert(QStringLiteral("result"), result);
+            send(response);
+        } else if (method == QLatin1String("textDocument/semanticTokens/full/delta")) {
+            // Дельта к прошлому набору: в data добавляется второй токен
+            // (строка 1, колонка 0, длина 4, тип 1 — variable).
+            QJsonObject edit;
+            edit.insert(QStringLiteral("start"), 5);
+            edit.insert(QStringLiteral("deleteCount"), 0);
+            edit.insert(QStringLiteral("data"), QJsonArray{1, 0, 4, 1, 0});
+            QJsonObject result;
+            result.insert(QStringLiteral("resultId"), QStringLiteral("v2"));
+            result.insert(QStringLiteral("edits"), QJsonArray{edit});
             QJsonObject response;
             response.insert(QStringLiteral("jsonrpc"), QStringLiteral("2.0"));
             response.insert(QStringLiteral("id"), id);
@@ -3230,29 +3304,7 @@ int runStubLspServer()
             return 0;
         } else if (method.isEmpty() && id.toInt() == 900) {
             // Клиент ответил на наш запрос — теперь диагностика.
-            QJsonObject start;
-            start.insert(QStringLiteral("line"), 0);
-            start.insert(QStringLiteral("character"), 0);
-            QJsonObject end;
-            end.insert(QStringLiteral("line"), 0);
-            end.insert(QStringLiteral("character"), 3);
-            QJsonObject range;
-            range.insert(QStringLiteral("start"), start);
-            range.insert(QStringLiteral("end"), end);
-            QJsonObject diagnostic;
-            diagnostic.insert(QStringLiteral("range"), range);
-            diagnostic.insert(QStringLiteral("severity"), 1);
-            diagnostic.insert(QStringLiteral("message"), QStringLiteral("заглушка: ошибка"));
-            diagnostic.insert(QStringLiteral("source"), QStringLiteral("stub"));
-            QJsonObject params;
-            params.insert(QStringLiteral("uri"), pendingUri);
-            params.insert(QStringLiteral("diagnostics"), QJsonArray{diagnostic});
-            QJsonObject notification;
-            notification.insert(QStringLiteral("jsonrpc"), QStringLiteral("2.0"));
-            notification.insert(QStringLiteral("method"),
-                                QStringLiteral("textDocument/publishDiagnostics"));
-            notification.insert(QStringLiteral("params"), params);
-            send(notification);
+            publish(pendingUri, QStringLiteral("заглушка: ошибка"));
         }
     }
 }
@@ -3270,6 +3322,9 @@ private slots:
     void semanticTokensDecodedByLegend();
     void hoverAndDefinitionRoundTrip();
     void completionParsedFromList();
+    void incrementalChangeSentAsRanges();
+    void semanticTokensDeltaApplied();
+    void managerBatchesIncrementalChanges();
     void managerRoutesByExtension();
 };
 
@@ -3455,6 +3510,136 @@ void TestLsp::semanticTokensDecodedByLegend()
     QCOMPARE(token.value(QStringLiteral("length")).toInt(), 3);
     client.stop();
     qunsetenv("CHUI_LSP_STUB");
+}
+
+// Инкрементальная синхронизация: сервер объявил TextDocumentSyncKind.Incremental,
+// и в didChange должны уйти диапазоны правок, а не весь текст.
+void TestLsp::incrementalChangeSentAsRanges()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = writeFile(dir, QStringLiteral("d.qml"),
+                                   QByteArrayLiteral("One\nTwo\n"));
+    QVERIFY(!path.isEmpty());
+
+    qputenv("CHUI_LSP_STUB", QByteArrayLiteral("1"));
+    LspClient client;
+    LspClient::ServerConfig config;
+    config.program = QCoreApplication::applicationFilePath();
+    config.languageId = QStringLiteral("test");
+    QSignalSpy readySpy(&client, &LspClient::ready);
+    QSignalSpy diagnosticsSpy(&client, &LspClient::diagnostics);
+    QVERIFY(client.start(config, dir.path()));
+    QTRY_COMPARE_WITH_TIMEOUT(readySpy.count(), 1, 10000);
+
+    client.openDocument(path, QStringLiteral("One\nTwo\n"));
+
+    // Диагностика прилетает и на didOpen (ответ на запрос сервера), поэтому
+    // ищем эхо правки среди всех сообщений, а не у последнего.
+    auto echoes = [&diagnosticsSpy]() {
+        QStringList out;
+        for (int i = 0; i < diagnosticsSpy.count(); ++i) {
+            const QVariantList items = diagnosticsSpy.at(i).at(1).toList();
+            if (!items.isEmpty())
+                out.append(items.first().toMap().value(QStringLiteral("message")).toString());
+        }
+        return out;
+    };
+
+    // Вставили строку после «Two»: смещение 4 — это начало второй строки.
+    QVector<LspClient::TextChange> changes;
+    changes.append(LspClient::TextChange{4, 0, QStringLiteral("\nThree")});
+    client.changeDocument(path, changes);
+    QTRY_VERIFY_WITH_TIMEOUT(echoes().contains(QStringLiteral("range:1:0-1:0=\nThree")), 10000);
+
+    // Полная замена по-прежнему уходит текстом без диапазона — сервер поймёт
+    // это как замену документа целиком.
+    client.changeDocument(path, QStringLiteral("Only\n"));
+    QTRY_VERIFY_WITH_TIMEOUT(echoes().contains(QStringLiteral("full")), 10000);
+
+    client.stop();
+    qunsetenv("CHUI_LSP_STUB");
+}
+
+// Delta-токены: второй запрос уходит как full/delta, и клиент сам применяет
+// правку к прошлому набору — наружу отдаётся полный список.
+void TestLsp::semanticTokensDeltaApplied()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = writeFile(dir, QStringLiteral("e.qml"),
+                                   QByteArrayLiteral("Item {}\nMore\n"));
+    QVERIFY(!path.isEmpty());
+
+    qputenv("CHUI_LSP_STUB", QByteArrayLiteral("1"));
+    LspClient client;
+    LspClient::ServerConfig config;
+    config.program = QCoreApplication::applicationFilePath();
+    config.languageId = QStringLiteral("test");
+    QSignalSpy readySpy(&client, &LspClient::ready);
+    QSignalSpy tokensSpy(&client, &LspClient::semanticTokens);
+    QVERIFY(client.start(config, dir.path()));
+    QTRY_COMPARE_WITH_TIMEOUT(readySpy.count(), 1, 10000);
+
+    client.openDocument(path, QStringLiteral("Item {}\nMore\n"));
+    client.requestSemanticTokens(path);
+    QTRY_COMPARE_WITH_TIMEOUT(tokensSpy.count(), 1, 10000);
+    QCOMPARE(tokensSpy.at(0).at(1).toList().size(), 1);
+
+    // Второй запрос — уже дельта: к прошлому набору добавляется второй токен.
+    client.requestSemanticTokens(path);
+    QTRY_COMPARE_WITH_TIMEOUT(tokensSpy.count(), 2, 10000);
+    const QVariantList tokens = tokensSpy.at(1).at(1).toList();
+    QCOMPARE(tokens.size(), 2);
+    QCOMPARE(tokens.at(0).toMap().value(QStringLiteral("type")).toString(),
+             QStringLiteral("keyword"));
+    const QVariantMap added = tokens.at(1).toMap();
+    QCOMPARE(added.value(QStringLiteral("line")).toInt(), 1);
+    QCOMPARE(added.value(QStringLiteral("character")).toInt(), 0);
+    QCOMPARE(added.value(QStringLiteral("length")).toInt(), 4);
+    QCOMPARE(added.value(QStringLiteral("type")).toString(), QStringLiteral("variable"));
+
+    client.stop();
+    qunsetenv("CHUI_LSP_STUB");
+}
+
+// Пауза 120 мс: правки, накопленные за неё, уходят одним didChange, и
+// диапазоны в нём считаются последовательно — от текста до правки.
+void TestLsp::managerBatchesIncrementalChanges()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = writeFile(dir, QStringLiteral("n.qml"),
+                                   QByteArrayLiteral("One\n"));
+    QVERIFY(!path.isEmpty());
+
+    qputenv("CHUI_LSP_STUB", QByteArrayLiteral("1"));
+    qputenv("CHUI_LSP_QML", QCoreApplication::applicationFilePath().toUtf8());
+    LspManager manager;
+    manager.setProjectRoot(dir.path());
+    QSignalSpy diagnosticsSpy(&manager, &LspManager::diagnostics);
+    manager.openDocument(path, QStringLiteral("One\n"));
+    QTRY_VERIFY_WITH_TIMEOUT(diagnosticsSpy.count() >= 1, 10000);
+
+    // Два дописывания подряд, без паузы между ними: обе в одну пачку.
+    // Текст сперва «One\n»: вставка в позицию 3 даёт «One\nTwo\n», а к нему
+    // уже дописывается третья строка (позиция 8 — конец документа).
+    manager.updateDocument(path, 3, 0, QStringLiteral("\nTwo"));
+    manager.updateDocument(path, 8, 0, QStringLiteral("\nThree"));
+
+    auto lastEcho = [&diagnosticsSpy]() {
+        const QVariantList items = diagnosticsSpy.last().at(1).toList();
+        return items.isEmpty() ? QString()
+                               : items.first().toMap().value(QStringLiteral("message")).toString();
+    };
+    QTRY_VERIFY_WITH_TIMEOUT(lastEcho().contains(QStringLiteral("range:")), 10000);
+    // Первая — конец первой строки, вторая — уже от текста после первой
+    // правки («One\nTwo\n»), и обе в одном уведомлении.
+    QCOMPARE(lastEcho(), QStringLiteral("range:0:3-0:3=\nTwo|range:2:0-2:0=\nThree"));
+
+    manager.stopAll();
+    qunsetenv("CHUI_LSP_STUB");
+    qunsetenv("CHUI_LSP_QML");
 }
 
 void TestLsp::managerRoutesByExtension()

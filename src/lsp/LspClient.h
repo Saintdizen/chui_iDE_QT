@@ -2,13 +2,16 @@
 
 #include <QByteArray>
 #include <QHash>
+#include <QJsonArray>
 #include <QJsonObject>
 #include <QObject>
 #include <QProcess>
+#include <QSet>
 #include <QString>
 #include <QStringList>
 #include <QVariantList>
 #include <QVariantMap>
+#include <QVector>
 
 // LspClient — транспорт и протокол Language Server Protocol поверх stdio
 // сервера: рамки Content-Length, JSON-RPC, рукопожатие initialize/initialized,
@@ -19,9 +22,11 @@
 // он умеет «открой такой-то документ таким-то текстом» и отдаёт наружу
 // диагностику/токены по пути файла. Кто и когда это зовёт — дело LspManager.
 //
-// Синхронизация — полным текстом (сервер объявляет TextDocumentSyncKind.Full):
-// инкрементальные правки потребовали бы диффа на каждый символ, а в редакторе
-// всё равно есть только итоговый текст.
+// Синхронизация идёт по тому режиму, который объявил сервер: если он просит
+// TextDocumentSyncKind.Incremental, в didChange уходят диапазоны правок (их
+// считает редактор), иначе — полный текст. Семантические токены запрашиваются
+// дельтой, когда сервер её умеет: он пересчитывает только изменившиеся строки
+// и присылает правку к прошлому набору.
 class LspClient : public QObject
 {
     Q_OBJECT
@@ -33,6 +38,17 @@ public:
         QStringList arguments;
         // languageId для didOpen: cpp, qml, python, javascript…
         QString languageId;
+    };
+
+    // Одна правка в координатах документа «на момент её применения»: именно в
+    // таком виде их ждёт LSP в contentChanges при инкрементальной
+    // синхронизации. position — смещение в UTF-16 (как у QString), removed —
+    // сколько символов удалено, text — что вставлено на их место.
+    struct TextChange
+    {
+        int position = 0;
+        int removed = 0;
+        QString text;
     };
 
     explicit LspClient(QObject *parent = nullptr);
@@ -56,12 +72,19 @@ public:
 
     // Документы. Путь — локальный файл; версия считается внутри клиента.
     void openDocument(const QString &path, const QString &text);
+    // Полная замена содержимого: так уходит didChange, если сервер объявил
+    // Full-синхронизацию (или если правки пришли не диапазоном).
     void changeDocument(const QString &path, const QString &text);
+    // Инкрементальные правки: диапазоны уходят серверу, если он объявил
+    // Incremental; иначе клиент сам применяет их к своему тексту и шлёт его
+    // целиком — результат для сервера тот же.
+    void changeDocument(const QString &path, const QVector<TextChange> &changes);
     void closeDocument(const QString &path);
     void saveDocument(const QString &path);
 
-    // Запрос полного набора семантических токенов. Ответ приходит асинхронно
-    // сигналом semanticTokens().
+    // Запрос семантических токенов. Если сервер умеет delta и у нас есть его
+    // previousResultId, уходит full/delta и в ответ приходит правка к прошлому
+    // набору. Ответ приходит асинхронно сигналом semanticTokens().
     void requestSemanticTokens(const QString &path);
 
     // Наведение и переход к определению. Позиция — LSP: строка и колонка
@@ -121,6 +144,13 @@ private:
     void handleServerRequest(const QJsonObject &request);
     void handleInitializeResult(const QJsonObject &result);
     void handleSemanticTokensResponse(int id, const QJsonObject &result);
+    // data → {line, character, length, type, modifiers}: индексы легенды
+    // разворачиваются в имена, дельты строк и колонок — в абсолютные позиции.
+    QVariantList decodeSemanticData(const QJsonArray &data) const;
+    // LSP-позиция смещения внутри текста: {line, character} с нуля.
+    static QJsonObject positionAt(const QString &text, int offset);
+    // Общий хвост didChange: версия, contentChanges и запомненный текст.
+    void sendChange(const QString &path, const QJsonArray &contentChanges, const QString &text);
     void handleHoverResponse(int id, const QJsonValue &result);
     void handleDefinitionResponse(int id, const QJsonValue &result);
     void handleCompletionResponse(int id, const QJsonValue &result);
@@ -153,9 +183,25 @@ private:
     // Легенда сервера: по индексу в данных токенов берутся имена.
     QStringList m_tokenTypes;
     QStringList m_tokenModifiers;
+    // Умеет ли сервер semanticTokens/full/delta (объявлено в initialize).
+    bool m_semanticDelta = false;
+    // Последний набор токенов по файлу: сырой data (пятёрки чисел) и resultId.
+    // Дельта правит именно data, поэтому разобранный список для этого не годится.
+    QHash<QString, QJsonArray> m_tokenData;
+    QHash<QString, QString> m_tokenResultIds;
+    // Запрос токенов в полёте (path → id): второй запрос до ответа отправлять
+    // нельзя — обе дельты легли бы на один и тот же previousResultId.
+    QHash<QString, int> m_tokenRequests;
+    // Просили обновить токены, пока запрос был в полёте: повторим после ответа.
+    QSet<QString> m_tokenRefetch;
 
     // Версии открытых документов (didOpen=1, дальше +1 на didChange).
     QHash<QString, int> m_versions;
+    // textDocumentSync.change, как его объявил сервер: 1 — Full, 2 — Incremental.
+    int m_syncKind = 1;
+    // Текст, который сервер считает текущим у себя. Нужен, чтобы считать
+    // диапазоны правок: они задаются в координатах до этой правки.
+    QHash<QString, QString> m_documentText;
     // Запросы в полёте: id → метод. По методу решается, что делать с ответом.
     QHash<int, QString> m_requests;
     // Запросы в полёте: id → путь файла и версия документа на момент запроса.

@@ -72,6 +72,11 @@ signals:
     void textDocumentChanged();
     void modifiedChanged();
     void contentsChanged();
+    // Та же правка, но с диапазоном: position/removed — как в
+    // QTextDocument::contentsChange, inserted — что встало на место удалённого
+    // (переводы строк — '\n', как в файле). Языковому серверу этого хватает,
+    // чтобы не гонять весь текст на каждый символ.
+    void contentsEdited(int position, int removed, const QString &inserted);
     void modificationChanged(bool modified);
     void contentsReloaded(const QString &contents);
     void saved();

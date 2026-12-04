@@ -1,13 +1,15 @@
 #pragma once
 
+#include "lsp/LspClient.h"
+
 #include <QHash>
 #include <QObject>
 #include <QSet>
 #include <QString>
 #include <QStringList>
 #include <QVariantList>
+#include <QVector>
 
-class LspClient;
 class QTimer;
 
 // LspManager — реестр серверов, их запуск и жизненный цикл.
@@ -19,8 +21,10 @@ class QTimer;
 // ни ошибки, ни модального окна — в лог одна строка.
 //
 // Правки уходят с паузой (kUpdateDelayMs): сервер разбирает документ целиком,
-// и на каждый символ это была бы лишняя нагрузка. Семантические токены
-// запрашиваются после того же изменения, что и didChange.
+// и на каждый символ это была бы лишняя нагрузка. За паузу правки копятся и
+// уходят одним didChange — диапазонами, если сервер просит инкрементальную
+// синхронизацию, иначе итоговым текстом. Семантические токены запрашиваются
+// после того же изменения, что и didChange.
 class LspManager : public QObject
 {
     Q_OBJECT
@@ -36,7 +40,12 @@ public:
 
     // Документы. Путь — локальный файл; язык определяется по расширению.
     void openDocument(const QString &path, const QString &text);
+    // Полная замена содержимого: перечитывание файла, «Сохранить как».
     void updateDocument(const QString &path, const QString &text);
+    // Правка из редактора: position/removed — в UTF-16 (как у QString),
+    // inserted — что встало на место удалённого. Позиции — в координатах
+    // документа на момент правки, то есть так, как их ждёт LSP.
+    void updateDocument(const QString &path, int position, int removed, const QString &inserted);
     void closeDocument(const QString &path);
     void saveDocument(const QString &path);
 
@@ -98,7 +107,13 @@ private:
     QString m_root;
     QHash<QString, LspClient *> m_sessions;      // languageId → клиент
     QSet<QString> m_failed;                      // язык, сервер которого не поднялся
-    QHash<QString, QString> m_openText;          // путь → последний текст
+    QHash<QString, QString> m_openText;          // путь → текст, который знает сервер
     QHash<QString, QString> m_openLanguage;      // путь → язык
     QHash<QString, QTimer *> m_updateTimers;     // путь → пауза перед didChange
+    // Правки, накопившиеся за паузу: уйдут одним didChange в том же порядке.
+    QHash<QString, QVector<LspClient::TextChange>> m_pendingChanges;
+    // Полная замена, ждущая паузы: путь → текст после неё. Она отменяет
+    // накопленные до неё правки, но те, что придут после, к ней применяются —
+    // иначе правка потерялась бы, а сервер получил бы устаревший текст.
+    QHash<QString, QString> m_fullUpdates;
 };

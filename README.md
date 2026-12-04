@@ -591,8 +591,8 @@ OpenAI-совместимый сервер (см. `CHUI_AI_BASE_URL`), в жур
 
 | Слой | Файл | Что делает |
 |---|---|---|
-| Протокол | `src/lsp/LspClient.*` | рамки `Content-Length`, JSON-RPC, `initialize`/`initialized`, `didOpen/didChange/didClose/didSave`, `publishDiagnostics`, `textDocument/semanticTokens/full`, ответы на запросы сервера (`workspace/configuration`, `workspace/workspaceFolders`, `client/registerCapability`) |
-| Реестр и запуск | `src/lsp/LspManager.*` | расширение → язык → программа в PATH; один сервер на язык, старт по первому открытому файлу, `rootUri` = корень проекта; правки уходят с паузой 120 мс |
+| Протокол | `src/lsp/LspClient.*` | рамки `Content-Length`, JSON-RPC, `initialize`/`initialized`, `didOpen/didChange/didClose/didSave` (full или incremental — что объявил сервер), `publishDiagnostics`, `textDocument/semanticTokens/full` и `/full/delta`, ответы на запросы сервера (`workspace/configuration`, `workspace/workspaceFolders`, `client/registerCapability`) |
+| Реестр и запуск | `src/lsp/LspManager.*` | расширение → язык → программа в PATH; один сервер на язык, старт по первому открытому файлу, `rootUri` = корень проекта; правки копятся за паузой 120 мс и уходят одной пачкой |
 | Модель | `src/lsp/DiagnosticsModel.*` | диагностика по файлам (приход по файлу заменяет его строки), счётчики ошибок/предупреждений, путь от корня |
 | Подсветка | `src/editor/CppHighlighter.*` | семантические токены накладываются последними (последний `setFormat` в блоке побеждает), пересчитываются только затронутые строки |
 
@@ -613,10 +613,14 @@ UI: нижняя панель «Проблемы» (Ctrl+Shift+M или меню
 семантические токены видны прямо в редакторе и переживают правку — после
 `didChange` токены запрашиваются заново.
 
-Синхронизация — полным текстом (сервер объявляет `TextDocumentSyncKind.Full`),
-позиции — UTF-16: индексы совпадают с QString/QTextDocument, пересчёт не нужен.
-Чего нет: подчёркиваний диагностики в самом редакторе, hover/переходов/
-автодополнения, настроек серверов в интерфейсе — это следующие шаги (TASKS.md).
+Синхронизация идёт по режиму, который объявил сервер: при
+`TextDocumentSyncKind.Incremental` в `didChange` уходят диапазоны правок
+(`CodeDocument::contentsEdited`, диапазон считается в координатах «до правки»),
+иначе — итоговый текст. Токены запрашиваются дельтой, если сервер её умеет:
+он пересчитывает только изменившиеся строки и присылает правку к прошлому
+набору, а клиент применяет её к сохранённому `data`. Позиции — UTF-16: индексы
+совпадают с QString/QTextDocument, пересчёт не нужен. Чего нет: настроек
+серверов в интерфейсе — это следующий шаг (TASKS.md).
 
 Проверка без сервера и без сети: тест перезапускает сам себя с `CHUI_LSP_STUB=1`,
 и процесс говорит с `LspClient` теми же рамками; заглушка на `didOpen` сначала

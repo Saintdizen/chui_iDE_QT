@@ -18,8 +18,9 @@
       только по запасному TTL. Замена по проекту — по-прежнему отдельное
       решение.
 - [x] LSP-клиент. Транспорт и протокол — `src/lsp/LspClient.*`: рамки
-      Content-Length, JSON-RPC, initialize/initialized, полная синхронизация
-      документов, publishDiagnostics, semanticTokens/full и ответы на запросы
+      Content-Length, JSON-RPC, initialize/initialized, синхронизация
+      документов (full или incremental — по возможностям сервера),
+      publishDiagnostics, semanticTokens/full (+delta) и ответы на запросы
       сервера (workspace/configuration и прочие). `src/lsp/LspManager.*` —
       реестр «расширение → язык → программа в PATH» (clangd, qmlls, pylsp,
       typescript-language-server, rust-analyzer), один сервер на язык,
@@ -28,8 +29,8 @@
       в статусбаре), семантические токены — поверх подсветки в
       `CppHighlighter` (пересчёт только затронутых строк). Тесты — на
       заглушке, которая говорит по протоколу вместо настоящего сервера.
-      Дальше: автодополнение, инкрементальная синхронизация и delta-токены,
-      настройки серверов в UI — отдельными пунктами ниже.
+      Дальше: автодополнение, настройки серверов в UI — отдельными пунктами
+      ниже.
 - [x] LSP: наведение, переход к определению и волны диагностики в редакторе.
       `LspClient::requestHover/requestDefinition` — `textDocument/hover` и
       `textDocument/definition` с позицией в UTF-16; разбираются
@@ -65,11 +66,23 @@
       `CompletionList` из трёх вариантов, тест —
       `TestLsp::completionParsedFromList` (порядок, сниппет, textEdit,
       additionalTextEdits, устаревший ответ).
-- [ ] LSP: инкрементальная синхронизация и delta-токены. Сейчас `didChange`
-      шлёт весь текст, а токены — `semanticTokens/full`. Перейти на
-      `TextDocumentSyncKind.Incremental` (диапазоны правок уже есть в
-      `CodeEditorItem`) и на `semanticTokens/full/delta`, чтобы пересчитывать
-      только изменившиеся строки; проверить, как это уживается с паузой 120 мс.
+- [x] LSP: инкрементальная синхронизация и delta-токены. `CodeDocument`
+      отдаёт правку диапазоном (`contentsEdited`: смещение, сколько удалено,
+      вставленный текст — `QTextDocument::contentsChange`), `LspManager`
+      копит их за паузу 120 мс и шлёт одной пачкой, а `LspClient` смотрит,
+      что объявил сервер: при `TextDocumentSyncKind.Incremental` в
+      `contentChanges` уходят диапазоны (считаются по тексту «до правки»
+      в UTF-16), иначе — итоговый текст, который клиент получает,
+      применяя правки у себя. Своя копия текста (`m_documentText`) нужна,
+      чтобы диапазоны не съезжали. Токены: в initialize объявлено
+      `semanticTokens.full.delta`, запрос идёт `full/delta` с
+      `previousResultId`, правка применяется к прошлому `data` (хранится
+      сырым массивом чисел, а не разобранным списком). Пока запрос в
+      полёте, второй не отправляется: обе дельты легли бы на один resultId —
+      просьба запоминается и повторяется после ответа. Тесты:
+      `TestLsp::incrementalChangeSentAsRanges` и
+      `TestLsp::semanticTokensDeltaApplied` (заглушка объявляет
+      Incremental и delta).
 - [ ] LSP: настройки серверов в UI. Реестр «расширение → язык → программа в
       PATH» зашит в `LspManager`. Нужны путь к серверу, аргументы,
       `initializationOptions`, корень, включение по языку и перезапуск на

@@ -124,12 +124,15 @@ void ApplicationController::attachLsp(CodeDocument *document)
     // (переключение вкладок): рисуем волны сразу, а не ждём следующей паузы.
     applyDiagnostics(document, m_diagnostics->diagnosticsFor(path));
     // Правки уходят с паузой внутри менеджера: сервер разбирает целый документ,
-    // и didChange на каждый символ был бы лишней работой.
+    // и didChange на каждый символ был бы лишней работой. Диапазон берётся из
+    // документа: если сервер просит инкрементальную синхронизацию, в didChange
+    // уйдёт только изменённый кусок, а не весь текст.
     // Путь берём у документа, а не из захваченной переменной: «Сохранить как…»
     // переименовывает файл, и правки должны уходить уже под новым путём.
-    connect(document, &CodeDocument::contentsChanged, this, [this, document]() {
-        m_lsp->updateDocument(document->filePath(), document->contents());
-    });
+    connect(document, &CodeDocument::contentsEdited, this,
+            [this, document](int position, int removed, const QString &inserted) {
+                m_lsp->updateDocument(document->filePath(), position, removed, inserted);
+            });
     connect(document, &CodeDocument::saved, this, [this, document]() {
         m_lsp->saveDocument(document->filePath());
     });

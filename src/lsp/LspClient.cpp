@@ -321,6 +321,14 @@ bool LspClient::start(const ServerConfig &config, const QString &rootPath)
     m_rootUri = QUrl::fromLocalFile(m_rootPath).toString();
     m_ready = false;
     m_buffer.clear();
+    // Возможности сервера узнаём из initialize: до него — безопасный Full.
+    m_syncKind = 1;
+    m_semanticDelta = false;
+    m_documentText.clear();
+    m_tokenData.clear();
+    m_tokenResultIds.clear();
+    m_tokenRequests.clear();
+    m_tokenRefetch.clear();
 
     m_process = new QProcess(this);
     m_process->setProgram(config.program);
@@ -374,6 +382,11 @@ void LspClient::stop()
     m_status.clear();
     m_versions.clear();
     m_requests.clear();
+    m_documentText.clear();
+    m_tokenData.clear();
+    m_tokenResultIds.clear();
+    m_tokenRequests.clear();
+    m_tokenRefetch.clear();
     clearPendingRequests();
 }
 
@@ -382,7 +395,9 @@ void LspClient::sendInitialize()
     QJsonObject semantic;
     semantic.insert(QStringLiteral("dynamicRegistration"), false);
     QJsonObject full;
-    full.insert(QStringLiteral("delta"), false);
+    // Дельта к прошлому набору токенов: сервер пересчитывает только
+    // изменившиеся строки и присылает правку data, а не весь документ.
+    full.insert(QStringLiteral("delta"), true);
     QJsonObject requests;
     requests.insert(QStringLiteral("range"), false);
     requests.insert(QStringLiteral("full"), full);
@@ -401,8 +416,8 @@ void LspClient::sendInitialize()
 
     QJsonObject synchronization;
     synchronization.insert(QStringLiteral("dynamicRegistration"), false);
-    // Полная синхронизация: в редакторе и так есть итоговый текст, а дифф на
-    // каждый символ стоил бы дороже, чем один didChange на паузу набора.
+    // Режим синхронизации выбирает сервер (ServerCapabilities.textDocumentSync):
+    // клиент его не объявляет, а исполняет — см. m_syncKind и changeDocument().
     synchronization.insert(QStringLiteral("didSave"), true);
     synchronization.insert(QStringLiteral("willSave"), false);
     synchronization.insert(QStringLiteral("willSaveWaitUntil"), false);
@@ -465,6 +480,8 @@ void LspClient::openDocument(const QString &path, const QString &text)
         return;
     const int version = 1;
     m_versions.insert(path, version);
+    // С этого текста считаются диапазоны правок: сервер начал именно с него.
+    m_documentText.insert(path, text);
     QJsonObject textDocument;
     textDocument.insert(QStringLiteral("uri"), QUrl::fromLocalFile(path).toString());
     textDocument.insert(QStringLiteral("languageId"), m_config.languageId);
@@ -479,20 +496,73 @@ void LspClient::changeDocument(const QString &path, const QString &text)
 {
     if (!m_ready || !m_versions.contains(path))
         return;
+    // Полная замена содержимого: другой формы у Full-синхронизации нет.
+    QJsonObject change;
+    change.insert(QStringLiteral("text"), text);
+    sendChange(path, QJsonArray{change}, text);
+}
+
+void LspClient::changeDocument(const QString &path, const QVector<TextChange> &changes)
+{
+    if (!m_ready || !m_versions.contains(path) || changes.isEmpty())
+        return;
+
+    QString text = m_documentText.value(path);
+    QJsonArray contentChanges;
+    for (const TextChange &change : changes) {
+        const int position = qBound(0, change.position, text.size());
+        const int removed = qBound(0, change.removed, text.size() - position);
+        // Диапазон считается по тексту ДО этой правки: каждая следующая правка
+        // пришла уже с учётом предыдущей — так же их применяет и сервер.
+        if (m_syncKind == 2) {
+            QJsonObject range;
+            range.insert(QStringLiteral("start"), positionAt(text, position));
+            range.insert(QStringLiteral("end"), positionAt(text, position + removed));
+            QJsonObject item;
+            item.insert(QStringLiteral("range"), range);
+            item.insert(QStringLiteral("text"), change.text);
+            contentChanges.append(item);
+        }
+        text = text.left(position) + change.text + text.mid(position + removed);
+    }
+    if (m_syncKind != 2) {
+        // Сервер ждёт весь текст: диапазоны ему не нужны, но применить их к
+        // своему состоянию всё равно надо, чтобы не разойтись с редактором.
+        QJsonObject item;
+        item.insert(QStringLiteral("text"), text);
+        contentChanges = QJsonArray{item};
+    }
+    sendChange(path, contentChanges, text);
+}
+
+QJsonObject LspClient::positionAt(const QString &text, int offset)
+{
+    const int clamped = qBound(0, offset, text.size());
+    int line = 0;
+    int lineStart = 0;
+    for (int i = text.indexOf(QLatin1Char('\n')); i >= 0 && i < clamped;
+         i = text.indexOf(QLatin1Char('\n'), i + 1)) {
+        ++line;
+        lineStart = i + 1;
+    }
+    QJsonObject position;
+    position.insert(QStringLiteral("line"), line);
+    position.insert(QStringLiteral("character"), clamped - lineStart);
+    return position;
+}
+
+void LspClient::sendChange(const QString &path, const QJsonArray &contentChanges,
+                           const QString &text)
+{
+    m_documentText.insert(path, text);
     const int version = m_versions.value(path) + 1;
     m_versions.insert(path, version);
     QJsonObject textDocument;
     textDocument.insert(QStringLiteral("uri"), QUrl::fromLocalFile(path).toString());
     textDocument.insert(QStringLiteral("version"), version);
-    // Полная замена содержимого: сервер объявил синхронизацию Full, поэтому
-    // content — весь текст, а не набор правок.
-    QJsonObject change;
-    change.insert(QStringLiteral("text"), text);
-    QJsonArray changes;
-    changes.append(change);
     QJsonObject params;
     params.insert(QStringLiteral("textDocument"), textDocument);
-    params.insert(QStringLiteral("contentChanges"), changes);
+    params.insert(QStringLiteral("contentChanges"), contentChanges);
     sendNotification(QStringLiteral("textDocument/didChange"), params);
 }
 
@@ -501,6 +571,13 @@ void LspClient::closeDocument(const QString &path)
     if (!m_versions.contains(path))
         return;
     m_versions.remove(path);
+    m_documentText.remove(path);
+    // Токены и resultId живут вместе с документом: после повторного didOpen
+    // сервер начинает с чистого листа, и старый previousResultId ему чужой.
+    m_tokenData.remove(path);
+    m_tokenResultIds.remove(path);
+    m_tokenRequests.remove(path);
+    m_tokenRefetch.remove(path);
     QJsonObject textDocument;
     textDocument.insert(QStringLiteral("uri"), QUrl::fromLocalFile(path).toString());
     QJsonObject params;
@@ -521,17 +598,34 @@ void LspClient::saveDocument(const QString &path)
 
 void LspClient::requestSemanticTokens(const QString &path)
 {
-    if (!m_ready || m_tokenTypes.isEmpty())
+    if (!m_ready || m_tokenTypes.isEmpty() || path.isEmpty())
         return;
+    // Пока не пришёл ответ, второй запрос отправлять нельзя: обе дельты
+    // считались бы от одного и того же previousResultId, и вторая легла бы на
+    // устаревший набор. Запоминаем просьбу и повторим после ответа.
+    if (m_tokenRequests.contains(path)) {
+        m_tokenRefetch.insert(path);
+        return;
+    }
+
+    const QString previous = m_tokenResultIds.value(path);
+    const bool delta = m_semanticDelta && !previous.isEmpty() && m_tokenData.contains(path);
+
     QJsonObject textDocument;
     textDocument.insert(QStringLiteral("uri"), QUrl::fromLocalFile(path).toString());
     QJsonObject params;
     params.insert(QStringLiteral("textDocument"), textDocument);
+    QString method = QStringLiteral("textDocument/semanticTokens/full");
+    if (delta) {
+        params.insert(QStringLiteral("previousResultId"), previous);
+        method = QStringLiteral("textDocument/semanticTokens/full/delta");
+    }
     const int id = m_nextId++;
-    m_requests.insert(id, QStringLiteral("textDocument/semanticTokens/full"));
+    m_requests.insert(id, method);
     m_requestPaths.insert(id, path);
     m_requestVersions.insert(id, m_versions.value(path));
-    sendRequest(QStringLiteral("textDocument/semanticTokens/full"), params, id);
+    m_tokenRequests.insert(path, id);
+    sendRequest(method, params, id);
 }
 
 // Общий путь для запросов с позицией: hover и definition отличаются только
@@ -701,9 +795,24 @@ void LspClient::handleResponse(const QJsonObject &response)
         const QJsonObject error = response.value(QStringLiteral("error")).toObject();
         qWarning("[WARN] LSP %s: %s → %s", qUtf8Printable(m_config.languageId),
                  qUtf8Printable(method), qUtf8Printable(error.value(QStringLiteral("message")).toString()));
-        if (method == QLatin1String("initialize"))
+        if (method == QLatin1String("initialize")) {
             fail(QStringLiteral("initialize отклонён: %1")
                      .arg(error.value(QStringLiteral("message")).toString()));
+            return;
+        }
+        // Неудачный запрос токенов не должен оставить файл «в полёте» навсегда:
+        // иначе следующие правки уже не запросят токены вообще.
+        if (method.startsWith(QLatin1String("textDocument/semanticTokens"))) {
+            const QString path = m_requestPaths.take(id);
+            m_requestVersions.remove(id);
+            if (m_tokenRequests.value(path) == id)
+                m_tokenRequests.remove(path);
+            // Дельта не удалась — следующий запрос будет полным.
+            m_tokenData.remove(path);
+            m_tokenResultIds.remove(path);
+            if (m_tokenRefetch.remove(path))
+                requestSemanticTokens(path);
+        }
         return;
     }
 
@@ -719,7 +828,8 @@ void LspClient::handleResponse(const QJsonObject &response)
         qInfo("[INFO] LSP %s ready tokens=%d", qUtf8Printable(m_config.languageId),
               int(m_tokenTypes.size()));
         emit ready();
-    } else if (method == QLatin1String("textDocument/semanticTokens/full")) {
+    } else if (method == QLatin1String("textDocument/semanticTokens/full")
+               || method == QLatin1String("textDocument/semanticTokens/full/delta")) {
         handleSemanticTokensResponse(id, result);
     } else if (method == QLatin1String("textDocument/hover")) {
         handleHoverResponse(id, resultValue);
@@ -752,6 +862,25 @@ void LspClient::handleInitializeResult(const QJsonObject &result)
     m_tokenModifiers.reserve(modifiers.size());
     for (const QJsonValue &value : modifiers)
         m_tokenModifiers.append(value.toString());
+
+    // Синхронизация документов. По спеке это число, но бывает и объект с
+    // полем change; значение 0 (None) серверы почти не отдают — трактуем его
+    // как полную, чтобы правки вообще доходили до сервера.
+    const QJsonValue sync = capabilities.value(QStringLiteral("textDocumentSync"));
+    int syncKind = 1;
+    if (sync.isDouble())
+        syncKind = sync.toInt();
+    else if (sync.isObject())
+        syncKind = sync.toObject().value(QStringLiteral("change")).toInt(1);
+    m_syncKind = syncKind == 2 ? 2 : 1;
+
+    // Форму full сервер может отдать и просто true (без delta).
+    const QJsonValue fullProvider = semantic.value(QStringLiteral("full"));
+    m_semanticDelta =
+        fullProvider.isObject() && fullProvider.toObject().value(QStringLiteral("delta")).toBool();
+
+    qInfo("[INFO] LSP %s sync=%s delta=%s", qUtf8Printable(m_config.languageId),
+          m_syncKind == 2 ? "incremental" : "full", m_semanticDelta ? "yes" : "no");
 }
 
 void LspClient::handleNotification(const QJsonObject &notification)
@@ -852,12 +981,58 @@ void LspClient::handleSemanticTokensResponse(int id, const QJsonObject &result)
     m_requestVersions.remove(id);
     if (path.isEmpty())
         return;
+    if (m_tokenRequests.value(path) == id)
+        m_tokenRequests.remove(path);
 
+    // Ответ на delta-запрос может быть и полным (SemanticTokens | SemanticTokens-
+    // Delta), поэтому смотрим на форму, а не на метод: edits — дельта к прошлому
+    // data, data — новый полный набор.
+    QJsonArray data;
+    const QJsonValue editsValue = result.value(QStringLiteral("edits"));
+    if (editsValue.isArray() && m_tokenData.contains(path)) {
+        data = m_tokenData.value(path);
+        const QJsonArray edits = editsValue.toArray();
+        for (const QJsonValue &value : edits) {
+            const QJsonObject edit = value.toObject();
+            const int start = qBound(0, edit.value(QStringLiteral("start")).toInt(), data.size());
+            const int deleteCount =
+                qBound(0, edit.value(QStringLiteral("deleteCount")).toInt(), data.size() - start);
+            const QJsonArray insert = edit.value(QStringLiteral("data")).toArray();
+            for (int i = 0; i < deleteCount; ++i)
+                data.removeAt(start);
+            // Вставляем с конца, иначе порядок чисел в data перевернётся.
+            for (int i = insert.size() - 1; i >= 0; --i)
+                data.insert(start, insert.at(i));
+        }
+    } else {
+        data = result.value(QStringLiteral("data")).toArray();
+    }
+
+    // resultId — билет на следующую дельту: без него серверу нечего править,
+    // и следующий запрос будет полным.
+    const QString resultId = result.value(QStringLiteral("resultId")).toString();
+    m_tokenData.insert(path, data);
+    if (resultId.isEmpty())
+        m_tokenResultIds.remove(path);
+    else
+        m_tokenResultIds.insert(path, resultId);
+
+    const QVariantList tokens = decodeSemanticData(data);
+    qInfo("[INFO] LSP %s tokens=%d file=%s", qUtf8Printable(m_config.languageId),
+          int(tokens.size()), qUtf8Printable(QFileInfo(path).fileName()));
+    emit semanticTokens(path, tokens);
+
+    // Пока запрос был в полёте, документ успел измениться — спрашиваем снова.
+    if (m_tokenRefetch.remove(path))
+        requestSemanticTokens(path);
+}
+
+QVariantList LspClient::decodeSemanticData(const QJsonArray &data) const
+{
     // data — плоский массив пятёрок: [Δline, Δstart, длина, тип, модификаторы].
     // Δline и Δstart относительны предыдущего токена (start — от начала строки
     // при Δline > 0), поэтому собираем по порядку.
     QVariantList tokens;
-    const QJsonArray data = result.value(QStringLiteral("data")).toArray();
     tokens.reserve(data.size() / 5);
     int line = 0;
     int character = 0;
@@ -890,9 +1065,7 @@ void LspClient::handleSemanticTokensResponse(int id, const QJsonObject &result)
         token.insert(QStringLiteral("modifiers"), modifiers);
         tokens.append(token);
     }
-    qInfo("[INFO] LSP %s tokens=%d file=%s", qUtf8Printable(m_config.languageId),
-          int(tokens.size()), qUtf8Printable(QFileInfo(path).fileName()));
-    emit semanticTokens(path, tokens);
+    return tokens;
 }
 
 void LspClient::handleHoverResponse(int id, const QJsonValue &result)
@@ -971,6 +1144,11 @@ void LspClient::fail(const QString &reason)
     m_status = reason;
     m_ready = false;
     m_versions.clear();
+    m_documentText.clear();
+    m_tokenData.clear();
+    m_tokenResultIds.clear();
+    m_tokenRequests.clear();
+    m_tokenRefetch.clear();
     clearPendingRequests();
     m_requests.clear();
     qWarning("[WARN] LSP %s: %s", qUtf8Printable(m_config.languageId), qUtf8Printable(reason));

@@ -6,7 +6,9 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QSaveFile>
+#include <QTextCursor>
 #include <QTextDocument>
+#include <QTextDocumentFragment>
 
 namespace {
 // Текст из документа: без завершающего параграфа-артефакта QTextDocument.
@@ -29,7 +31,31 @@ void CodeDocument::initDocument()
     // QPlainTextDocumentLayout подходит только QPlainTextEdit — QQuickTextEdit
     // на нём падает в updatePaintNode (QTextFrame::begin() на чужих фреймах).
     connect(m_textDocument, &QTextDocument::contentsChange, this,
-            [this](int, int, int) { onTextChanged(); });
+            [this](int position, int removed, int added) {
+                if (m_applyingContents) {
+                    onTextChanged();
+                    return;
+                }
+                // Смена формата тоже приходит этим сигналом, но текста не
+                // меняет: для языкового сервера такая «правка» пустая.
+                if (removed == 0 && added == 0) {
+                    onTextChanged();
+                    return;
+                }
+                // Новый текст уже в документе, поэтому вставленный кусок берём
+                // из него самого. Граница блока внутри QTextDocument — U+2029,
+                // а в тексте файла и в LSP — '\n'.
+                QString inserted;
+                if (added > 0) {
+                    QTextCursor cursor(m_textDocument);
+                    cursor.setPosition(position);
+                    cursor.setPosition(position + added, QTextCursor::KeepAnchor);
+                    inserted = cursor.selection().toPlainText();
+                    inserted.replace(QChar::ParagraphSeparator, QLatin1Char('\n'));
+                }
+                emit contentsEdited(position, removed, inserted);
+                onTextChanged();
+            });
     // Модифицированность считает сам документ: только он знает про откат undo
     // назад к сохранённому состоянию. Ручной флаг оставался включённым после undo.
     connect(m_textDocument, &QTextDocument::modificationChanged, this,

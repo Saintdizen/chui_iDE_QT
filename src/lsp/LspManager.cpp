@@ -12,8 +12,23 @@ namespace {
 
 // Пауза набора перед didChange: сервер разбирает весь документ, и на каждый
 // символ это была бы заметная нагрузка. 120 мс — между «строчит» и «видно
-// сразу после того, как руки остановились».
+// сразу после того, как руки остановились». За паузу правки копятся: в
+// didChange уходит одна пачка диапазонов (или один итоговый текст), а не
+// по уведомлению на символ.
 constexpr int kUpdateDelayMs = 120;
+
+// Применить накопленные правки к тексту: тем же порядком, каким их применит
+// сервер. Нужно, чтобы m_openText оставался тем текстом, который сервер знает.
+QString applyChanges(const QString &text, const QVector<LspClient::TextChange> &changes)
+{
+    QString out = text;
+    for (const LspClient::TextChange &change : changes) {
+        const int position = qBound(0, change.position, out.size());
+        const int removed = qBound(0, change.removed, out.size() - position);
+        out = out.left(position) + change.text + out.mid(position + removed);
+    }
+    return out;
+}
 
 // Реестр по умолчанию: расширение → язык → сервер. Список программ — это
 // кандидаты: берётся первая, которая есть в PATH (у clangd бывают варианты с
@@ -233,6 +248,9 @@ void LspManager::openDocument(const QString &path, const QString &text)
         return;
     m_openText.insert(path, text);
     m_openLanguage.insert(path, language);
+    // Документ открывается заново целиком: накопленные правки уже в тексте.
+    m_pendingChanges.remove(path);
+    m_fullUpdates.remove(path);
 
     LspClient *client = ensureSession(language);
     if (!client)
@@ -249,7 +267,20 @@ void LspManager::updateDocument(const QString &path, const QString &text)
 {
     if (!m_openText.contains(path))
         return;
-    m_openText.insert(path, text);
+    // m_openText не трогаем: сервер ещё не знает нового текста, а диапазоны
+    // накопленных после замены правок считаются именно от неё.
+    m_fullUpdates.insert(path, text);
+    // Правки, накопленные до полной замены, в ней уже учтены.
+    m_pendingChanges.remove(path);
+    scheduleUpdate(path);
+}
+
+void LspManager::updateDocument(const QString &path, int position, int removed,
+                                const QString &inserted)
+{
+    if (!m_openText.contains(path))
+        return;
+    m_pendingChanges[path].append(LspClient::TextChange{position, removed, inserted});
     scheduleUpdate(path);
 }
 
@@ -259,6 +290,8 @@ void LspManager::closeDocument(const QString &path)
         return;
     const QString language = m_openLanguage.take(path);
     m_openText.remove(path);
+    m_pendingChanges.remove(path);
+    m_fullUpdates.remove(path);
     if (QTimer *timer = m_updateTimers.take(path)) {
         timer->stop();
         timer->deleteLater();
@@ -320,9 +353,22 @@ void LspManager::scheduleUpdate(const QString &path)
             LspClient *client = m_sessions.value(m_openLanguage.value(path));
             if (!client || !client->isReady())
                 return;
-            client->changeDocument(path, m_openText.value(path));
+            const QVector<LspClient::TextChange> changes = m_pendingChanges.take(path);
+            if (m_fullUpdates.contains(path)) {
+                // Замена пришла целиком: правки после неё применяем к её тексту
+                // и отдаём серверу итог — порядок тот же, что в редакторе.
+                const QString text = applyChanges(m_fullUpdates.take(path), changes);
+                m_openText.insert(path, text);
+                client->changeDocument(path, text);
+            } else {
+                if (changes.isEmpty())
+                    return;
+                client->changeDocument(path, changes);
+                m_openText.insert(path, applyChanges(m_openText.value(path), changes));
+            }
             // Токены приходят отдельным запросом: сервер пересчитывает их сам
-            // после didChange, а клиент забирает результат.
+            // после didChange, а клиент забирает результат — дельтой, если
+            // сервер её умеет (тогда пересчитаны только изменившиеся строки).
             client->requestSemanticTokens(path);
         });
         m_updateTimers.insert(path, timer);
@@ -340,6 +386,9 @@ void LspManager::flushPendingDocuments(LspClient *client, const QString &languag
         if (it.value() != language)
             continue;
         client->openDocument(it.key(), m_openText.value(it.key()));
+        // Документ ушёл серверу целиком — накопленные правки в нём уже есть.
+        m_pendingChanges.remove(it.key());
+        m_fullUpdates.remove(it.key());
         client->requestSemanticTokens(it.key());
     }
 }
@@ -359,4 +408,6 @@ void LspManager::stopAll()
     m_failed.clear();
     m_openText.clear();
     m_openLanguage.clear();
+    m_pendingChanges.clear();
+    m_fullUpdates.clear();
 }
