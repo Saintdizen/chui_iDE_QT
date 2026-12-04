@@ -87,6 +87,15 @@ ApplicationController::ApplicationController(QObject *parent)
                 emit definitionTarget(targetPath,
                                       target.value(QStringLiteral("line")).toInt());
             });
+    // Автодополнение — тоже только по активной вкладке: попап принадлежит тому
+    // редактору, где его открыли. Позиция возвращается как смещение в документе:
+    // QML от неё отсчитывает набранный префикс.
+    connect(m_lsp, &LspManager::completion, this,
+            [this](const QString &path, int line, int character, const QVariantList &items) {
+                if (!m_activeDocument || m_activeDocument->filePath() != path)
+                    return;
+                emit completionReady(offsetAtLsp(line, character), items);
+            });
     // Статус сервера — в строку состояния: без этого «почему нет диагностики»
     // не отличить от «всё чисто».
     connect(m_lsp, &LspManager::statusChanged, this, [this](const QString &text) {
@@ -150,6 +159,19 @@ void ApplicationController::applyDiagnostics(CodeDocument *document, const QVari
     highlighter->setDiagnostics(spans);
 }
 
+int ApplicationController::offsetAtLsp(int line, int character) const
+{
+    if (!m_activeDocument)
+        return -1;
+    QTextDocument *document = m_activeDocument->textDocument();
+    if (!document)
+        return -1;
+    const QTextBlock block = document->findBlockByNumber(line);
+    if (!block.isValid())
+        return -1;
+    return qBound(0, block.position() + character, document->characterCount() - 1);
+}
+
 QVariantMap ApplicationController::lspPosition(int position) const
 {
     if (!m_activeDocument)
@@ -185,6 +207,16 @@ void ApplicationController::requestDefinition(int position)
     if (at.isEmpty())
         return;
     m_lsp->requestDefinition(at.value(QStringLiteral("path")).toString(),
+                             at.value(QStringLiteral("line")).toInt(),
+                             at.value(QStringLiteral("character")).toInt());
+}
+
+void ApplicationController::requestCompletion(int position)
+{
+    const QVariantMap at = lspPosition(position);
+    if (at.isEmpty())
+        return;
+    m_lsp->requestCompletion(at.value(QStringLiteral("path")).toString(),
                              at.value(QStringLiteral("line")).toInt(),
                              at.value(QStringLiteral("character")).toInt());
 }

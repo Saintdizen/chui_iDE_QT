@@ -45,6 +45,8 @@ public:
     // для языка не поднят, ответа не будет вовсе.
     void requestHover(const QString &path, int line, int character);
     void requestDefinition(const QString &path, int line, int character);
+    // Автодополнение для того же места. Ответ — сигналом completion().
+    void requestCompletion(const QString &path, int line, int character);
 
     void stopAll();
 
@@ -69,6 +71,9 @@ signals:
     void hover(const QString &path, int line, int character, const QString &text);
     // Цели перехода: {path, line, character} — может быть несколько.
     void definition(const QString &path, int line, int character, const QVariantList &locations);
+    // Варианты автодополнения: {label, detail, kind, kindName, sortText,
+    // filterText, newText, edit, additionalEdits} — уже в порядке выдачи.
+    void completion(const QString &path, int line, int character, const QVariantList &items);
     // Для статусбара: «clangd: 3 ошибки» и т.п. Решает вызывающий.
     void statusChanged(const QString &text);
 

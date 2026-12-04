@@ -3168,6 +3168,58 @@ int runStubLspServer()
             response.insert(QStringLiteral("id"), id);
             response.insert(QStringLiteral("result"), QJsonArray{location});
             send(response);
+        } else if (method == QLatin1String("textDocument/completion")) {
+            // CompletionList из трёх вариантов: сниппет с textEdit (клиент должен
+            // взять текст из textEdit и снять метки), обычный insertText и
+            // вариант с дополнительной правкой. sortText задан нарочно не по
+            // алфавиту — проверяем, что порядок держится по нему.
+            QJsonObject start;
+            start.insert(QStringLiteral("line"), 0);
+            start.insert(QStringLiteral("character"), 0);
+            QJsonObject end;
+            end.insert(QStringLiteral("line"), 0);
+            end.insert(QStringLiteral("character"), 2);
+            QJsonObject range;
+            range.insert(QStringLiteral("start"), start);
+            range.insert(QStringLiteral("end"), end);
+
+            QJsonObject barEdit;
+            barEdit.insert(QStringLiteral("range"), range);
+            barEdit.insert(QStringLiteral("newText"), QStringLiteral("bar(${1:value})"));
+            QJsonObject bar;
+            bar.insert(QStringLiteral("label"), QStringLiteral("bar"));
+            bar.insert(QStringLiteral("kind"), 3);
+            bar.insert(QStringLiteral("detail"), QStringLiteral("int bar(int)"));
+            bar.insert(QStringLiteral("sortText"), QStringLiteral("1"));
+            bar.insert(QStringLiteral("insertTextFormat"), 2);
+            bar.insert(QStringLiteral("insertText"), QStringLiteral("bar(${1:value})"));
+            bar.insert(QStringLiteral("textEdit"), barEdit);
+
+            QJsonObject foo;
+            foo.insert(QStringLiteral("label"), QStringLiteral("foo"));
+            foo.insert(QStringLiteral("kind"), 6);
+            foo.insert(QStringLiteral("sortText"), QStringLiteral("0"));
+            foo.insert(QStringLiteral("insertText"), QStringLiteral("foo"));
+
+            QJsonObject includeRange;
+            includeRange.insert(QStringLiteral("start"), start);
+            includeRange.insert(QStringLiteral("end"), start);
+            QJsonObject includeEdit;
+            includeEdit.insert(QStringLiteral("range"), includeRange);
+            includeEdit.insert(QStringLiteral("newText"), QStringLiteral("#include <cstdio>\n"));
+            QJsonObject printfItem;
+            printfItem.insert(QStringLiteral("label"), QStringLiteral("printf"));
+            printfItem.insert(QStringLiteral("kind"), 3);
+            printfItem.insert(QStringLiteral("additionalTextEdits"), QJsonArray{includeEdit});
+
+            QJsonObject list;
+            list.insert(QStringLiteral("isIncomplete"), false);
+            list.insert(QStringLiteral("items"), QJsonArray{bar, foo, printfItem});
+            QJsonObject response;
+            response.insert(QStringLiteral("jsonrpc"), QStringLiteral("2.0"));
+            response.insert(QStringLiteral("id"), id);
+            response.insert(QStringLiteral("result"), list);
+            send(response);
         } else if (method == QLatin1String("shutdown")) {
             QJsonObject response;
             response.insert(QStringLiteral("jsonrpc"), QStringLiteral("2.0"));
@@ -3217,6 +3269,7 @@ private slots:
     void handshakeAnswersServerRequests();
     void semanticTokensDecodedByLegend();
     void hoverAndDefinitionRoundTrip();
+    void completionParsedFromList();
     void managerRoutesByExtension();
 };
 
@@ -3298,6 +3351,73 @@ void TestLsp::hoverAndDefinitionRoundTrip()
     QCOMPARE(target.value(QStringLiteral("path")).toString(), path);
     QCOMPARE(target.value(QStringLiteral("line")).toInt(), 2);
     QCOMPARE(target.value(QStringLiteral("character")).toInt(), 4);
+
+    client.stop();
+    qunsetenv("CHUI_LSP_STUB");
+}
+
+void TestLsp::completionParsedFromList()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = writeFile(dir, QStringLiteral("c.qml"), QByteArrayLiteral("ba\n"));
+    QVERIFY(!path.isEmpty());
+
+    qputenv("CHUI_LSP_STUB", QByteArrayLiteral("1"));
+    LspClient client;
+    LspClient::ServerConfig config;
+    config.program = QCoreApplication::applicationFilePath();
+    config.languageId = QStringLiteral("test");
+
+    QSignalSpy readySpy(&client, &LspClient::ready);
+    QSignalSpy completionSpy(&client, &LspClient::completionResult);
+    QVERIFY(client.start(config, dir.path()));
+    QTRY_COMPARE_WITH_TIMEOUT(readySpy.count(), 1, 10000);
+    client.openDocument(path, QStringLiteral("ba\n"));
+
+    client.requestCompletion(path, 0, 2);
+    QTRY_COMPARE_WITH_TIMEOUT(completionSpy.count(), 1, 10000);
+    QCOMPARE(completionSpy.at(0).at(0).toString(), path);
+    // Позиция возвращается та, о которой спрашивали: по ней попап считает
+    // набранный префикс.
+    QCOMPARE(completionSpy.at(0).at(1).toInt(), 0);
+    QCOMPARE(completionSpy.at(0).at(2).toInt(), 2);
+
+    const QVariantList items = completionSpy.at(0).at(3).toList();
+    QCOMPARE(items.size(), 3);
+    // CompletionList развёрнут в список, порядок — по sortText: без него
+    // вариант уезжает в конец, а не встаёт по алфавиту.
+    QCOMPARE(items.at(0).toMap().value(QStringLiteral("label")).toString(),
+             QStringLiteral("foo"));
+    QCOMPARE(items.at(1).toMap().value(QStringLiteral("label")).toString(),
+             QStringLiteral("bar"));
+    QCOMPARE(items.at(2).toMap().value(QStringLiteral("label")).toString(),
+             QStringLiteral("printf"));
+
+    const QVariantMap foo = items.at(0).toMap();
+    QCOMPARE(foo.value(QStringLiteral("kindName")).toString(), QStringLiteral("variable"));
+    QCOMPARE(foo.value(QStringLiteral("newText")).toString(), QStringLiteral("foo"));
+    QVERIFY(foo.value(QStringLiteral("edit")).toMap().isEmpty());
+
+    // Сниппет снят, а диапазон замены взят из textEdit — он главнее insertText.
+    const QVariantMap bar = items.at(1).toMap();
+    QCOMPARE(bar.value(QStringLiteral("kindName")).toString(), QStringLiteral("function"));
+    QCOMPARE(bar.value(QStringLiteral("newText")).toString(), QStringLiteral("bar(value)"));
+    const QVariantMap edit = bar.value(QStringLiteral("edit")).toMap();
+    QCOMPARE(edit.value(QStringLiteral("newText")).toString(), QStringLiteral("bar(value)"));
+    QCOMPARE(edit.value(QStringLiteral("line")).toInt(), 0);
+    QCOMPARE(edit.value(QStringLiteral("endCharacter")).toInt(), 2);
+
+    const QVariantList extra = items.at(2).toMap().value(QStringLiteral("additionalEdits")).toList();
+    QCOMPARE(extra.size(), 1);
+    QCOMPARE(extra.at(0).toMap().value(QStringLiteral("newText")).toString(),
+             QStringLiteral("#include <cstdio>\n"));
+
+    // Пока сервер думал, документ изменился — ответ уже про другое место.
+    client.requestCompletion(path, 0, 2);
+    client.changeDocument(path, QStringLiteral("bar\n"));
+    QTest::qWait(300);
+    QCOMPARE(completionSpy.count(), 1);
 
     client.stop();
     qunsetenv("CHUI_LSP_STUB");

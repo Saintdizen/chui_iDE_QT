@@ -71,6 +71,11 @@ public:
     void requestHover(const QString &path, int line, int character);
     void requestDefinition(const QString &path, int line, int character);
 
+    // Автодополнение. Параметры те же (документ и позиция каретки), ответ —
+    // сигналом completionResult(); устаревший ответ отбрасывается так же, как
+    // у наведения: пока сервер думал, текст мог измениться.
+    void requestCompletion(const QString &path, int line, int character);
+
     // Для тестов и лога.
     int receivedCount() const { return m_received; }
     int sentCount() const { return m_sent; }
@@ -92,6 +97,13 @@ signals:
     // (перегрузки, объявления в разных файлах).
     void definitionResult(const QString &path, int line, int character,
                           const QVariantList &locations);
+    // Автодополнение: {label, detail, kind, kindName, sortText, filterText,
+    // newText, edit:{line, character, endLine, endCharacter, newText},
+    // additionalEdits:[то же]} — уже в порядке выдачи (sortText, затем label).
+    // Пустой edit — сервер диапазон не задал, заменять набранный префикс
+    // должен интерфейс. Пустой список — вариантов нет.
+    void completionResult(const QString &path, int line, int character,
+                          const QVariantList &items);
     void message(const QString &text);
 
 private:
@@ -111,8 +123,9 @@ private:
     void handleSemanticTokensResponse(int id, const QJsonObject &result);
     void handleHoverResponse(int id, const QJsonValue &result);
     void handleDefinitionResponse(int id, const QJsonValue &result);
+    void handleCompletionResponse(int id, const QJsonValue &result);
     void handleDiagnostics(const QJsonObject &params);
-    // Общий путь запросов с позицией: textDocument/{hover,definition}.
+    // Общий путь запросов с позицией: textDocument/{hover,definition,completion}.
     void requestAtPosition(const QString &method, const QString &path, int line, int character);
     // Версия документа та же, что была при запросе: иначе ответ устарел.
     bool responseIsFresh(int id, const QString &path) const;

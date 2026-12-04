@@ -70,6 +70,8 @@ public:
     // только документ знает границы блоков.
     Q_INVOKABLE void requestHover(int position);
     Q_INVOKABLE void requestDefinition(int position);
+    // Автодополнение для каретки на position. Ответ — сигналом completionReady.
+    Q_INVOKABLE void requestCompletion(int position);
 
 signals:
     void activeDocumentChanged();
@@ -86,6 +88,10 @@ signals:
     void hoverInfo(const QString &text, int line, int character);
     // Переход к определению: путь и строка (с нуля), к которым надо перейти.
     void definitionTarget(const QString &path, int line);
+    // Варианты автодополнения по активному документу. position — смещение
+    // каретки, с которого начат набор (по нему попап считает префикс и решает,
+    // не устарел ли ответ); пустой список — вариантов нет, попап закрывается.
+    void completionReady(int position, const QVariantList &items);
 
 private:
     int indexOf(CodeDocument *doc) const;
@@ -100,6 +106,9 @@ private:
     // Место в активном документе в LSP-координатах: {path, line, character}.
     // Пустой результат — активного документа нет.
     QVariantMap lspPosition(int position) const;
+    // Обратный перевод для попапа автодополнения: строка и колонка (с нуля) →
+    // смещение в активном документе (назад, к началу набранного префикса).
+    int offsetAtLsp(int line, int character) const;
     // Диагностика в подсветку документа: волнистые подчёркивания в редакторе.
     // Пустой список — файл чист, волны снимаются.
     void applyDiagnostics(CodeDocument *document, const QVariantList &items);

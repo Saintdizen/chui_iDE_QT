@@ -200,6 +200,7 @@ LspClient *LspManager::ensureSession(const QString &language)
     connect(client, &LspClient::semanticTokens, this, &LspManager::semanticTokens);
     connect(client, &LspClient::hoverResult, this, &LspManager::hover);
     connect(client, &LspClient::definitionResult, this, &LspManager::definition);
+    connect(client, &LspClient::completionResult, this, &LspManager::completion);
     connect(client, &LspClient::message, this, [this, language](const QString &text) {
         emit statusChanged(QStringLiteral("LSP %1: %2").arg(language, text));
     });
@@ -296,6 +297,16 @@ void LspManager::requestDefinition(const QString &path, int line, int character)
         return;
     if (LspClient *client = sessionForPath(path))
         client->requestDefinition(path, line, character);
+}
+
+void LspManager::requestCompletion(const QString &path, int line, int character)
+{
+    // Требование то же, что у наведения: файл должен быть открыт у сервера,
+    // иначе варианты пришли бы по чужой версии текста.
+    if (!m_openText.contains(path))
+        return;
+    if (LspClient *client = sessionForPath(path))
+        client->requestCompletion(path, line, character);
 }
 
 void LspManager::scheduleUpdate(const QString &path)

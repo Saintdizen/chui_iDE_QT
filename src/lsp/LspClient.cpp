@@ -6,6 +6,8 @@
 #include <QJsonDocument>
 #include <QUrl>
 
+#include <algorithm>
+
 namespace {
 
 // Типы токенов, которые клиент готов раскрасить. Список — обещание серверу:
@@ -84,6 +86,205 @@ QVariantList locationsFrom(const QJsonValue &value)
         addLocation(value.toObject());
     }
     return locations;
+}
+
+// Имена видов для CompletionItemKind: попап различает функции, переменные и
+// типы цветом маркера, а числовой kind без таблицы ничего не говорит.
+QString completionKindName(int kind)
+{
+    switch (kind) {
+    case 2:  return QStringLiteral("method");
+    case 3:  return QStringLiteral("function");
+    case 4:  return QStringLiteral("constructor");
+    case 5:  return QStringLiteral("field");
+    case 6:  return QStringLiteral("variable");
+    case 7:  return QStringLiteral("class");
+    case 8:  return QStringLiteral("interface");
+    case 9:  return QStringLiteral("module");
+    case 10: return QStringLiteral("property");
+    case 11: return QStringLiteral("unit");
+    case 12: return QStringLiteral("value");
+    case 13: return QStringLiteral("enum");
+    case 14: return QStringLiteral("keyword");
+    case 15: return QStringLiteral("snippet");
+    case 16: return QStringLiteral("color");
+    case 17: return QStringLiteral("file");
+    case 18: return QStringLiteral("reference");
+    case 19: return QStringLiteral("folder");
+    case 20: return QStringLiteral("enumMember");
+    case 21: return QStringLiteral("constant");
+    case 22: return QStringLiteral("struct");
+    case 23: return QStringLiteral("event");
+    case 24: return QStringLiteral("operator");
+    case 25: return QStringLiteral("typeParameter");
+    default: return QStringLiteral("text");
+    }
+}
+
+// Сниппет ($1, ${2:имя}, ${3|a,b|}, экранирование) вставлять в текст нельзя:
+// в редакторе нет подстановки табуляторов, и в файл попали бы сами метки.
+// Оставляем только то, что читается как обычный текст: имя из ${1:имя},
+// первый вариант из ${1|a,b|}, остальное выбрасываем.
+QString plainTextFromSnippet(const QString &snippet)
+{
+    QString plain;
+    plain.reserve(snippet.size());
+    for (int i = 0; i < snippet.size(); ++i) {
+        const QChar c = snippet.at(i);
+        if (c == QLatin1Char('\\') && i + 1 < snippet.size()) {
+            plain.append(snippet.at(++i));
+            continue;
+        }
+        if (c != QLatin1Char('$')) {
+            plain.append(c);
+            continue;
+        }
+        int j = i + 1;
+        if (j < snippet.size() && snippet.at(j) == QLatin1Char('{')) {
+            ++j;
+            while (j < snippet.size() && snippet.at(j).isDigit())
+                ++j;
+            if (j < snippet.size() && (snippet.at(j) == QLatin1Char(':') || snippet.at(j) == QLatin1Char('|'))) {
+                const bool choose = snippet.at(j) == QLatin1Char('|');
+                const QChar stop = choose ? QChar(QLatin1Char('|')) : QChar(QLatin1Char('}'));
+                int k = j + 1;
+                while (k < snippet.size() && snippet.at(k) != stop)
+                    ++k;
+                QString inner = snippet.mid(j + 1, k - j - 1);
+                if (choose) {
+                    const int comma = inner.indexOf(QLatin1Char(','));
+                    if (comma >= 0)
+                        inner = inner.left(comma);
+                }
+                plain.append(inner);
+                // choose: закрывающая | и } — следующая итерация начнёт после них
+                if (choose && k + 1 < snippet.size() && snippet.at(k + 1) == QLatin1Char('}'))
+                    ++k;
+                i = k;
+                continue;
+            }
+        }
+        // $1, $0 или неизвестная конструкция: цифры пропускаем, символ $ — тоже.
+        while (j < snippet.size() && snippet.at(j).isDigit())
+            ++j;
+        i = j - 1;
+    }
+    return plain;
+}
+
+// Диапазон правки ({start, end}) → плоские координаты с нуля, как в остальном
+// клиенте. Пустой результат — диапазона в ответе не было.
+QVariantMap editFromRange(const QJsonValue &rangeValue, const QString &newText)
+{
+    const QJsonObject range = rangeValue.toObject();
+    const QJsonObject start = range.value(QStringLiteral("start")).toObject();
+    const QJsonObject end = range.value(QStringLiteral("end")).toObject();
+    if (start.isEmpty() || end.isEmpty())
+        return {};
+    return {
+        {QStringLiteral("line"), start.value(QStringLiteral("line")).toInt()},
+        {QStringLiteral("character"), start.value(QStringLiteral("character")).toInt()},
+        {QStringLiteral("endLine"), end.value(QStringLiteral("line")).toInt()},
+        {QStringLiteral("endCharacter"), end.value(QStringLiteral("character")).toInt()},
+        {QStringLiteral("newText"), newText},
+    };
+}
+
+// textEdit у item — либо TextEdit {range, newText}, либо InsertReplaceEdit
+// {insert, replace, newText}. Текст берём из самого textEdit: он главнее
+// insertText (сервер может заменить другое слово), а fallbackText — на случай,
+// если поля newText там нет.
+QVariantMap itemEditFrom(const QJsonObject &item, const QString &fallbackText)
+{
+    const QJsonValue textEdit = item.value(QStringLiteral("textEdit"));
+    if (!textEdit.isObject())
+        return {};
+    const QJsonObject object = textEdit.toObject();
+    QString newText = object.value(QStringLiteral("newText")).toString();
+    if (newText.isEmpty())
+        newText = fallbackText;
+    if (item.value(QStringLiteral("insertTextFormat")).toInt() == 2)
+        newText = plainTextFromSnippet(newText);
+    QVariantMap edit = editFromRange(object.value(QStringLiteral("range")), newText);
+    if (edit.isEmpty())
+        edit = editFromRange(object.value(QStringLiteral("replace")), newText);
+    if (edit.isEmpty())
+        edit = editFromRange(object.value(QStringLiteral("insert")), newText);
+    return edit;
+}
+
+QVariantList additionalEditsFrom(const QJsonObject &item)
+{
+    QVariantList edits;
+    const QJsonArray array = item.value(QStringLiteral("additionalTextEdits")).toArray();
+    for (const QJsonValue &value : array) {
+        const QJsonObject object = value.toObject();
+        const QVariantMap edit =
+            editFromRange(object.value(QStringLiteral("range")),
+                          object.value(QStringLiteral("newText")).toString());
+        if (!edit.isEmpty())
+            edits.append(edit);
+    }
+    return edits;
+}
+
+// result у completion — CompletionItem[], CompletionList {isIncomplete, items}
+// или null. Собираем один список; порядок сервера держим по sortText, а при
+// равных — по label: так список не прыгает от ответа к ответу.
+QVariantList completionItemsFrom(const QJsonValue &value)
+{
+    QJsonArray items;
+    if (value.isArray())
+        items = value.toArray();
+    else if (value.isObject())
+        items = value.toObject().value(QStringLiteral("items")).toArray();
+
+    QVariantList out;
+    out.reserve(items.size());
+    for (const QJsonValue &entry : items) {
+        const QJsonObject item = entry.toObject();
+        const QString label = item.value(QStringLiteral("label")).toString();
+        if (label.isEmpty())
+            continue;
+        QString newText = item.value(QStringLiteral("insertText")).toString();
+        if (newText.isEmpty())
+            newText = label;
+        // insertTextFormat: 2 — snippet. В редакторе табуляторов подстановки
+        // нет, поэтому вставляем прочитанный текст.
+        if (item.value(QStringLiteral("insertTextFormat")).toInt() == 2)
+            newText = plainTextFromSnippet(newText);
+
+        const int kind = item.value(QStringLiteral("kind")).toInt(1);
+        QVariantMap result;
+        result.insert(QStringLiteral("label"), label);
+        result.insert(QStringLiteral("detail"), item.value(QStringLiteral("detail")).toString());
+        result.insert(QStringLiteral("kind"), kind);
+        result.insert(QStringLiteral("kindName"), completionKindName(kind));
+        result.insert(QStringLiteral("sortText"), item.value(QStringLiteral("sortText")).toString());
+        result.insert(QStringLiteral("filterText"), item.value(QStringLiteral("filterText")).toString());
+        result.insert(QStringLiteral("newText"), newText);
+        result.insert(QStringLiteral("edit"), itemEditFrom(item, newText));
+        result.insert(QStringLiteral("additionalEdits"), additionalEditsFrom(item));
+        out.append(result);
+    }
+
+    std::stable_sort(out.begin(), out.end(), [](const QVariant &left, const QVariant &right) {
+        const QVariantMap l = left.toMap();
+        const QVariantMap r = right.toMap();
+        const QString ls = l.value(QStringLiteral("sortText")).toString();
+        const QString rs = r.value(QStringLiteral("sortText")).toString();
+        if (ls != rs) {
+            if (ls.isEmpty())
+                return false;
+            if (rs.isEmpty())
+                return true;
+            return ls < rs;
+        }
+        return l.value(QStringLiteral("label")).toString().localeAwareCompare(
+                   r.value(QStringLiteral("label")).toString())
+               < 0;
+    });
+    return out;
 }
 
 } // namespace
@@ -210,10 +411,23 @@ void LspClient::sendInitialize()
     publish.insert(QStringLiteral("relatedInformation"), false);
     publish.insert(QStringLiteral("versionSupport"), true);
 
+    // Автодополнение: сниппеты не поддерживаются (вставляем готовый текст),
+    // вставка с заменой диапазона — поддерживается (insertReplaceSupport).
+    QJsonObject completionItem;
+    completionItem.insert(QStringLiteral("snippetSupport"), false);
+    completionItem.insert(QStringLiteral("insertReplaceSupport"), true);
+    QJsonArray documentationFormat;
+    documentationFormat.append(QStringLiteral("plaintext"));
+    completionItem.insert(QStringLiteral("documentationFormat"), documentationFormat);
+    QJsonObject completion;
+    completion.insert(QStringLiteral("dynamicRegistration"), false);
+    completion.insert(QStringLiteral("completionItem"), completionItem);
+
     QJsonObject textDocument;
     textDocument.insert(QStringLiteral("synchronization"), synchronization);
     textDocument.insert(QStringLiteral("publishDiagnostics"), publish);
     textDocument.insert(QStringLiteral("semanticTokens"), semantic);
+    textDocument.insert(QStringLiteral("completion"), completion);
 
     QJsonObject workspace;
     workspace.insert(QStringLiteral("configuration"), true);
@@ -355,6 +569,11 @@ void LspClient::requestHover(const QString &path, int line, int character)
 void LspClient::requestDefinition(const QString &path, int line, int character)
 {
     requestAtPosition(QStringLiteral("textDocument/definition"), path, line, character);
+}
+
+void LspClient::requestCompletion(const QString &path, int line, int character)
+{
+    requestAtPosition(QStringLiteral("textDocument/completion"), path, line, character);
 }
 
 bool LspClient::responseIsFresh(int id, const QString &path) const
@@ -506,6 +725,8 @@ void LspClient::handleResponse(const QJsonObject &response)
         handleHoverResponse(id, resultValue);
     } else if (method == QLatin1String("textDocument/definition")) {
         handleDefinitionResponse(id, resultValue);
+    } else if (method == QLatin1String("textDocument/completion")) {
+        handleCompletionResponse(id, resultValue);
     }
 }
 
@@ -701,6 +922,24 @@ void LspClient::handleDefinitionResponse(int id, const QJsonValue &result)
     const int line = context.value(QStringLiteral("line")).toInt();
     const int character = context.value(QStringLiteral("character")).toInt();
     emit definitionResult(path, line, character, locationsFrom(result));
+}
+
+void LspClient::handleCompletionResponse(int id, const QJsonValue &result)
+{
+    const QString path = m_requestPaths.take(id);
+    const bool fresh = responseIsFresh(id, path);
+    m_requestVersions.remove(id);
+    if (path.isEmpty() || !fresh)
+        return;
+    // Позицию возвращаем ту, о которой спрашивали: по ней попап понимает, от
+    // какого места считать набранный префикс.
+    const QVariantMap context = m_requestContexts.take(id);
+    const int line = context.value(QStringLiteral("line")).toInt();
+    const int character = context.value(QStringLiteral("character")).toInt();
+    const QVariantList items = completionItemsFrom(result);
+    qInfo("[INFO] LSP %s completion=%d file=%s", qUtf8Printable(m_config.languageId),
+          int(items.size()), qUtf8Printable(QFileInfo(path).fileName()));
+    emit completionResult(path, line, character, items);
 }
 
 void LspClient::onProcessError(QProcess::ProcessError error)

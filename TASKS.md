@@ -46,14 +46,25 @@
       Тесты: `TestLsp::hoverAndDefinitionRoundTrip` и
       `TestDiagnosticUnderline` (диапазон, многострочный случай, пустой
       диапазон, снятие).
-- [ ] LSP: автодополнение (`textDocument/completion`). В `LspClient` — запрос
-      и разбор `CompletionList`/`CompletionItem` (label, detail, kind,
-      sortText, `insertText`/`TextEdit`, `additionalTextEdits`), отбрасывание
-      устаревшего ответа по версии документа. В `CodeEditorView` — попап у
-      курсора: стрелки/Enter, фильтр по набранному префиксу, вставка
-      (в том числе `TextEdit` с диапазоном), закрытие по Esc и потере фокуса.
-      Заглушка в тестах про автодополнение пока молчит — её надо научить
-      отвечать, а потом закрыть `TestLsp` на ней.
+- [x] LSP: автодополнение. `requestCompletion` в `LspClient` идёт тем же
+      путём, что hover/definition (позиция, версия документа, очки
+      `m_requestVersions`); разбирается и `CompletionItem[]`, и `CompletionList`,
+      в карточку сводятся label, detail, kind (плюс `kindName` для цвета
+      маркера), sortText, filterText, `insertText`/`textEdit` (включая
+      InsertReplaceEdit) и `additionalTextEdits`; порядок держится по sortText,
+      сниппеты снимаются до обычного текста (в редакторе нет подстановки
+      табуляторов). В `initialize` объявлены `snippetSupport: false` и
+      `insertReplaceSupport`. В `CodeEditorView` — попап у каретки на
+      Ctrl+Space и сам после набора двух букв или точки (запрос с паузой
+      220 мс, уже после didChange), стрелки/PageUp/PageDown, Enter/Tab
+      вставляют, Esc и потеря фокуса закрывают; фильтр по набранному префиксу
+      идёт без новых запросов. Вставка — одной пачкой в блоке undo, с конца,
+      чтобы смещения не съезжали; диапазон берётся из textEdit, без него —
+      заменяется набранное слово. Стрелка может прийти и после набора: если
+      каретка уже не в том слове, попап не открывается. Заглушка отвечает
+      `CompletionList` из трёх вариантов, тест —
+      `TestLsp::completionParsedFromList` (порядок, сниппет, textEdit,
+      additionalTextEdits, устаревший ответ).
 - [ ] LSP: инкрементальная синхронизация и delta-токены. Сейчас `didChange`
       шлёт весь текст, а токены — `semanticTokens/full`. Перейти на
       `TextDocumentSyncKind.Incremental` (диапазоны правок уже есть в

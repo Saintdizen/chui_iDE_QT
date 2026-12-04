@@ -74,6 +74,223 @@ CodeEditorItem {
             controller.requestDefinition(position)
     }
 
+    // ── Автодополнение ──────────────────────────────────────────────────
+    // Варианты приходят от языкового сервера: по Ctrl+Space и сама собой после
+    // набора буквы. Попап — отдельный Rectangle поверх текста: внутри Flickable
+    // его не положить, там всё содержимое — TextEdit.
+    property var completionItems: []     // всё, что ответил сервер (по sortText)
+    property var completionShown: []     // то же после фильтра по префиксу
+    property int completionAnchor: -1    // начало слова, от которого считаем префикс
+    property int completionIndex: 0
+    readonly property bool completionOpen: completionPopup.visible
+
+    // Начало слова под кареткой: граница для замены набранного префикса.
+    function wordStartAt(position) {
+        const text = view.text
+        let start = Math.min(position, text.length)
+        while (start > 0 && /[A-Za-z0-9_]/.test(text.charAt(start - 1)))
+            --start
+        return start
+    }
+
+    // Набранное после позиции запроса — это префикс, только если там нет
+    // пробелов и переводов строки: иначе каретка уже в другом месте и варианты
+    // относятся к чему-то ещё.
+    function isPrefixText(text) {
+        return !/\s/.test(text)
+    }
+
+    function completionPrefix() {
+        if (completionAnchor < 0 || view.cursorPosition < completionAnchor)
+            return ""
+        return view.text.substring(completionAnchor, view.cursorPosition)
+    }
+
+    // Каретка всё ещё в том же слове, про которое спрашивали?
+    function completionFits() {
+        return completionAnchor >= 0 && view.cursorPosition >= completionAnchor
+            && isPrefixText(view.text.substring(completionAnchor, view.cursorPosition))
+    }
+
+    function requestCompletionNow() {
+        completionTimer.stop()
+        if (!controller)
+            return
+        const caret = view.cursorPosition
+        // Спрашиваем у сервера место каретки — он сам выделит слово, — а
+        // фильтровать будем от его начала.
+        completionAnchor = wordStartAt(caret)
+        completionItems = []
+        completionShown = []
+        completionIndex = 0
+        completionPopup.visible = false
+        controller.requestCompletion(caret)
+    }
+
+    // Набор: пока попап открыт — фильтруем уже полученное (без новых запросов),
+    // пока закрыт — заказываем варианты, когда набрано хотя бы две буквы или
+    // поставлена точка (обращение к полю).
+    function textChangedForCompletion() {
+        if (completionOpen) {
+            refilterCompletion()
+            return
+        }
+        const caret = view.cursorPosition
+        if (caret <= 0) {
+            completionTimer.stop()
+            return
+        }
+        const typed = view.text.charAt(caret - 1)
+        const member = typed === "." || typed === ">"
+        if (!member && !/[A-Za-z0-9_]/.test(typed)) {
+            completionTimer.stop()
+            return
+        }
+        if (!member && caret - wordStartAt(caret) < 2) {
+            completionTimer.stop()
+            return
+        }
+        completionTimer.restart()
+    }
+
+    function refilterCompletion() {
+        if (!completionFits()) {
+            closeCompletion()
+            return
+        }
+        const needle = completionPrefix().toLowerCase()
+        const shown = []
+        const raw = completionItems
+        for (let i = 0; i < raw.length && shown.length < 200; ++i) {
+            const item = raw[i]
+            const label = (item.label || "").toLowerCase()
+            const key = (item.filterText ? item.filterText.toLowerCase() : label)
+            if (needle.length === 0 || key.indexOf(needle) === 0 || label.indexOf(needle) >= 0)
+                shown.push(item)
+        }
+        completionShown = shown
+        if (completionIndex >= shown.length)
+            completionIndex = 0
+        completionPopup.visible = shown.length > 0
+        completionList.positionViewAtIndex(completionIndex, ListView.Contain)
+    }
+
+    function takeCompletion(position, items) {
+        // Ответ на прежнее место: каретка уже не там (или в строке появился
+        // пробел) — попап открывать не над чем.
+        if (position < 0 || view.cursorPosition < position)
+            return
+        if (!isPrefixText(view.text.substring(position, view.cursorPosition)))
+            return
+        if (completionAnchor < 0)
+            completionAnchor = wordStartAt(position)
+        completionItems = items || []
+        completionIndex = 0
+        refilterCompletion()
+    }
+
+    function moveCompletion(delta) {
+        if (completionShown.length === 0)
+            return
+        let i = completionIndex + delta
+        if (i < 0)
+            i = 0
+        if (i >= completionShown.length)
+            i = completionShown.length - 1
+        completionIndex = i
+        completionList.positionViewAtIndex(i, ListView.Contain)
+    }
+
+    function closeCompletion() {
+        completionTimer.stop()
+        completionPopup.visible = false
+        completionItems = []
+        completionShown = []
+        completionAnchor = -1
+        completionIndex = 0
+    }
+
+    // Смещение в тексте по LSP-координатам: сервер считает строки и колонки
+    // с нуля и в UTF-16 — ровно как индексы QString.
+    function offsetAt(line, character) {
+        const text = view.text
+        let pos = 0
+        for (let l = 0; l < line; ++l) {
+            const nl = text.indexOf("\n", pos)
+            if (nl < 0) {
+                pos = text.length
+                break
+            }
+            pos = nl + 1
+        }
+        return Math.min(pos + character, text.length)
+    }
+
+    function acceptCompletion() {
+        if (completionShown.length === 0)
+            return
+        const index = Math.max(0, Math.min(completionIndex, completionShown.length - 1))
+        applyCompletion(completionShown[index])
+    }
+
+    // Вставка варианта. Диапазон берём у сервера (textEdit), а если его нет —
+    // заменяем набранное слово. Дополнительные правки (например, #include)
+    // едут вместе с вариантом и попадают в тот же шаг undo.
+    function applyCompletion(item) {
+        const mainText = item.newText !== undefined && item.newText !== null
+                         ? item.newText : item.label
+        let mainFrom = completionAnchor
+        let mainTo = view.cursorPosition
+        if (item.edit && item.edit.newText !== undefined) {
+            mainFrom = offsetAt(item.edit.line, item.edit.character)
+            mainTo = offsetAt(item.edit.endLine, item.edit.endCharacter)
+        } else if (mainFrom < 0) {
+            mainFrom = mainTo
+        }
+        const edits = [{ from: mainFrom, to: mainTo, text: mainText }]
+        const extra = item.additionalEdits || []
+        for (let i = 0; i < extra.length; ++i) {
+            const e = extra[i]
+            edits.push({
+                from: offsetAt(e.line, e.character),
+                to: offsetAt(e.endLine, e.endCharacter),
+                text: e.newText || ""
+            })
+        }
+        // С конца: правка в начале сдвинула бы смещения всех следующих.
+        edits.sort((a, b) => b.from - a.from)
+        beginUndoBlock()
+        for (let i = 0; i < edits.length; ++i) {
+            const e = edits[i]
+            if (e.to > e.from)
+                removeAt(e.from, e.to - e.from)
+            if (e.text.length > 0)
+                insertAt(e.from, e.text)
+        }
+        // Каретка — за вставленным текстом основного варианта.
+        const caret = mainFrom + mainText.length
+        endUndoBlock()
+        setSelection(caret, caret)
+        view.cursorPosition = caret
+        closeCompletion()
+        view.forceActiveFocus()
+    }
+
+    // Маркер слева различает варианты по виду: искать функцию среди переменных
+    // глазами по detail — лишняя работа.
+    function completionColor(kindName) {
+        if (kindName === "function" || kindName === "method" || kindName === "constructor")
+            return Theme.yellow
+        if (kindName === "class" || kindName === "struct" || kindName === "interface"
+                || kindName === "typeParameter" || kindName === "enum" || kindName === "module")
+            return Theme.green
+        if (kindName === "keyword" || kindName === "snippet" || kindName === "operator")
+            return Theme.purple
+        if (kindName === "constant" || kindName === "enumMember" || kindName === "value")
+            return Theme.accent
+        return Theme.textSecondary
+    }
+
     // Замены идут через C++ блоком правок, чтобы Ctrl+Z снимал замену целиком.
     function replaceCurrent(replacement) {
         if (findCurrent < 0 || findCurrent >= findHits.length)
@@ -444,7 +661,12 @@ CodeEditorItem {
             // Flickable не следит за кареткой: без этого курсор уезжает за край
             // и набираемый текст не виден.
             onCursorRectangleChanged: view.followCursor()
-            onActiveFocusChanged: if (activeFocus) view.followCursor()
+            onActiveFocusChanged: {
+                if (activeFocus)
+                    view.followCursor()
+                else
+                    root.closeCompletion()
+            }
 
             function followCursor() {
                 if (fl.width <= 0 || fl.height <= 0)
@@ -483,6 +705,49 @@ CodeEditorItem {
             // Tab по умолчанию уводит фокус на следующий элемент: редактор
             // терял клавиатуру. Enter сохраняет отступ текущей строки.
             Keys.onPressed: (event) => {
+                // Пока попап открыт, стрелки, Enter и Esc принадлежат ему:
+                // иначе Enter вставлял бы перевод строки вместо варианта.
+                if (root.completionOpen) {
+                    if (event.key === Qt.Key_Down) {
+                        root.moveCompletion(1)
+                        event.accepted = true
+                        return
+                    }
+                    if (event.key === Qt.Key_Up) {
+                        root.moveCompletion(-1)
+                        event.accepted = true
+                        return
+                    }
+                    if (event.key === Qt.Key_PageDown) {
+                        root.moveCompletion(8)
+                        event.accepted = true
+                        return
+                    }
+                    if (event.key === Qt.Key_PageUp) {
+                        root.moveCompletion(-8)
+                        event.accepted = true
+                        return
+                    }
+                    if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter
+                            || event.key === Qt.Key_Tab) {
+                        root.acceptCompletion()
+                        event.accepted = true
+                        return
+                    }
+                    if (event.key === Qt.Key_Escape) {
+                        root.closeCompletion()
+                        event.accepted = true
+                        return
+                    }
+                    // Остальные клавиши идут дальше: буквы сужают список
+                    // фильтром, Backspace может его и закрыть.
+                }
+                // Ctrl+Space — спросить варианты вручную.
+                if (event.key === Qt.Key_Space && (event.modifiers & Qt.ControlModifier)) {
+                    root.requestCompletionNow()
+                    event.accepted = true
+                    return
+                }
                 // Отмена/повтор. QTextEdit сам ловит Ctrl+Z только когда
                 // забирает клавиатуру целиком; здесь фокус наш, событие
                 // до него не доходит — гоняем по undo-стеку документа вручную.
@@ -593,10 +858,17 @@ CodeEditorItem {
                 // правки её место уже не то.
                 root.hoverText = ""
                 root.searchChanged()
+                root.textChangedForCompletion()
             }
 
             // C++ не видит выделение QML-объекта — держим зеркало актуальным.
-            onCursorPositionChanged: root.syncSelection()
+            onCursorPositionChanged: {
+                root.syncSelection()
+                // Каретка ушла из слова, про которое спрашивали, — попап
+                // больше не про это место.
+                if (root.completionOpen && !root.completionFits())
+                    root.closeCompletion()
+            }
             onSelectionStartChanged: root.syncSelection()
             onSelectionEndChanged: root.syncSelection()
 
@@ -627,12 +899,26 @@ CodeEditorItem {
                 return
             root.hoverText = text
         }
+
+        // Ответ про автодополнение: position — место каретки на момент запроса.
+        function onCompletionReady(position, items) {
+            root.takeCompletion(position, items)
+        }
     }
 
     Timer {
         id: hoverTimer
         interval: 450
         onTriggered: root.requestHoverNow()
+    }
+
+    // Пауза перед запросом автодополнения на набор: сервер синхронизирует
+    // документ с задержкой 120 мс, и запрос раньше неё пришёл бы по старому
+    // тексту.
+    Timer {
+        id: completionTimer
+        interval: 220
+        onTriggered: root.requestCompletionNow()
     }
 
     // Подсказка наведения: сервер отдаёт текст с разметкой Markdown, но
@@ -661,6 +947,98 @@ CodeEditorItem {
             font.pixelSize: Theme.fontSize - 1
             textFormat: Text.PlainText
             wrapMode: Text.Wrap
+        }
+    }
+
+    // Попап автодополнения — у каретки, поверх текста. Фокус остаётся в view:
+    // клик по варианту не забирает клавиатуру у редактора.
+    Rectangle {
+        id: completionPopup
+        readonly property int rowHeight: 22
+        readonly property int maxRows: 9
+        visible: false
+        x: Math.max(4, Math.min(view.cursorRectangle.x - fl.contentX,
+                                root.width - width - 4))
+        // Под кареткой, а если места нет — над ней.
+        y: {
+            const below = view.cursorRectangle.y + view.cursorRectangle.height
+                          - fl.contentY + 2
+            if (below + height + 4 <= root.height)
+                return below
+            return Math.max(4, view.cursorRectangle.y - fl.contentY - height - 2)
+        }
+        width: 360
+        height: Math.min(root.completionShown.length, maxRows) * rowHeight + 6
+        color: Theme.surfacePopup
+        border.color: Theme.border
+        border.width: 1
+        radius: Theme.radius
+        z: 15
+
+        ListView {
+            id: completionList
+            anchors.fill: parent
+            anchors.margins: 3
+            model: root.completionShown
+            currentIndex: root.completionIndex
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+            delegate: Rectangle {
+                required property var modelData
+                required property int index
+                width: ListView.view ? ListView.view.width : 0
+                height: completionPopup.rowHeight
+                color: index === root.completionIndex ? Theme.selection : "transparent"
+
+                Text {
+                    id: kindMark
+                    anchors.left: parent.left
+                    anchors.leftMargin: 4
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: "●"
+                    color: root.completionColor(modelData.kindName)
+                    font.pixelSize: 9
+                }
+
+                Text {
+                    anchors.left: kindMark.right
+                    anchors.leftMargin: 6
+                    anchors.right: kindDetail.left
+                    anchors.rightMargin: 6
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: modelData.label
+                    color: Theme.text
+                    font.family: view.font.family
+                    font.pixelSize: view.font.pixelSize - 1
+                    elide: Text.ElideRight
+                }
+
+                Text {
+                    id: kindDetail
+                    anchors.right: parent.right
+                    anchors.rightMargin: 4
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: Math.min(implicitWidth, parent.width * 0.45)
+                    text: modelData.detail || ""
+                    color: Theme.textDim
+                    font.family: view.font.family
+                    font.pixelSize: view.font.pixelSize - 2
+                    elide: Text.ElideRight
+                    horizontalAlignment: Text.AlignRight
+                }
+
+                // Клик — выбор варианта. MouseArea без focus: клавиатура
+                // остаётся у редактора.
+                MouseArea {
+                    anchors.fill: parent
+                    onClicked: {
+                        root.completionIndex = index
+                        root.acceptCompletion()
+                    }
+                }
+            }
         }
     }
 
