@@ -1689,18 +1689,25 @@ Island {
                             objectName: "pillMode"
                             options: panel.modeOptions
                             currentKey: ChatController.mode
+                            hint: "что делает ассистент: объясняет, правит файлы или сначала предлагает план"
                             onPicked: function (key) { ChatController.mode = key; }
                         }
                         Pill {
                             objectName: "pillAccess"
                             options: panel.accessOptions
                             currentKey: ChatController.access
+                            hint: ChatController.mode === "agent"
+                                  ? "«Полный доступ» разрешает правку файлов и команды без подтверждений"
+                                  : "доступ работает в режиме «Агент»: в «Вопросе» и «Плане» файлы не правятся"
                             onPicked: function (key) { ChatController.access = key; }
                         }
                         Pill {
                             objectName: "pillModel"
                             options: panel.modelOptions
                             currentKey: ChatController.modelName
+                            hint: ChatController.availableModels.length > 0
+                                  ? "модель провайдера: список из GET /models"
+                                  : "список моделей придёт после «Проверить» в настройках AI"
                             onPicked: function (key) { ChatController.modelName = key; }
                         }
                         Pill {

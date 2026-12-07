@@ -3,15 +3,24 @@ import QtQuick.Controls
 
 // Пилюля композера: показывает выбранное значение и раскрывает меню вариантов.
 // options: [{ key, title }], выбор уходит наружу сигналом picked(key).
+// Пилюля, у которой выбирать нечего (selectable = false или options пуст),
+// остаётся подписью: меню не открывается, а hint объясняет почему. Это не
+// Item.enabled — выключенный элемент не получает и наведения, а hint нужен.
 Rectangle {
     id: root
 
     property var options: []
     property string currentKey: ""
     property string caption: "" // необязательная подпись перед значением
+    // Есть ли что выбирать вообще: false — пилюля только показывает состояние
+    // (например, «Размышления», когда у провайдера нет думающей модели).
+    property bool selectable: true
+    property string placeholder: "" // текст вместо значения, когда выбора нет
+    property string hint: ""        // подсказка при наведении
 
     signal picked(string key)
 
+    readonly property bool clickable: selectable && options.length > 0
     readonly property var current: {
         for (let i = 0; i < options.length; ++i) {
             if (options[i].key === currentKey)
@@ -19,13 +28,16 @@ Rectangle {
         }
         return null;
     }
-    readonly property string valueText: current ? String(current.title) : (currentKey || "—")
+    readonly property string valueText: current
+                                        ? String(current.title)
+                                        : (placeholder.length ? placeholder
+                                                              : (currentKey || "—"))
     readonly property string label: caption.length ? caption + ": " + valueText : valueText
 
     implicitWidth: labelItem.implicitWidth + 18
     implicitHeight: 22
     radius: height / 2
-    color: (hover.hovered || menu.visible) ? Theme.controlHover : Theme.control
+    color: (clickable && (hover.hovered || menu.visible)) ? Theme.controlHover : Theme.control
     border.width: 1
     border.color: menu.visible ? Theme.accent : "transparent"
 
@@ -33,18 +45,23 @@ Rectangle {
         id: labelItem
         anchors.centerIn: parent
         text: root.label
-        color: Theme.textSecondary
+        color: root.clickable ? Theme.textSecondary : Theme.textTertiary
         font.family: Theme.uiFont
         font.pixelSize: 11
     }
 
     HoverHandler {
         id: hover
-        cursorShape: Qt.PointingHandCursor
+        cursorShape: root.clickable ? Qt.PointingHandCursor : Qt.ArrowCursor
     }
 
+    ToolTip.visible: root.hint.length > 0 && hover.hovered
+    ToolTip.text: root.hint
+    ToolTip.delay: 600
+
     TapHandler {
-        onTapped: menu.visible ? menu.close() : menu.open()
+        onTapped: if (root.clickable)
+                       menu.visible ? menu.close() : menu.open()
     }
 
     Popup {

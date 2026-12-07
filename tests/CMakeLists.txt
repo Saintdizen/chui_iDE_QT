@@ -98,6 +98,7 @@ set(CHUI_TEST_QML_FILES
     ${CMAKE_SOURCE_DIR}/qml/Theme.qml
     ${CMAKE_SOURCE_DIR}/qml/AppButton.qml
     ${CMAKE_SOURCE_DIR}/qml/PromptCard.qml
+    ${CMAKE_SOURCE_DIR}/qml/Pill.qml
     ${CMAKE_SOURCE_DIR}/qml/ChatTable.qml
 )
 foreach(_chui_qml IN LISTS CHUI_TEST_QML_FILES)

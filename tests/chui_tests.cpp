@@ -4989,6 +4989,96 @@ void TestPromptCard::answerAndSkipGoBySignals()
     QCOMPARE(chosen.count(), 2);     // пропуск — не ответ
 }
 
+// ── пилюля композера: подпись, placeholder и доступность выбора ──────────────
+// Пилюля — единственный контрол, который показывает состояние и раскрывает
+// меню вариантов. Проверяем то, чего не видно на снимке: подпись
+// «подпись: значение», placeholder вместо значения, когда выбирать нечего,
+// и то, что без вариантов (или при selectable = false) меню не открывается.
+class TestPill : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void labelShowsCaptionAndValue();
+    void noChoiceStaysLabel();
+};
+
+namespace {
+struct Pill
+{
+    QQmlEngine engine;
+    std::unique_ptr<QObject> object;
+    QQuickItem *item = nullptr;
+
+    bool open(const QVariantMap &props = QVariantMap())
+    {
+        // Тип берётся из модуля ChuiIde — того же, что в приложении: копии файла нет.
+        QQmlComponent component(&engine);
+        component.setData(QByteArrayLiteral("import ChuiIde\nPill {}"), QUrl());
+        object.reset(component.create());
+        if (!object) {
+            qWarning("Pill: %s", qUtf8Printable(component.errorString()));
+            return false;
+        }
+        item = qobject_cast<QQuickItem *>(object.get());
+        if (!item) {
+            qWarning("Pill: корень не Item (QQuickItem)");
+            return false;
+        }
+        for (auto it = props.cbegin(); it != props.cend(); ++it)
+            object->setProperty(it.key().toUtf8().constData(), it.value());
+        return true;
+    }
+
+    QString stringOf(const char *name) const
+    {
+        return object ? object->property(name).toString() : QString();
+    }
+
+    bool boolOf(const char *name) const
+    {
+        return object && object->property(name).toBool();
+    }
+};
+} // namespace
+
+// Подпись пилюли — «подпись: значение», а не голый ключ: в композере четыре
+// пилюли подряд, и по одному «Авто» не понять, о чём оно.
+void TestPill::labelShowsCaptionAndValue()
+{
+    Pill pill;
+    QVERIFY(pill.open({// подпись и варианты — как в композере
+                       {QStringLiteral("caption"), QStringLiteral("Размышления")},
+                       {QStringLiteral("currentKey"), QStringLiteral("high")},
+                       {QStringLiteral("options"),
+                        QVariantList{QVariantMap{{QStringLiteral("key"), QStringLiteral("auto")},
+                                                 {QStringLiteral("title"), QStringLiteral("Авто")}},
+                                     QVariantMap{{QStringLiteral("key"), QStringLiteral("high")},
+                                                 {QStringLiteral("title"), QStringLiteral("Высокая")}}}}}));
+    QCOMPARE(pill.stringOf("label"), QStringLiteral("Размышления: Высокая"));
+    QVERIFY(pill.boolOf("clickable"));
+
+    // Ключа нет среди вариантов (модель пропала из /models) — показываем сам
+    // ключ, а не прочерк: человек должен видеть, что именно выбрано.
+    Pill unknown;
+    QVERIFY(unknown.open({{QStringLiteral("currentKey"), QStringLiteral("test-model")}}));
+    QCOMPARE(unknown.stringOf("label"), QStringLiteral("test-model"));
+    QVERIFY(!unknown.boolOf("clickable"));
+}
+
+// У провайдера нет думающей модели — выбирать нечего: пилюля остаётся
+// подписью с placeholder, а меню не открывается.
+void TestPill::noChoiceStaysLabel()
+{
+    Pill pill;
+    QVERIFY(pill.open({{QStringLiteral("caption"), QStringLiteral("Размышления")},
+                       {QStringLiteral("currentKey"), QStringLiteral("auto")},
+                       {QStringLiteral("selectable"), false},
+                       {QStringLiteral("placeholder"), QStringLiteral("нет модели")}}));
+    QCOMPARE(pill.stringOf("label"), QStringLiteral("Размышления: нет модели"));
+    QVERIFY(!pill.boolOf("clickable"));
+}
+
 // ---------------------------------------------------------------------------
 // Терминал: разбор потока байт и сетка экрана
 // ---------------------------------------------------------------------------
@@ -7610,6 +7700,10 @@ int main(int argc, char **argv)
     {
         TestWebTools web;
         failed += QTest::qExec(&web, argc, argv);
+    }
+    {
+        TestPill pill;
+        failed += QTest::qExec(&pill, argc, argv);
     }
     {
         TestProjectPath paths;
