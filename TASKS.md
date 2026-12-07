@@ -191,10 +191,10 @@
 IDEA здесь — источник приёмов, а не кода: что у неё есть такого, чего агент
 не умеет, и что из этого окупается. Сверка по репозиторию (grep по `src/`):
 уже есть `textDocument/references` (этап 1), `signatureHelp` (этап 3),
-`rename` с `prepareRename`, `rangeFormatting`, `codeAction` и
-`callHierarchy/incomingCalls` (этап 4); по-прежнему не запрашиваются
-`formatting` (весь файл), `documentSymbol` и `callHierarchy/outgoingCalls` —
-там работа, а не проверка. Что даёт каждый пункт —
+`rename` с `prepareRename`, `rangeFormatting`, `codeAction` (и агентом, и
+меню панели «Проблемы»), `callHierarchy/incomingCalls` и `outgoingCalls`
+(этап 4); по-прежнему не запрашиваются `formatting` (весь файл) и
+`documentSymbol` — там работа, а не проверка. Что даёт каждый пункт —
 ниже, в каком порядке делаем — в «Порядок работ: этапы» сразу за этим абзацем:
 перечень отвечает на «что даёт», этапы — на «что раньше».
 
