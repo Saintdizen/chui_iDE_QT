@@ -141,11 +141,18 @@ AppDialog {
 
                         Label {
                             // «Не найден» — не ошибка: сервер просто не
-                            // запустится, и это видно до сохранения.
+                            // запустится, и это видно до сохранения. Если
+                            // сервер ставится пакетным менеджером языка,
+                            // рядом стоит готовая команда.
                             Layout.fillWidth: true
-                            text: card.modelData.found ? "сервер найден" : "не найден в PATH"
+                            text: card.modelData.found
+                                  ? "сервер найден"
+                                  : (card.modelData.installHint
+                                     ? "не найден — " + card.modelData.installHint
+                                     : "не найден в PATH")
                             color: card.modelData.found ? Theme.textTertiary : Theme.warning
                             font.pixelSize: 10
+                            wrapMode: Text.Wrap
                         }
 
                         AppButton {

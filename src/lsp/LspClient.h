@@ -37,7 +37,7 @@ public:
     {
         QString program;
         QStringList arguments;
-        // languageId для didOpen: cpp, qml, python, javascript…
+        // languageId для didOpen: cpp, qml, python (реестр — три языка).
         QString languageId;
         // initialize.initializationOptions: у части серверов без него не
         // включается нужное (проверки clangd, настройки pylsp). Пустой
@@ -89,6 +89,9 @@ public:
     bool supportsInlayHints() const { return m_inlayHintProvider; }
     bool supportsRename() const { return m_renameProvider; }
     bool supportsRangeFormatting() const { return m_rangeFormattingProvider; }
+    // Быстрые правки к диагностике. Без объявленного codeActionProvider запрос
+    // ушёл бы в пустоту, а агент принял бы молчание за «правок нет».
+    bool supportsCodeActions() const { return m_codeActionProvider; }
 
     // Документы. Путь — локальный файл; версия считается внутри клиента.
     void openDocument(const QString &path, const QString &text);
@@ -98,7 +101,8 @@ public:
     // Инкрементальные правки: диапазоны уходят серверу, если он объявил
     // Incremental; иначе клиент сам применяет их к своему тексту и шлёт его
     // целиком — результат для сервера тот же.
-    void changeDocument(const QString &path, const QVector<TextChange> &changes);
+    void changeDocument(const QString &path,
+                        const QVector<TextChange> &changes);
     void closeDocument(const QString &path);
     void saveDocument(const QString &path);
 
@@ -139,11 +143,26 @@ public:
     // Подготовка важна для агента: без неё любая ошибка в позиции выглядела бы
     // как «правок нет», а применять чужие правки вслепую нельзя.
     void requestPrepareRename(const QString &path, int line, int character);
-    void requestRename(const QString &path, int line, int character, const QString &newName);
+    void requestRename(const QString &path, int line, int character,
+                       const QString &newName);
     // Форматирование диапазона: строки и колонки с нуля. Агенту нужно после
     // своей правки — выровнять только тронутое, а не весь файл.
-    void requestRangeFormatting(const QString &path, int startLine, int startCharacter,
-                                int endLine, int endCharacter);
+    void requestRangeFormatting(const QString &path, int startLine,
+                                int startCharacter, int endLine,
+                                int endCharacter);
+    // Быстрые правки: что сервер предлагает в этой позиции (добавить #include,
+    // Q_OBJECT, импорт). diagnostics — те строки панели «Проблемы», что
+    // относятся к позиции: по ним сервер и выбирает действия. Ответ — сигналом
+    // codeActionsResult(), где у каждого действия есть номер с 1.
+    void requestCodeActions(const QString &path, int line, int character,
+                            const QVariantList &diagnostics = {});
+    // Применить действие с номером index (с 1) из последнего ответа для этой
+    // позиции. Правки приходят сигналом codeActionEditResult() в том же виде,
+    // что у rename: {available, message, files:[{path, edits}]}. Если у
+    // действия нет edit, но есть command — клиент сам зовёт codeAction/resolve
+    // или workspace/executeCommand (что объявил сервер).
+    void requestApplyCodeAction(const QString &path, int line, int character,
+                                int index);
     // Диагностика по запросу (3.17): push приходит когда захочет сервер, а этот
     // запрос отвечает сразу после правки. Уходит previousResultId прошлого
     // ответа — на него сервер может ответить «unchanged» и не слать список.
@@ -155,7 +174,7 @@ public:
     int receivedCount() const { return m_received; }
     int sentCount() const { return m_sent; }
 
-signals:
+  signals:
     void ready();
     // Сервер не поднялся или сломался: дальше звать его бессмысленно.
     void failed(const QString &reason);
@@ -167,7 +186,8 @@ signals:
     void semanticTokens(const QString &path, const QVariantList &tokens);
     // Наведение: text — содержимое contents, уже склеенное в обычный текст.
     // Пустая строка — сервер ничего не сказал (или ответ устарел).
-    void hoverResult(const QString &path, int line, int character, const QString &text);
+    void hoverResult(const QString &path, int line, int character,
+                     const QString &text);
     // Определение: {path, line, character} — целей может быть несколько
     // (перегрузки, объявления в разных файлах).
     void definitionResult(const QString &path, int line, int character,
@@ -193,25 +213,41 @@ signals:
     // paddingRight} — координаты LSP, строки и колонки с нуля.
     void inlayHintsResult(const QString &path, const QVariantList &hints);
     // Подготовка переименования: {available, line, character, endLine,
-    // endCharacter, placeholder, message}. available=false — сервер переименовать
-    // не даёт, в message причина.
+    // endCharacter, placeholder, message}. available=false — сервер
+    // переименовать не даёт, в message причина.
     void prepareRenameResult(const QString &path, int line, int character,
                              const QVariantMap &info);
     // Правки переименования: {available, message, files:[{path,
-    // edits:[{line, character, endLine, endCharacter, newText}]}]}. available=false —
-    // правок нет или сервер предложил операции с файлами (их не применяем).
-    void renameResult(const QString &path, int line, int character, const QVariantMap &edit);
-    // Форматирование диапазона: [{line, character, endLine, endCharacter, newText}].
+    // edits:[{line, character, endLine, endCharacter, newText}]}]}.
+    // available=false — правок нет или сервер предложил операции с файлами (их
+    // не применяем).
+    void renameResult(const QString &path, int line, int character,
+                      const QVariantMap &edit);
+    // Форматирование диапазона: [{line, character, endLine, endCharacter,
+    // newText}].
     void rangeFormattingResult(const QString &path, const QVariantList &edits);
+    // Быстрые правки: [{index, title, kind, preferred, disabled, hasEdit,
+    // command}]. index — с 1, его же ждёт requestApplyCodeAction. disabled —
+    // причина, по которой сервер действие не даёт; пусто — доступно. Пустой
+    // список — сервер ничего не предложил (диагностики нет или она не исправима
+    // автоматически).
+    void codeActionsResult(const QString &path, int line, int character,
+                           const QVariantList &actions);
+    // Результат применения действия: {available, message, files:[...]} — как у
+    // renameResult, плюс applied=true, если сервер выполнил команду сам и
+    // править файлы нечего (executeCommand вернул null).
+    void codeActionEditResult(const QString &path, int line, int character,
+                              const QVariantMap &edit);
     void message(const QString &text);
 
-private:
+  private:
     void onReadyRead();
     void onProcessError(QProcess::ProcessError error);
     void onFinished(int exitCode, QProcess::ExitStatus status);
 
     void sendMessage(const QJsonObject &message);
-    void sendNotification(const QString &method, const QJsonObject &params = QJsonObject());
+    void sendNotification(const QString &method,
+                          const QJsonObject &params = QJsonObject());
     void sendRequest(const QString &method, const QJsonObject &params, int id);
 
     void handleMessage(const QJsonObject &message);
@@ -226,7 +262,8 @@ private:
     // LSP-позиция смещения внутри текста: {line, character} с нуля.
     static QJsonObject positionAt(const QString &text, int offset);
     // Общий хвост didChange: версия, contentChanges и запомненный текст.
-    void sendChange(const QString &path, const QJsonArray &contentChanges, const QString &text);
+    void sendChange(const QString &path, const QJsonArray &contentChanges,
+                    const QString &text);
     void handleHoverResponse(int id, const QJsonValue &result);
     void handleDefinitionResponse(int id, const QJsonValue &result);
     void handleReferencesResponse(int id, const QJsonValue &result);
@@ -236,6 +273,17 @@ private:
     void handlePrepareRenameResponse(int id, const QJsonValue &result);
     void handleRenameResponse(int id, const QJsonValue &result);
     void handleRangeFormattingResponse(int id, const QJsonValue &result);
+    void handleCodeActionsResponse(int id, const QJsonValue &result);
+    // Общий хвост применения действия: у resolved-действия и у ответа
+    // workspace/executeCommand приходит один и тот же WorkspaceEdit.
+    void handleCodeActionEditResponse(int id, const QString &method,
+                                      const QJsonValue &result);
+    // Отправить правки действия: edit — сразу, иначе resolve (если сервер
+    // объявил resolveProvider), иначе executeCommand. allowResolve=false во
+    // второй заход: resolved-действие без edit дальше идёт в команду.
+    void sendCodeActionEdit(const QString &path, int line, int character,
+                            const QJsonObject &action,
+                            bool allowResolve = true);
     void handleDiagnostics(const QJsonObject &params);
     // Ответ на textDocument/diagnostic: kind «full» — список, «unchanged» —
     // ничего не изменилось с прошлого resultId (сигнала не будет).
@@ -245,10 +293,11 @@ private:
     // Хвост запроса диагностики: снять пометку «в полёте» и, если просили
     // обновление, пока сервер думал, спросить снова.
     void finishDiagnosticsRequest(int id, bool dropResultId);
-    // Общий путь запросов с позицией: textDocument/{hover,definition,references,
-    // completion,signatureHelp}. extra — дополнительные поля params (у references
-    // это context).
-    void requestAtPosition(const QString &method, const QString &path, int line, int character,
+    // Общий путь запросов с позицией:
+    // textDocument/{hover,definition,references, completion,signatureHelp}.
+    // extra — дополнительные поля params (у references это context).
+    void requestAtPosition(const QString &method, const QString &path, int line,
+                           int character,
                            const QJsonObject &extra = QJsonObject());
     // Версия документа та же, что была при запросе: иначе ответ устарел.
     bool responseIsFresh(int id, const QString &path) const;
@@ -286,8 +335,20 @@ private:
     bool m_inlayHintProvider = false;
     bool m_renameProvider = false;
     bool m_rangeFormattingProvider = false;
+    bool m_codeActionProvider = false;
+    // codeActionProvider.resolveProvider: сервер доскажет edit по запросу
+    // codeAction/resolve (у clangd edit приходит сразу, у части серверов —
+    // нет).
+    bool m_codeActionResolve = false;
+    bool m_executeCommandProvider = false;
+    // Последний набор действий по позиции (ключ — path, строка, колонка): по
+    // нему requestApplyCodeAction берёт действие с нужным номером. Действие
+    // целиком нужно, чтобы отправить его в resolve — там повторяют объект как
+    // есть.
+    QHash<QString, QVector<QJsonObject>> m_codeActions;
     // Последний набор токенов по файлу: сырой data (пятёрки чисел) и resultId.
-    // Дельта правит именно data, поэтому разобранный список для этого не годится.
+    // Дельта правит именно data, поэтому разобранный список для этого не
+    // годится.
     QHash<QString, QJsonArray> m_tokenData;
     QHash<QString, QString> m_tokenResultIds;
     // Запрос токенов в полёте (path → id): второй запрос до ответа отправлять

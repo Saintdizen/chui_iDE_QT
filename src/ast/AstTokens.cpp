@@ -15,7 +15,7 @@
 namespace Ast {
 namespace {
 
-enum class Lang { None, Cpp, C, Js, Py, Qml };
+enum class Lang { None, Cpp, C, Js, Ts, Tsx, Py, Qml };
 
 Lang langForExt(const QString &ext)
 {
@@ -31,8 +31,15 @@ Lang langForExt(const QString &ext)
         return Lang::C;
     if (ext == QLatin1String("qml"))
         return Lang::Qml;
-    if (ext == QLatin1String("js") || ext == QLatin1String("mjs"))
+    if (ext == QLatin1String("js") || ext == QLatin1String("mjs")
+        || ext == QLatin1String("cjs") || ext == QLatin1String("jsx"))
         return Lang::Js;
+    // .tsx — отдельная грамматика: в plain TypeScript JSX-узлов нет.
+    if (ext == QLatin1String("ts") || ext == QLatin1String("mts")
+        || ext == QLatin1String("cts"))
+        return Lang::Ts;
+    if (ext == QLatin1String("tsx"))
+        return Lang::Tsx;
     if (ext == QLatin1String("py"))
         return Lang::Py;
     return Lang::None;
@@ -51,6 +58,10 @@ const TSLanguage *languageFor(Lang lang)
         return tree_sitter_qmljs();
     case Lang::Js:
         return tree_sitter_javascript();
+    case Lang::Ts:
+        return tree_sitter_typescript();
+    case Lang::Tsx:
+        return tree_sitter_tsx();
     case Lang::Py:
         return tree_sitter_python();
     case Lang::None:

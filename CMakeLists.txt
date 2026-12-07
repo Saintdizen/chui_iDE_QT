@@ -10,6 +10,10 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# clangd без флагов компиляции не видит ни Qt, ни STL: build/compile_commands.json
+# он находит сам (вверх по дереву и в подкаталоге build/), а вот создаёт его CMake.
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
 set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTORCC ON)
 
@@ -74,13 +78,29 @@ if(CHUI_WITH_TREE_SITTER)
         URL ${_ts_url}/yuja/tree-sitter-qmljs/tar.gz/refs/tags/0.3.1
         URL_HASH SHA256=a2ec4c64bc60ced57a8c8b527949b873803b64b74e3d524d1197ab853bd1d890
         DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+    # TypeScript: в одном тарболе два парсера — typescript/ и tsx/
+    # (без JSX-узлов разбор .tsx даёт ошибки). Скачивается один архив.
+    FetchContent_Declare(ts_typescript
+        URL ${_ts_url}/tree-sitter/tree-sitter-typescript/tar.gz/refs/tags/v0.23.2
+        URL_HASH SHA256=2c4ce711ae8d1218a3b2f899189298159d672870b5b34dff5d937bed2f3e8983
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
 
-    foreach(_dep ts_core ts_cpp ts_c ts_js ts_py ts_qmljs)
+    foreach(_dep ts_core ts_cpp ts_c ts_js ts_py ts_qmljs ts_typescript)
         FetchContent_GetProperties(${_dep})
         if(NOT ${_dep}_POPULATED)
             FetchContent_Populate(${_dep})
         endif()
     endforeach()
+
+    # tsx — подкаталог того же тарбола: второй раз качать нечего. chui_ts_grammar
+    # ждёт корень грамматики (внутри — src/parser.c), а у этого тарбола корень
+    # общий для двух парсеров, поэтому SOURCE_DIR указывает на подкаталог.
+    # Тесты (корпус .txt) убираем до переопределения: qmlimportscanner иначе
+    # обходит их вместе с деревом build.
+    file(REMOVE_RECURSE ${ts_typescript_SOURCE_DIR}/typescript/test)
+    file(REMOVE_RECURSE ${ts_typescript_SOURCE_DIR}/tsx/test)
+    set(ts_tsx_SOURCE_DIR "${ts_typescript_SOURCE_DIR}/tsx")
+    set(ts_typescript_SOURCE_DIR "${ts_typescript_SOURCE_DIR}/typescript")
 
     # qmlimportscanner (шаг qt_add_qml_module) обходит -rootPath рекурсивно, а
     # build/ лежит внутри корня проекта — он добирался до QML-файлов тестов
@@ -140,10 +160,12 @@ if(CHUI_WITH_TREE_SITTER)
     chui_ts_grammar(ts_js)
     chui_ts_grammar(ts_py)
     chui_ts_grammar(ts_qmljs)
+    chui_ts_grammar(ts_typescript)
+    chui_ts_grammar(ts_tsx)
 
     target_compile_definitions(chui_skeleton PRIVATE CHUI_HAVE_TREE_SITTER=1)
     target_link_libraries(chui_skeleton PRIVATE
-        ts_core ts_cpp ts_c ts_js ts_py ts_qmljs)
+        ts_core ts_cpp ts_c ts_js ts_py ts_qmljs ts_typescript ts_tsx)
 endif()
 
 # Подсветка по дереву разбора: тот же движок и те же грамматики, что у скелета,
@@ -159,7 +181,8 @@ target_link_libraries(chui_ast PUBLIC Qt6::Core)
 target_include_directories(chui_ast PUBLIC src)
 if(CHUI_WITH_TREE_SITTER)
     target_compile_definitions(chui_ast PRIVATE CHUI_HAVE_TREE_SITTER=1)
-    target_link_libraries(chui_ast PRIVATE ts_core ts_cpp ts_c ts_js ts_py ts_qmljs)
+    target_link_libraries(chui_ast PRIVATE
+        ts_core ts_cpp ts_c ts_js ts_py ts_qmljs ts_typescript ts_tsx)
 endif()
 
 qt_add_executable(chui_ide
@@ -194,6 +217,12 @@ qt_add_executable(chui_ide
     src/lsp/LspSettings.cpp
     src/lsp/DiagnosticsModel.h
     src/lsp/DiagnosticsModel.cpp
+    src/python/PythonSettings.h
+    src/python/PythonSettings.cpp
+    src/python/PythonRunner.h
+    src/python/PythonRunner.cpp
+    src/node/NodeRunner.h
+    src/node/NodeRunner.cpp
     src/ai/AiSettings.h
     src/ai/AiSettings.cpp
     src/ai/AiBalance.h
@@ -243,6 +272,7 @@ target_include_directories(chui_ide PRIVATE
     src/editor
     src/project
     src/lsp
+    src/python
     src/ai
     src/terminal
     ${CMAKE_CURRENT_BINARY_DIR}
@@ -283,6 +313,8 @@ qt_add_qml_module(chui_ide
         qml/ChatPanel.qml
         qml/TerminalPanel.qml
         qml/LspSettingsSheet.qml
+        qml/PythonSheet.qml
+        qml/RunPanel.qml
         qml/SessionInfoSheet.qml
         qml/PromptCard.qml
         qml/ChatTable.qml

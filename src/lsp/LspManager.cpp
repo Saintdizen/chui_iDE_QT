@@ -1,4 +1,5 @@
 #include "lsp/LspManager.h"
+#include "python/PythonSettings.h"
 
 #include "lsp/LspClient.h"
 
@@ -83,8 +84,12 @@ LspManager::ServerSpec LspManager::specForLanguage(const QString &language) cons
     // «корень проекта».
     if (const LspServerSettings *server = m_settings.serverFor(language)) {
         spec.enabled = server->enabled;
-        if (!server->program.isEmpty())
-            spec.programs = {server->program};
+        // «clangd» в поле — это ещё реестр (load() подставил первого
+        // кандидата): тогда пробуем весь список, иначе clangd-18 из
+        // дистрибутива не нашёлся бы никогда. Чужое значение — ровно оно.
+        const QStringList candidates = lspProgramCandidates(*server);
+        if (!candidates.isEmpty())
+            spec.programs = candidates;
         spec.arguments = server->arguments;
         spec.initializationOptions = server->initializationOptions;
         spec.root = server->root;
@@ -100,6 +105,29 @@ LspManager::ServerSpec LspManager::specForLanguage(const QString &language) cons
         spec.arguments = override.mid(1);
         if (spec.languageId.isEmpty())
             spec.languageId = language;
+    }
+
+    // Python: pylsp запускается интерпретатором проекта, а не первым в PATH.
+    // Иначе сервер разбирал бы импорты системным питоном и красил бы красным
+    // пакеты venv, которые в этом окружении есть. Своя программа в lsp.ini —
+    // это выбор человека, его не трогаем; окружение (CHUI_LSP_PYTHON) важнее
+    // всего — им тесты подсовывают заглушку.
+    if (language == QLatin1String("python") && override.isEmpty()) {
+        const LspServerSettings *server = m_settings.serverFor(language);
+        const bool registryProgram =
+            !server || server->program.isEmpty() || server->program == QLatin1String("pylsp");
+        if (registryProgram) {
+            const QString interpreter = pythonPreferredInterpreter(PythonSettings::load(), m_root);
+            // Только если в этом интерпретаторе pylsp действительно есть:
+            // `python -m pylsp` без модуля — это «сервер не запустился», а
+            // pylsp из PATH (или из своего venv вроде ~/.venvs/pylsp, прописанного
+            // программой) работал и до этого.
+            if (!interpreter.isEmpty() && pythonHasModule(interpreter, QStringLiteral("pylsp"))) {
+                spec.programs = {interpreter};
+                spec.arguments =
+                    QStringList{QStringLiteral("-m"), QStringLiteral("pylsp")} + spec.arguments;
+            }
+        }
     }
     return spec;
 }
@@ -172,7 +200,7 @@ void LspManager::setSettings(const LspSettings &settings)
     m_settings = settings;
 
     // Перезапускаются только те языки, у которых изменился итоговый запуск:
-    // правка аргументов rust не должна гасить clangd с его индексом.
+    // правка аргументов python не должна гасить clangd с его индексом.
     QStringList changed;
     int index = 0;
     for (const LspLanguageDefaults &defaults : lspDefaultLanguages()) {
@@ -181,8 +209,8 @@ void LspManager::setSettings(const LspSettings &settings)
         ++index;
     }
     for (const QString &language : std::as_const(changed)) {
-        if (m_sessions.contains(language) || m_failed.contains(language)
-            || m_openLanguage.values().contains(language))
+        if (m_sessions.contains(language) || m_failed.contains(language) ||
+            m_openLanguage.values().contains(language))
             restartLanguage(language);
     }
 }
@@ -244,12 +272,14 @@ LspClient *LspManager::ensureSession(const QString &language)
         emit statusChanged(QStringLiteral("LSP %1: выключен в настройках").arg(language));
         return nullptr;
     }
+    // Свой корень у языка (монорепозиторий) важнее корня проекта.
+    const QString root = spec.root.isEmpty() ? m_root : QDir(spec.root).absolutePath();
     QString program;
     for (const QString &candidate : std::as_const(spec.programs)) {
-        // Абсолютный путь — это уже выбранный руками сервер (override).
-        program = candidate.contains(QLatin1Char('/'))
-                      ? candidate
-                      : QStandardPaths::findExecutable(candidate);
+        // Путь — это уже выбранный руками сервер (override). Имя ищется
+        // сначала в node_modules/.bin корня, потом в PATH: локальный пакет npm
+        // в PATH не попадает, пока его не запустят через npx.
+        program = lspResolveProgram(candidate, root);
         if (!program.isEmpty())
             break;
     }
@@ -281,6 +311,8 @@ LspClient *LspManager::ensureSession(const QString &language)
     connect(client, &LspClient::prepareRenameResult, this, &LspManager::prepareRename);
     connect(client, &LspClient::renameResult, this, &LspManager::rename);
     connect(client, &LspClient::rangeFormattingResult, this, &LspManager::rangeFormatting);
+    connect(client, &LspClient::codeActionsResult, this, &LspManager::codeActions);
+    connect(client, &LspClient::codeActionEditResult, this, &LspManager::codeActionEdit);
     connect(client, &LspClient::message, this, [this, language](const QString &text) {
         emit statusChanged(QStringLiteral("LSP %1: %2").arg(language, text));
     });
@@ -307,8 +339,6 @@ LspClient *LspManager::ensureSession(const QString &language)
             qInfo("[WARN] LSP %s: initializationOptions — не JSON, пропущены",
                   qUtf8Printable(language));
     }
-    // Свой корень у языка (монорепозиторий) важнее корня проекта.
-    const QString root = spec.root.isEmpty() ? m_root : QDir(spec.root).absolutePath();
     if (!client->start(config, root)) {
         m_failed.insert(language);
         client->deleteLater();
@@ -316,6 +346,15 @@ LspClient *LspManager::ensureSession(const QString &language)
     }
     m_sessions.insert(language, client);
     emit statusChanged(QStringLiteral("LSP %1: запускается").arg(language));
+    // Локальный typescript-language-server без пакета typescript поднимается,
+    // но на первый же запрос отвечает «Cannot find module 'typescript'»:
+    // сказать об этом сейчас дешевле, чем искать причину по пустым подсказкам.
+    if (!lspTypeScriptInstalled(root)
+        && program.startsWith(QDir(root).filePath(QStringLiteral("node_modules")))) {
+        qInfo("[WARN] LSP %s: рядом нет пакета typescript", qUtf8Printable(language));
+        emit statusChanged(QStringLiteral("LSP %1: нет пакета typescript (%2)")
+                               .arg(language, lspInstallHint(config.languageId)));
+    }
     return client;
 }
 
@@ -552,6 +591,31 @@ bool LspManager::supportsRangeFormatting(const QString &path)
 {
     LspClient *client = sessionForPath(path);
     return client && client->supportsRangeFormatting();
+}
+
+void LspManager::requestCodeActions(const QString &path, int line, int character,
+                                    const QVariantList &diagnostics)
+{
+    if (!m_openText.contains(path))
+        return;
+    LspClient *client = sessionForPath(path);
+    if (client && client->supportsCodeActions())
+        client->requestCodeActions(path, line, character, diagnostics);
+}
+
+void LspManager::requestApplyCodeAction(const QString &path, int line, int character, int index)
+{
+    if (!m_openText.contains(path))
+        return;
+    LspClient *client = sessionForPath(path);
+    if (client && client->supportsCodeActions())
+        client->requestApplyCodeAction(path, line, character, index);
+}
+
+bool LspManager::supportsCodeActions(const QString &path)
+{
+    LspClient *client = sessionForPath(path);
+    return client && client->supportsCodeActions();
 }
 
 void LspManager::requestDiagnostics(const QString &path)

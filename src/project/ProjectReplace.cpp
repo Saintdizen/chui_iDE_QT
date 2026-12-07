@@ -149,7 +149,7 @@ QVector<Hit> findHits(const QString &text, const QString &needle, const QString 
             const QRegularExpressionMatch match = matches.next();
             if (match.capturedLength() == 0)
                 continue; // пустое совпадение заменять нечем
-            hits.append(Hit{match.capturedStart(), match.capturedLength(),
+            hits.append(Hit{int(match.capturedStart()), int(match.capturedLength()),
                             expandReplacement(replacement, match)});
         }
         return hits;

@@ -24,8 +24,8 @@ struct Result
     bool truncated = false; // сигнатур было больше, чем разрешено
 };
 
-// Язык по расширению без точки: C++, C, QML, JS, Python. Markdown и TS сюда
-// не входят — для них грамматики в проект не тянутся, остаётся эвристика.
+// Язык по расширению без точки: C++, C, QML, JS/TSX, Python. Markdown сюда
+// не входит — для него грамматики в проекте нет, остаётся эвристика.
 bool supports(const QString &ext);
 
 // Собрана ли сборка с tree-sitter (иначе supports() всегда false).

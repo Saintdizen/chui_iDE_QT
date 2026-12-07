@@ -1,0 +1,39 @@
+# Стиль проекта для clangd/clang-format.
+#
+# Зачем файл: chui_iDE после правки файла агента просит у языкового сервера
+# textDocument/rangeFormatting (см. ChatController::startFormatAfterEdit).
+# Без .clang-format clangd берёт стиль LLVM — два пробела отступа и скобки
+# на строке условия, — и выровненный кусок файла переставал быть похож на
+# соседние. Стиль ниже снят с кода проекта: отступ 4, скобки функций и классов
+# на своей строке, у if/for/switch — на строке условия.
+BasedOnStyle: LLVM
+Language: Cpp
+IndentWidth: 4
+TabWidth: 4
+UseTab: Never
+ColumnLimit: 100
+AccessModifierOffset: -4
+BreakBeforeBraces: Custom
+BraceWrapping:
+  AfterClass: true
+  AfterStruct: true
+  AfterUnion: true
+  AfterFunction: true
+  AfterEnum: false
+  AfterNamespace: false
+  AfterControlStatement: Never
+  BeforeCatch: false
+  BeforeElse: false
+  BeforeLambdaBody: false
+  SplitEmptyFunction: true
+  SplitEmptyRecord: true
+  SplitEmptyNamespace: false
+AllowShortFunctionsOnASingleLine: Inline
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortBlocksOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+AllowShortCaseLabelsOnASingleLine: true
+PointerAlignment: Right
+SortIncludes: Never
+NamespaceIndentation: None
+ReflowComments: false

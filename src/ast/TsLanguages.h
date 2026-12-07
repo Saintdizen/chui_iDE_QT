@@ -15,5 +15,9 @@ const TSLanguage *tree_sitter_cpp(void);
 const TSLanguage *tree_sitter_javascript(void);
 const TSLanguage *tree_sitter_python(void);
 const TSLanguage *tree_sitter_qmljs(void);
+// TypeScript и TSX — два парсера одного репозитория: TSX понимает JSX,
+// TypeScript-парсер на JSX-узлах выдаёт ошибки.
+const TSLanguage *tree_sitter_typescript(void);
+const TSLanguage *tree_sitter_tsx(void);
 }
 #endif

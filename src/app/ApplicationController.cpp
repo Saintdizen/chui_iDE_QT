@@ -5,6 +5,7 @@
 #include "lsp/LspManager.h"
 #include "lsp/LspSettings.h"
 #include "project/FileTreeModel.h"
+#include "python/PythonSettings.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -18,21 +19,21 @@
 #include <QTextDocument>
 
 ApplicationController::ApplicationController(QObject *parent)
-    : QObject(parent)
-    , m_fileTree(new FileTreeModel(this))
-    , m_projectSearch(new ProjectSearchModel(this))
-    , m_lsp(new LspManager(this))
-    , m_diagnostics(new DiagnosticsModel(this))
-    , m_documents(new DocumentModel(this))
-    , m_fileWatcher(new QFileSystemWatcher(this))
+    : QObject(parent), m_fileTree(new FileTreeModel(this)), m_python(new PythonRunner(this)),
+      m_node(new NodeRunner(this)), m_projectSearch(new ProjectSearchModel(this)),
+      m_lsp(new LspManager(this)),
+      m_diagnostics(new DiagnosticsModel(this)), m_documents(new DocumentModel(this)),
+      m_fileWatcher(new QFileSystemWatcher(this))
 {
+    // Пока ничего не запускали, панель «Вывод» показывает Python: она же и
+    // раньше была его панелью, и подсказка в ней — про pytest и ruff.
+    m_activeRunner = m_python;
     // Файлы открытых вкладок: изменение снаружи (git checkout, генератор,
     // другой редактор) должно доехать до буфера, а не ждать переоткрытия.
     connect(m_fileWatcher, &QFileSystemWatcher::fileChanged, this,
             &ApplicationController::onWatchedFileChanged);
-    connect(m_fileTree, &FileTreeModel::fileActivated, this, [this](const QString &path) {
-        openPath(path);
-    });
+    connect(m_fileTree, &FileTreeModel::fileActivated, this,
+            [this](const QString &path) { openPath(path); });
     connect(m_fileTree, &FileTreeModel::rootPathChanged, this, [this]() {
         // Панель поиска смотрит в тот же корень, что и дерево: путь живёт в
         // контроллере, а модель результатов получает его здесь — тогда смена
@@ -42,6 +43,31 @@ ApplicationController::ApplicationController(QObject *parent)
         emit projectPathChanged();
     });
     connect(m_documents, &DocumentModel::countChanged, this, &ApplicationController::tabsChanged);
+
+    // Python-инструменты: итог прогона — одной строкой в статусбар, а файл,
+    // переписанный ruff format, надо перечитать в открытой вкладке: иначе она
+    // покажет старое и следующим Ctrl+S вернула бы его обратно.
+    connect(m_python, &PythonRunner::finished, this, [this](int) {
+        if (!m_python->summary().isEmpty())
+            postStatus(QStringLiteral("Python: %1").arg(m_python->summary()));
+    });
+    // Node: итог прогона — такой же строкой в статусбар (упавший скрипт иначе
+    // заметен только пока открыта панель).
+    connect(m_node, &NodeRunner::finished, this, [this](int) {
+        if (!m_node->summary().isEmpty())
+            postStatus(QStringLiteral("Node: %1").arg(m_node->summary()));
+    });
+    connect(m_python, &PythonRunner::filePossiblyChanged, this, [this](const QString &path) {
+        CodeDocument *document = documentByPath(path);
+        if (!document)
+            return;
+        QString error;
+        if (document->reloadIfChanged(&error))
+            postStatus(
+                QStringLiteral("%1 перечитан после ruff format").arg(QFileInfo(path).fileName()));
+        else if (!error.isEmpty())
+            postStatus(error);
+    });
 
     // Диагностика сервера — в модель панели «Проблемы». Пустой список по файлу
     // означает «файл чист»: сервер сам присылает его после исправления.
@@ -80,12 +106,11 @@ ApplicationController::ApplicationController(QObject *parent)
                     emit hoverInfo(text, line, character);
             });
     connect(m_lsp, &LspManager::definition, this,
-            [this](const QString &path, int line, int character,
-                   const QVariantList &locations) {
+            [this](const QString &path, int line, int character, const QVariantList &locations) {
                 Q_UNUSED(line)
                 Q_UNUSED(character)
-                if (!m_activeDocument || m_activeDocument->filePath() != path
-                    || locations.isEmpty()) {
+                if (!m_activeDocument || m_activeDocument->filePath() != path ||
+                    locations.isEmpty()) {
                     return;
                 }
                 // Целей может быть несколько (объявление и определение,
@@ -94,8 +119,7 @@ ApplicationController::ApplicationController(QObject *parent)
                 const QString targetPath = target.value(QStringLiteral("path")).toString();
                 if (targetPath.isEmpty())
                     return;
-                emit definitionTarget(targetPath,
-                                      target.value(QStringLiteral("line")).toInt());
+                emit definitionTarget(targetPath, target.value(QStringLiteral("line")).toInt());
             });
     // Автодополнение — тоже только по активной вкладке: попап принадлежит тому
     // редактору, где его открыли. Позиция возвращается как смещение в документе:
@@ -125,9 +149,8 @@ ApplicationController::ApplicationController(QObject *parent)
             });
     // Статус сервера — в строку состояния: без этого «почему нет диагностики»
     // не отличить от «всё чисто».
-    connect(m_lsp, &LspManager::statusChanged, this, [this](const QString &text) {
-        postStatus(text);
-    });
+    connect(m_lsp, &LspManager::statusChanged, this,
+            [this](const QString &text) { postStatus(text); });
 
     loadStartingProject();
 }
@@ -160,9 +183,8 @@ void ApplicationController::attachLsp(CodeDocument *document)
             [this, document](int position, int removed, const QString &inserted) {
                 m_lsp->updateDocument(document->filePath(), position, removed, inserted);
             });
-    connect(document, &CodeDocument::saved, this, [this, document]() {
-        m_lsp->saveDocument(document->filePath());
-    });
+    connect(document, &CodeDocument::saved, this,
+            [this, document]() { m_lsp->saveDocument(document->filePath()); });
 }
 
 void ApplicationController::applyDiagnostics(CodeDocument *document, const QVariantList &items)
@@ -290,14 +312,19 @@ QVariantList ApplicationController::lspServers() const
             title = defaults.title;
             defaultProgram = defaults.programs.value(0);
             defaultArguments = defaults.arguments.join(QLatin1Char(' '));
-            // Пустая программа — «искать по реестру»: тогда проверяем список.
-            candidates = server.program.isEmpty() ? defaults.programs
-                                                  : QStringList{server.program};
+            // Пустая программа и подставленный реестром первый кандидат —
+            // это «по реестру»: проверяем весь список, как и менеджер.
+            candidates = lspProgramCandidates(server);
+            if (candidates.isEmpty())
+                candidates = QStringList{server.program};
             break;
         }
+        // Локальный npm-пакет сервера лежит в node_modules/.bin корня проекта:
+        // без этой проверки «найден» врал бы для обычной установки JS/TS.
+        const QString root = m_lsp->projectRoot();
         bool found = false;
         for (const QString &candidate : std::as_const(candidates))
-            found = found || lspProgramAvailable(candidate);
+            found = found || lspProgramAvailable(candidate, root);
 
         QVariantMap row;
         row.insert(QStringLiteral("language"), server.language);
@@ -309,6 +336,8 @@ QVariantList ApplicationController::lspServers() const
         row.insert(QStringLiteral("initializationOptions"), server.initializationOptions);
         row.insert(QStringLiteral("root"), server.root);
         row.insert(QStringLiteral("found"), found);
+        // Команда установки — для языков, которых нет в дистрибутиве.
+        row.insert(QStringLiteral("installHint"), lspInstallHint(server.language));
         // Что было бы без настроек: по этой паре кнопка «Сбросить» возвращает
         // сервер к реестру.
         row.insert(QStringLiteral("defaultProgram"), defaultProgram);
@@ -347,8 +376,8 @@ bool ApplicationController::saveLspServers(const QVariantList &rows)
         const QJsonDocument doc =
             QJsonDocument::fromJson(server.initializationOptions.toUtf8(), &parseError);
         if (parseError.error != QJsonParseError::NoError || !(doc.isObject() || doc.isArray())) {
-            postStatus(QStringLiteral("LSP %1: initializationOptions — не JSON")
-                           .arg(server.language));
+            postStatus(
+                QStringLiteral("LSP %1: initializationOptions — не JSON").arg(server.language));
             return false;
         }
     }
@@ -390,10 +419,9 @@ QStringList ApplicationController::replaceScope(const QString &onlyPath) const
     return m_projectSearch ? m_projectSearch->resultPaths() : QStringList();
 }
 
-QVariantMap ApplicationController::replacePreview(const QString &needle,
-                                                  const QString &replacement,
-                                                  bool caseSensitive, bool wholeWord,
-                                                  bool regex, const QString &onlyPath) const
+QVariantMap ApplicationController::replacePreview(const QString &needle, const QString &replacement,
+                                                  bool caseSensitive, bool wholeWord, bool regex,
+                                                  const QString &onlyPath) const
 {
     QVariantMap answer;
     if (!m_projectSearch || needle.isEmpty())
@@ -408,9 +436,10 @@ QVariantMap ApplicationController::replacePreview(const QString &needle,
     // «заменять нечего», иначе человек правит не тот тумблер.
     if (regex && !QRegularExpression(needle).isValid()) {
         answer.insert(QStringLiteral("rows"), QVariantList());
-        answer.insert(QStringLiteral("skipped"),
-                      QStringList{QStringLiteral("битый шаблон: %1")
-                                      .arg(QRegularExpression(needle).errorString())});
+        answer.insert(
+            QStringLiteral("skipped"),
+            QStringList{
+                QStringLiteral("битый шаблон: %1").arg(QRegularExpression(needle).errorString())});
         answer.insert(QStringLiteral("files"), 0);
         answer.insert(QStringLiteral("total"), 0);
         return answer;
@@ -418,9 +447,8 @@ QVariantMap ApplicationController::replacePreview(const QString &needle,
 
     // Файлы — из текущего результата поиска, а не обход проекта заново:
     // человек видит список до замены и точно знает, что попадает под неё.
-    const ProjectReplace::Plan plan =
-        ProjectReplace::plan(m_projectPath, replaceScope(onlyPath), needle,
-                             replacement, options, dirtyPaths());
+    const ProjectReplace::Plan plan = ProjectReplace::plan(
+        m_projectPath, replaceScope(onlyPath), needle, replacement, options, dirtyPaths());
 
     QVariantList rows;
     rows.reserve(plan.files.size());
@@ -442,10 +470,9 @@ QVariantMap ApplicationController::replacePreview(const QString &needle,
     return answer;
 }
 
-QVariantMap ApplicationController::replaceInFound(const QString &needle,
-                                                  const QString &replacement,
-                                                  bool caseSensitive, bool wholeWord,
-                                                  bool regex, const QString &onlyPath)
+QVariantMap ApplicationController::replaceInFound(const QString &needle, const QString &replacement,
+                                                  bool caseSensitive, bool wholeWord, bool regex,
+                                                  const QString &onlyPath)
 {
     QVariantMap answer;
     if (!m_projectSearch || needle.isEmpty())
@@ -456,9 +483,8 @@ QVariantMap ApplicationController::replaceInFound(const QString &needle,
     options.wholeWord = wholeWord;
     options.regex = regex;
 
-    const ProjectReplace::Plan plan =
-        ProjectReplace::plan(m_projectPath, replaceScope(onlyPath), needle,
-                             replacement, options, dirtyPaths());
+    const ProjectReplace::Plan plan = ProjectReplace::plan(
+        m_projectPath, replaceScope(onlyPath), needle, replacement, options, dirtyPaths());
     const ProjectReplace::Report report = ProjectReplace::apply(plan);
 
     // Индекс держит текст файлов в памяти: без сброса следующий поиск
@@ -490,12 +516,9 @@ QVariantMap ApplicationController::replaceInFound(const QString &needle,
     if (report.replaced == 0 && report.failed.isEmpty())
         summary = QStringLiteral("заменять было нечего");
     else
-        summary = QStringLiteral("заменено %1 в %2 файлах")
-                      .arg(report.replaced)
-                      .arg(report.files);
+        summary = QStringLiteral("заменено %1 в %2 файлах").arg(report.replaced).arg(report.files);
     if (!report.failed.isEmpty()) {
-        summary += QStringLiteral(" · не вышло: %1")
-                       .arg(report.failed.join(QStringLiteral("; ")));
+        summary += QStringLiteral(" · не вышло: %1").arg(report.failed.join(QStringLiteral("; ")));
     }
     postStatus(summary);
 
@@ -545,8 +568,8 @@ QVariantMap ApplicationController::undoReplace()
     else
         summary = QStringLiteral("откат: возвращено файлов — %1").arg(report.files);
     if (!report.skipped.isEmpty())
-        summary += QStringLiteral(" · не тронуто: %1")
-                       .arg(report.skipped.join(QStringLiteral("; ")));
+        summary +=
+            QStringLiteral(" · не тронуто: %1").arg(report.skipped.join(QStringLiteral("; ")));
     postStatus(summary);
 
     answer.insert(QStringLiteral("files"), report.files);
@@ -714,9 +737,16 @@ void ApplicationController::setProjectPath(const QString &path)
     // узнаёт о новых файлах только по запасному TTL (3 с). Зовётся из UI-потока
     // (контроллер живёт в нём), поэтому QFileSystemWatcher создать можно.
     ProjectIndex::attachWatcher();
+    // Python-инструменты смотрят в тот же корень: из него берётся venv
+    // проекта и рабочий каталог запуска.
+    m_python->setProjectRoot(abs);
+    m_node->setProjectRoot(abs);
     // Корень — и для языковых серверов (rootUri), и для путей в диагностике.
     m_lsp->setProjectRoot(abs);
     m_diagnostics->setRootPath(abs);
+    // Уже после setProjectRoot: только тут pylsp узнаёт, какой venv считать
+    // своим, и подпись его запуска считается по новому корню.
+    applyPythonSettings();
     emit projectPathChanged();
 }
 
@@ -846,6 +876,182 @@ bool ApplicationController::saveAs(const QUrl &url)
         ProjectIndex::invalidate(m_projectPath);
     }
     return true;
+}
+
+// ----------------------------------------------------------------
+// Python: интерпретатор, запуск, тесты, линт/формат
+// ----------------------------------------------------------------
+void ApplicationController::applyPythonSettings()
+{
+    const PythonSettings settings = PythonSettings::load();
+    m_python->setInterpreter(pythonResolveInterpreter(settings, m_projectPath));
+    m_python->setTestArguments(settings.testArguments);
+    // pylsp поднимается тем же интерпретатором: если выбор изменился,
+    // setSettings увидит другую подпись запуска и перезапустит только python,
+    // не задевая clangd с его индексом.
+    m_lsp->setSettings(m_lsp->settings());
+}
+
+bool ApplicationController::isNodePath(const QString &path)
+{
+    const QString suffix = QFileInfo(path).suffix().toLower();
+    return suffix == QLatin1String("js") || suffix == QLatin1String("mjs")
+           || suffix == QLatin1String("cjs");
+}
+
+void ApplicationController::runActiveFile()
+{
+    if (!m_activeDocument || m_activeDocument->filePath().isEmpty()) {
+        postStatus(QStringLiteral("Запускать нечего: нет активного файла"));
+        return;
+    }
+    const QString path = m_activeDocument->filePath();
+    const QString suffix = QFileInfo(path).suffix().toLower();
+    // TypeScript без флагов node не разбирает: запуск был бы потоком чужих
+    // синтаксических ошибок вместо ответа на F5 — говорим об этом прямо.
+    if (suffix == QLatin1String("ts") || suffix == QLatin1String("mts")
+        || suffix == QLatin1String("cts") || suffix == QLatin1String("tsx")) {
+        postStatus(QStringLiteral("TypeScript: node запускает .ts через tsx или node --experimental-strip-types"));
+        return;
+    }
+    // Запускается то, что на диске: несохранённая правка иначе не видна,
+    // и человек смотрел бы вывод старой версии.
+    if (m_activeDocument->isModified() && !save())
+        return;
+    if (isNodePath(path)) {
+        setActiveRunner(m_node);
+        m_node->runFile(path);
+        return;
+    }
+    setActiveRunner(m_python);
+    m_python->runFile(path);
+}
+
+void ApplicationController::runNodeFile()
+{
+    if (!m_activeDocument || m_activeDocument->filePath().isEmpty()) {
+        postStatus(QStringLiteral("Запускать нечего: нет активного файла"));
+        return;
+    }
+    const QString path = m_activeDocument->filePath();
+    if (!isNodePath(path)) {
+        postStatus(QStringLiteral("node запускает .js/.mjs/.cjs: %1 не подходит")
+                       .arg(QFileInfo(path).fileName()));
+        return;
+    }
+    if (m_activeDocument->isModified() && !save())
+        return;
+    setActiveRunner(m_node);
+    m_node->runFile(path);
+}
+
+void ApplicationController::setActiveRunner(QObject *runner)
+{
+    if (m_activeRunner == runner)
+        return;
+    m_activeRunner = runner;
+    emit activeRunnerChanged();
+}
+
+void ApplicationController::stopRun()
+{
+    // Остановить надо тот, что работает: панель одна на оба раннера, и
+    // «Стоп» не должен зависеть от того, какой из них попал в панель.
+    m_python->stop();
+    m_node->stop();
+}
+
+void ApplicationController::runTests(const QString &path)
+{
+    setActiveRunner(m_python);
+    m_python->runTests(path);
+}
+
+void ApplicationController::lintActive()
+{
+    if (!m_activeDocument || m_activeDocument->filePath().isEmpty()) {
+        postStatus(QStringLiteral("Линт: нет активного файла"));
+        return;
+    }
+    setActiveRunner(m_python);
+    m_python->lint(m_activeDocument->filePath());
+}
+
+void ApplicationController::formatActive()
+{
+    if (!m_activeDocument || m_activeDocument->filePath().isEmpty()) {
+        postStatus(QStringLiteral("Формат: нет активного файла"));
+        return;
+    }
+    // ruff правит файл на диске: несохранённый буфер после этого разошёлся бы
+    // с диском и следующим Ctrl+S затёр бы форматирование.
+    if (m_activeDocument->isModified() && !save())
+        return;
+    setActiveRunner(m_python);
+    m_python->format(m_activeDocument->filePath());
+}
+
+void ApplicationController::stopPython()
+{
+    m_python->stop();
+}
+
+QVariantList ApplicationController::pythonInterpreters() const
+{
+    QVariantList rows;
+    const PythonSettings settings = PythonSettings::load();
+    const QString current = pythonResolveInterpreter(settings, m_projectPath);
+    for (const PythonInterpreter &entry : ::pythonInterpreters(m_projectPath)) {
+        QVariantMap row;
+        row.insert(QStringLiteral("path"), entry.path);
+        row.insert(QStringLiteral("version"), entry.version);
+        row.insert(QStringLiteral("source"), entry.source);
+        row.insert(QStringLiteral("exists"), entry.exists);
+        // Подпись для списка: «3.12.3 · .venv проекта · /путь».
+        QStringList parts;
+        if (!entry.version.isEmpty())
+            parts.append(entry.version);
+        parts.append(entry.source);
+        parts.append(entry.path);
+        row.insert(QStringLiteral("label"), parts.join(QStringLiteral(" · ")));
+        row.insert(QStringLiteral("current"), entry.path == current);
+        rows.append(row);
+    }
+    return rows;
+}
+
+QVariantMap ApplicationController::pythonSettings() const
+{
+    const PythonSettings settings = PythonSettings::load();
+    QVariantMap map;
+    map.insert(QStringLiteral("interpreter"), settings.interpreter);
+    map.insert(QStringLiteral("testArguments"), settings.testArguments);
+    map.insert(QStringLiteral("resolved"), pythonResolveInterpreter(settings, m_projectPath));
+    map.insert(QStringLiteral("path"), PythonSettings::filePath());
+    return map;
+}
+
+bool ApplicationController::savePythonSettings(const QVariantMap &values)
+{
+    PythonSettings settings = PythonSettings::load();
+    if (values.contains(QStringLiteral("interpreter")))
+        settings.interpreter = values.value(QStringLiteral("interpreter")).toString().trimmed();
+    if (values.contains(QStringLiteral("testArguments")))
+        settings.testArguments = values.value(QStringLiteral("testArguments")).toString().trimmed();
+
+    QString error;
+    if (!settings.save(&error)) {
+        postStatus(error);
+        return false;
+    }
+    applyPythonSettings();
+    postStatus(QStringLiteral("Python: %1").arg(m_python->interpreter()));
+    return true;
+}
+
+QString ApplicationController::pythonSettingsPath() const
+{
+    return PythonSettings::filePath();
 }
 
 void ApplicationController::loadStartingProject()

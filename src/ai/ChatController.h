@@ -465,6 +465,17 @@ private:
     void finishPrepareRename(const QString &path, int line, int character,
                              const QVariantMap &info);
     void finishRename(const QString &path, int line, int character, const QVariantMap &edit);
+    // code_action: быстрые правки сервера к диагностике. Два ответа подряд, как
+    // у rename: сначала список действий, потом правки выбранного. Номер действия
+    // без аргументов не угадывается — первый вызов без index/title возвращает
+    // список, второй применяет выбранное.
+    void startCodeAction(const QJsonObject &call, const QJsonObject &arguments);
+    void finishCodeActions(const QString &path, int line, int character,
+                           const QVariantList &actions);
+    void finishCodeActionEdit(const QString &path, int line, int character,
+                              const QVariantMap &edit);
+    // Сервер не ответил за kCodeActionTimeoutMs: вызов завершается без правки.
+    void timeoutCodeAction();
     // Журнал чтения после вызова: обзор по маске приносит отпечатки сразу по
     // многим файлам, остальные — один (stampPath/stamp). Запись на диск ещё и
     // сбрасывает индекс проекта: search_text должен видеть файлы как есть.
@@ -684,6 +695,17 @@ private:
     QString m_renameNewName;
     quint64 m_renameSeq = 0;
     bool m_renamePrepared = false;
+    // code_action: два ответа сервера подряд, состояние живёт между ними.
+    // m_actionApplied отличает ответ на применение действия от списка: сигналы
+    // разные, но проверка позиции у них общая.
+    QJsonObject m_actionCall;
+    QString m_actionPath;
+    int m_actionLine = 0;
+    int m_actionCharacter = 0;
+    quint64 m_actionSeq = 0;
+    int m_actionIndex = 0;
+    bool m_actionApplied = false;
+    QTimer *m_actionTimer = nullptr;
     // Отпечатки последнего чтения: путь от корня -> sha1, который модель видела
     // (см. FileTools::Context::readStamps). Нужны, чтобы правка без base_sha1
     // не легла поверх файла, изменённого после чтения командой run_command.

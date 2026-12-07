@@ -42,6 +42,10 @@ ApplicationWindow {
     // Нижняя панель «Проблемы»: диагностика языковых серверов.
     property bool problemsVisible: false
 
+    // Нижняя панель «Вывод»: то, что напечатал запущенный инструмент (Python, node)
+    // (файл, pytest, ruff). Открывается из меню и при запуске.
+    property bool runVisible: false
+
     // Имя проекта для шапки: последний сегмент projectPath.
     readonly property string projectName: {
         const p = root.ctrl ? root.ctrl.projectPath : "";
@@ -170,8 +174,20 @@ ApplicationWindow {
                     { t: qsTr("Терминал"), k: "Ctrl+`", a: "terminal" },
                     { t: qsTr("Поиск по проекту"), k: "Ctrl+Shift+F", a: "projectSearch" },
                     { t: qsTr("Проблемы"), k: "Ctrl+Shift+M", a: "problems" },
+                    { t: qsTr("Вывод"), k: "", a: "runPanel" },
                     { t: qsTr("Языковые серверы…"), k: "", a: "lspSettings" },
                     { t: qsTr("Развернуть"), k: "", a: "maximize" },
+                    { sep: true },
+                    { header: true, t: qsTr("Python") },
+                    { t: qsTr("Запустить файл"), k: "F5", a: "runFile" },
+                    { t: qsTr("Тесты (pytest)"), k: "Ctrl+Shift+T", a: "runTests" },
+                    { t: qsTr("Линт (ruff check)"), k: "", a: "lint" },
+                    { t: qsTr("Формат (ruff format)"), k: "", a: "format" },
+                    { t: qsTr("Настройки Python…"), k: "", a: "pythonSettings" },
+                    { sep: true },
+                    { header: true, t: qsTr("NodeJS") },
+                    { t: qsTr("Запустить файл (node)"), k: "", a: "runNodeFile" },
+                    { t: qsTr("Остановить"), k: "", a: "stopRun" },
                     { sep: true },
                     { header: true, t: qsTr("AI") },
                     { t: qsTr("Настройки AI…"), k: "", a: "aiSettings" },
@@ -320,6 +336,14 @@ ApplicationWindow {
                                 case "terminal": root.toggleTerminal(); break;
                                 case "projectSearch": root.toggleProjectSearch(); break;
                                 case "problems": root.toggleProblems(); break;
+                                case "runPanel": root.runVisible = !root.runVisible; break;
+                                case "runFile": root.runFile(); break;
+                                case "runTests": root.runTests(); break;
+                                case "lint": root.lintFile(); break;
+                                case "format": root.formatFile(); break;
+                                case "pythonSettings": root.openPythonSettings(); break;
+                                case "runNodeFile": root.runNodeFile(); break;
+                                case "stopRun": root.stopRun(); break;
                                 case "lspSettings": lspSheet.open(); break;
                                 case "aiSettings": chatIsland.openSettings(); break;
                                 case "aiClear":    chatIsland.clearChat(); break;
@@ -399,6 +423,55 @@ ApplicationWindow {
             Qt.callLater(() => problemsIsland.focusList())
     }
 
+    // Панель «Вывод»: пункт меню и запуск инструментов.
+    function toggleRun() {
+        root.runVisible = !root.runVisible
+    }
+
+    // Кнопки запуска сразу показывают панель: нажимать дважды (сначала
+    // «Запустить», потом «Вывод») незачем — вывод и есть ответ на нажатие.
+    function runFile() {
+        root.runVisible = true
+        if (root.ctrl)
+            root.ctrl.runActiveFile()
+    }
+
+    function runTests() {
+        root.runVisible = true
+        if (root.ctrl)
+            root.ctrl.runTests("")
+    }
+
+    // JS-файл через node: F5 и так разбирается по расширению, но этой кнопкой
+    // можно запустить .js из меню, не вспоминая про F5.
+    function runNodeFile() {
+        root.runVisible = true
+        if (root.ctrl)
+            root.ctrl.runNodeFile()
+    }
+
+    function stopRun() {
+        if (root.ctrl)
+            root.ctrl.stopRun()
+    }
+
+    function lintFile() {
+        root.runVisible = true
+        if (root.ctrl)
+            root.ctrl.lintActive()
+    }
+
+    function formatFile() {
+        root.runVisible = true
+        if (root.ctrl)
+            root.ctrl.formatActive()
+    }
+
+    // Хук для скриншот-тестов и меню: лист настроек Python (python.ini).
+    function openPythonSettings() {
+        pythonSheet.open()
+    }
+
     function saveActive() {
         if (!ctrl || !ctrl.activeDocument)
             return false
@@ -439,6 +512,11 @@ ApplicationWindow {
     // Настройки языковых серверов (lsp.ini): путь, аргументы, корень, включённость.
     LspSettingsSheet {
         id: lspSheet
+    }
+
+    // Настройки Python (python.ini): интерпретатор и аргументы pytest.
+    PythonSheet {
+        id: pythonSheet
     }
 
     // «Информация о сессии»: модель, сервер, режим, токены хода и остаток
@@ -635,6 +713,11 @@ ApplicationWindow {
     Shortcut { sequences: ["Ctrl+Shift+F"]; onActivated: root.toggleProjectSearch() }
     // Диагностика языковых серверов — отдельная нижняя панель.
     Shortcut { sequences: ["Ctrl+Shift+M"]; onActivated: root.toggleProblems() }
+    // F5 — активный файл: .py идёт через python, .js/.mjs/.cjs — через node
+    // (разбирается в контроллере), Ctrl+Shift+T — тесты проекта.
+    Shortcut { sequences: ["F5"]; onActivated: root.runFile() }
+    Shortcut { sequences: ["Ctrl+Shift+T"]; onActivated: root.runTests() }
+    Shortcut { sequences: ["F6"]; onActivated: root.toggleRun() }
     // Палитра файлов — быстрый переход к файлу по части имени.
     Shortcut { sequences: ["Ctrl+P"]; onActivated: filePalette.open() }
     // Undo/Redo живут в QTextDocument: TextEdit ловит их только при фокусе
@@ -863,6 +946,25 @@ ApplicationWindow {
             workingDirectory: root.ctrl ? root.ctrl.projectPath : ""
             active: visible
             onCloseRequested: root.terminalVisible = false
+        }
+
+        // Вывод запущенного: Python (файл, pytest, ruff) или node. Панель
+        // показывает активный раннер — тот, что запускался последним.
+        // Отдельная от терминала: оболочка и прогон читаются по-разному.
+        RunPanel {
+            id: runIsland
+            visible: root.runVisible
+            SplitView.fillWidth: true
+            SplitView.preferredHeight: 220
+            SplitView.minimumHeight: 100
+            runner: root.ctrl ? root.ctrl.activeRunner : null
+            pythonTools: root.ctrl ? !root.ctrl.nodeRunnerActive : false
+            controller: root.ctrl
+            onCloseRequested: root.runVisible = false
+            onFailureActivated: (path) => {
+                if (root.ctrl)
+                    root.ctrl.openPath(path)
+            }
         }
 
         // Диагностика серверов — своей панелью, а не в терминале: обе могут

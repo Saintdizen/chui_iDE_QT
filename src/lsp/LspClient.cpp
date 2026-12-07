@@ -546,6 +546,48 @@ QVariantMap workspaceEditFrom(const QJsonValue &value)
     return out;
 }
 
+// Ключ кеша действий: действие применимо только к той позиции, для которой его
+// прислали (иначе номера из разных ответов перепутались бы).
+QString codeActionKey(const QString &path, int line, int character)
+{
+    return path + QLatin1Char('\n') + QString::number(line) + QLatin1Char('\n') +
+           QString::number(character);
+}
+
+// CodeAction[] → [{index, title, kind, preferred, disabled, hasEdit, command}].
+// index — с 1: по нему применяют действие. disabled — причина, если сервер
+// объявил действие недоступным (disabled.reason). hasEdit — правки пришли
+// сразу; иначе клиент идёт в resolve или executeCommand.
+QVariantList codeActionsFrom(const QJsonArray &entries, QVector<QJsonObject> *actions)
+{
+    QVariantList out;
+    out.reserve(entries.size());
+    int index = 0;
+    for (const QJsonValue &entry : entries) {
+        const QJsonObject action = entry.toObject();
+        const QString title = action.value(QStringLiteral("title")).toString();
+        if (title.isEmpty())
+            continue;
+        ++index;
+        if (actions)
+            actions->append(action);
+        const QJsonValue disabled = action.value(QStringLiteral("disabled"));
+        const QJsonObject command = action.value(QStringLiteral("command")).toObject();
+        out.append(QVariantMap{
+            {QStringLiteral("index"), index},
+            {QStringLiteral("title"), title},
+            {QStringLiteral("kind"), action.value(QStringLiteral("kind")).toString()},
+            {QStringLiteral("preferred"), action.value(QStringLiteral("isPreferred")).toBool()},
+            {QStringLiteral("disabled"),
+             disabled.isObject() ? disabled.toObject().value(QStringLiteral("reason")).toString()
+                                 : QString()},
+            {QStringLiteral("hasEdit"), action.contains(QStringLiteral("edit"))},
+            {QStringLiteral("command"), command.value(QStringLiteral("command")).toString()},
+        });
+    }
+    return out;
+}
+
 } // namespace
 
 LspClient::LspClient(QObject *parent)
@@ -1046,6 +1088,127 @@ void LspClient::requestDiagnostics(const QString &path)
     sendRequest(method, params, id);
 }
 
+void LspClient::requestCodeActions(const QString &path, int line, int character,
+                                   const QVariantList &diagnostics)
+{
+    if (!m_ready || !m_codeActionProvider || path.isEmpty() || !m_versions.contains(path))
+        return;
+    QJsonObject textDocument;
+    textDocument.insert(QStringLiteral("uri"), QUrl::fromLocalFile(path).toString());
+    // Спрашиваем про точку, а range обязателен: пустой диапазон в позиции — так
+    // сервер понимает «правки для места под курсором».
+    QJsonObject position;
+    position.insert(QStringLiteral("line"), qMax(0, line));
+    position.insert(QStringLiteral("character"), qMax(0, character));
+    QJsonObject range;
+    range.insert(QStringLiteral("start"), position);
+    range.insert(QStringLiteral("end"), position);
+    QJsonArray items;
+    for (const QVariant &entry : diagnostics) {
+        const QVariantMap map = entry.toMap();
+        if (!map.isEmpty())
+            items.append(QJsonObject::fromVariantMap(map));
+    }
+    // triggerKind 1 (Invoked): спросили руками, а не после набора символа.
+    QJsonObject context;
+    context.insert(QStringLiteral("diagnostics"), items);
+    context.insert(QStringLiteral("triggerKind"), 1);
+    QJsonObject params;
+    params.insert(QStringLiteral("textDocument"), textDocument);
+    params.insert(QStringLiteral("range"), range);
+    params.insert(QStringLiteral("context"), context);
+
+    const int id = m_nextId++;
+    const QString method = QStringLiteral("textDocument/codeAction");
+    m_requests.insert(id, method);
+    m_requestPaths.insert(id, path);
+    m_requestVersions.insert(id, m_versions.value(path));
+    m_requestContexts.insert(id, QVariantMap{
+                                     {QStringLiteral("line"), line},
+                                     {QStringLiteral("character"), character},
+                                 });
+    sendRequest(method, params, id);
+}
+
+void LspClient::requestApplyCodeAction(const QString &path, int line, int character, int index)
+{
+    const QVector<QJsonObject> actions = m_codeActions.value(codeActionKey(path, line, character));
+    QVariantMap out;
+    out.insert(QStringLiteral("available"), false);
+    if (index < 1 || index > actions.size()) {
+        out.insert(QStringLiteral("message"),
+                   QStringLiteral("нет действия с номером %1: список не запрашивался или устарел")
+                       .arg(index));
+        emit codeActionEditResult(path, line, character, out);
+        return;
+    }
+    const QJsonObject action = actions.at(index - 1);
+    // Действие с disabled сервер делать не разрешает — причина уже в списке.
+    const QJsonValue disabled = action.value(QStringLiteral("disabled"));
+    if (disabled.isObject()) {
+        QString reason = disabled.toObject().value(QStringLiteral("reason")).toString();
+        if (reason.isEmpty())
+            reason = QStringLiteral("сервер пометил действие как недоступное");
+        out.insert(QStringLiteral("message"), reason);
+        emit codeActionEditResult(path, line, character, out);
+        return;
+    }
+    sendCodeActionEdit(path, line, character, action);
+}
+
+void LspClient::sendCodeActionEdit(const QString &path, int line, int character,
+                                   const QJsonObject &action, bool allowResolve)
+{
+    const QJsonValue edit = action.value(QStringLiteral("edit"));
+    if (edit.isObject()) {
+        emit codeActionEditResult(path, line, character, workspaceEditFrom(edit));
+        return;
+    }
+
+    // resolve: действие целиком уходит обратно серверу, тот дописывает edit.
+    // Без data его звать нечего — многие серверы ищут действие именно по нему.
+    if (allowResolve && m_codeActionResolve && action.contains(QStringLiteral("data"))) {
+        const int id = m_nextId++;
+        const QString method = QStringLiteral("codeAction/resolve");
+        m_requests.insert(id, method);
+        m_requestPaths.insert(id, path);
+        m_requestVersions.insert(id, m_versions.value(path));
+        m_requestContexts.insert(id, QVariantMap{
+                                         {QStringLiteral("line"), line},
+                                         {QStringLiteral("character"), character},
+                                     });
+        sendRequest(method, action, id);
+        return;
+    }
+
+    // executeCommand: часть серверов правит файлы командой, а не edit-ом.
+    const QJsonObject command = action.value(QStringLiteral("command")).toObject();
+    const QString name = command.value(QStringLiteral("command")).toString();
+    if (!name.isEmpty()) {
+        QJsonObject params;
+        params.insert(QStringLiteral("command"), name);
+        params.insert(QStringLiteral("arguments"), command.value(QStringLiteral("arguments")));
+        const int id = m_nextId++;
+        const QString method = QStringLiteral("workspace/executeCommand");
+        m_requests.insert(id, method);
+        m_requestPaths.insert(id, path);
+        m_requestVersions.insert(id, m_versions.value(path));
+        m_requestContexts.insert(id, QVariantMap{
+                                         {QStringLiteral("line"), line},
+                                         {QStringLiteral("character"), character},
+                                         {QStringLiteral("command"), name},
+                                     });
+        sendRequest(method, params, id);
+        return;
+    }
+
+    QVariantMap out;
+    out.insert(QStringLiteral("available"), false);
+    out.insert(QStringLiteral("message"),
+               QStringLiteral("сервер не дал ни правок, ни команды для этого действия"));
+    emit codeActionEditResult(path, line, character, out);
+}
+
 void LspClient::requestInlayHints(const QString &path, int startLine, int endLine)
 {
     if (!m_ready || path.isEmpty() || !m_versions.contains(path))
@@ -1094,6 +1257,8 @@ void LspClient::clearPendingRequests()
     m_diagRequests.clear();
     m_diagRefetch.clear();
     m_diagResultIds.clear();
+    // Действия относились к версии текста, которой у нового сервера уже нет.
+    m_codeActions.clear();
 }
 
 void LspClient::sendMessage(const QJsonObject &message)
@@ -1229,6 +1394,27 @@ void LspClient::handleResponse(const QJsonObject &response)
             if (m_tokenRefetch.remove(path))
                 requestSemanticTokens(path);
         }
+        // Отказ быстрых правок — тоже ответ: без него вызвавший ждал бы сигнала,
+        // которого уже не будет.
+        if (method == QLatin1String("textDocument/codeAction") ||
+            method == QLatin1String("codeAction/resolve") ||
+            method == QLatin1String("workspace/executeCommand")) {
+            const QString path = m_requestPaths.take(id);
+            m_requestVersions.remove(id);
+            const QVariantMap context = m_requestContexts.take(id);
+            const int line = context.value(QStringLiteral("line")).toInt();
+            const int character = context.value(QStringLiteral("character")).toInt();
+            const QString message = error.value(QStringLiteral("message")).toString();
+            if (method == QLatin1String("textDocument/codeAction")) {
+                emit codeActionsResult(path, line, character, QVariantList{});
+            } else {
+                QVariantMap out;
+                out.insert(QStringLiteral("available"), false);
+                out.insert(QStringLiteral("message"),
+                           QStringLiteral("%1: %2").arg(method, message));
+                emit codeActionEditResult(path, line, character, out);
+            }
+        }
         return;
     }
 
@@ -1265,6 +1451,11 @@ void LspClient::handleResponse(const QJsonObject &response)
         handleRenameResponse(id, resultValue);
     } else if (method == QLatin1String("textDocument/rangeFormatting")) {
         handleRangeFormattingResponse(id, resultValue);
+    } else if (method == QLatin1String("textDocument/codeAction")) {
+        handleCodeActionsResponse(id, resultValue);
+    } else if (method == QLatin1String("codeAction/resolve") ||
+               method == QLatin1String("workspace/executeCommand")) {
+        handleCodeActionEditResponse(id, method, resultValue);
     } else if (method == QLatin1String("textDocument/diagnostic")) {
         handleDiagnosticsResponse(id, resultValue);
     }
@@ -1328,11 +1519,20 @@ void LspClient::handleInitializeResult(const QJsonObject &result)
     m_renameProvider = providerEnabled(capabilities.value(QStringLiteral("renameProvider")));
     m_rangeFormattingProvider = providerEnabled(
         capabilities.value(QStringLiteral("documentRangeFormattingProvider")));
+    // Быстрые правки: provider — bool или объект с resolveProvider (у clangd
+    // объект: правки приходят сразу с edit, resolve нужен чужим серверам).
+    const QJsonValue codeAction = capabilities.value(QStringLiteral("codeActionProvider"));
+    m_codeActionProvider = providerEnabled(codeAction);
+    m_codeActionResolve = codeAction.toObject().value(QStringLiteral("resolveProvider")).toBool();
+    m_executeCommandProvider =
+        providerEnabled(capabilities.value(QStringLiteral("executeCommandProvider")));
 
-    qInfo("[INFO] LSP %s sync=%s delta=%s refs=%d pullDiag=%d sig=%d inlay=%d",
+    qInfo("[INFO] LSP %s sync=%s delta=%s refs=%d pullDiag=%d sig=%d inlay=%d "
+          "codeAction=%d resolve=%d exec=%d",
           qUtf8Printable(m_config.languageId), m_syncKind == 2 ? "incremental" : "full",
-          m_semanticDelta ? "yes" : "no", int(m_referencesProvider),
-          int(m_pullDiagnostics), int(m_signatureHelpProvider), int(m_inlayHintProvider));
+          m_semanticDelta ? "yes" : "no", int(m_referencesProvider), int(m_pullDiagnostics),
+          int(m_signatureHelpProvider), int(m_inlayHintProvider), int(m_codeActionProvider),
+          int(m_codeActionResolve), int(m_executeCommandProvider));
 }
 
 void LspClient::handleNotification(const QJsonObject &notification)
@@ -1703,6 +1903,74 @@ void LspClient::handleRangeFormattingResponse(int id, const QJsonValue &result)
     const QVariantList edits =
         result.isArray() ? textEditsFrom(result.toArray()) : QVariantList{};
     emit rangeFormattingResult(path, edits);
+}
+
+void LspClient::handleCodeActionsResponse(int id, const QJsonValue &result)
+{
+    const QString path = m_requestPaths.take(id);
+    const bool fresh = responseIsFresh(id, path);
+    m_requestVersions.remove(id);
+    if (path.isEmpty() || !fresh)
+        return;
+    const QVariantMap context = m_requestContexts.take(id);
+    const int line = context.value(QStringLiteral("line")).toInt();
+    const int character = context.value(QStringLiteral("character")).toInt();
+    if (!result.isArray()) {
+        // null — действий нет, это не ошибка.
+        m_codeActions.insert(codeActionKey(path, line, character), QVector<QJsonObject>{});
+        emit codeActionsResult(path, line, character, QVariantList{});
+        return;
+    }
+    QVector<QJsonObject> actions;
+    const QVariantList items = codeActionsFrom(result.toArray(), &actions);
+    m_codeActions.insert(codeActionKey(path, line, character), actions);
+    qInfo("[INFO] LSP %s codeActions=%d file=%s", qUtf8Printable(m_config.languageId),
+          int(items.size()), qUtf8Printable(QFileInfo(path).fileName()));
+    emit codeActionsResult(path, line, character, items);
+}
+
+void LspClient::handleCodeActionEditResponse(int id, const QString &method,
+                                             const QJsonValue &result)
+{
+    const QString path = m_requestPaths.take(id);
+    const bool fresh = responseIsFresh(id, path);
+    m_requestVersions.remove(id);
+    if (path.isEmpty() || !fresh)
+        return;
+    const QVariantMap context = m_requestContexts.take(id);
+    const int line = context.value(QStringLiteral("line")).toInt();
+    const int character = context.value(QStringLiteral("character")).toInt();
+
+    if (method == QLatin1String("codeAction/resolve")) {
+        const QJsonObject action = result.toObject();
+        if (!action.contains(QStringLiteral("edit"))) {
+            QVariantMap out;
+            out.insert(QStringLiteral("available"), false);
+            out.insert(QStringLiteral("message"),
+                       QStringLiteral("сервер не досказал правок по codeAction/resolve"));
+            emit codeActionEditResult(path, line, character, out);
+            return;
+        }
+        // Второй заход уже без resolve: сервер без edit-а зациклил бы нас.
+        sendCodeActionEdit(path, line, character, action, /*allowResolve=*/false);
+        return;
+    }
+
+    // workspace/executeCommand: ответ — WorkspaceEdit или null (сервер сделал
+    // всё сам, править файлы нечего).
+    const QJsonObject object = result.toObject();
+    if (result.isObject() && (object.contains(QStringLiteral("changes")) ||
+                              object.contains(QStringLiteral("documentChanges")))) {
+        emit codeActionEditResult(path, line, character, workspaceEditFrom(result));
+        return;
+    }
+    QVariantMap out;
+    out.insert(QStringLiteral("available"), false);
+    out.insert(QStringLiteral("applied"), true);
+    out.insert(QStringLiteral("message"),
+               QStringLiteral("сервер выполнил команду %1: файлы не изменились")
+                   .arg(context.value(QStringLiteral("command")).toString()));
+    emit codeActionEditResult(path, line, character, out);
 }
 
 void LspClient::onProcessError(QProcess::ProcessError error)

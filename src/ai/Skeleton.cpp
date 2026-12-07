@@ -15,13 +15,22 @@ const TSLanguage *tree_sitter_cpp(void);
 const TSLanguage *tree_sitter_javascript(void);
 const TSLanguage *tree_sitter_python(void);
 const TSLanguage *tree_sitter_qmljs(void);
+const TSLanguage *tree_sitter_typescript(void);
+const TSLanguage *tree_sitter_tsx(void);
 }
 #endif
 
 namespace Skeleton {
 namespace {
 
-enum class Lang { None, Cpp, C, Qml, Js, Py };
+enum class Lang { None, Cpp, C, Qml, Js, Ts, Tsx, Py };
+
+// JS-подобные языки: у них нет деклараторов и одинаковые имена узлов объявлений
+// (function_declaration, lexical_declaration, export_statement).
+bool jsLike(Lang lang)
+{
+    return lang == Lang::Js || lang == Lang::Ts || lang == Lang::Tsx;
+}
 
 Lang langForExt(const QString &ext)
 {
@@ -36,8 +45,15 @@ Lang langForExt(const QString &ext)
         return Lang::C;
     if (ext == QLatin1String("qml"))
         return Lang::Qml;
-    if (ext == QLatin1String("js") || ext == QLatin1String("mjs"))
+    if (ext == QLatin1String("js") || ext == QLatin1String("mjs")
+        || ext == QLatin1String("cjs") || ext == QLatin1String("jsx"))
         return Lang::Js;
+    // TypeScript и TSX — разные грамматики: TSX понимает JSX-разметку.
+    if (ext == QLatin1String("ts") || ext == QLatin1String("mts")
+        || ext == QLatin1String("cts"))
+        return Lang::Ts;
+    if (ext == QLatin1String("tsx"))
+        return Lang::Tsx;
     if (ext == QLatin1String("py"))
         return Lang::Py;
     return Lang::None;
@@ -55,6 +71,10 @@ const TSLanguage *languageFor(Lang lang)
         return tree_sitter_qmljs();
     case Lang::Js:
         return tree_sitter_javascript();
+    case Lang::Ts:
+        return tree_sitter_typescript();
+    case Lang::Tsx:
+        return tree_sitter_tsx();
     case Lang::Py:
         return tree_sitter_python();
     case Lang::None:
@@ -135,13 +155,28 @@ Rule ruleFor(Lang lang, SV type, SV parent)
         break;
 
     case Lang::Js:
+    case Lang::Ts:
+    case Lang::Tsx:
+        // Общие узлы JS и TS: объявления функций и методов.
         if (is(type, "function_declaration") || is(type, "generator_function_declaration")
             || is(type, "method_definition"))
             return {Act::ShowHead, "body"};
-        if (is(type, "class_declaration"))
+        if (is(type, "class_declaration") || is(type, "abstract_class_declaration"))
             return {Act::ShowDescend, "body"};
         if (is(type, "export_statement"))
             return {Act::Wrap, nullptr};
+        // Только TypeScript: типы, интерфейсы, перечисления, пространства имён.
+        // У этих узлов нет общих имён с JS, так что проверки безопасны для обоих.
+        if (is(type, "interface_declaration") || is(type, "enum_declaration")
+            || is(type, "internal_module") || is(type, "module"))
+            return {Act::ShowDescend, "body"};
+        if (is(type, "type_alias_declaration") || is(type, "function_signature")
+            || is(type, "method_signature") || is(type, "property_signature")
+            || is(type, "public_field_definition"))
+            return {Act::Show, nullptr};
+        // declare-объявления (declare module, declare function) — внутрь.
+        if (is(type, "ambient_declaration"))
+            return {Act::Descend, nullptr};
         // Объявление переменной показывается, только если значение — функция
         // (проверяется в visit): иначе скелет забьётся константами.
         if (is(type, "lexical_declaration") || is(type, "variable_declaration"))
@@ -347,7 +382,7 @@ void visit(Builder &b, TSNode node, const char *parentType, const QString &prefi
     case Act::Show:
     case Act::ShowHead:
     case Act::ShowDescend: {
-        if (b.lang == Lang::Js
+        if (jsLike(b.lang)
             && (is(type, "lexical_declaration") || is(type, "variable_declaration"))
             && !containsFunctionValue(node, 5))
             return;

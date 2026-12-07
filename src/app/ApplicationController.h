@@ -13,6 +13,8 @@
 #include "project/FileTreeModel.h"
 #include "project/ProjectReplace.h"
 #include "project/ProjectSearchModel.h"
+#include "node/NodeRunner.h"
+#include "python/PythonRunner.h"
 
 class LspManager;
 class QFileSystemWatcher;
@@ -41,6 +43,16 @@ class ApplicationController : public QObject
     // Есть что откатывать: журнал последней замены по проекту не пуст.
     // Кнопка «Отменить» в панели поиска видна только при нём.
     Q_PROPERTY(bool canUndoReplace READ canUndoReplace NOTIFY canUndoReplaceChanged)
+    // Запуск Python-инструментов: вывод, упавшие тесты, командная строка.
+    Q_PROPERTY(PythonRunner *python READ python CONSTANT)
+    // Запуск через node: те же свойства, что у PythonRunner, — панель «Вывод»
+    // показывает тот раннер, который запускался последним.
+    Q_PROPERTY(NodeRunner *node READ node CONSTANT)
+    Q_PROPERTY(QObject *activeRunner READ activeRunner NOTIFY activeRunnerChanged)
+    // В панели «Вывод» сейчас node: у него нет pytest/ruff — кнопки панели
+    // прячутся. Отдельное свойство, а не сравнение указателей в QML: так
+    // панель не зависит от того, как QML сравнивает свойства разных типов.
+    Q_PROPERTY(bool nodeRunnerActive READ nodeRunnerActive NOTIFY activeRunnerChanged)
 
 public:
     explicit ApplicationController(QObject *parent = nullptr);
@@ -55,8 +67,17 @@ public:
     int tabCount() const { return m_documents->count(); }
     int activeIndex() const { return m_activeIndex; }
     QString statusText() const { return m_statusText; }
-    QString activeFileName() const { return m_activeDocument ? m_activeDocument->fileName() : QString(); }
+    QString activeFileName() const
+    {
+        return m_activeDocument ? m_activeDocument->fileName() : QString();
+    }
     bool canUndoReplace() const { return !m_replaceUndo.isEmpty(); }
+    PythonRunner *python() const { return m_python; }
+    NodeRunner *node() const { return m_node; }
+    // Раннер, чей вывод сейчас в панели: последний запущенный. QObject, а не
+    // общий базовый класс: панель читает одинаковые свойства у обоих.
+    QObject *activeRunner() const { return m_activeRunner; }
+    bool nodeRunnerActive() const { return m_activeRunner == m_node; }
 
     Q_INVOKABLE void openFile(const QUrl &url);
     Q_INVOKABLE void openPath(const QString &path);
@@ -70,6 +91,29 @@ public:
     Q_INVOKABLE bool save();
     Q_INVOKABLE bool saveAs(const QUrl &url);
     Q_INVOKABLE void quitApplication();
+
+    // --- Python: интерпретатор, запуск, тесты, линт/формат ---
+    // F5: активный файл. Сохранённость не требуется — запускается то, что на
+    // диске, поэтому перед запуском контроллер сам сохраняет вкладку.
+    Q_INVOKABLE void runActiveFile();
+    // Тесты: путь пустой — весь проект (pytest сам найдёт tests/ и pyproject).
+    Q_INVOKABLE void runTests(const QString &path = QString());
+    Q_INVOKABLE void lintActive();
+    Q_INVOKABLE void formatActive();
+    Q_INVOKABLE void stopPython();
+    // --- Node: запуск активного/указанного js-файла через node ---
+    // Отдельная точка входа: F5 разбирается по расширению, а этой кнопкой
+    // можно запустить .js, не переключая вкладку (и без автосохранения).
+    Q_INVOKABLE void runNodeFile();
+    // Остановить то, что запущено: панель одна на оба раннера.
+    Q_INVOKABLE void stopRun();
+    // Кандидаты в интерпретаторы: {path, version, source, exists}.
+    Q_INVOKABLE QVariantList pythonInterpreters() const;
+    Q_INVOKABLE QVariantMap pythonSettings() const;
+    // Сохранить выбор интерпретатора и аргументы pytest; применяется сразу:
+    // раннер и pylsp начинают работать с новым окружением.
+    Q_INVOKABLE bool savePythonSettings(const QVariantMap &values);
+    Q_INVOKABLE QString pythonSettingsPath() const;
 
     // Вопросы к языковому серверу про место в активном документе.
     // position — смещение в QTextDocument (то же, что cursorPosition в TextEdit);
@@ -106,21 +150,16 @@ public:
     // onlyPath — сузить область до одного файла (обычно активного документа),
     // пустой — весь текущий результат. Ключи ответа: rows (file, path, line,
     // count, before, after), skipped (что не тронуто и почему), files, total.
-    Q_INVOKABLE QVariantMap replacePreview(const QString &needle,
-                                           const QString &replacement,
-                                           bool caseSensitive = false,
-                                           bool wholeWord = false,
+    Q_INVOKABLE QVariantMap replacePreview(const QString &needle, const QString &replacement,
+                                           bool caseSensitive = false, bool wholeWord = false,
                                            bool regex = false,
                                            const QString &onlyPath = QString()) const;
     // Применение подтверждённого плана: атомарная запись (QSaveFile), сброс
     // индекса, перечитывание открытых вкладок, обновление git-статуса дерева.
     // Ключи ответа: files, replaced, failed, summary.
-    Q_INVOKABLE QVariantMap replaceInFound(const QString &needle,
-                                           const QString &replacement,
-                                           bool caseSensitive = false,
-                                           bool wholeWord = false,
-                                           bool regex = false,
-                                           const QString &onlyPath = QString());
+    Q_INVOKABLE QVariantMap replaceInFound(const QString &needle, const QString &replacement,
+                                           bool caseSensitive = false, bool wholeWord = false,
+                                           bool regex = false, const QString &onlyPath = QString());
     // Откат последней замены: возвращает на диск байты «до» (журнал живёт
     // в памяти сеанса — после перезапуска откатывать нечего). Файлы, которые
     // после замены изменили или которые открыты с несохранёнными правками,
@@ -155,6 +194,8 @@ signals:
     // не устарел ли ответ); пустой список — вариантов нет, попап закрывается.
     void completionReady(int position, const QVariantList &items);
     void canUndoReplaceChanged();
+    // В панели «Вывод» сменился раннер: сменился и текст/итог прогона.
+    void activeRunnerChanged();
 
 private:
     int indexOf(CodeDocument *doc) const;
@@ -172,6 +213,13 @@ private:
     QStringList dirtyPaths() const;
     // Связка документа с языковым сервером: открыть, следить за правками.
     void attachLsp(CodeDocument *document);
+    // Применить python.ini к раннеру и к pylsp: интерпретатор и аргументы
+    // тестов. Зовётся при смене проекта и после сохранения листа настроек.
+    void applyPythonSettings();
+    // Запомнить раннер, чей вывод показывать в панели (последний запущенный).
+    void setActiveRunner(QObject *runner);
+    // Запускает ли node это расширение (.js/.mjs/.cjs).
+    static bool isNodePath(const QString &path);
     // Наблюдение за файлом открытой вкладки. Правку «снаружи» (git checkout,
     // генератор, агент, другой редактор) иначе никто не замечал, и следующее
     // Ctrl+S молча откатывало бы чужую работу.
@@ -189,6 +237,11 @@ private:
     void applyDiagnostics(CodeDocument *document, const QVariantList &items);
 
     FileTreeModel *m_fileTree = nullptr;
+    // Python-инструменты: один процесс за раз, вывод — в нижнюю панель.
+    PythonRunner *m_python = nullptr;
+    // Node: тот же контракт, что у m_python, — вывод в ту же панель.
+    NodeRunner *m_node = nullptr;
+    QObject *m_activeRunner = nullptr;
     // Результаты поиска по проекту для панели Ctrl+Shift+F. Свой экземпляр на
     // контроллер: индекс общий (ProjectIndex), а строки и запрос — у панели.
     ProjectSearchModel *m_projectSearch = nullptr;

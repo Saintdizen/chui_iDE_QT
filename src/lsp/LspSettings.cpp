@@ -28,6 +28,28 @@ QString commandLine(const QStringList &arguments)
     }
     return parts.join(QLatin1Char(' '));
 }
+
+// Программа в корне проекта, из которого запускается сервер: локальная
+// установка npm кладёт бинарники в node_modules/.bin. Там лежат симлинки на .js
+// с шебангом (Unix) или обёртки .cmd/.exe (Windows) — отсюда суффиксы.
+QString localNodeProgram(const QString &program, const QString &root)
+{
+    if (root.isEmpty() || program.isEmpty())
+        return QString();
+    // Имя с путём — это уже выбор человека, по каталогам не ищем.
+    if (program.contains(QLatin1Char('/')) || program.contains(QLatin1Char('\\')))
+        return QString();
+    const QString bin = QDir(root).filePath(QStringLiteral("node_modules/.bin"));
+    const QStringList suffixes{QString(), QStringLiteral(".cmd"), QStringLiteral(".exe")};
+    for (const QString &suffix : suffixes) {
+        const QString path = QDir(bin).filePath(program + suffix);
+        const QFileInfo info(path);
+        // isFile важен: каталог тоже «исполняемый», если в него можно войти.
+        if (info.isFile() && info.isExecutable())
+            return path;
+    }
+    return QString();
+}
 } // namespace
 
 const QVector<LspLanguageDefaults> &lspDefaultLanguages()
@@ -35,13 +57,25 @@ const QVector<LspLanguageDefaults> &lspDefaultLanguages()
     // Тот же реестр, что был зашит в LspManager: расширение → язык → сервер.
     // Список программ — кандидаты (у clangd бывают варианты с суффиксом
     // версии, qmlls в Qt 6 ставится как qmlls6): берётся первая, которая есть.
+    // Порядок в списке — это и порядок предпочтения: сначала канонические
+    // имена без суффикса (их же подставляет лист настроек), потом версии от
+    // новой к старой — пакеты из дистрибутива ставят только `clangd-18`
+    // и симлинка `clangd` не делают.
+    // Языки: cpp, qml, python и четыре JS/TS-диалекта. Диалект — это languageId
+    // протокола, а не отдельный сервер: tsserver разбирает JSX и TSX только
+    // с languageId javascriptreact/typescriptreact, с иным — ругается на
+    // разметку. Поэтому одна программа typescript-language-server стоит
+    // в четырёх записях. Для остальных расширений сервера нет
+    // (lspLanguageForPath вернёт пустую строку).
     static const QVector<LspLanguageDefaults> entries = {
         {QStringLiteral("cpp"),
          QStringLiteral("C/C++"),
          {QStringLiteral("c"), QStringLiteral("h"), QStringLiteral("cc"), QStringLiteral("cpp"),
           QStringLiteral("cxx"), QStringLiteral("hpp"), QStringLiteral("hh"),
           QStringLiteral("hxx")},
-         {QStringLiteral("clangd")},
+         {QStringLiteral("clangd"), QStringLiteral("clangd-21"), QStringLiteral("clangd-20"),
+          QStringLiteral("clangd-19"), QStringLiteral("clangd-18"), QStringLiteral("clangd-17"),
+          QStringLiteral("clangd-16")},
          {}},
         {QStringLiteral("qml"),
          QStringLiteral("QML"),
@@ -55,17 +89,28 @@ const QVector<LspLanguageDefaults> &lspDefaultLanguages()
          {QStringLiteral("py"), QStringLiteral("pyw")},
          {QStringLiteral("pylsp")},
          {}},
+        // JS/TS: один сервер на четыре languageId (см. комментарий выше).
+        // --stdio — основной транспорт tsserver; node он берёт из PATH.
         {QStringLiteral("javascript"),
-         QStringLiteral("JavaScript/TypeScript"),
-         {QStringLiteral("js"), QStringLiteral("mjs"), QStringLiteral("cjs"),
-          QStringLiteral("ts"), QStringLiteral("tsx")},
+         QStringLiteral("JavaScript"),
+         {QStringLiteral("js"), QStringLiteral("mjs"), QStringLiteral("cjs")},
          {QStringLiteral("typescript-language-server")},
          {QStringLiteral("--stdio")}},
-        {QStringLiteral("rust"),
-         QStringLiteral("Rust"),
-         {QStringLiteral("rs")},
-         {QStringLiteral("rust-analyzer")},
-         {}},
+        {QStringLiteral("javascriptreact"),
+         QStringLiteral("JavaScript (JSX)"),
+         {QStringLiteral("jsx")},
+         {QStringLiteral("typescript-language-server")},
+         {QStringLiteral("--stdio")}},
+        {QStringLiteral("typescript"),
+         QStringLiteral("TypeScript"),
+         {QStringLiteral("ts"), QStringLiteral("mts"), QStringLiteral("cts")},
+         {QStringLiteral("typescript-language-server")},
+         {QStringLiteral("--stdio")}},
+        {QStringLiteral("typescriptreact"),
+         QStringLiteral("TypeScript (JSX)"),
+         {QStringLiteral("tsx")},
+         {QStringLiteral("typescript-language-server")},
+         {QStringLiteral("--stdio")}},
     };
     return entries;
 }
@@ -82,14 +127,69 @@ QString lspLanguageForPath(const QString &path)
     return QString();
 }
 
-bool lspProgramAvailable(const QString &program)
+bool lspProgramAvailable(const QString &program, const QString &root)
 {
     if (program.isEmpty())
         return false;
     // Путь проверяем напрямую: QStandardPaths ищет только имена в PATH.
-    if (program.contains(QLatin1Char('/')) || program.contains(QLatin1Char('\\')))
-        return QFileInfo(program).isExecutable();
+    if (program.contains(QLatin1Char('/')) || program.contains(QLatin1Char('\\'))) {
+        const QFileInfo info(program);
+        return info.isFile() && info.isExecutable();
+    }
+    if (!localNodeProgram(program, root).isEmpty())
+        return true;
     return !QStandardPaths::findExecutable(program).isEmpty();
+}
+
+QString lspResolveProgram(const QString &program, const QString &root)
+{
+    if (program.isEmpty())
+        return QString();
+    if (program.contains(QLatin1Char('/')) || program.contains(QLatin1Char('\\'))) {
+        const QFileInfo info(program);
+        return info.isFile() && info.isExecutable() ? program : QString();
+    }
+    const QString local = localNodeProgram(program, root);
+    if (!local.isEmpty())
+        return local;
+    return QStandardPaths::findExecutable(program);
+}
+
+bool lspTypeScriptInstalled(const QString &root)
+{
+    if (root.isEmpty())
+        return false;
+    // tsserver.js — точка входа сервера: наличие каталога пакета ничего не
+    // значит (недописанная установка оставляет пустой node_modules/typescript).
+    return QFileInfo(QDir(root).filePath(QStringLiteral("node_modules/typescript/lib/tsserver.js")))
+        .isFile();
+}
+
+QString lspInstallHint(const QString &language)
+{
+    // Подсказка только там, где установка не сводится к пакету дистрибутива:
+    // JS/TS ставятся npm, pylsp — pip.
+    if (language == QLatin1String("javascript") || language == QLatin1String("javascriptreact")
+        || language == QLatin1String("typescript")
+        || language == QLatin1String("typescriptreact")) {
+        return QStringLiteral("npm i -D typescript typescript-language-server");
+    }
+    if (language == QLatin1String("python"))
+        return QStringLiteral("pip install python-lsp-server");
+    return QString();
+}
+
+QStringList lspProgramCandidates(const LspServerSettings &server)
+{
+    for (const LspLanguageDefaults &defaults : lspDefaultLanguages()) {
+        if (defaults.language != server.language)
+            continue;
+        if (server.program.isEmpty() || server.program == defaults.programs.value(0))
+            return defaults.programs;
+        break;
+    }
+    // Языка нет в реестре или человек вписал своё — одна программа, как есть.
+    return server.program.isEmpty() ? QStringList() : QStringList{server.program};
 }
 
 QString LspSettings::filePath()

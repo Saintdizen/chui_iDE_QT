@@ -106,6 +106,14 @@ public:
     void requestRangeFormatting(const QString &path, int startLine, int startCharacter,
                                 int endLine, int endCharacter);
     bool supportsRangeFormatting(const QString &path);
+    // Быстрые правки к диагностике. Список — сигналом codeActions(), применение
+    // действия по номеру — requestApplyCodeAction(), результат — сигналом
+    // codeActionEdit(). diagnostics — те строки диагностики, что относятся к
+    // позиции: сервер выбирает действия по ним.
+    void requestCodeActions(const QString &path, int line, int character,
+                            const QVariantList &diagnostics = {});
+    void requestApplyCodeAction(const QString &path, int line, int character, int index);
+    bool supportsCodeActions(const QString &path);
 
     void stopAll();
 
@@ -139,8 +147,7 @@ signals:
     void definition(const QString &path, int line, int character, const QVariantList &locations);
     // Ссылки: {path, line, character, endLine, endCharacter}. Пустой список —
     // сервер ответил «нигде не используется», а не промолчал.
-    void references(const QString &path, int line, int character,
-                    const QVariantList &locations);
+    void references(const QString &path, int line, int character, const QVariantList &locations);
     // Варианты автодополнения: {label, detail, kind, kindName, sortText,
     // filterText, newText, edit, additionalEdits} — уже в порядке выдачи.
     void completion(const QString &path, int line, int character, const QVariantList &items);
@@ -157,6 +164,12 @@ signals:
     void rename(const QString &path, int line, int character, const QVariantMap &edit);
     // Форматирование диапазона: [{line, character, endLine, endCharacter, newText}].
     void rangeFormatting(const QString &path, const QVariantList &edits);
+    // Быстрые правки: [{index, title, kind, preferred, disabled, hasEdit, command}]
+    // (см. LspClient::codeActionsResult).
+    void codeActions(const QString &path, int line, int character, const QVariantList &actions);
+    // Результат применения действия: {available, message, files:[{path, edits}]};
+    // applied=true — сервер сделал всё командой сам (см. LspClient).
+    void codeActionEdit(const QString &path, int line, int character, const QVariantMap &edit);
     // Для статусбара: «clangd: 3 ошибки» и т.п. Решает вызывающий.
     void statusChanged(const QString &text);
 

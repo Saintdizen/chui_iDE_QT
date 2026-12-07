@@ -38,6 +38,13 @@ add_executable(chui_tests
     # Настройки серверов (lsp.ini): реестр языков, чтение и запись файла.
     ${CMAKE_SOURCE_DIR}/src/lsp/LspSettings.cpp
     ${CMAKE_SOURCE_DIR}/src/lsp/DiagnosticsModel.cpp
+    # Python: выбор интерпретатора (venv проекта, PATH) и разбор вывода pytest —
+    # файлы и строки, без запуска процессов и окна.
+    ${CMAKE_SOURCE_DIR}/src/python/PythonSettings.cpp
+    ${CMAKE_SOURCE_DIR}/src/python/PythonRunner.cpp
+    # Запуск js через node: та же панель «Вывод», что у Python. Проверяется
+    # настоящим процессом — с поиском node в PATH и без него.
+    ${CMAKE_SOURCE_DIR}/src/node/NodeRunner.cpp
     # Семантические токены ложатся в подсветку документа — проверяется по
     # форматам QTextLayout, а не глазами.
     ${CMAKE_SOURCE_DIR}/src/editor/CppHighlighter.cpp
@@ -68,6 +75,8 @@ target_include_directories(chui_tests PRIVATE
     ${CMAKE_SOURCE_DIR}/src/ai
     ${CMAKE_SOURCE_DIR}/src/project
     ${CMAKE_SOURCE_DIR}/src/lsp
+    ${CMAKE_SOURCE_DIR}/src/python
+    ${CMAKE_SOURCE_DIR}/src/node
     ${CMAKE_SOURCE_DIR}/src/editor
     ${CMAKE_SOURCE_DIR}/src/document
     ${CMAKE_SOURCE_DIR}/src/terminal

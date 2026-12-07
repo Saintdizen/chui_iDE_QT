@@ -169,6 +169,10 @@ constexpr int kFormatTimeoutMs = 3000;
 // за десятки миллисекунд; если он молчит (упал или не умеет) — отдаём то, что
 // уже накопилось в модели, а не держим шаг.
 constexpr int kDiagnosticsTimeoutMs = 3000;
+// Сколько агент ждёт список быстрых правок и правки выбранного действия.
+// Сервер отвечает быстро; молчание (сервер объявил codeAction, но не ответил)
+// не должно держать шаг.
+constexpr int kCodeActionTimeoutMs = 5000;
 constexpr int kCommandMaxTimeoutMs = 120000;
 
 // Оболочка, которой отдаётся команда инструмента. На Unix — /bin/sh -c
@@ -378,6 +382,12 @@ ChatController::ChatController(QObject *parent)
     m_diagTimer->setInterval(kDiagnosticsTimeoutMs);
     connect(m_diagTimer, &QTimer::timeout, this, &ChatController::timeoutPullDiagnostics);
 
+    // Быстрые правки: те же причины ждать не вечно — сервер может промолчать.
+    m_actionTimer = new QTimer(this);
+    m_actionTimer->setSingleShot(true);
+    m_actionTimer->setInterval(kCodeActionTimeoutMs);
+    connect(m_actionTimer, &QTimer::timeout, this, &ChatController::timeoutCodeAction);
+
     m_statusText = defaultStatus();
 }
 
@@ -414,6 +424,16 @@ void ChatController::setLsp(LspManager *lsp)
     connect(m_lsp, &LspManager::rangeFormatting, this,
             [this](const QString &path, const QVariantList &edits) {
                 finishFormat(path, edits);
+            });
+    // Быстрые правки: тем же сигналом ходит и панель «Проблемы» — по позиции
+    // и номеру поколения видно, наш это ответ или чужой.
+    connect(m_lsp, &LspManager::codeActions, this,
+            [this](const QString &path, int line, int character, const QVariantList &actions) {
+                finishCodeActions(path, line, character, actions);
+            });
+    connect(m_lsp, &LspManager::codeActionEdit, this,
+            [this](const QString &path, int line, int character, const QVariantMap &edit) {
+                finishCodeActionEdit(path, line, character, edit);
             });
     // Диагностика: тем же сигналом ходит и push редактора — вызов агента
     // завершает только ответ по файлу из m_diagPending (см. finishPullDiagnostics).
@@ -2836,6 +2856,219 @@ void ChatController::finishRename(const QString &path, int line, int character,
     }));
 }
 
+// code_action — быстрые правки, которые сервер предлагает к диагностике:
+// добавить #include, импорт, Q_OBJECT. Своими силами это угадывание: сервер
+// знает и вид ошибки, и что именно он умеет исправить.
+//
+// Два ответа подряд, как у rename: сначала список действий, затем правки
+// выбранного. Модель номеров не знает, поэтому вызов без index возвращает
+// список с номерами, а второй вызов (с index) применяет выбранное.
+void ChatController::startCodeAction(const QJsonObject &call, const QJsonObject &arguments)
+{
+    const QString path = arguments.value(QStringLiteral("path")).toString().trimmed();
+    // Строка и колонка — с 1, как у read_file и find_references.
+    const int line = arguments.value(QStringLiteral("line")).toInt(0);
+    const int character = qMax(1, arguments.value(QStringLiteral("character")).toInt(1));
+    const int index = arguments.value(QStringLiteral("index")).toInt(0);
+
+    bool inside = false;
+    const QString absolute = FileTools::resolveInProject(m_projectRoot, path, &inside);
+    if (!inside) {
+        completeCallAsync(call, QStringLiteral("путь вне проекта: %1").arg(path), 0, false);
+        return;
+    }
+    if (line <= 0) {
+        completeCallAsync(call, QStringLiteral("нужна строка с 1: у диагностики есть позиция"), 0,
+                          false);
+        return;
+    }
+    const QString relative = QDir(m_projectRoot).relativeFilePath(absolute);
+    if (!m_lsp || !m_lsp->prepareDocument(absolute)) {
+        completeCallAsync(
+            call,
+            QStringLiteral("%1: языкового сервера для файла нет — править вручную").arg(relative),
+            0, false);
+        return;
+    }
+    if (m_lsp->serverState(absolute) == QLatin1String("starting")) {
+        completeCallAsync(call,
+                          QStringLiteral("сервер ещё запускается: повтори вызов через пару секунд"),
+                          0, false);
+        return;
+    }
+    if (!m_lsp->supportsCodeActions(absolute)) {
+        completeCallAsync(call, QStringLiteral("%1: сервер не умеет быстрые правки").arg(relative),
+                          0, false);
+        return;
+    }
+
+    // Диагностика этой строки: по ней сервер выбирает действия (без неё многие
+    // отвечают пустым списком). Модель хранит строки панели, а сервер ждёт
+    // LSP-диагностику — переводим диапазон в его форму.
+    QVariantList diagnostics;
+    if (m_diagnostics) {
+        const QVariantList local = m_diagnostics->diagnosticsFor(absolute);
+        for (const QVariant &entry : local) {
+            const QVariantMap map = entry.toMap();
+            if (map.value(QStringLiteral("line")).toInt() != line - 1)
+                continue;
+            QVariantMap item;
+            item.insert(
+                QStringLiteral("range"),
+                QVariantMap{
+                    {QStringLiteral("start"),
+                     QVariantMap{
+                         {QStringLiteral("line"), map.value(QStringLiteral("line"))},
+                         {QStringLiteral("character"), map.value(QStringLiteral("character"))}}},
+                    {QStringLiteral("end"),
+                     QVariantMap{{QStringLiteral("line"), map.value(QStringLiteral("endLine"))},
+                                 {QStringLiteral("character"),
+                                  map.value(QStringLiteral("endCharacter"))}}}});
+            item.insert(QStringLiteral("severity"), map.value(QStringLiteral("severity")));
+            item.insert(QStringLiteral("message"), map.value(QStringLiteral("message")));
+            if (!map.value(QStringLiteral("source")).toString().isEmpty())
+                item.insert(QStringLiteral("source"), map.value(QStringLiteral("source")));
+            diagnostics.append(item);
+        }
+    }
+
+    m_actionCall = call;
+    m_actionPath = absolute;
+    m_actionLine = line - 1;
+    m_actionCharacter = character - 1;
+    m_actionIndex = index;
+    m_actionApplied = false;
+    m_actionSeq = ++m_toolSeq;
+    m_actionTimer->start();
+    m_lsp->requestCodeActions(absolute, m_actionLine, m_actionCharacter, diagnostics);
+}
+
+void ChatController::finishCodeActions(const QString &path, int line, int character,
+                                       const QVariantList &actions)
+{
+    if (m_actionCall.isEmpty() || !m_busy || m_actionApplied || m_actionSeq != m_toolSeq)
+        return;
+    // Чужой ответ (этим сигналом может пользоваться и редактор) вызов не завершает.
+    if (path != m_actionPath || line != m_actionLine || character != m_actionCharacter)
+        return;
+
+    const QString relative = QDir(m_projectRoot).relativeFilePath(path);
+    if (m_actionIndex <= 0) {
+        m_actionTimer->stop();
+        const QJsonObject call = m_actionCall;
+        m_actionCall = QJsonObject();
+        const int elapsedMs = int(m_toolClock.elapsed());
+        if (actions.isEmpty()) {
+            completeCallAsync(call,
+                              QStringLiteral("%1:%2 — сервер не предложил быстрых правок")
+                                  .arg(relative)
+                                  .arg(m_actionLine + 1),
+                              elapsedMs, false);
+            return;
+        }
+        QStringList lines;
+        for (const QVariant &entry : actions) {
+            const QVariantMap map = entry.toMap();
+            QString text = QStringLiteral("%1. %2")
+                               .arg(map.value(QStringLiteral("index")).toInt())
+                               .arg(map.value(QStringLiteral("title")).toString());
+            const QString kind = map.value(QStringLiteral("kind")).toString();
+            if (!kind.isEmpty())
+                text += QStringLiteral(" [%1]").arg(kind);
+            const QString disabled = map.value(QStringLiteral("disabled")).toString();
+            if (!disabled.isEmpty())
+                text += QStringLiteral(" — недоступно: %1").arg(disabled);
+            lines.append(text);
+        }
+        completeCallAsync(call,
+                          QStringLiteral("%1:%2 — быстрые правки:\n%3\n"
+                                         "повтори вызов с index, чтобы применить выбранное")
+                              .arg(relative)
+                              .arg(m_actionLine + 1)
+                              .arg(lines.join(QLatin1Char('\n'))),
+                          elapsedMs, true);
+        return;
+    }
+
+    // Номер выбран — просим сами правки. m_actionApplied отличает ответ
+    // применения от списка: сигналы разные, а проверка позиции у них общая.
+    m_actionApplied = true;
+    m_actionTimer->start();
+    m_lsp->requestApplyCodeAction(m_actionPath, m_actionLine, m_actionCharacter, m_actionIndex);
+}
+
+void ChatController::finishCodeActionEdit(const QString &path, int line, int character,
+                                          const QVariantMap &edit)
+{
+    if (m_actionCall.isEmpty() || !m_busy || !m_actionApplied || m_actionSeq != m_toolSeq)
+        return;
+    if (path != m_actionPath || line != m_actionLine || character != m_actionCharacter)
+        return;
+
+    m_actionTimer->stop();
+    const QJsonObject call = m_actionCall;
+    m_actionCall = QJsonObject();
+    m_actionApplied = false;
+
+    const QString relative = QDir(m_projectRoot).relativeFilePath(path);
+    if (!edit.value(QStringLiteral("available")).toBool()) {
+        QString message = edit.value(QStringLiteral("message")).toString();
+        if (message.isEmpty())
+            message = QStringLiteral("сервер не вернул правок");
+        completeCallAsync(call, QStringLiteral("%1: %2").arg(relative, message),
+                          int(m_toolClock.elapsed()), false);
+        return;
+    }
+
+    const QVariantList files = edit.value(QStringLiteral("files")).toList();
+    // Сервер выполнил команду сам (executeCommand вернул null): править файлы
+    // нечего, но действие состоялось.
+    if (files.isEmpty()) {
+        QString message = edit.value(QStringLiteral("message")).toString();
+        if (message.isEmpty())
+            message = QStringLiteral("сервер выполнил действие сам");
+        completeCallAsync(call, QStringLiteral("%1: %2").arg(relative, message),
+                          int(m_toolClock.elapsed()), true);
+        return;
+    }
+
+    // Правки пишутся тем же путём, что переименование: проверка диапазонов,
+    // QSaveFile, отпечатки в журнал чтения — в пуле агента.
+    FileTools::Context context{m_projectRoot, m_settings.access};
+    context.readStamps = m_readStamps;
+
+    auto *watcher = new QFutureWatcher<FileTools::Result>(this);
+    connect(watcher, &QFutureWatcher<FileTools::Result>::finished, this, [this, watcher, call] {
+        const FileTools::Result result = watcher->result();
+        watcher->deleteLater();
+        // Запись могла состояться и у отменённого вызова: журнал чтения
+        // обновляем до проверки состояния.
+        mergeReadStamps(result.stamps, !result.stamps.isEmpty());
+        const int elapsedMs = int(m_toolClock.elapsed());
+        qInfo("[INFO] TOOL code_action ok=%d %dms", int(result.ok), elapsedMs);
+        if (!m_busy)
+            return;
+        completeCallAsync(call, result.output, elapsedMs, result.ok);
+    });
+    watcher->setFuture(QtConcurrent::run(
+        m_agentPool, [context, files]() { return FileTools::applyServerEdits(context, files); }));
+}
+
+// Сервер не ответил за kCodeActionTimeoutMs: вызов завершается без правки —
+// иначе шаг агента висел бы на промолчавшем сервере.
+void ChatController::timeoutCodeAction()
+{
+    if (m_actionCall.isEmpty())
+        return;
+    const QJsonObject call = m_actionCall;
+    m_actionCall = QJsonObject();
+    m_actionApplied = false;
+    completeCallAsync(
+        call,
+        QStringLiteral("быстрые правки: сервер не ответил за %1 мс").arg(kCodeActionTimeoutMs),
+        int(m_toolClock.elapsed()), false);
+}
+
 // Файловые инструменты считаются в пуле потоков, а не в UI-потоке: search_text
 // обходит тысячи файлов, read_file читает мегабайты — синхронный вызов замирал
 // бы на всё это время. Шаговый цикл продолжается из finished, как и у run_command.
@@ -2890,11 +3123,10 @@ void ChatController::startFileTool(const QJsonObject &call, const QString &name,
         // это умеет): после чужого форматтера дословный find в следующем
         // edit_file перестал бы совпадать. Вызов тогда завершается из
         // finishFormat, а не здесь.
-        if ((toolName == QLatin1String("edit_file")
-             || toolName == QLatin1String("write_file"))
-            && outcome.ok
-            && startFormatAfterEdit(call, outcome.output, outcome.stampPath,
-                                    outcome.changeStartLine, outcome.changeEndLine)) {
+        if ((toolName == QLatin1String("edit_file") || toolName == QLatin1String("write_file")) &&
+            outcome.ok &&
+            startFormatAfterEdit(call, outcome.output, outcome.stampPath, outcome.changeStartLine,
+                                 outcome.changeEndLine)) {
             return;
         }
         completeCall(call, outcome.output, outcome.feed, elapsedMs, outcome.ok);
@@ -2912,10 +3144,8 @@ void ChatController::startFileTool(const QJsonObject &call, const QString &name,
 void ChatController::completeCall(const QJsonObject &call, const QString &output,
                                   const ToolFeed &feed, int elapsedMs, bool ok)
 {
-    const QString name = call.value(QStringLiteral("function"))
-                             .toObject()
-                             .value(QStringLiteral("name"))
-                             .toString();
+    const QString name =
+        call.value(QStringLiteral("function")).toObject().value(QStringLiteral("name")).toString();
     // Шум команды снимаем ДО потолка: иначе повторы съели бы бюджет, а полезное
     // в конец уже не влезло бы (см. ContextBudget::compactCommandOutput).
     const QString content = clipForModel(compactToolOutput(name, output));
@@ -2933,10 +3163,8 @@ void ChatController::completeCall(const QJsonObject &call, const QString &output
 void ChatController::completeCallAsync(const QJsonObject &call, const QString &output,
                                        int elapsedMs, bool ok)
 {
-    const QString name = call.value(QStringLiteral("function"))
-                             .toObject()
-                             .value(QStringLiteral("name"))
-                             .toString();
+    const QString name =
+        call.value(QStringLiteral("function")).toObject().value(QStringLiteral("name")).toString();
     const QString content = clipForModel(compactToolOutput(name, output));
     m_stepMessages.append(QJsonObject{
         {QStringLiteral("role"), QStringLiteral("tool")},
@@ -2952,8 +3180,8 @@ void ChatController::completeCallAsync(const QJsonObject &call, const QString &o
                 const ToolFeed feed = watcher->result();
                 watcher->deleteLater();
                 if (seq == m_toolSeq)
-                    appendToolCard(name.isEmpty() ? QStringLiteral("tool") : name, feed,
-                                   elapsedMs, ok);
+                    appendToolCard(name.isEmpty() ? QStringLiteral("tool") : name, feed, elapsedMs,
+                                   ok);
                 // Шаговый цикл продолжается только из finished: следующий вызов
                 // стартует после того, как карточка этого уже в ленте.
                 if (m_busy)
@@ -2990,7 +3218,7 @@ QString ChatController::commandRefusal(const QString &command, bool trusted) con
 }
 
 void ChatController::startCommand(const QString &command, const QJsonObject &call, int timeoutMs,
-                                 bool trusted)
+                                  bool trusted)
 {
     const QString refusal = commandRefusal(command, trusted);
     if (!refusal.isEmpty()) {
@@ -3195,8 +3423,7 @@ void ChatController::requestWeb(const QUrl &url, int hop)
     // честно говорит, кто пришёл.
     request.setHeader(QNetworkRequest::UserAgentHeader,
                       QStringLiteral("chui_iDE/1.0 (+agent web tools)"));
-    request.setRawHeader("Accept",
-                         "text/html,application/json;q=0.9,text/plain;q=0.8,*/*;q=0.5");
+    request.setRawHeader("Accept", "text/html,application/json;q=0.9,text/plain;q=0.8,*/*;q=0.5");
 
     // Таймер создаётся один раз; взводится он ниже и живёт весь вызов, включая
     // редиректы.
@@ -3381,9 +3608,8 @@ void ChatController::runNextCall()
     // Статус: имя вызова и цена запроса, который его попросил. Номер шага
     // сюда не входит: он есть в ленте (`ChatUsage::formatStep`), а строка
     // статусбара должна быть короткой (qml/StatusBar.qml).
-    const QString cost = m_stepUsage.isEmpty()
-                             ? QString()
-                             : QStringLiteral(" · %1 ток.").arg(m_stepUsage.total());
+    const QString cost =
+        m_stepUsage.isEmpty() ? QString() : QStringLiteral(" · %1 ток.").arg(m_stepUsage.total());
     setStatus(name + cost);
     m_toolClock.start();
 
@@ -3409,8 +3635,7 @@ void ChatController::runNextCall()
             bool inside = false;
             const QString absolute = FileTools::resolveInProject(m_projectRoot, path, &inside);
             if (!inside) {
-                completeCallAsync(call, QStringLiteral("путь вне проекта: %1").arg(path), 0,
-                                  false);
+                completeCallAsync(call, QStringLiteral("путь вне проекта: %1").arg(path), 0, false);
                 return;
             }
             QString relative = absolute;
@@ -3426,9 +3651,8 @@ void ChatController::runNextCall()
     if (name == QLatin1String("run_command")) {
         // Модель просит таймаут в секундах; больше потолка инструмента не даём.
         const int seconds = arguments.value(QStringLiteral("timeout_sec")).toInt(0);
-        const int timeoutMs = seconds > 0
-                                  ? qBound(1000, seconds * 1000, kCommandMaxTimeoutMs)
-                                  : kCommandDefaultTimeoutMs;
+        const int timeoutMs = seconds > 0 ? qBound(1000, seconds * 1000, kCommandMaxTimeoutMs)
+                                          : kCommandDefaultTimeoutMs;
         startCommand(arguments.value(QStringLiteral("command")).toString(), call, timeoutMs);
         return;
     }
@@ -3436,6 +3660,11 @@ void ChatController::runNextCall()
         // Срез модели считается здесь, в UI-потоке: ошибки уже пришли
         // push-ом, ждать сервер нечего.
         startDiagnostics(call, arguments);
+        return;
+    }
+    if (name == QLatin1String("code_action")) {
+        // Быстрые правки к диагностике: как у rename, два ответа сервера подряд.
+        startCodeAction(call, arguments);
         return;
     }
     if (name == QLatin1String("rename_symbol")) {

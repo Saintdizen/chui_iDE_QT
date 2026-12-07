@@ -109,8 +109,7 @@ void CodeDocument::reparseSyntax()
         return;
     const QString ext = QFileInfo(m_filePath).suffix().toLower();
     if (!Ast::supports(ext)) {
-        // Грамматики нет (Markdown, TypeScript, «Безымянный») — остаются
-        // правила-регексы.
+        // Грамматики нет (Markdown, «Безымянный») — остаются правила-регексы.
         m_astSession.reset();
         m_highlighter->clearAstTokens();
         return;

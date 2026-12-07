@@ -149,6 +149,13 @@ int main(int argc, char *argv[])
     // CHUI_DEBUG_LSP=1 — открыть лист «Языковые серверы»: строки листа
     // строятся из lsp.ini, и вёрстку в offscreen мышью не проверить.
     const bool debugLsp = qEnvironmentVariableIsSet("CHUI_DEBUG_LSP");
+    // CHUI_DEBUG_RUN=1 — открыть нижнюю панель «Вывод» (Python или node); =file
+    // или =tests — ещё и запустить активный файл / pytest: без этого путь
+    // контроллер → PythonRunner → панель в offscreen не проверить.
+    const QString debugRun = qEnvironmentVariable("CHUI_DEBUG_RUN");
+    // CHUI_DEBUG_PYTHON=1 — открыть лист настроек Python: строки списка
+    // интерпретаторов строятся по venv проекта, в offscreen мышью не проверить.
+    const bool debugPython = qEnvironmentVariableIsSet("CHUI_DEBUG_PYTHON");
     // CHUI_DEBUG_SESSION=1 — открыть окно «Информация о сессии» перед снимком:
     // строки окна собираются из настроек и ответа /user/balance, а в offscreen
     // кнопку в статусбаре мышью не нажать. Кнопка та же (openSessionInfo).
@@ -156,9 +163,9 @@ int main(int argc, char *argv[])
 
     // CHUI_DEBUG_SHOT=<файл.png>: снять окно после отрисовки и выйти — для
     // пиксельных проверок верстки без ручного скриншота.
-    if (qEnvironmentVariableIsSet("CHUI_DEBUG_SHOT") || debugMenu || debugCtx || debugQuit
-        || debugTerminal || !debugSearch.isEmpty() || !debugReplace.isEmpty() || debugProblems
-        || debugLsp || debugSession || debugTextMenu) {
+    if (qEnvironmentVariableIsSet("CHUI_DEBUG_SHOT") || debugMenu || debugCtx || debugQuit ||
+        debugTerminal || !debugSearch.isEmpty() || !debugReplace.isEmpty() || debugProblems ||
+        debugLsp || debugSession || debugTextMenu || !debugRun.isEmpty() || debugPython) {
         QString shotPath = qEnvironmentVariable("CHUI_DEBUG_SHOT");
         if (shotPath.isEmpty())
             shotPath = QStringLiteral("/tmp/chui_menu.png");
@@ -207,6 +214,32 @@ int main(int argc, char *argv[])
                 for (QObject *root : engine.rootObjects()) {
                     if (root->metaObject()->indexOfMethod("openLspSettings()") >= 0)
                         QMetaObject::invokeMethod(root, "openLspSettings");
+                }
+            });
+        }
+        if (!debugRun.isEmpty()) {
+            // Панель открывается свойством корня (то же, что делает
+            // toggleRun), а запуск идёт прямо в контроллер — тем же методом,
+            // каким его зовёт кнопка панели.
+            QTimer::singleShot(700, &app, [&engine]() {
+                for (QObject *root : engine.rootObjects())
+                    root->setProperty("runVisible", true);
+            });
+            if (debugRun == QLatin1String("file") || debugRun == QLatin1String("tests")) {
+                const bool tests = debugRun == QLatin1String("tests");
+                QTimer::singleShot(1200, &app, [&controller, tests]() {
+                    if (tests)
+                        controller.runTests(QString());
+                    else
+                        controller.runActiveFile();
+                });
+            }
+        }
+        if (debugPython) {
+            QTimer::singleShot(700, &app, [&engine]() {
+                for (QObject *root : engine.rootObjects()) {
+                    if (root->metaObject()->indexOfMethod("openPythonSettings()") >= 0)
+                        QMetaObject::invokeMethod(root, "openPythonSettings");
                 }
             });
         }

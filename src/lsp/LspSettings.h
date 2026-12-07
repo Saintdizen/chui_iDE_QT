@@ -16,7 +16,7 @@
 // Что известно про язык без настроек.
 struct LspLanguageDefaults
 {
-    QString language;        // cpp, qml, python, javascript, rust
+    QString language;        // cpp, qml, python, javascript, typescript, …
     QString title;           // подпись в листе настроек
     QStringList extensions;  // расширения без точки
     QStringList programs;    // кандидаты в PATH, первый найденный побеждает
@@ -28,8 +28,24 @@ const QVector<LspLanguageDefaults> &lspDefaultLanguages();
 // Язык сервера по расширению файла ("" — сервера нет).
 QString lspLanguageForPath(const QString &path);
 
-// Есть ли такая программа: имя ищется в PATH, путь проверяется напрямую.
-bool lspProgramAvailable(const QString &program);
+// Есть ли такая программа. Путь проверяется напрямую, имя ищется сначала
+// в <root>/node_modules/.bin (npm-пакет проекта в PATH не попадает — его
+// запускают только через npx), потом в PATH.
+bool lspProgramAvailable(const QString &program, const QString &root = QString());
+
+// Полный путь программы для запуска ("" — не найдена): правила те же, что
+// у lspProgramAvailable. Нужен менеджеру: локальный сервер из node_modules/.bin
+// запускается путём — именем его не найти.
+QString lspResolveProgram(const QString &program, const QString &root = QString());
+
+// Лежит ли в проекте пакет typescript (node_modules/typescript). tsserver живёт
+// в нём: typescript-language-server без пакета поднимается, но на первый же
+// запрос отвечает «Cannot find module 'typescript'».
+bool lspTypeScriptInstalled(const QString &root);
+
+// Что вписать в терминале, если сервера нет ("" — подсказки нет): у части
+// языков установка неочевидна, и лист настроек показывает команду.
+QString lspInstallHint(const QString &language);
 
 // Настройки одного языка. Пустая программа — «искать кандидатов из реестра»,
 // пустой корень — «корень проекта».
@@ -44,6 +60,13 @@ struct LspServerSettings
     QString initializationOptions;
     QString root;
 };
+
+// Что пробовать по порядку для этой записи настроек. load() подставляет в
+// program первого кандидата реестра, так что «в поле стоит clangd» ещё не
+// значит «человек выбрал именно clangd»: пока значение совпадает с реестром
+// (или поле пустое), пробуются все кандидаты — иначе clangd-18 из
+// дистрибутива не нашёлся бы никогда. Своё значение — ровно одна программа.
+QStringList lspProgramCandidates(const LspServerSettings &server);
 
 struct LspSettings
 {
