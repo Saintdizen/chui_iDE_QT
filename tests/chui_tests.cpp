@@ -23,6 +23,7 @@
 #include "ai/PromptOptions.h"
 #include "ai/Skeleton.h"
 #include "ai/ToolSchema.h"
+#include "ai/WebTools.h"
 #include "app/ClipboardHelper.h"
 #include "ast/AstTokens.h"
 #include "document/CodeDocument.h"
@@ -3470,16 +3471,55 @@ void TestContextBudget::commandOutputCapsLines()
 // тела запросов складывает для сверки. Так проверяются роли карточки
 // вопроса, очередь вызовов шага и то, что ответ (или таймаут) уходит модели
 // именно tool-сообщением с тем же tool_call_id.
+
+// Ответ подменённого сервера: тело плюс то, чем handleWebReply решает судьбу
+// вызова, — код ответа, Content-Type, Location и ошибка сети. Пока здесь было
+// одно тело со статусом 200, любая страница приходила «успехом», и правила
+// транспорта (шапка, отказ по коду, ручной редирект, потолок тела, обрыв по
+// ошибке) проверить было нечем.
+struct FakeReplySpec
+{
+    // Неявный конструктор от строки: ответы чата в тестах остаются одной
+    // строкой, а странице достаточно донабрать поля.
+    FakeReplySpec(const QString &body = QStringLiteral("{}"))
+        : body(body)
+    {
+    }
+
+    QString body;
+    int status = 200;
+    QString contentType;
+    // Абсолютный адрес следующего хопа (Location). Относительный не нужен:
+    // подмена не знает адреса запроса, а resolve проверяется живьём.
+    QString redirect;
+    QNetworkReply::NetworkError error = QNetworkReply::NoError;
+    // Текст ошибки: то, что в настоящем ответе приходит от сервера/DNS.
+    QString errorText = QStringLiteral("подмена транспорта: ошибка сети");
+};
+
 class FakeReply : public QNetworkReply
 {
 public:
-    explicit FakeReply(const QByteArray &body, QObject *parent = nullptr)
+    explicit FakeReply(const FakeReplySpec &spec, QObject *parent = nullptr)
         : QNetworkReply(parent)
     {
-        m_body.setData(body);
+        m_body.setData(spec.body.toUtf8());
         m_body.open(QIODevice::ReadOnly);
-        setAttribute(QNetworkRequest::HttpStatusCodeAttribute, 200);
+        setAttribute(QNetworkRequest::HttpStatusCodeAttribute, spec.status);
+        if (!spec.contentType.isEmpty())
+            setHeader(QNetworkRequest::ContentTypeHeader, spec.contentType);
+        if (!spec.redirect.isEmpty())
+            setAttribute(QNetworkRequest::RedirectionTargetAttribute, QUrl(spec.redirect));
         open(QIODevice::ReadOnly);
+        // Ошибку ставим после open() и до finished: open() сбрасывает текст
+        // ошибки, а handleWebReply читает error() и errorString() уже в
+        // обработчике. Текст — отдельно от кода: QNetworkReply::setError в этой
+        // версии Qt запоминает код, а строку нет, и errorString() начинает
+        // отдавать «Unknown error».
+        if (spec.error != QNetworkReply::NoError) {
+            setError(spec.error, spec.errorText);
+            setErrorString(spec.errorText);
+        }
         // finished — отложенно: контроллер успевает подключиться к сигналу.
         QMetaObject::invokeMethod(
             this,
@@ -3506,23 +3546,170 @@ private:
 class FakeNetwork : public QNetworkAccessManager
 {
 public:
-    // Ответы сервера по очереди: шаг 1, шаг 2, … Кончились — пустой объект
-    // (финального шага в тесте нет).
-    QStringList replies;
+    // Ответы сервера по очереди: шаг 1, страница, шаг 2, … Кончились — пустой
+    // объект (финального шага в тесте нет).
+    QVector<FakeReplySpec> replies;
     QVector<QByteArray> requests;
+    // Адреса запросов по порядку: по ним видно, куда именно пошёл web_fetch и
+    // какой хоп выбрал редирект (запрос чата при этом нулевой).
+    QVector<QUrl> urls;
 
 protected:
     QNetworkReply *createRequest(Operation operation, const QNetworkRequest &request,
                                  QIODevice *outgoingData = nullptr) override
     {
         Q_UNUSED(operation);
-        Q_UNUSED(request);
+        urls.append(request.url());
         requests.append(outgoingData ? outgoingData->readAll() : QByteArray());
-        const QByteArray body =
-            replies.isEmpty() ? QByteArrayLiteral("{}") : replies.takeFirst().toUtf8();
-        return new FakeReply(body, this);
+        const FakeReplySpec spec = replies.isEmpty() ? FakeReplySpec() : replies.takeFirst();
+        return new FakeReply(spec, this);
     }
 };
+
+// ── Сетевые инструменты: адрес, HTML, кодировка, Instant Answer ─────────────
+// Проверки без сети: транспорт живёт в ChatController, а здесь всё, что решает,
+// куда можно ходить и что из ответа увидит модель.
+class TestWebTools : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void checkUrlAllowsOnlyPublicHttp();
+    void htmlToTextKeepsTextAndDropsMarkup();
+    void decodeEntitiesIsSinglePass();
+    void decodeBodyPrefersBomAndMeta();
+    void formatPageHasHeaderAndClip();
+    void formatAnswerExplainsEmptyAnswer();
+    void formatAnswerReadsFieldsAndTopics();
+};
+
+void TestWebTools::checkUrlAllowsOnlyPublicHttp()
+{
+    QVERIFY(WebTools::checkUrl(QStringLiteral("https://doc.qt.io/qt-6/qurl.html")).isEmpty());
+    QVERIFY(WebTools::checkUrl(QStringLiteral("http://example.com:80/a?b=1")).isEmpty());
+    QVERIFY(WebTools::checkUrl(QStringLiteral("https://example.com./")).isEmpty());
+
+    // Не http(s): ftp, file и имя без схемы — отказ, а не «починю как получится».
+    for (const QString &bad : {QStringLiteral("file:///etc/passwd"),
+                               QStringLiteral("ftp://example.com/x"),
+                               QStringLiteral("example.com/page")}) {
+        QVERIFY2(!WebTools::checkUrl(bad).isEmpty(), qPrintable(bad));
+    }
+    // Локальные и приватные адреса: IDE не должна ходить ни в localhost, ни в
+    // облачные метаданные, ни в домашнюю сеть.
+    for (const QString &bad : {QStringLiteral("http://localhost:8080/"),
+                               QStringLiteral("http://sub.localhost/"),
+                               QStringLiteral("http://127.0.0.1/"),
+                               QStringLiteral("http://[::1]/"),
+                               QStringLiteral("http://10.1.2.3/"),
+                               QStringLiteral("http://192.168.1.1/"),
+                               QStringLiteral("http://169.254.169.254/latest/meta-data/")}) {
+        QVERIFY2(!WebTools::checkUrl(bad).isEmpty(), qPrintable(bad));
+    }
+    // Логин в URL — это пароль в открытом виде, нестандартный порт — обход
+    // «только веб».
+    QVERIFY(!WebTools::checkUrl(QStringLiteral("https://user:pass@example.com/")).isEmpty());
+    QVERIFY(!WebTools::checkUrl(QStringLiteral("http://example.com:22/")).isEmpty());
+
+    // Хвостовая точка — тот же хост: «localhost.» остаётся loopback.
+    QVERIFY(WebTools::isLocalHost(QStringLiteral("LOCALHOST.")));
+    QVERIFY(!WebTools::isLocalHost(QStringLiteral("example.com")));
+}
+
+void TestWebTools::htmlToTextKeepsTextAndDropsMarkup()
+{
+    const QString html = QStringLiteral(
+        "<!doctype html><html><head><title>Страница</title><style>.a{color:red}</style></head>"
+        "<body><h1>Заголовок</h1><p>Первый   абзац &amp; <b>жирный</b>.</p>"
+        "<script>var x = '<p>не текст</p>';</script><p>Второй</p></body></html>");
+    const QString text = WebTools::htmlToText(html);
+    QVERIFY(text.contains(QStringLiteral("Заголовок")));
+    QVERIFY2(text.contains(QStringLiteral("Первый абзац & жирный.")), qPrintable(text));
+    QVERIFY(text.contains(QStringLiteral("Второй")));
+    // Скрипты, стили и <head> — не текст страницы.
+    QVERIFY(!text.contains(QStringLiteral("var x")));
+    QVERIFY(!text.contains(QStringLiteral("color:red")));
+    QVERIFY(!text.contains(QStringLiteral("<p>")));
+    // Блочные теги — границы абзацев, а не одна склеенная строка.
+    QVERIFY(text.contains(QStringLiteral("Заголовок\n")));
+}
+
+void TestWebTools::decodeEntitiesIsSinglePass()
+{
+    // «&amp;lt;» — это «&lt;», как его увидел автор страницы, а не «<».
+    QCOMPARE(WebTools::decodeEntities(QStringLiteral("&amp;lt; &quot;x&quot;")),
+             QStringLiteral("&lt; \"x\""));
+    QCOMPARE(WebTools::decodeEntities(QStringLiteral("&#39;&#x41;&#1055;")),
+             QStringLiteral("'AП"));
+    // Неизвестное имя остаётся как есть: пусть модель увидит странность.
+    QCOMPARE(WebTools::decodeEntities(QStringLiteral("&unknown;")),
+             QStringLiteral("&unknown;"));
+}
+
+void TestWebTools::decodeBodyPrefersBomAndMeta()
+{
+    // BOM важнее заголовка: сервер с charset=iso-8859-1 отдал UTF-8.
+    const QByteArray bom = QByteArrayLiteral("\xEF\xBB\xBF") + QStringLiteral("Привет").toUtf8();
+    QCOMPARE(WebTools::decodeBody(bom, QStringLiteral("text/html; charset=iso-8859-1")),
+             QStringLiteral("Привет"));
+    // Без BOM и без заголовка кодировка берётся из <meta charset>.
+    const QByteArray meta = QStringLiteral("<meta charset=\"utf-8\"><p>тест</p>").toUtf8();
+    QCOMPARE(WebTools::decodeBody(meta, QString()),
+             QStringLiteral("<meta charset=\"utf-8\"><p>тест</p>"));
+}
+
+void TestWebTools::formatPageHasHeaderAndClip()
+{
+    const QString body(WebTools::kFetchTextLimit * 2, QLatin1Char('x'));
+    const QString page = WebTools::formatPage(QUrl(QStringLiteral("https://example.com/a")), 200,
+                                              QStringLiteral("text/html"), 2048, false, body);
+    QVERIFY(page.startsWith(QStringLiteral("url: https://example.com/a")));
+    QVERIFY(page.contains(QStringLiteral("http: 200")));
+    QVERIFY(page.contains(QStringLiteral("тип: text/html")));
+    QVERIFY(page.contains(QStringLiteral("2.0 КБ")));
+    QVERIFY(page.contains(QStringLiteral("ответ обрезан")));
+    QVERIFY(page.size() < body.size());
+
+    // Пустая страница — честный текст, а не пустота: модель должна понять, что
+    // содержимого там нет, и не гадать по обрывку.
+    const QString empty = WebTools::formatPage(QUrl(QStringLiteral("https://example.com/b")), 200,
+                                               QString(), 0, true, QString());
+    QVERIFY(empty.contains(QStringLiteral("пустой текст")));
+    QVERIFY(empty.contains(QStringLiteral("тело обрезано")));
+}
+
+void TestWebTools::formatAnswerExplainsEmptyAnswer()
+{
+    const QString answer = WebTools::formatAnswer(QStringLiteral("qt6"), QJsonObject());
+    QVERIFY(answer.contains(QStringLiteral("мгновенного ответа нет")));
+    // Иначе модель решит, что страниц в интернете не существует.
+    QVERIFY(answer.contains(QStringLiteral("web_fetch")));
+}
+
+void TestWebTools::formatAnswerReadsFieldsAndTopics()
+{
+    const QJsonObject flat{
+        {QStringLiteral("Text"), QStringLiteral("Qt Creator")},
+        {QStringLiteral("FirstURL"), QStringLiteral("https://ru.wikipedia.org/wiki/Qt_Creator")}};
+    // Вторая форма RelatedTopics — группа с вложенным Topics.
+    const QJsonObject nested{
+        {QStringLiteral("Text"), QStringLiteral("QML")},
+        {QStringLiteral("FirstURL"), QStringLiteral("https://doc.qt.io/qml")}};
+    const QJsonObject group{
+        {QStringLiteral("Topics"), QJsonArray{nested}}};
+
+    const QJsonObject root{
+        {QStringLiteral("Heading"), QStringLiteral("Qt")},
+        {QStringLiteral("AbstractText"), QStringLiteral("Кроссплатформенный фреймворк.")},
+        {QStringLiteral("AbstractURL"), QStringLiteral("https://ru.wikipedia.org/wiki/Qt")},
+        {QStringLiteral("RelatedTopics"), QJsonArray{flat, group}}};
+    const QString text = WebTools::formatAnswer(QStringLiteral("qt"), root);
+    QVERIFY(text.contains(QStringLiteral("тема: Qt")));
+    QVERIFY(text.contains(QStringLiteral("кратко: Кроссплатформенный фреймворк.")));
+    QVERIFY(text.contains(QStringLiteral("источник: https://ru.wikipedia.org/wiki/Qt")));
+    QVERIFY(text.contains(QStringLiteral("Qt Creator")));
+    QVERIFY(text.contains(QStringLiteral("QML — https://doc.qt.io/qml")));
+}
 
 // Цена схемы инструментов: она едет в каждом запросе шагового цикла, поэтому
 // её размер — предмет замера, а не вкуса (см. TASKS.md). Правила (диапазоны
@@ -3577,8 +3764,10 @@ void TestToolSchema::accessGatesWriteTools()
         QVERIFY2(full.contains(name), qPrintable(name));
         QVERIFY2(ask.contains(name), qPrintable(name));
     }
+    // Сеть — тоже только при полном доступе: вопрос и адрес уходят наружу.
     for (const QString &name : {QStringLiteral("edit_file"), QStringLiteral("write_file"),
-                                QStringLiteral("run_command")}) {
+                                QStringLiteral("run_command"), QStringLiteral("web_fetch"),
+                                QStringLiteral("web_answer")}) {
         QVERIFY2(full.contains(name), qPrintable(name));
         QVERIFY2(!ask.contains(name), qPrintable(name));
     }
@@ -3619,11 +3808,12 @@ void TestToolSchema::everyToolHasNameArgsAndOneLine()
     }
 }
 
-// Потолки из замера: схема 11 инструментов — 1007 токенов, правила — 199
+// Потолки из замера: схема 13 инструментов — 1132 токена, правила — 257
 // (оценка откалибрована по cl100k/o200k — см. ChatUsage.cpp). Правила едут
 // в system на каждом шаге цикла, поэтому их цена и мерится отдельно.
 // Запас у потолков небольшой намеренно: рост описаний — повод пересмотреть
-// текст, а не повод поднять цифру в тесте.
+// текст, а не повод поднять цифру в тесте. Последнее поднятие — два сетевых
+// инструмента (web_fetch/web_answer): у остальных описания не выросли.
 void TestToolSchema::schemaAndRulesFitBudget()
 {
     const QJsonArray full = ToolSchema::definitions(QStringLiteral("full"));
@@ -3634,9 +3824,9 @@ void TestToolSchema::schemaAndRulesFitBudget()
           ruleTokens, tokens + ruleTokens);
     QVERIFY(!rules.isEmpty());
     QVERIFY(tokens > 0);
-    QVERIFY2(tokens <= 1100, qPrintable(QStringLiteral("схема %1 токенов").arg(tokens)));
-    QVERIFY2(ruleTokens <= 220, qPrintable(QStringLiteral("правила %1 токенов").arg(ruleTokens)));
-    QVERIFY2(tokens + ruleTokens <= 1300,
+    QVERIFY2(tokens <= 1200, qPrintable(QStringLiteral("схема %1 токенов").arg(tokens)));
+    QVERIFY2(ruleTokens <= 280, qPrintable(QStringLiteral("правила %1 токенов").arg(ruleTokens)));
+    QVERIFY2(tokens + ruleTokens <= 1450,
              qPrintable(QStringLiteral("вместе %1 токенов").arg(tokens + ruleTokens)));
 
     // Доступ без правки — схема короче: описаний записи в ней нет.
@@ -3763,6 +3953,18 @@ QJsonObject findMessage(const QJsonArray &messages, const QString &role, const Q
     }
     return {};
 }
+
+// Последняя карточка инструмента в ленте: имя, ok и текст — то, что увидели и
+// человек, и модель.
+int lastToolRow(const ChatController &chat)
+{
+    for (int row = chat.rowCount() - 1; row >= 0; --row) {
+        if (chat.data(chat.index(row), ChatController::KindRole).toString()
+            == QLatin1String("tool"))
+            return row;
+    }
+    return -1;
+}
 } // namespace
 
 class TestChatController : public QObject
@@ -3780,6 +3982,16 @@ private slots:
     void staleClickAndNewTurn();
     void balanceFromServer();
     void gitDiffGoesThroughCommand();
+    void webAnswerReachesModel();
+    void webFetchReturnsPageText();
+    void webFetchKeepsHttpError();
+    void webFetchFollowsRedirectByHand();
+    void webFetchFollowsEncodedRedirect();
+    void webFetchRefusesPrivateRedirect();
+    void webFetchCapsBody();
+    void webFetchReportsNetworkError();
+    void webAnswerReportsBrokenJson();
+    void webNeedsFullAccess();
     void autoCompactsOverBudget();
     void compactNowSummarizesHistory();
     void toolRulesTravelInSystem();
@@ -4125,6 +4337,331 @@ void TestChatController::gitDiffGoesThroughCommand()
     const QString card = f.role(row, ChatController::TextRole).toString();
     QVERIFY(card.contains(QStringLiteral("-one")));
     QVERIFY(card.contains(QStringLiteral("+two")));
+}
+
+// web_answer — свой асинхронный путь: не QProcess, а QNetworkReply, и шаг
+// продолжается из его finished. Проверяем, что тело Instant Answer дошло до
+// модели tool-сообщением с тем же id, а в ленту легла разобранная карточка.
+void TestChatController::webAnswerReachesModel()
+{
+    ChatFixture f;
+    const QJsonObject instant{
+        {QStringLiteral("Heading"), QStringLiteral("Qt")},
+        {QStringLiteral("AbstractText"), QStringLiteral("Кроссплатформенный фреймворк.")},
+        {QStringLiteral("AbstractURL"), QStringLiteral("https://ru.wikipedia.org/wiki/Qt")}};
+    f.network.replies = {
+        chatReply(QString(), {toolCall(QStringLiteral("call_web"), QStringLiteral("web_answer"),
+                                        QJsonObject{{QStringLiteral("query"),
+                                                     QStringLiteral("qt")}})}),
+        QString::fromUtf8(QJsonDocument(instant).toJson(QJsonDocument::Compact)),
+        chatReply(QStringLiteral("готово"))};
+
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("что такое Qt?")}});
+    QTRY_VERIFY_WITH_TIMEOUT(!f.chat->busy(), 15000);
+
+    int row = -1;
+    for (int i = f.chat->rowCount() - 1; i >= 0; --i) {
+        if (f.role(i, ChatController::KindRole).toString() == QLatin1String("tool")) {
+            row = i;
+            break;
+        }
+    }
+    QVERIFY(row >= 0);
+    QCOMPARE(f.role(row, ChatController::ToolNameRole).toString(), QStringLiteral("web_answer"));
+    QCOMPARE(f.role(row, ChatController::ToolOkRole).toBool(), true);
+    const QString card = f.role(row, ChatController::TextRole).toString();
+    QVERIFY2(card.contains(QStringLiteral("Кроссплатформенный фреймворк.")), qPrintable(card));
+
+    // Следующий запрос обязан увидеть tool-сообщение с тем же id: иначе сервер
+    // ответит «assistant message with tool_calls missing».
+    const QJsonObject message = findMessage(f.lastMessages(), QStringLiteral("tool"),
+                                            QStringLiteral("call_web"));
+    QVERIFY(!message.isEmpty());
+    QVERIFY(message.value(QStringLiteral("content")).toString().contains(
+        QStringLiteral("мгновенный ответ")));
+
+    // Схема при полном доступе объявляет сетевые инструменты — иначе модель
+    // о них не знает, сколько бы кода ни было в контроллере.
+    const QJsonArray tools = f.lastRequest().value(QStringLiteral("tools")).toArray();
+    QVERIFY(toolNames(tools).contains(QStringLiteral("web_answer")));
+    QVERIFY(toolNames(tools).contains(QStringLiteral("web_fetch")));
+}
+
+// ── Транспорт сети: страница, код ответа, редирект, потолки, права ───────────
+// Транспорт — единственное место сетевых инструментов, которое до сих пор не
+// было покрыто: проверки адреса и разбор HTML живут в TestWebTools, а что
+// делает handleWebReply с настоящим ответом сервера — видно только здесь.
+void TestChatController::webFetchReturnsPageText()
+{
+    ChatFixture f;
+    FakeReplySpec page{QStringLiteral(
+        "<html><head><title>Т</title></head><body><h1>Заголовок</h1>"
+        "<script>var x = 1;</script><p>Первый абзац &amp; хвост</p></body></html>")};
+    page.contentType = QStringLiteral("text/html; charset=utf-8");
+    f.network.replies = {
+        chatReply(QString(), {toolCall(QStringLiteral("call_fetch"), QStringLiteral("web_fetch"),
+                                       QJsonObject{{QStringLiteral("url"),
+                                                    QStringLiteral("https://example.com/a")}})}),
+        page,
+        chatReply(QStringLiteral("готово"))};
+
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("открой страницу")}});
+    QTRY_VERIFY_WITH_TIMEOUT(!f.chat->busy(), 15000);
+
+    const int row = lastToolRow(*f.chat);
+    QVERIFY(row >= 0);
+    QCOMPARE(f.role(row, ChatController::ToolNameRole).toString(), QStringLiteral("web_fetch"));
+    QCOMPARE(f.role(row, ChatController::ToolOkRole).toBool(), true);
+    const QString card = f.role(row, ChatController::TextRole).toString();
+    // Шапка: адрес, код, тип. Без неё модель гадает по обрывку текста.
+    QVERIFY2(card.contains(QStringLiteral("url: https://example.com/a")), qPrintable(card));
+    QVERIFY2(card.contains(QStringLiteral("http: 200")), qPrintable(card));
+    QVERIFY2(card.contains(QStringLiteral("тип: text/html; charset=utf-8")), qPrintable(card));
+    // HTML разобран в текст: ни разметки, ни скриптов в выводе нет.
+    QVERIFY2(card.contains(QStringLiteral("Первый абзац & хвост")), qPrintable(card));
+    QVERIFY(!card.contains(QStringLiteral("var x")));
+    QVERIFY(!card.contains(QStringLiteral("<h1>")));
+
+    // GET ушёл по адресу инструмента; в очереди адресов он второй (первый —
+    // запрос шага, третий — продолжение шага после инструмента).
+    QCOMPARE(f.network.urls.size(), 3);
+    QCOMPARE(f.network.urls.at(1).toString(), QStringLiteral("https://example.com/a"));
+}
+
+// Страница с 404 — всё ещё текст для модели, но зелёной карточка быть не должна.
+void TestChatController::webFetchKeepsHttpError()
+{
+    ChatFixture f;
+    FakeReplySpec missing{QStringLiteral("<html><body><p>Страница не найдена</p></body></html>")};
+    missing.status = 404;
+    missing.contentType = QStringLiteral("text/html");
+    f.network.replies = {
+        chatReply(QString(), {toolCall(QStringLiteral("call_fetch"), QStringLiteral("web_fetch"),
+                                       QJsonObject{{QStringLiteral("url"),
+                                                    QStringLiteral("https://example.com/gone")}})}),
+        missing,
+        chatReply(QStringLiteral("готово"))};
+
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("открой страницу")}});
+    QTRY_VERIFY_WITH_TIMEOUT(!f.chat->busy(), 15000);
+
+    const int row = lastToolRow(*f.chat);
+    QVERIFY(row >= 0);
+    QCOMPARE(f.role(row, ChatController::ToolOkRole).toBool(), false);
+    const QString card = f.role(row, ChatController::TextRole).toString();
+    QVERIFY2(card.contains(QStringLiteral("http: 404")), qPrintable(card));
+    QVERIFY2(card.contains(QStringLiteral("Страница не найдена")), qPrintable(card));
+}
+
+// Редирект идёт вторым запросом, а не внутри QNetworkAccessManager: каждый хоп
+// проверяется заново, и в карточке — конечный адрес, а не первый.
+void TestChatController::webFetchFollowsRedirectByHand()
+{
+    ChatFixture f;
+    FakeReplySpec jump;
+    jump.status = 302;
+    jump.redirect = QStringLiteral("https://example.com/final");
+    FakeReplySpec page{QStringLiteral("<p>Конец маршрута</p>")};
+    page.contentType = QStringLiteral("text/html");
+    f.network.replies = {
+        chatReply(QString(), {toolCall(QStringLiteral("call_fetch"), QStringLiteral("web_fetch"),
+                                       QJsonObject{{QStringLiteral("url"),
+                                                    QStringLiteral("https://example.com/start")}})}),
+        jump,
+        page,
+        chatReply(QStringLiteral("готово"))};
+
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("открой страницу")}});
+    QTRY_VERIFY_WITH_TIMEOUT(!f.chat->busy(), 15000);
+
+    const int row = lastToolRow(*f.chat);
+    QVERIFY(row >= 0);
+    QCOMPARE(f.role(row, ChatController::ToolOkRole).toBool(), true);
+    const QString card = f.role(row, ChatController::TextRole).toString();
+    QVERIFY2(card.contains(QStringLiteral("url: https://example.com/final")), qPrintable(card));
+    QVERIFY2(card.contains(QStringLiteral("Конец маршрута")), qPrintable(card));
+
+    // Два GET: start и final. Одного запроса с автоматическим редиректом быть не
+    // должно — именно поэтому политика редиректов ручная.
+    QCOMPARE(f.network.urls.size(), 4);
+    QCOMPARE(f.network.urls.at(2).toString(), QStringLiteral("https://example.com/final"));
+}
+
+// Адрес редиректа QUrl отдаёт раскодированным: «%20» в query превращался в
+// пробел, и собранный нами же адрес получал отказ «url не разобран». Проверка
+// приватности должна видеть адрес в том виде, в каком он уйдёт в сеть.
+void TestChatController::webFetchFollowsEncodedRedirect()
+{
+    ChatFixture f;
+    FakeReplySpec jump;
+    jump.status = 302;
+    jump.redirect = QStringLiteral("https://example.com/final?q=Qt%20Creator");
+    FakeReplySpec page{QStringLiteral("<p>Поиск по Qt Creator</p>")};
+    page.contentType = QStringLiteral("text/html");
+    f.network.replies = {
+        chatReply(QString(), {toolCall(QStringLiteral("call_fetch"), QStringLiteral("web_fetch"),
+                                       QJsonObject{{QStringLiteral("url"),
+                                                    QStringLiteral("https://example.com/start")}})}),
+        jump,
+        page,
+        chatReply(QStringLiteral("готово"))};
+
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("открой страницу")}});
+    QTRY_VERIFY_WITH_TIMEOUT(!f.chat->busy(), 15000);
+
+    const int row = lastToolRow(*f.chat);
+    QVERIFY(row >= 0);
+    QCOMPARE(f.role(row, ChatController::ToolOkRole).toBool(), true);
+    QVERIFY2(f.role(row, ChatController::TextRole).toString().contains(
+                 QStringLiteral("Поиск по Qt Creator")),
+             qPrintable(f.role(row, ChatController::TextRole).toString()));
+
+    // Второй хоп ушёл туда же, куда вёл Location, и ничего не потерял в пути.
+    QCOMPARE(f.network.urls.size(), 4);
+    QCOMPARE(f.network.urls.at(2).toEncoded(),
+             QByteArrayLiteral("https://example.com/final?q=Qt%20Creator"));
+}
+
+// Публичная ссылка на приватный адрес — главный обход запрета: второй хоп не
+// должен уйти вообще.
+void TestChatController::webFetchRefusesPrivateRedirect()
+{
+    ChatFixture f;
+    FakeReplySpec jump;
+    jump.status = 302;
+    jump.redirect = QStringLiteral("http://192.168.1.1/admin");
+    f.network.replies = {
+        chatReply(QString(), {toolCall(QStringLiteral("call_fetch"), QStringLiteral("web_fetch"),
+                                       QJsonObject{{QStringLiteral("url"),
+                                                    QStringLiteral("https://example.com/jump")}})}),
+        jump,
+        chatReply(QStringLiteral("готово"))};
+
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("открой страницу")}});
+    QTRY_VERIFY_WITH_TIMEOUT(!f.chat->busy(), 15000);
+
+    const int row = lastToolRow(*f.chat);
+    QVERIFY(row >= 0);
+    QCOMPARE(f.role(row, ChatController::ToolOkRole).toBool(), false);
+    const QString card = f.role(row, ChatController::TextRole).toString();
+    QVERIFY2(card.contains(QStringLiteral("редирект на запрещённый адрес")), qPrintable(card));
+    QVERIFY2(card.contains(QStringLiteral("192.168.1.1")), qPrintable(card));
+    // Второго хопа не было: приватный адрес не запрашивался.
+    QCOMPARE(f.network.urls.size(), 3);
+}
+
+// Потолок тела — наш срез, а не ошибка сети: вызов остаётся успешным, но шапка
+// говорит, что страница не вся.
+void TestChatController::webFetchCapsBody()
+{
+    ChatFixture f;
+    FakeReplySpec huge{QString(WebTools::kFetchMaxBytes + 4096, QLatin1Char('x'))};
+    huge.contentType = QStringLiteral("text/plain");
+    f.network.replies = {
+        chatReply(QString(), {toolCall(QStringLiteral("call_fetch"), QStringLiteral("web_fetch"),
+                                       QJsonObject{{QStringLiteral("url"),
+                                                    QStringLiteral("https://example.com/huge")}})}),
+        huge,
+        chatReply(QStringLiteral("готово"))};
+
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("открой страницу")}});
+    QTRY_VERIFY_WITH_TIMEOUT(!f.chat->busy(), 15000);
+
+    const int row = lastToolRow(*f.chat);
+    QVERIFY(row >= 0);
+    // Обрыв по нашему потолку — не ошибка сети (см. handleWebReply).
+    QCOMPARE(f.role(row, ChatController::ToolOkRole).toBool(), true);
+    const QString card = f.role(row, ChatController::TextRole).toString();
+    QVERIFY2(card.contains(QStringLiteral("тело обрезано")), qPrintable(card));
+
+    // Второй потолок (12 КБ) виден в том, что ушло модели: в ленте карточка режется
+    // раньше (kToolFeedLimit), и пометка о срезе до неё не доходит.
+    const QJsonObject message = findMessage(f.lastMessages(), QStringLiteral("tool"),
+                                            QStringLiteral("call_fetch"));
+    const QString sent = message.value(QStringLiteral("content")).toString();
+    QVERIFY2(sent.contains(QStringLiteral("ответ обрезан")), qPrintable(sent.left(200)));
+    QVERIFY(sent.size() < WebTools::kFetchTextLimit + 1024);
+}
+
+// Ошибка сети без ответа сервера: модели уходит причина, карточка — красная.
+void TestChatController::webFetchReportsNetworkError()
+{
+    ChatFixture f;
+    FakeReplySpec broken;
+    broken.status = 0; // HTTP-ответа не было вовсе
+    broken.error = QNetworkReply::HostNotFoundError;
+    f.network.replies = {
+        chatReply(QString(), {toolCall(QStringLiteral("call_fetch"), QStringLiteral("web_fetch"),
+                                       QJsonObject{{QStringLiteral("url"),
+                                                    QStringLiteral("https://none.example/x")}})}),
+        broken,
+        chatReply(QStringLiteral("готово"))};
+
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("открой страницу")}});
+    QTRY_VERIFY_WITH_TIMEOUT(!f.chat->busy(), 15000);
+
+    const int row = lastToolRow(*f.chat);
+    QVERIFY(row >= 0);
+    QCOMPARE(f.role(row, ChatController::ToolOkRole).toBool(), false);
+    const QString card = f.role(row, ChatController::TextRole).toString();
+    QVERIFY2(card.contains(QStringLiteral("ошибка сети")), qPrintable(card));
+    // Кода ответа не было — значит, в выводе только причина, без «HTTP 0 ·».
+    QVERIFY(!card.contains(QStringLiteral("HTTP")));
+}
+
+// Instant Answer, который не разобрался в JSON: честная ошибка, а не пустой
+// «мгновенный ответ». Заодно видно, что вопрос ушёл параметром q.
+void TestChatController::webAnswerReportsBrokenJson()
+{
+    ChatFixture f;
+    FakeReplySpec broken{QStringLiteral("<html><body>не json</body></html>")};
+    broken.contentType = QStringLiteral("text/html");
+    f.network.replies = {
+        chatReply(QString(), {toolCall(QStringLiteral("call_web"), QStringLiteral("web_answer"),
+                                       QJsonObject{{QStringLiteral("query"),
+                                                    QStringLiteral("qt creator")}})}),
+        broken,
+        chatReply(QStringLiteral("готово"))};
+
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("что такое Qt?")}});
+    QTRY_VERIFY_WITH_TIMEOUT(!f.chat->busy(), 15000);
+
+    const int row = lastToolRow(*f.chat);
+    QVERIFY(row >= 0);
+    QCOMPARE(f.role(row, ChatController::ToolOkRole).toBool(), false);
+    QVERIFY2(f.role(row, ChatController::TextRole).toString().contains(
+                 QStringLiteral("Instant Answer не разобрался")),
+             qPrintable(f.role(row, ChatController::TextRole).toString()));
+
+    const QUrl asked = f.network.urls.at(1);
+    QCOMPARE(asked.host(), QStringLiteral("api.duckduckgo.com"));
+    QVERIFY(asked.query().contains(QStringLiteral("q=qt creator")));
+    QVERIFY(asked.query().contains(QStringLiteral("no_html=1")));
+}
+
+// Сеть — исходящий трафик, и «Спрашивать» её не разрешает: отказ приходит и в
+// карточку, и модели, а запрос наружу не уходит.
+void TestChatController::webNeedsFullAccess()
+{
+    ChatFixture f;
+    f.chat->setAccess(QStringLiteral("ask"));
+    f.network.replies = {
+        chatReply(QString(), {toolCall(QStringLiteral("call_fetch"), QStringLiteral("web_fetch"),
+                                       QJsonObject{{QStringLiteral("url"),
+                                                    QStringLiteral("https://example.com/a")}})}),
+        chatReply(QStringLiteral("готово"))};
+
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("открой страницу")}});
+    QTRY_VERIFY_WITH_TIMEOUT(!f.chat->busy(), 15000);
+
+    const int row = lastToolRow(*f.chat);
+    QVERIFY(row >= 0);
+    QCOMPARE(f.role(row, ChatController::ToolOkRole).toBool(), false);
+    QVERIFY2(f.role(row, ChatController::TextRole).toString().contains(
+                 QStringLiteral("сеть запрещена")),
+             qPrintable(f.role(row, ChatController::TextRole).toString()));
+    // Наружу ушли только запросы к модели (шаг и его продолжение) — GET не было.
+    QCOMPARE(f.network.urls.size(), 2);
 }
 
 // Автосжатие: ход ушёл за порог окна — перед следующим шагом старые сообщения
@@ -7069,6 +7606,10 @@ int main(int argc, char **argv)
     {
         TestTerminalTabs tabs;
         failed += QTest::qExec(&tabs, argc, argv);
+    }
+    {
+        TestWebTools web;
+        failed += QTest::qExec(&web, argc, argv);
     }
     {
         TestProjectPath paths;

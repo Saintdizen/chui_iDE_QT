@@ -47,6 +47,9 @@ add_executable(chui_tests
     ${CMAKE_SOURCE_DIR}/src/ai/PromptOptions.cpp
     # Схема инструментов и правила к ней: цена в токенах замеряется тестом.
     ${CMAKE_SOURCE_DIR}/src/ai/ToolSchema.cpp
+    # Сетевые инструменты: проверки адреса, разбор HTML/кодировки и формат
+    # Instant Answer — чистые функции, проверяются без сети.
+    ${CMAKE_SOURCE_DIR}/src/ai/WebTools.cpp
     # Терминал: парсер экрана проверяется без PTY, процесс — с ним.
     ${CMAKE_SOURCE_DIR}/src/terminal/VtScreen.cpp
     ${CMAKE_SOURCE_DIR}/src/terminal/TerminalProcess.cpp

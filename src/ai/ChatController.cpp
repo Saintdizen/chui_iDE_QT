@@ -7,6 +7,7 @@
 #include "ai/ProjectIndex.h"
 #include "ai/PromptOptions.h"
 #include "ai/ToolSchema.h"
+#include "ai/WebTools.h"
 
 #include <QDir>
 #include <QDirIterator>
@@ -28,6 +29,7 @@
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QUrl>
+#include <QUrlQuery>
 
 #ifdef Q_OS_UNIX
 #include <csignal>
@@ -332,6 +334,7 @@ ChatController::~ChatController()
     if (m_balanceReply)
         m_balanceReply->abort();
     abortCommand();
+    abortWeb();
 }
 
 int ChatController::rowCount(const QModelIndex &parent) const
@@ -1140,6 +1143,9 @@ void ChatController::cancel()
     // Команда агента тоже должна умереть: иначе «стоп» оставлял бы дочерний
     // процесс (и всех его потомков) работать в фоне.
     abortCommand();
+    // GET сетевого инструмента — тоже: ответ отменённого шага в ленту не нужен,
+    // а соединение ни к чему держать открытым после «стоп».
+    abortWeb();
     // Новое поколение хода: готовая карточка/ответ, посчитанные в потоке агента
     // для отменённого шага, в ленту уже не попадут (см. applyAnswer,
     // appendToolCardAsync, completeCallAsync).
@@ -2465,6 +2471,241 @@ void ChatController::abortCommand()
     process->deleteLater();
 }
 
+// Сеть: web_fetch читает страницу по адресу, web_answer — короткий факт из
+// DuckDuckGo Instant Answer. Проверки адреса, кодировки и разбор HTML живут в
+// WebTools (тестируются без сети); здесь только транспорт: таймаут, потолок
+// тела, редиректы по одному и возврат результата в шаг.
+void ChatController::startWeb(const QJsonObject &call, const QString &name,
+                              const QJsonObject &arguments)
+{
+    // Сеть — исходящий трафик: вопрос уходит наружу, страница приходит внутрь.
+    // Как run_command, инструменты существуют только при полном доступе; отказ
+    // нужен и здесь, а не только в схеме: шаг мог начаться до смены режима.
+    if (m_settings.access != QLatin1String("full")) {
+        completeCallAsync(call,
+                          QStringLiteral("сеть запрещена: доступ «Спрашивать». "
+                                         "Предложи, что открыть, текстом."),
+                          0, false);
+        return;
+    }
+
+    QUrl url;
+    m_webQuery.clear();
+    if (name == QLatin1String("web_answer")) {
+        const QString query = arguments.value(QStringLiteral("query")).toString().trimmed();
+        if (query.isEmpty()) {
+            completeCallAsync(call, QStringLiteral("пустой query: нужен вопрос или термин"), 0,
+                              false);
+            return;
+        }
+        QUrlQuery params;
+        params.addQueryItem(QStringLiteral("q"), query);
+        params.addQueryItem(QStringLiteral("format"), QStringLiteral("json"));
+        // no_html=1 — Instant Answer приходит текстом: разметку внутри JSON
+        // разбирать незачем, а skip_disambig — без страниц неоднозначностей.
+        params.addQueryItem(QStringLiteral("no_html"), QStringLiteral("1"));
+        params.addQueryItem(QStringLiteral("skip_disambig"), QStringLiteral("1"));
+        url = QUrl(QStringLiteral("https://api.duckduckgo.com/"));
+        url.setQuery(params);
+        m_webQuery = query;
+        m_webAnswer = true;
+    } else {
+        const QString raw = arguments.value(QStringLiteral("url")).toString();
+        const QString refusal = WebTools::checkUrl(raw);
+        if (!refusal.isEmpty()) {
+            completeCallAsync(call, refusal, 0, false);
+            return;
+        }
+        url = QUrl(raw.trimmed());
+        m_webAnswer = false;
+    }
+
+    m_webCall = call;
+    m_webBody.clear();
+    m_webTruncated = false;
+    m_webHop = 0;
+    m_webStatus = 0;
+    m_webContentType.clear();
+    requestWeb(url, 0);
+}
+
+void ChatController::requestWeb(const QUrl &url, int hop)
+{
+    m_webUrl = url;
+    m_webHop = hop;
+
+    QNetworkRequest request{url};
+    // Редиректы — вручную: NoLessSafeRedirectPolicy сходил бы по адресу, который
+    // WebTools не проверял (публичная ссылка на localhost обошла бы запрет).
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
+                         QNetworkRequest::ManualRedirectPolicy);
+    request.setAttribute(QNetworkRequest::CacheLoadControlAttribute,
+                         QNetworkRequest::PreferNetwork);
+    // Свой User-Agent обязателен: на пустой серверы отвечают 403, а этот ещё и
+    // честно говорит, кто пришёл.
+    request.setHeader(QNetworkRequest::UserAgentHeader,
+                      QStringLiteral("chui_iDE/1.0 (+agent web tools)"));
+    request.setRawHeader("Accept",
+                         "text/html,application/json;q=0.9,text/plain;q=0.8,*/*;q=0.5");
+
+    // Таймер создаётся один раз; взводится он ниже и живёт весь вызов, включая
+    // редиректы.
+    if (!m_webTimeout) {
+        m_webTimeout = new QTimer(this);
+        m_webTimeout->setSingleShot(true);
+        connect(m_webTimeout, &QTimer::timeout, this, [this] {
+            // Пустой вызов означает, что закрывать нечего: таймер остался от
+            // прошлого раза. Проверка по m_webReply не годится — между
+            // редиректами ответа в руках нет, а вызов идёт.
+            if (m_webCall.isEmpty())
+                return;
+            qInfo("[INFO] WEB timeout %s", qUtf8Printable(m_webUrl.toString()));
+            abortWeb();
+            finishWeb(QStringLiteral("таймаут %1 с: %2")
+                          .arg(WebTools::kFetchTimeoutMs / 1000)
+                          .arg(m_webUrl.toString()),
+                      false);
+        });
+    }
+    // Таймаут — на весь вызов, а не на каждый хоп: иначе пять редиректов
+    // растянули бы шаг на пять раз по двадцать секунд.
+    if (!m_webTimeout->isActive())
+        m_webTimeout->start(WebTools::kFetchTimeoutMs);
+
+    m_webReply = m_network->get(request);
+    QNetworkReply *reply = m_webReply;
+    // Тело копим порциями: страница в сотни мегабайт не должна оказаться в
+    // памяти целиком, а 12 КБ модели от этого не меняются.
+    connect(reply, &QNetworkReply::readyRead, this, [this, reply] {
+        if (reply != m_webReply)
+            return;
+        m_webBody += reply->readAll();
+        if (m_webBody.size() <= WebTools::kFetchMaxBytes)
+            return;
+        m_webBody.truncate(WebTools::kFetchMaxBytes);
+        m_webTruncated = true;
+        // Дальше качать незачем: обрываем, а finished с OperationCanceledError
+        // разберётся как наше усечение, а не как ошибка сети (см. handleWebReply).
+        reply->abort();
+    });
+    connect(reply, &QNetworkReply::finished, this, [this, reply] { handleWebReply(reply); });
+}
+
+void ChatController::handleWebReply(QNetworkReply *reply)
+{
+    if (reply != m_webReply) {
+        reply->deleteLater();
+        return; // ответ устарел: вызов оборвали и, возможно, начали новый
+    }
+    m_webReply = nullptr;
+    // Таймер здесь не останавливаем: если это редирект, бюджет вызова
+    // продолжает идти (см. requestWeb). Закроет его finishWeb/abortWeb.
+
+    // Хвост тела: последняя порция могла прийти вместе с finished.
+    m_webBody += reply->readAll();
+    if (m_webBody.size() > WebTools::kFetchMaxBytes) {
+        m_webBody.truncate(WebTools::kFetchMaxBytes);
+        m_webTruncated = true;
+    }
+
+    const QVariant redirect = reply->attribute(QNetworkRequest::RedirectionTargetAttribute);
+    if (!m_webTruncated && redirect.isValid() && !redirect.toUrl().isEmpty()) {
+        const QUrl next = reply->url().resolved(redirect.toUrl());
+        if (m_webHop >= WebTools::kFetchRedirects) {
+            reply->deleteLater();
+            finishWeb(QStringLiteral("слишком много редиректов (больше %1)")
+                          .arg(WebTools::kFetchRedirects),
+                      false);
+            return;
+        }
+        // toEncoded, а не toString: QUrl отдаёт query раскодированным, и «%20»
+        // в адресе редиректа становился пробелом — собранный нами же адрес
+        // получал отказ «url не разобрался» (checkUrl разбирает StrictMode).
+        const QString refusal = WebTools::checkUrl(QString::fromUtf8(next.toEncoded()));
+        if (!refusal.isEmpty()) {
+            reply->deleteLater();
+            finishWeb(QStringLiteral("редирект на запрещённый адрес (%1): %2")
+                          .arg(refusal, next.toString()),
+                      false);
+            return;
+        }
+        m_webBody.clear();
+        reply->deleteLater();
+        requestWeb(next, m_webHop + 1);
+        return;
+    }
+
+    m_webStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    m_webContentType = reply->header(QNetworkRequest::ContentTypeHeader).toString();
+    const QNetworkReply::NetworkError error = reply->error();
+    // Текст ошибки читаем до deleteLater: после него объект живёт только до
+    // возврата в цикл событий, и брать у него что-то — лотерея.
+    const QString errorText = reply->errorString();
+    reply->deleteLater();
+
+    // Усечение тела обрывает запрос сами: это наш потолок, а не ошибка сети.
+    if (error != QNetworkReply::NoError && !m_webTruncated) {
+        QString text = errorText;
+        if (m_webStatus > 0)
+            text = QStringLiteral("HTTP %1 · %2").arg(m_webStatus).arg(text);
+        finishWeb(text, false);
+        return;
+    }
+
+    // Страница с 404 — это всё ещё честный текст: модели он полезнее, чем
+    // «ошибка», но зелёной шапка быть не должна.
+    const bool ok = m_webStatus == 0 ? error == QNetworkReply::NoError : m_webStatus < 400;
+    if (m_webAnswer) {
+        const QJsonObject root = QJsonDocument::fromJson(m_webBody).object();
+        if (root.isEmpty()) {
+            finishWeb(QStringLiteral("Instant Answer не разобрался: пришёл не JSON (http %1)")
+                          .arg(m_webStatus),
+                      false);
+            return;
+        }
+        finishWeb(WebTools::formatAnswer(m_webQuery, root), ok);
+        return;
+    }
+
+    const QString text = WebTools::pageText(m_webBody, m_webContentType);
+    finishWeb(WebTools::formatPage(m_webUrl, m_webStatus, m_webContentType, m_webBody.size(),
+                                   m_webTruncated, text),
+              ok);
+}
+
+void ChatController::finishWeb(const QString &output, bool ok)
+{
+    if (m_webTimeout)
+        m_webTimeout->stop();
+    if (m_webReply) {
+        QNetworkReply *reply = m_webReply;
+        m_webReply = nullptr;
+        reply->disconnect(this);
+        reply->abort();
+        reply->deleteLater();
+    }
+
+    const QJsonObject call = m_webCall;
+    m_webCall = QJsonObject();
+    const int elapsedMs = int(m_toolClock.elapsed());
+    qInfo("[INFO] WEB ok=%d %dms %s", int(ok), elapsedMs, qUtf8Printable(m_webUrl.toString()));
+    m_webBody.clear();
+    completeCallAsync(call, output, elapsedMs, ok);
+}
+
+void ChatController::abortWeb()
+{
+    if (m_webTimeout)
+        m_webTimeout->stop();
+    if (!m_webReply)
+        return;
+    QNetworkReply *reply = m_webReply;
+    m_webReply = nullptr;
+    reply->disconnect(this);
+    reply->abort();
+    reply->deleteLater();
+}
+
 // Вызовы шага идут строго по очереди: следующий стартует из finished
 // предыдущего, поэтому порядок карточек совпадает с порядком calls.
 void ChatController::runNextCall()
@@ -2538,6 +2779,12 @@ void ChatController::runNextCall()
                                   ? qBound(1000, seconds * 1000, kCommandMaxTimeoutMs)
                                   : kCommandDefaultTimeoutMs;
         startCommand(arguments.value(QStringLiteral("command")).toString(), call, timeoutMs);
+        return;
+    }
+    if (name == QLatin1String("web_fetch") || name == QLatin1String("web_answer")) {
+        // Сеть — свой асинхронный путь: QNetworkReply вместо QProcess, но
+        // шаговый цикл продолжается так же, из finished (см. finishWeb).
+        startWeb(call, name, arguments);
         return;
     }
     // Файловые инструменты считает пул агента: обход проекта и чтение файлов

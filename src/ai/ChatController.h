@@ -26,6 +26,7 @@
 #include <QQmlEngine>
 #include <QString>
 #include <QStringList>
+#include <QUrl>
 #include <QVariantList>
 #include <QVariantMap>
 #include <QVector>
@@ -437,6 +438,20 @@ private:
     // run_command: вывод бывает в сотни килобайт — карточка готовится в фоне,
     // шаговый цикл продолжается из finished (порядок шага не меняется).
     void completeCallAsync(const QJsonObject &call, const QString &output, int elapsedMs, bool ok);
+    // web_fetch/web_answer: асинхронный GET, как run_command, но без QProcess —
+    // ответ приходит в finished QNetworkReply. Сеть — исходящий трафик, поэтому
+    // инструменты доступны только при полном доступе (проверка в startWeb, там же
+    // адрес и аргументы).
+    void startWeb(const QJsonObject &call, const QString &name, const QJsonObject &arguments);
+    // Один GET. Редиректы разбираются вручную: каждый следующий адрес обязан
+    // снова пройти WebTools::checkUrl, иначе приватный адрес достаточно было бы
+    // отдать публичным редиректом.
+    void requestWeb(const QUrl &url, int hop);
+    void handleWebReply(QNetworkReply *reply);
+    // Завершение вызова: таймер долой, результат — модели и в карточку.
+    void finishWeb(const QString &output, bool ok);
+    // Обрывает запрос в полёте: «стоп», новый ход, деструктор.
+    void abortWeb();
     // Учитывает вывод инструмента для замера по usage (лог BUDGET):
     // сколько байт и токенов реально ушло модели за текущий шаг.
     void noteToolOutput(const QString &name, const QString &content);
@@ -537,6 +552,23 @@ private:
     int m_commandTimeoutMs = 0;
     bool m_commandTruncated = false;
     bool m_commandTimedOut = false;
+    // Живой GET сетевых инструментов: без указателя «стоп» не оборвал бы
+    // запрос, а таймаут не закрыл бы вызов. Один на контроллер — вызовы шага
+    // идут строго по очереди.
+    QNetworkReply *m_webReply = nullptr;
+    QTimer *m_webTimeout = nullptr;
+    QJsonObject m_webCall;
+    QByteArray m_webBody;
+    QUrl m_webUrl; // адрес текущего запроса (уже после редиректов)
+    // Запрос Instant Answer — для шапки ответа: без него модель не поймёт,
+    // к чему относится найденный факт.
+    QString m_webQuery;
+    int m_webHop = 0;
+    int m_webStatus = 0;
+    QString m_webContentType;
+    // web_answer: тело — JSON Instant Answer, а не страница для разбора в текст.
+    bool m_webAnswer = false;
+    bool m_webTruncated = false;
     // Номер запуска файлового инструмента: по нему finished понимает, что его
     // результат устарел (нажали «стоп» или начался новый ход). Указатель на
     // задачу для этого не годится — брошенные задачи доживают в пуле потоков.

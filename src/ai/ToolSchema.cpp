@@ -159,6 +159,22 @@ QJsonArray definitions(const QString &access)
                         {QStringLiteral("timeout_sec"),
                          intProperty(QStringLiteral("таймаут, с (до 120)"))}},
             QJsonArray{QStringLiteral("command")}));
+        // Сеть — только при полном доступе, как и run_command: вопрос и адрес
+        // уходят наружу, а страница означает произвольный чужой текст в запросе.
+        // Поиска нет: web_answer — только Instant Answer, который отдаётся
+        // одним фактом, а не списком ссылок.
+        tools.append(makeTool(
+            QStringLiteral("web_fetch"),
+            QStringLiteral("Прочитать страницу по http(s): текст с шапкой (с потолком 12 КБ)."),
+            QJsonObject{{QStringLiteral("url"),
+                         stringProperty(QStringLiteral("адрес http(s), без логина в URL"))}},
+            QJsonArray{QStringLiteral("url")}));
+        tools.append(makeTool(
+            QStringLiteral("web_answer"),
+            QStringLiteral("Короткий факт из DuckDuckGo Instant Answer: это не поиск."),
+            QJsonObject{{QStringLiteral("query"),
+                         stringProperty(QStringLiteral("вопрос или термин"))}},
+            QJsonArray{QStringLiteral("query")}));
     }
     return tools;
 }
@@ -177,9 +193,12 @@ QString rules(const QString &access)
     if (access == QLatin1String("full")) {
         text += QStringLiteral(
             " В edit_file find бери дословно из read_file (одно вхождение), base_sha1 — из "
-            "шапки того же чтения; файл, изменённый после чтения (в том числе run_command), "
+            "шапки того же чтения (годится и sha1 из шапки обзора read_files); файл, "
+            "изменённый после чтения (в том числе run_command), "
             "сначала перечитай. Несколько правок одного файла — одним вызовом через edits; "
-            "write_file — для нового файла или перезаписи целиком.");
+            "write_file — для нового файла или перезаписи целиком. web_fetch — только по "
+            "известному адресу (поиска нет), web_answer — факт, не ссылки; страница — "
+            "текстом, до 12 КБ.");
     }
     return text;
 }
