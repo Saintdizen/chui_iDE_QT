@@ -159,6 +159,17 @@ QVariantList DiagnosticsModel::diagnosticsFor(const QString &path) const
     return items;
 }
 
+QVariantList DiagnosticsModel::allDiagnostics() const
+{
+    // Срез для агента: тот же rowInfo, что видит человек в панели, но списком.
+    // Копируем в UI-потоке — модель живёт там же, а вызов идёт до пула потоков.
+    QVariantList items;
+    items.reserve(m_entries.size());
+    for (int row = 0; row < m_entries.size(); ++row)
+        items.append(rowInfo(row));
+    return items;
+}
+
 void DiagnosticsModel::rebuild()
 {
     m_errors = 0;

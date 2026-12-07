@@ -98,6 +98,16 @@ int main(int argc, char *argv[])
     if (engine.rootObjects().isEmpty())
         return -1;
 
+    // Агент спрашивает тот же языковой сервер, что и редактор: find_references
+    // идёт в уже поднятый clangd/qmlls, а не запускает второй, а diagnostics
+    // читает ту же модель, что и панель «Проблемы». Синглтон создан при
+    // загрузке QML (ChatPanel), тут только пробрасываются оба.
+    if (auto *chat = engine.singletonInstance<ChatController *>(QStringLiteral("ChuiIde"),
+                                                              QStringLiteral("ChatController"))) {
+        chat->setLsp(controller.lsp());
+        chat->setDiagnostics(controller.diagnostics());
+    }
+
     if (auto *root = engine.rootObjects().constFirst()) {
         setupWindow(root);
         if (auto *window = qobject_cast<QQuickWindow *>(root))
@@ -115,6 +125,9 @@ int main(int argc, char *argv[])
     const bool debugMenu = qEnvironmentVariableIsSet("CHUI_DEBUG_MENU");
     // CHUI_DEBUG_CTX=1 — перед снимком открыть контекстное меню дерева проекта.
     const bool debugCtx = qEnvironmentVariableIsSet("CHUI_DEBUG_CTX");
+    // CHUI_DEBUG_TEXTMENU=1 — открыть контекстное меню поля ввода чата:
+    // правый клик в offscreen мышью не сделать, а вид меню — на снимке.
+    const bool debugTextMenu = qEnvironmentVariableIsSet("CHUI_DEBUG_TEXTMENU");
     // CHUI_DEBUG_QUIT=1 — нажать «Выход» до снимка: с CHUI_DEBUG_AI_FEED=prompt
     // проверяется предупреждение о висящем ask_user (в логе — QUIT deferred=1,
     // на снимке — диалог). Без висящего вопроса окно закрылось бы сразу.
@@ -145,7 +158,7 @@ int main(int argc, char *argv[])
     // пиксельных проверок верстки без ручного скриншота.
     if (qEnvironmentVariableIsSet("CHUI_DEBUG_SHOT") || debugMenu || debugCtx || debugQuit
         || debugTerminal || !debugSearch.isEmpty() || !debugReplace.isEmpty() || debugProblems
-        || debugLsp || debugSession) {
+        || debugLsp || debugSession || debugTextMenu) {
         QString shotPath = qEnvironmentVariable("CHUI_DEBUG_SHOT");
         if (shotPath.isEmpty())
             shotPath = QStringLiteral("/tmp/chui_menu.png");
@@ -162,6 +175,14 @@ int main(int argc, char *argv[])
                 for (QObject *root : engine.rootObjects()) {
                     if (root->metaObject()->indexOfMethod("openProjectMenu()") >= 0)
                         QMetaObject::invokeMethod(root, "openProjectMenu");
+                }
+            });
+        }
+        if (debugTextMenu) {
+            QTimer::singleShot(900, &app, [&engine]() {
+                for (QObject *root : engine.rootObjects()) {
+                    if (root->metaObject()->indexOfMethod("openInputMenu()") >= 0)
+                        QMetaObject::invokeMethod(root, "openInputMenu");
                 }
             });
         }

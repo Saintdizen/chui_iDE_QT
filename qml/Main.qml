@@ -341,6 +341,12 @@ ApplicationWindow {
         projectPanel.openContextMenu()
     }
 
+    // Хук для скриншот-тестов (main.cpp, CHUI_DEBUG_TEXTMENU): открыть
+    // контекстное меню композера чата — в offscreen правой кнопкой не щёлкнуть.
+    function openInputMenu() {
+        chatIsland.openInputMenu()
+    }
+
     // Хук для скриншот-тестов (main.cpp, CHUI_DEBUG_LSP): открыть лист
     // «Языковые серверы» — в offscreen пункт меню не нажать.
     function openLspSettings() {
@@ -519,6 +525,9 @@ ApplicationWindow {
                 font.pixelSize: 15
                 leftPadding: 12
                 rightPadding: 12
+
+                // Контекстное меню — своё, в стиле окна.
+                ContextMenu.menu: AppTextContextMenu { editor: field }
 
                 onTextChanged: {
                     filePalette.needle = text

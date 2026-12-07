@@ -32,6 +32,8 @@
 #include <QVariantMap>
 #include <QVector>
 
+class DiagnosticsModel;
+class LspManager;
 class QNetworkAccessManager;
 class QNetworkReply;
 class QProcess;
@@ -165,6 +167,18 @@ public:
 
     explicit ChatController(QObject *parent = nullptr);
     ~ChatController() override;
+
+    // Языковой сервер, который уже держит редактор: find_references спрашивает
+    // его, а не поднимает второй clangd/qmlls. nullptr — серверов нет, и
+    // инструмент честно советует search_text.
+    void setLsp(LspManager *lsp);
+    LspManager *lsp() const { return m_lsp; }
+
+    // Диагностика, которую языковые серверы уже прислали (панель «Проблемы»):
+    // инструмент `diagnostics` читает её срез, а не поднимает второй сервер.
+    // nullptr — панели нет, и инструмент честно говорит об этом.
+    void setDiagnostics(DiagnosticsModel *diagnostics);
+    DiagnosticsModel *diagnostics() const { return m_diagnostics; }
 
     int rowCount(const QModelIndex &parent = QModelIndex()) const override;
     QVariant data(const QModelIndex &index, int role) const override;
@@ -428,6 +442,14 @@ private:
     // продолжается шаговый цикл (см. runNextCall). UI-поток не замирает.
     void startFileTool(const QJsonObject &call, const QString &name,
                        const QJsonObject &arguments);
+    // find_references — единственный файловый инструмент с ответом не сразу:
+    // сначала запрос к серверу, потом чтение строк-контекста в finishReferences.
+    void startReferences(const QJsonObject &call, const QJsonObject &arguments);
+    // diagnostics — срез модели в UI-потоке (она там и живёт): путь или весь
+    // проект, своего запроса к серверу нет — ошибки приходят push-ом.
+    void startDiagnostics(const QJsonObject &call, const QJsonObject &arguments);
+    void finishReferences(const QString &path, int line, int character,
+                          const QVariantList &locations);
     // Вывод инструмента — отдельной записью в ленте (kind "tool"), чтобы шаг
     // агента было видно, а не только в подсказке статуса. Вставка идёт только
     // из готового ToolFeed: разбор markdown живёт в потоке агента.
@@ -596,6 +618,17 @@ private:
     // результат устарел (нажали «стоп» или начался новый ход). Указатель на
     // задачу для этого не годится — брошенные задачи доживают в пуле потоков.
     quint64 m_toolSeq = 0;
+    // Диагностика (см. setDiagnostics): срез модели в UI-потоке, без запроса.
+    DiagnosticsModel *m_diagnostics = nullptr;
+
+    // Языковой сервер (см. setLsp) и висящий запрос ссылок: ответ приходит
+    // сигналом, а вызов инструмента завершается им, а не сразу.
+    LspManager *m_lsp = nullptr;
+    QJsonObject m_refCall; // вызов, ожидающий ответа; пусто — не ждём
+    QString m_refPath;     // о каком месте спрашивали (ответ — только по нему)
+    int m_refLine = 0;
+    int m_refCharacter = 0;
+    quint64 m_refSeq = 0; // поколение вызова: «стоп» и новый ход его сдвигают
     // Отпечатки последнего чтения: путь от корня -> sha1, который модель видела
     // (см. FileTools::Context::readStamps). Нужны, чтобы правка без base_sha1
     // не легла поверх файла, изменённого после чтения командой run_command.

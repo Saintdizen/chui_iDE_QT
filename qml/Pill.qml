@@ -6,6 +6,10 @@ import QtQuick.Controls
 // Пилюля, у которой выбирать нечего (selectable = false или options пуст),
 // остаётся подписью: меню не открывается, а hint объясняет почему. Это не
 // Item.enabled — выключенный элемент не получает и наведения, а hint нужен.
+//
+// Значок — у каждого варианта свой (options: {key, title, icon, tint}),
+// поэтому по пилюле видно не только «Авто», но и о чём она; у невыбранного
+// варианта в меню значок того же цвета, что и в пилюле.
 Rectangle {
     id: root
 
@@ -17,6 +21,15 @@ Rectangle {
     property bool selectable: true
     property string placeholder: "" // текст вместо значения, когда выбора нет
     property string hint: ""        // подсказка при наведении
+    // Значок всей пилюли: имя фигуры (см. PillIcon.kind) и цвет. Нужен там,
+    // где рисунок не зависит от варианта — например, лампочка «Размышлений»
+    // остаётся и при placeholder «нет модели».
+    property string icon: ""
+    property color tint: "transparent"
+    // Прятать ли подпись, оставив только значок. Так живёт пилюля доступа:
+    // замок говорит сам за себя, а «Полный доступ» занимал ширину трёх
+    // соседних пилюль. Подсказка (hint) и меню вариантов остаются.
+    property bool showLabel: true
 
     signal picked(string key)
 
@@ -33,21 +46,53 @@ Rectangle {
                                         : (placeholder.length ? placeholder
                                                               : (currentKey || "—"))
     readonly property string label: caption.length ? caption + ": " + valueText : valueText
+    // Цвет варианта (tint в options) — приходит строкой, property color его
+    // приводит сам. Тот же цвет берёт подпись (labelColor). У выключенной
+    // пилюли значок тусклый, как и подпись.
+    readonly property string iconKind: icon.length > 0
+                                      ? icon
+                                      : (current && current.icon ? String(current.icon) : "")
+    readonly property color iconColor: tint.a > 0
+                                       ? tint
+                                       : (current && current.tint ? current.tint
+                                                                  : (clickable ? Theme.textSecondary
+                                                                               : Theme.textDisabled))
+    // Подпись красится тем же цветом, что значок: цвет варианта — это его
+    // подпись, а не только рисунок. У выключенной пилюли подпись тусклая.
+    readonly property color labelColor: clickable ? iconColor : Theme.textTertiary
+    // Без значка прятать нечего: пустое пятно вместо пилюли ничего не скажет,
+    // поэтому одинокий текст показывается всегда.
+    readonly property bool labelVisible: label.length > 0
+                                         && (showLabel || iconKind.length === 0)
 
-    implicitWidth: labelItem.implicitWidth + 18
+    // Пилюля без подписи — кружок по высоте (значок 12 в 22): ряд не прыгает.
+    implicitWidth: labelVisible ? content.implicitWidth + 18 : 22
     implicitHeight: 22
     radius: height / 2
     color: (clickable && (hover.hovered || menu.visible)) ? Theme.controlHover : Theme.control
     border.width: 1
     border.color: menu.visible ? Theme.accent : "transparent"
 
-    Text {
-        id: labelItem
+    Row {
+        id: content
         anchors.centerIn: parent
-        text: root.label
-        color: root.clickable ? Theme.textSecondary : Theme.textTertiary
-        font.family: Theme.uiFont
-        font.pixelSize: 11
+        spacing: 4
+
+        PillIcon {
+            anchors.verticalCenter: parent.verticalCenter
+            kind: root.iconKind
+            tint: root.iconColor
+        }
+
+        Text {
+            id: labelItem
+            anchors.verticalCenter: parent.verticalCenter
+            visible: root.labelVisible
+            text: root.label
+            color: root.labelColor
+            font.family: Theme.uiFont
+            font.pixelSize: 11
+        }
     }
 
     HoverHandler {
@@ -95,10 +140,21 @@ Rectangle {
                     color: (itemHover.hovered || modelData.key === root.currentKey)
                            ? Theme.control : "transparent"
 
-                    Text {
+                    // Значок в меню: видно, что означает каждый вариант, ещё
+                    // до выбора — тем же цветом, что и в пилюле.
+                    PillIcon {
                         anchors.verticalCenter: parent.verticalCenter
                         x: 8
-                        width: parent.width - 16
+                        width: 12
+                        height: 12
+                        kind: modelData.icon ? String(modelData.icon) : ""
+                        tint: modelData.tint ? modelData.tint : Theme.textSecondary
+                    }
+
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        x: modelData.icon ? 26 : 8
+                        width: parent.width - (modelData.icon ? 34 : 16)
                         text: String(modelData.title)
                         elide: Text.ElideRight
                         color: modelData.key === root.currentKey ? Theme.text : Theme.textSecondary

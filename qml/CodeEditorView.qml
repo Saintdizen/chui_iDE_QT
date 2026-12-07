@@ -1024,6 +1024,9 @@ CodeEditorItem {
             font.family: view.font.family
             font.pixelSize: view.font.pixelSize
 
+            // Контекстное меню — своё, в стиле окна.
+            ContextMenu.menu: AppTextContextMenu { editor: findField }
+
             // Набор в поле перезапускает поиск: подсветка идёт за кареткой.
             onTextChanged: {
                 root.findNeedle = text
@@ -1098,6 +1101,9 @@ CodeEditorItem {
                 selectByMouse: true
                 font.family: view.font.family
                 font.pixelSize: view.font.pixelSize
+
+                // Контекстное меню — своё, в стиле окна.
+                ContextMenu.menu: AppTextContextMenu { editor: replaceField }
 
                 Keys.onPressed: (event) => {
                     // Enter из поля замены — заменить текущее и перейти дальше,

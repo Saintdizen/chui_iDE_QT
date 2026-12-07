@@ -12,7 +12,12 @@
 #include <QJsonArray>
 #include <QJsonValue>
 #include <QSaveFile>
+#include <QSet>
 #include <QStringList>
+#include <QVariantList>
+#include <QVariantMap>
+
+#include <algorithm>
 
 namespace FileTools {
 namespace {
@@ -398,6 +403,195 @@ QString resolveInProject(const QString &root, const QString &path, bool *ok)
     if (ok)
         *ok = inside;
     return inside ? absolute : QString();
+}
+
+QString formatReferences(const QString &root, const QVariantList &locations)
+{
+    // Одно место — одна строка вывода. Повторные места на одной строке
+    // схлопываются: сервер вправе вернуть две ссылки в одном выражении, а
+    // вторая такая же строка контекста ничего не добавляет модели.
+    struct Place
+    {
+        QString key;
+        QString path;
+        int line = 0; // с нуля, как у LSP
+    };
+    QVector<Place> places;
+    QSet<QString> seen;
+    for (const QVariant &value : locations) {
+        const QVariantMap location = value.toMap();
+        const QString path = location.value(QStringLiteral("path")).toString();
+        const QVariant lineValue = location.value(QStringLiteral("line"));
+        if (path.isEmpty() || !lineValue.isValid())
+            continue;
+        const int line = lineValue.toInt();
+        if (line < 0)
+            continue;
+        const QString key = path + QLatin1Char(':') + QString::number(line);
+        if (seen.contains(key))
+            continue;
+        seen.insert(key);
+        places.append(Place{key, path, line});
+    }
+    if (places.isEmpty())
+        return QStringLiteral("ссылок нет: сервер не знает других упоминаний символа");
+
+    // Строки контекста — с диска и только нужные: каждый файл читается один
+    // раз до самой дальней из запрошенных строк. Файл вне проекта (сервер
+    // ушёл в системные заголовки) тоже читается: путь в выводе будет полный.
+    QHash<QString, QString> context; // ключ места → текст строки
+    QHash<QString, QVector<int>> wanted;
+    for (const Place &place : places)
+        wanted[place.path].append(place.line);
+    for (auto it = wanted.constBegin(); it != wanted.constEnd(); ++it) {
+        QFile file(it.key());
+        if (!file.open(QIODevice::ReadOnly))
+            continue;
+        QVector<int> lines = it.value();
+        std::sort(lines.begin(), lines.end());
+        int read = 0; // сколько строк уже прочитано
+        QString text;
+        for (const int line : lines) {
+            while (read <= line && !file.atEnd()) {
+                text = QString::fromUtf8(file.readLine());
+                // BOM есть только в начале файла, но мешает он именно первой
+                // строке — а она бывает в выводе чаще остальных.
+                if (text.startsWith(QChar(0xFEFF)))
+                    text.remove(0, 1);
+                ++read;
+            }
+            if (read <= line)
+                break; // строк больше нет: дальше читать нечего
+            context.insert(it.key() + QLatin1Char(':') + QString::number(line), text.trimmed());
+        }
+    }
+
+    QStringList out;
+    int shown = 0;
+    for (const Place &place : places) {
+        if (shown >= kReferenceLimit)
+            break;
+        QString name = QDir(root).relativeFilePath(place.path);
+        // Вне корня — полный путь: «../../usr/include/...» модели ничего не
+        // говорит о том, куда смотреть.
+        if (name.startsWith(QLatin1String("../")) || QDir::isAbsolutePath(name))
+            name = place.path;
+        QString line = context.value(place.key).left(kReferenceLineLimit);
+        if (line.isEmpty()) {
+            out.append(QStringLiteral("%1:%2").arg(name).arg(place.line + 1));
+        } else {
+            out.append(QStringLiteral("%1:%2: %3").arg(name).arg(place.line + 1).arg(line));
+        }
+        ++shown;
+    }
+    if (places.size() > shown) {
+        out.append(QStringLiteral("… ещё %1 мест: показаны первые %2, остальное — search_text")
+                       .arg(places.size() - shown)
+                       .arg(kReferenceLimit));
+    }
+    return out.join(QLatin1Char('\n'));
+}
+
+QString formatDiagnostics(const QString &root, const QString &filterPath,
+                          const QVariantList &items)
+{
+    // Severity LSP: 1 — ошибка, 2 — предупреждение, 3 — информация, 4 — подсказка.
+    // Человеческие слова, а не числа: агенту важно, что чинить, а не код.
+    auto severityName = [](int severity) {
+        switch (severity) {
+        case 1:
+            return QStringLiteral("ошибка");
+        case 2:
+            return QStringLiteral("предупреждение");
+        case 3:
+            return QStringLiteral("информация");
+        default:
+            return QStringLiteral("подсказка");
+        }
+    };
+
+    struct Row
+    {
+        int severity = 3;
+        QString path;
+        int line = 0;
+        QString text;
+    };
+    QVector<Row> rows;
+    int errors = 0;
+    int warnings = 0;
+    for (const QVariant &value : items) {
+        const QVariantMap item = value.toMap();
+        // path — абсолютный (его хранит модель), из него и берётся отбор
+        // по файлу; file — уже приглаженный путь от корня.
+        const QString absolute = item.value(QStringLiteral("path")).toString();
+        if (!filterPath.isEmpty() && absolute != filterPath)
+            continue;
+        // QVariant::toInt(bool *ok) второго аргумента-умолчания не знает —
+        // значение по умолчанию берём сами (та же ошибка была бы молчаливым
+        // «severity = 0» у кривого ответа сервера).
+        const QVariant severityValue = item.value(QStringLiteral("severity"));
+        const int severity = severityValue.isValid() ? severityValue.toInt() : 3;
+        if (severity == 1)
+            ++errors;
+        else if (severity == 2)
+            ++warnings;
+        QString name = item.value(QStringLiteral("file")).toString();
+        if (name.isEmpty())
+            name = root.isEmpty() ? absolute : QDir(root).relativeFilePath(absolute);
+        // simplified — метод QString, а не QVariant: переводы строк и лишние
+        // пробелы в сообщении сломали бы построчный вывод.
+        QString text = item.value(QStringLiteral("message")).toString().simplified();
+        text = text.left(kDiagnosticMessageLimit);
+        const QString source = item.value(QStringLiteral("source")).toString();
+        if (!source.isEmpty())
+            text += QStringLiteral(" (%1)").arg(source);
+        rows.append(Row{severity, name, item.value(QStringLiteral("line")).toInt(), text});
+    }
+
+    // Сначала ошибки, потом предупреждения, потом мелочи; внутри — по файлу
+    // и строке. Модель уже так сортирует, но фильтр по файлу не должен
+    // зависеть от того, кто собрал срез.
+    std::stable_sort(rows.begin(), rows.end(), [](const Row &left, const Row &right) {
+        const int leftRank = left.severity == 1 ? 0 : left.severity == 2 ? 1 : 2;
+        const int rightRank = right.severity == 1 ? 0 : right.severity == 2 ? 1 : 2;
+        if (leftRank != rightRank)
+            return leftRank < rightRank;
+        if (left.path != right.path)
+            return left.path < right.path;
+        return left.line < right.line;
+    });
+
+    QStringList out;
+    if (rows.isEmpty()) {
+        // Пустой список — не ошибка инструмента, а ответ: сервер проверил и
+        // ничего не нашёл. Голое «нет» модель читала бы как «не смотрел».
+        out.append(filterPath.isEmpty()
+                       ? QStringLiteral("проблем нет: языковые серверы ничего не сообщали")
+                       : QStringLiteral("%1: проблем нет").arg(
+                             root.isEmpty() ? filterPath
+                                            : QDir(root).relativeFilePath(filterPath)));
+        return out.join(QLatin1Char('\n'));
+    }
+    out.append(QStringLiteral("ошибок %1, предупреждений %2%3")
+                   .arg(errors)
+                   .arg(warnings)
+                   .arg(rows.size() > kDiagnosticLimit
+                            ? QStringLiteral(", показаны первые %1 из %2")
+                                  .arg(kDiagnosticLimit)
+                                  .arg(rows.size())
+                            : QString()));
+    int shown = 0;
+    for (const Row &row : rows) {
+        if (shown >= kDiagnosticLimit)
+            break;
+        out.append(QStringLiteral("%1:%2: %3: %4")
+                       .arg(row.path)
+                       .arg(row.line + 1)
+                       .arg(severityName(row.severity), row.text));
+        ++shown;
+    }
+    return out.join(QLatin1Char('\n'));
 }
 
 bool looksLikeError(const QString &output)

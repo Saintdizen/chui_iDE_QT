@@ -70,6 +70,11 @@ public:
     // её и после закрытия вкладки (до clearFile).
     QVariantList diagnosticsFor(const QString &path) const;
 
+    // Все строки модели одним списком — для инструмента `diagnostics`:
+    // агенту нужен срез всего проекта, а не строка по индексу. Поля те же,
+    // что у rowInfo (path — абсолютный, file — от корня).
+    QVariantList allDiagnostics() const;
+
 signals:
     void rootPathChanged();
     void countChanged();

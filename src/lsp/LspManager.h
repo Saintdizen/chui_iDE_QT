@@ -50,11 +50,34 @@ public:
     void closeDocument(const QString &path);
     void saveDocument(const QString &path);
 
+    // Файл, которого у сервера нет (его не открывал редактор): прочитать с
+    // диска и отправить didOpen. true — документ теперь известен серверу или
+    // будет отправлен сразу после initialize; false — языка без сервера нет,
+    // сервер не поднялся или файл не читается. Без этого запросы к
+    // неоткрытому файлу молчат, и «нет результата» неотличимо от «не
+    // спросили» (см. requestHover ниже).
+    bool prepareDocument(const QString &path);
+    // Возможности сервера для файла. false и тогда, когда сервера нет вовсе:
+    // по этому ответу агент выбирает инструмент (find_references против
+    // search_text), поэтому «не знаю» здесь говорить некому.
+    bool supportsReferences(const QString &path);
+    // Готовность сервера для файла: ready | starting | none. Агенту нужно
+    // отличать «ещё поднимается» (вызов стоит повторить) от «сервера нет»
+    // (идти в search_text): supportsReferences на оба ответит false.
+    QString serverState(const QString &path) const;
+    // Только диагностика по запросу (3.17): push-диагностику сервер шлёт сам,
+    // без объявления (так делает qmlls), и она приходит сигналом выше.
+    bool supportsPullDiagnostics(const QString &path);
+
     // Вопросы к серверу про место в файле: наведение и переход к определению.
     // Позиция — LSP: строка и колонка с нуля. Ответ — сигналом; если сервер
     // для языка не поднят, ответа не будет вовсе.
     void requestHover(const QString &path, int line, int character);
     void requestDefinition(const QString &path, int line, int character);
+    // «Кто это использует». Документ должен быть открыт у сервера (см.
+    // prepareDocument): иначе запрос молча уйдёт в пустоту. Ответ — сигналом
+    // references(); места могут быть в файлах, которых сервер не открывал.
+    void requestReferences(const QString &path, int line, int character);
     // Автодополнение для того же места. Ответ — сигналом completion().
     void requestCompletion(const QString &path, int line, int character);
 
@@ -85,8 +108,13 @@ signals:
     void semanticTokens(const QString &path, const QVariantList &items);
     // Подсказка наведения: text пустой — сервер ничего не сказал.
     void hover(const QString &path, int line, int character, const QString &text);
-    // Цели перехода: {path, line, character} — может быть несколько.
+    // Цели перехода: {path, line, character, endLine, endCharacter} —
+    // может быть несколько; конец диапазона есть не у всех серверов.
     void definition(const QString &path, int line, int character, const QVariantList &locations);
+    // Ссылки: {path, line, character, endLine, endCharacter}. Пустой список —
+    // сервер ответил «нигде не используется», а не промолчал.
+    void references(const QString &path, int line, int character,
+                    const QVariantList &locations);
     // Варианты автодополнения: {label, detail, kind, kindName, sortText,
     // filterText, newText, edit, additionalEdits} — уже в порядке выдачи.
     void completion(const QString &path, int line, int character, const QVariantList &items);

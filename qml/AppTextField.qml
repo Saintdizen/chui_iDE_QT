@@ -19,6 +19,10 @@ TextField {
     verticalAlignment: TextInput.AlignVCenter
     hoverEnabled: true
 
+    // Контекстное меню — своё, в стиле окна: штатное базового стиля
+    // открывается системным попапом с иконками темы.
+    ContextMenu.menu: AppTextContextMenu { editor: field }
+
     background: Rectangle {
         radius: Theme.radius
         color: Theme.surface

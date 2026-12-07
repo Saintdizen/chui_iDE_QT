@@ -89,6 +89,10 @@ public:
     // уходит в статусбар) или initializationOptions — не JSON.
     Q_INVOKABLE bool saveLspServers(const QVariantList &rows);
     Q_INVOKABLE QString lspSettingsPath() const;
+    // Менеджер серверов для агента (find_references): в QML он не нужен, но
+    // ChatController обязан спрашивать тот же процесс, что и редактор, — второй
+    // сервер на проект стоил бы памяти и разошёлся бы с первым в диагностике.
+    LspManager *lsp() const { return m_lsp; }
 
     // «Заменить в найденном» (панель Ctrl+Shift+F). План строится по файлам
     // ТЕКУЩЕГО результата: заменять по всему проекту без списка страшнее,

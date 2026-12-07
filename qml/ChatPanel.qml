@@ -22,6 +22,12 @@ Island {
         return parts[parts.length - 1];
     }
 
+    // Открыть контекстное меню композера (отладочный хук CHUI_DEBUG_TEXTMENU):
+    // правый клик в offscreen мышью не сделать, а вид меню проверяется глазами.
+    function openInputMenu() {
+        inputMenu.popup(input, 8, input.height)
+    }
+
     // Контекст активного файла — первый чип в общем ряду с вложениями:
     // в запрос он уходит тем же блоком (ChatController::contextBlock).
     readonly property bool hasContextChip: useContext && contextFile.length > 0
@@ -544,22 +550,47 @@ Island {
     }
 
     // Варианты пилюль композера. Ключи те же, что у ChatController.mode/access/effort.
+    // Значок и цвет — у каждого варианта свои: облачко у «Вопроса», голова
+    // робота у «Агента», список у «Плана»; закрытый замок у «Спрашивать»,
+    // открытый оранжевый — у «Полного доступа» (тот же тон, что у warning).
+    // Пилюля доступа выводит только замок — без подписи (см. Pill.showLabel):
+    // что именно выбрано, видно по дужке и по подсказке при наведении.
     readonly property var modeOptions: [
-        { key: "ask", title: "Вопрос" },
-        { key: "agent", title: "Агент" },
-        { key: "plan", title: "План" }
+        { key: "ask", title: "Вопрос", icon: "bubble", tint: Theme.textSecondary },
+        { key: "agent", title: "Агент", icon: "robot", tint: Theme.accent },
+        { key: "plan", title: "План", icon: "plan", tint: Theme.modified }
     ]
     readonly property var accessOptions: [
-        { key: "ask", title: "Спрашивать" },
-        { key: "full", title: "Полный доступ" }
+        { key: "ask", title: "Спрашивать", icon: "lock", tint: Theme.textSecondary },
+        { key: "full", title: "Полный доступ", icon: "lockOpen", tint: Theme.conflicted }
     ]
+    // Значок модели — по имени: молния у быстрых (flash/mini/fast), звёздочка
+    // у думающих (reason/think/*-pro), кристалл у остальных.
+    function modelIcon(name) {
+        var n = String(name).toLowerCase();
+        if (n.indexOf("flash") >= 0 || n.indexOf("mini") >= 0 || n.indexOf("fast") >= 0)
+            return "bolt";
+        if (n.indexOf("reason") >= 0 || n.indexOf("think") >= 0
+                || n.indexOf("pro") >= 0 || n.indexOf("r1") >= 0)
+            return "sparkle";
+        return "chip";
+    }
+    function modelTint(name) {
+        var icon = panel.modelIcon(name);
+        return icon === "bolt" ? Theme.yellow
+             : icon === "sparkle" ? Theme.purple
+                                  : Theme.accent;
+    }
     readonly property var modelOptions: {
         var list = ChatController.availableModels
         var out = []
         for (var i = 0; i < list.length; ++i)
-            out.push({ key: list[i], title: list[i] })
+            out.push({ key: list[i], title: list[i],
+                       icon: panel.modelIcon(list[i]), tint: panel.modelTint(list[i]) })
         if (out.length === 0)
-            out.push({ key: ChatController.modelName, title: ChatController.modelName })
+            out.push({ key: ChatController.modelName, title: ChatController.modelName,
+                       icon: panel.modelIcon(ChatController.modelName),
+                       tint: panel.modelTint(ChatController.modelName) })
         return out
     }
     // Думающая модель у провайдера есть? Без неё уровни размышлений
@@ -569,11 +600,13 @@ Island {
     // Уровень — это не отдельный параметр API: он включает reasoning-модель
     // и задаёт бюджет её ответа (1024/4096/8192 ток. — AiSettings::effortTokens).
     // Пока такой модели нет, список пуст: выбирать нечего.
+    // Лампочка одна, а цвет — по уровню: серый у «Авто» (бюджет из настроек),
+    // темнее к «Низкой», фирменный фиолетовый у «Высокой».
     readonly property var effortOptions: panel.reasoningAvailable ? [
-        { key: "auto", title: "Авто" },
-        { key: "low", title: "Низкая" },
-        { key: "medium", title: "Средняя" },
-        { key: "high", title: "Высокая" }
+        { key: "auto", title: "Авто", icon: "bulb", tint: Theme.textSecondary },
+        { key: "low", title: "Низкая", icon: "bulb", tint: Qt.darker(Theme.purple, 1.5) },
+        { key: "medium", title: "Средняя", icon: "bulb", tint: Qt.darker(Theme.purple, 1.2) },
+        { key: "high", title: "Высокая", icon: "bulb", tint: Theme.purple }
     ] : []
     // Плотность ленты. Выбор живёт в ChatController (переживает перезапуск)
     // и настраивается в шторке AI: здесь — только правила показа, что
@@ -1476,16 +1509,14 @@ Island {
 
         // ── Композер ──────────────────────────────────────────────────
         // Плавающая карточка: строка состояния, вложения, поле, пилюли и
-        // отправка. Глубину даёт мягкая тень, рамка появляется только по
-        // фокусу — карточка не должна читаться как ещё одно поле формы.
+        // отправка. Глубину даёт мягкая тень; рамки нет вовсе — ни постоянной,
+        // ни по фокусу: кольцо акцента превращало карточку в поле формы.
         Rectangle {
             id: composerCard
             Layout.fillWidth: true
-            Layout.preferredHeight: composerColumn.implicitHeight + 22
+            Layout.preferredHeight: composerColumn.implicitHeight + 16
             radius: 14
             color: Theme.surfacePopup
-            border.width: 1
-            border.color: input.activeFocus ? Theme.focusRing : "transparent"
 
             // Тень: тёмный ореол на 2 px шире карточки. Отдельный слой, а не
             // MultiEffect: тот держит сцену в FBO на каждый кадр.
@@ -1500,12 +1531,15 @@ Island {
 
             ColumnLayout {
                 id: composerColumn
+                // Отступы одинаковые со всех сторон (8 px): текст, чипы и
+                // нижняя полоса стоят на одном поле, без «широко сбоку,
+                // тесно сверху».
                 anchors.fill: parent
-                anchors.leftMargin: 14
-                anchors.rightMargin: 14
-                anchors.topMargin: 10
-                anchors.bottomMargin: 12
-                spacing: 8
+                anchors.leftMargin: 8
+                anchors.rightMargin: 8
+                anchors.topMargin: 8
+                anchors.bottomMargin: 8
+                spacing: 6
 
                 // Агент ждёт ответа на ask_user: вопрос живёт в ленте, а не
                 // в композере, поэтому подсказываем, где именно ответить.
@@ -1560,14 +1594,15 @@ Island {
                     }
                 }
 
-                // Поле растёт от двух строк до десяти, дальше — вертикальный
-                // скролл: композер не должен съедать ленту.
+                // Поле растёт от одной строки до десяти, дальше — вертикальный
+                // скролл: композер не должен съедать ленту. Пустая строка
+                // в простое — лишняя высота под курсором.
                 ScrollView {
                     id: inputScroll
                     Layout.fillWidth: true
                     readonly property int lineHeight: Math.ceil(input.font.pixelSize * 1.45)
                     Layout.preferredHeight: Math.min(Math.max(input.contentHeight,
-                                                             lineHeight * 2),
+                                                             lineHeight),
                                                      lineHeight * 10)
                     clip: true
                     ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
@@ -1576,13 +1611,18 @@ Island {
                     TextArea {
                         id: input
                         objectName: "chatInput"
+                        // Контекстное меню — своё, в стиле окна: штатное
+                        // базового стиля открывается системным попапом.
+                        ContextMenu.menu: AppTextContextMenu {
+                            id: inputMenu
+                            editor: input
+                        }
                         // Tab из редактора не должен уводить клавиатуру в чат:
                         // в композер попадают только кликом.
                         activeFocusOnTab: false
                         width: parent.width
                         placeholderText: "Спросите про код…  Enter — отправить, "
-                                         + "Shift+Enter или Ctrl+Enter — новая строка, "
-                                         + "Ctrl+V — вложить, Ctrl+Alt+V — текст"
+                                         + "Shift+Enter — новая строка"
                         placeholderTextColor: Theme.placeholderText
                         color: Theme.text
                         font.family: Theme.uiFont
@@ -1703,8 +1743,13 @@ Island {
                             objectName: "pillAccess"
                             options: panel.accessOptions
                             currentKey: ChatController.access
+                            showLabel: false
+                            // Подписи в самой пилюле нет — выбранное состояние
+                            // называет подсказка: иначе о нём говорит только замок.
                             hint: ChatController.mode === "agent"
-                                  ? "«Полный доступ» разрешает правку файлов и команды без подтверждений"
+                                  ? (ChatController.access === "full"
+                                     ? "«Полный доступ»: правка файлов и команды без подтверждений"
+                                     : "«Спрашивать»: перед правками перечисляю шаги, файлы не меняются сами")
                                   : "доступ работает в режиме «Агент»: в «Вопросе» и «Плане» файлы не правятся"
                             onPicked: function (key) { ChatController.access = key; }
                         }
@@ -1719,7 +1764,9 @@ Island {
                         }
                         Pill {
                             objectName: "pillEffort"
-                            caption: "Размышления"
+                            // Подписи «Размышления:» нет: о теме говорит
+                            // лампочка, а текст в пилюле — только уровень.
+                            icon: "bulb"
                             options: panel.effortOptions
                             currentKey: ChatController.effort
                             selectable: panel.reasoningAvailable
@@ -1800,7 +1847,7 @@ Island {
             Popup {
                 id: attachMenu
                 parent: composerCard
-                x: composerCard.width - width - 14
+                x: composerCard.width - width - 8
                 y: -height - 6
                 width: 216
                 padding: 4
@@ -1888,9 +1935,10 @@ Island {
             Rectangle {
                 id: suggestPopup
                 visible: panel.suggestOpen && panel.suggestItems.length > 0
-                x: 12
+                // По ширине поля: внутренний отступ карточки — 8 px.
+                x: 8
                 y: -height - 6
-                width: composerCard.width - 24
+                width: composerCard.width - 16
                 height: Math.min(panel.suggestItems.length, 6) * 26 + 8
                 radius: 8
                 color: Theme.surfacePopup

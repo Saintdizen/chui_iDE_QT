@@ -168,6 +168,8 @@ Rectangle {
                         background: null
                         selectByMouse: true
                         activeFocusOnTab: false
+                        // Контекстное меню — своё, в стиле окна.
+                        ContextMenu.menu: AppTextContextMenu { editor: promptAnswerField }
 
                         // Карточка вопроса появляется в ленте — фокус сразу
                         // в поле: ответ пишется с клавиатуры.

@@ -75,6 +75,21 @@ public:
     QStringList tokenTypes() const { return m_tokenTypes; }
     bool supportsSemanticTokens() const { return !m_tokenTypes.isEmpty(); }
 
+    // Что сервер объявил про себя кроме синхронизации и токенов. Агент решает
+    // по этим признакам, спрашивать ли вообще («кто это использует», правки,
+    // диагностика по запросу): запрос к серверу, который такого не умеет,
+    // ушёл бы в пустоту, а молчание вернулось бы как «ничего не найдено».
+    // Возможность, объявленная объектом с опциями, считается включённой.
+    bool supportsReferences() const { return m_referencesProvider; }
+    // Только про диагностику по запросу (textDocument/diagnostic, 3.17).
+    // Push-диагностику клиент разбирает всегда: сервер вправе присылать
+    // publishDiagnostics, ничего не объявляя, и qmlls 6.12 так и делает.
+    bool supportsPullDiagnostics() const { return m_pullDiagnostics; }
+    bool supportsSignatureHelp() const { return m_signatureHelpProvider; }
+    bool supportsInlayHints() const { return m_inlayHintProvider; }
+    bool supportsRename() const { return m_renameProvider; }
+    bool supportsRangeFormatting() const { return m_rangeFormattingProvider; }
+
     // Документы. Путь — локальный файл; версия считается внутри клиента.
     void openDocument(const QString &path, const QString &text);
     // Полная замена содержимого: так уходит didChange, если сервер объявил
@@ -98,6 +113,11 @@ public:
     // съехали, и подсказка оказалась бы про другое место.
     void requestHover(const QString &path, int line, int character);
     void requestDefinition(const QString &path, int line, int character);
+    // Кто использует символ в этой позиции. Тем же путём, что definition, но
+    // с context.includeDeclaration: объявление — тоже место, где имя есть, а
+    // без него «кто это использует» теряет саму функцию. Ответ — сигналом
+    // referencesResult(), места сводятся тем же locationsFrom.
+    void requestReferences(const QString &path, int line, int character);
 
     // Автодополнение. Параметры те же (документ и позиция каретки), ответ —
     // сигналом completionResult(); устаревший ответ отбрасывается так же, как
@@ -124,6 +144,11 @@ signals:
     // Определение: {path, line, character} — целей может быть несколько
     // (перегрузки, объявления в разных файлах).
     void definitionResult(const QString &path, int line, int character,
+                          const QVariantList &locations);
+    // Ссылки: {path, line, character, endLine, endCharacter} — те же места, что
+    // у definition, но их обычно много и они в разных файлах (в том числе
+    // в тех, которых сервер не открывал).
+    void referencesResult(const QString &path, int line, int character,
                           const QVariantList &locations);
     // Автодополнение: {label, detail, kind, kindName, sortText, filterText,
     // newText, edit:{line, character, endLine, endCharacter, newText},
@@ -158,10 +183,13 @@ private:
     void sendChange(const QString &path, const QJsonArray &contentChanges, const QString &text);
     void handleHoverResponse(int id, const QJsonValue &result);
     void handleDefinitionResponse(int id, const QJsonValue &result);
+    void handleReferencesResponse(int id, const QJsonValue &result);
     void handleCompletionResponse(int id, const QJsonValue &result);
     void handleDiagnostics(const QJsonObject &params);
-    // Общий путь запросов с позицией: textDocument/{hover,definition,completion}.
-    void requestAtPosition(const QString &method, const QString &path, int line, int character);
+    // Общий путь запросов с позицией: textDocument/{hover,definition,references,
+    // completion}. extra — дополнительные поля params (у references это context).
+    void requestAtPosition(const QString &method, const QString &path, int line, int character,
+                           const QJsonObject &extra = QJsonObject());
     // Версия документа та же, что была при запросе: иначе ответ устарел.
     bool responseIsFresh(int id, const QString &path) const;
     // Забыть всё, что в полёте: сервер остановлен или упал.
@@ -190,6 +218,14 @@ private:
     QStringList m_tokenModifiers;
     // Умеет ли сервер semanticTokens/full/delta (объявлено в initialize).
     bool m_semanticDelta = false;
+    // Возможности из initialize (см. supportsReferences и соседние): bool или
+    // объект с опциями — для клиента это одно «умеет».
+    bool m_referencesProvider = false;
+    bool m_pullDiagnostics = false;
+    bool m_signatureHelpProvider = false;
+    bool m_inlayHintProvider = false;
+    bool m_renameProvider = false;
+    bool m_rangeFormattingProvider = false;
     // Последний набор токенов по файлу: сырой data (пятёрки чисел) и resultId.
     // Дельта правит именно data, поэтому разобранный список для этого не годится.
     QHash<QString, QJsonArray> m_tokenData;

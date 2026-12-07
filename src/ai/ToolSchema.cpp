@@ -70,6 +70,21 @@ QJsonArray definitions(const QString &access)
         QJsonObject{{QStringLiteral("query"), stringProperty(QString())},
                     {QStringLiteral("path"), pathProperty}},
         QJsonArray{QStringLiteral("query")}));
+    // Чтение, а не правка: доступно и в режиме «Спрашивать», как search_text.
+    // Если сервера для файла нет, инструмент честно скажет об этом в выводе.
+    tools.append(makeTool(
+        QStringLiteral("find_references"),
+        QStringLiteral("Кто использует символ в позиции: путь, строка, строка-контекст."),
+        QJsonObject{{QStringLiteral("path"), pathProperty},
+                    {QStringLiteral("line"), intProperty(QStringLiteral("строка с 1"))},
+                    {QStringLiteral("character"), intProperty(QStringLiteral("колонка с 1"))}},
+        QJsonArray{QStringLiteral("path"), QStringLiteral("line")}));
+    // Диагностика — тоже чтение: она уже лежит в модели от серверов, и
+    // инструмент ничего не запускает. Пустой path — весь проект.
+    tools.append(makeTool(
+        QStringLiteral("diagnostics"),
+        QStringLiteral("Ошибки и предупреждения языковых серверов: путь или пусто — весь проект."),
+        QJsonObject{{QStringLiteral("path"), pathProperty}}, QJsonArray{}));
     tools.append(makeTool(
         QStringLiteral("read_files"),
         QStringLiteral("Обзор нескольких файлов по маске («src/*.cpp», «**/*.h») — не целиком."),
@@ -189,7 +204,8 @@ QString rules(const QString &access)
         "Как работать инструментами: файл читай частями — сначала list_dir, file_skeleton "
         "или search_text, потом read_file с start_line/end_line (до 400 строк и 12 КБ за "
         "ответ; в конце ответа сказано, откуда продолжать). read_files — только обзор "
-        "по маске, полного текста оттуда не жди.");
+        "по маске, полного текста оттуда не жди. «Кто использует» — find_references "
+        "(строка и колонка с 1), а не search_text.");
     if (access == QLatin1String("full")) {
         text += QStringLiteral(
             " В edit_file find бери дословно из read_file (одно вхождение), base_sha1 — из "
@@ -198,7 +214,7 @@ QString rules(const QString &access)
             "сначала перечитай. Несколько правок одного файла — одним вызовом через edits; "
             "write_file — для нового файла или перезаписи целиком. web_fetch — только по "
             "известному адресу (поиска нет), web_answer — факт, не ссылки; страница — "
-            "текстом, до 12 КБ.");
+            "текстом, до 12 КБ. После правки .cpp/.qml — сначала diagnostics, потом «готово».");
     }
     return text;
 }

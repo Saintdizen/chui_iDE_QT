@@ -82,6 +82,15 @@ if(CHUI_WITH_TREE_SITTER)
         endif()
     endforeach()
 
+    # qmlimportscanner (шаг qt_add_qml_module) обходит -rootPath рекурсивно, а
+    # build/ лежит внутри корня проекта — он добирался до QML-файлов тестов
+    # зависимостей в build/_deps и сыпал «Unexpected token `}`»: это фрагменты
+    # кода для проверок подсветки, а не настоящие компоненты. Для сборки
+    # грамматик нужен только src/parser.c, поэтому test/ у зависимостей убираем.
+    foreach(_dep ts_core ts_cpp ts_c ts_js ts_py ts_qmljs)
+        file(REMOVE_RECURSE ${${_dep}_SOURCE_DIR}/test)
+    endforeach()
+
     # Сгенерированные парсеры — мегабайты кода: предупреждения компилятора
     # здесь бесполезны и только заслоняют вывод сборки проекта.
     if(MSVC)
@@ -289,7 +298,9 @@ qt_add_qml_module(chui_ide
         qml/AppMenu.qml
         qml/AppMenuItem.qml
         qml/AppMenuSeparator.qml
+        qml/AppTextContextMenu.qml
         qml/Pill.qml
+        qml/PillIcon.qml
         qml/Theme.qml
     RESOURCES
         qml/assets/icons.qrc

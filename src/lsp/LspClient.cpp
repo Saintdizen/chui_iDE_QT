@@ -52,8 +52,20 @@ QString hoverTextFrom(const QJsonValue &contents)
     return {};
 }
 
-// definition отдаёт Location, Location[] или LocationLink[] (а может и null).
-// Всё сводим к {path, line, character}.
+// Возможность сервера из initialize: bool, объект с опциями (у references,
+// rename, signatureHelp это норма) или ничего. Клиенту важно только «есть
+// ли», поэтому всё, кроме false и null, — «умеет».
+bool providerEnabled(const QJsonValue &value)
+{
+    if (value.isBool())
+        return value.toBool();
+    return value.isObject() || value.isArray();
+}
+
+// definition и references отдают Location, Location[] или LocationLink[]
+// (а могут и null). Всё сводим к {path, line, character, endLine, endCharacter}:
+// начало — куда перейти, конец — что именно выделено (references/rename).
+// Разбор один на все методы: второго такого же быть не должно.
 QVariantList locationsFrom(const QJsonValue &value)
 {
     QVariantList locations;
@@ -69,11 +81,20 @@ QVariantList locationsFrom(const QJsonValue &value)
         if (path.isEmpty())
             return;
         const QJsonObject start = range.value(QStringLiteral("start")).toObject();
-        locations.append(QVariantMap{
+        const QJsonObject end = range.value(QStringLiteral("end")).toObject();
+        QVariantMap entry{
             {QStringLiteral("path"), path},
             {QStringLiteral("line"), start.value(QStringLiteral("line")).toInt()},
-        {QStringLiteral("character"), start.value(QStringLiteral("character")).toInt()},
-        });
+            {QStringLiteral("character"), start.value(QStringLiteral("character")).toInt()},
+        };
+        // Пустой диапазон (сервер прислал только start) остаётся без конца:
+        // потребитель тогда работает с одной позицией, как раньше.
+        if (!end.isEmpty()) {
+            entry.insert(QStringLiteral("endLine"), end.value(QStringLiteral("line")).toInt());
+            entry.insert(QStringLiteral("endCharacter"),
+                         end.value(QStringLiteral("character")).toInt());
+        }
+        locations.append(entry);
     };
 
     if (value.isArray()) {
@@ -324,6 +345,12 @@ bool LspClient::start(const ServerConfig &config, const QString &rootPath)
     // Возможности сервера узнаём из initialize: до него — безопасный Full.
     m_syncKind = 1;
     m_semanticDelta = false;
+    m_referencesProvider = false;
+    m_pullDiagnostics = false;
+    m_signatureHelpProvider = false;
+    m_inlayHintProvider = false;
+    m_renameProvider = false;
+    m_rangeFormattingProvider = false;
     m_documentText.clear();
     m_tokenData.clear();
     m_tokenResultIds.clear();
@@ -634,9 +661,9 @@ void LspClient::requestSemanticTokens(const QString &path)
 }
 
 // Общий путь для запросов с позицией: hover и definition отличаются только
-// методом, параметры у них одинаковые.
+// методом, параметры у них одинаковые; references добавляет свой context.
 void LspClient::requestAtPosition(const QString &method, const QString &path, int line,
-                                  int character)
+                                  int character, const QJsonObject &extra)
 {
     if (!m_ready || path.isEmpty() || !m_versions.contains(path))
         return;
@@ -648,6 +675,8 @@ void LspClient::requestAtPosition(const QString &method, const QString &path, in
     QJsonObject params;
     params.insert(QStringLiteral("textDocument"), textDocument);
     params.insert(QStringLiteral("position"), position);
+    for (auto it = extra.constBegin(); it != extra.constEnd(); ++it)
+        params.insert(it.key(), it.value());
 
     const int id = m_nextId++;
     m_requests.insert(id, method);
@@ -668,6 +697,18 @@ void LspClient::requestHover(const QString &path, int line, int character)
 void LspClient::requestDefinition(const QString &path, int line, int character)
 {
     requestAtPosition(QStringLiteral("textDocument/definition"), path, line, character);
+}
+
+void LspClient::requestReferences(const QString &path, int line, int character)
+{
+    // includeDeclaration — как у clangd/qmlls: без него сервер не покажет
+    // объявление, и агент на вопрос «кто это использует» не увидит саму
+    // функцию, а только её вызовы.
+    const QJsonObject context{{QStringLiteral("includeDeclaration"), true}};
+    // extra — поля params целиком: context вкладывается ключом, иначе
+    // includeDeclaration ушёл бы на верхний уровень, и сервер его не нашёл бы.
+    const QJsonObject extra{{QStringLiteral("context"), context}};
+    requestAtPosition(QStringLiteral("textDocument/references"), path, line, character, extra);
 }
 
 void LspClient::requestCompletion(const QString &path, int line, int character)
@@ -840,6 +881,8 @@ void LspClient::handleResponse(const QJsonObject &response)
         handleHoverResponse(id, resultValue);
     } else if (method == QLatin1String("textDocument/definition")) {
         handleDefinitionResponse(id, resultValue);
+    } else if (method == QLatin1String("textDocument/references")) {
+        handleReferencesResponse(id, resultValue);
     } else if (method == QLatin1String("textDocument/completion")) {
         handleCompletionResponse(id, resultValue);
     }
@@ -884,8 +927,30 @@ void LspClient::handleInitializeResult(const QJsonObject &result)
     m_semanticDelta =
         fullProvider.isObject() && fullProvider.toObject().value(QStringLiteral("delta")).toBool();
 
-    qInfo("[INFO] LSP %s sync=%s delta=%s", qUtf8Printable(m_config.languageId),
-          m_syncKind == 2 ? "incremental" : "full", m_semanticDelta ? "yes" : "no");
+    // Возможности, по которым агент выбирает инструмент (см. supportsReferences):
+    // без них запрос ушёл бы в пустоту, а молчание вернулось бы как «нет».
+    m_referencesProvider =
+        providerEnabled(capabilities.value(QStringLiteral("referencesProvider")));
+    // Диагностика: в 3.17 это diagnosticProvider (по запросу), в чужих
+    // реализациях встречается diagnosticsProvider — читаем оба имени.
+    // Признак — только про запрос: push-диагностика приходит и без него
+    // (живой qmlls 6.12 не объявляет diagnosticProvider, но присылает
+    // publishDiagnostics).
+    m_pullDiagnostics =
+        providerEnabled(capabilities.value(QStringLiteral("diagnosticProvider")))
+        || providerEnabled(capabilities.value(QStringLiteral("diagnosticsProvider")));
+    m_signatureHelpProvider =
+        providerEnabled(capabilities.value(QStringLiteral("signatureHelpProvider")));
+    m_inlayHintProvider =
+        providerEnabled(capabilities.value(QStringLiteral("inlayHintProvider")));
+    m_renameProvider = providerEnabled(capabilities.value(QStringLiteral("renameProvider")));
+    m_rangeFormattingProvider = providerEnabled(
+        capabilities.value(QStringLiteral("documentRangeFormattingProvider")));
+
+    qInfo("[INFO] LSP %s sync=%s delta=%s refs=%d pullDiag=%d",
+          qUtf8Printable(m_config.languageId), m_syncKind == 2 ? "incremental" : "full",
+          m_semanticDelta ? "yes" : "no", int(m_referencesProvider),
+          int(m_pullDiagnostics));
 }
 
 void LspClient::handleNotification(const QJsonObject &notification)
@@ -1102,6 +1167,24 @@ void LspClient::handleDefinitionResponse(int id, const QJsonValue &result)
     const int line = context.value(QStringLiteral("line")).toInt();
     const int character = context.value(QStringLiteral("character")).toInt();
     emit definitionResult(path, line, character, locationsFrom(result));
+}
+
+void LspClient::handleReferencesResponse(int id, const QJsonValue &result)
+{
+    const QString path = m_requestPaths.take(id);
+    const bool fresh = responseIsFresh(id, path);
+    m_requestVersions.remove(id);
+    if (path.isEmpty() || !fresh)
+        return;
+    // Позицию возвращаем ту, о которой спрашивали: по ней вызывающий отличает
+    // свой ответ от чужого (редактор мог спросить про другое место).
+    const QVariantMap context = m_requestContexts.take(id);
+    const int line = context.value(QStringLiteral("line")).toInt();
+    const int character = context.value(QStringLiteral("character")).toInt();
+    const QVariantList locations = locationsFrom(result);
+    qInfo("[INFO] LSP %s references=%d file=%s", qUtf8Printable(m_config.languageId),
+          int(locations.size()), qUtf8Printable(QFileInfo(path).fileName()));
+    emit referencesResult(path, line, character, locations);
 }
 
 void LspClient::handleCompletionResponse(int id, const QJsonValue &result)

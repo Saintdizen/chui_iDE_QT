@@ -3,6 +3,7 @@
 #include "lsp/LspClient.h"
 
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QProcess>
@@ -273,6 +274,7 @@ LspClient *LspManager::ensureSession(const QString &language)
     connect(client, &LspClient::semanticTokens, this, &LspManager::semanticTokens);
     connect(client, &LspClient::hoverResult, this, &LspManager::hover);
     connect(client, &LspClient::definitionResult, this, &LspManager::definition);
+    connect(client, &LspClient::referencesResult, this, &LspManager::references);
     connect(client, &LspClient::completionResult, this, &LspManager::completion);
     connect(client, &LspClient::message, this, [this, language](const QString &text) {
         emit statusChanged(QStringLiteral("LSP %1: %2").arg(language, text));
@@ -379,6 +381,61 @@ void LspManager::saveDocument(const QString &path)
         client->saveDocument(path);
 }
 
+bool LspManager::prepareDocument(const QString &path)
+{
+    if (path.isEmpty() || m_root.isEmpty())
+        return false;
+    const QString language = languageForPath(path);
+    if (language.isEmpty())
+        return false;
+    // ensureSession и запускает сервер, и говорит «его нет» — один ответ на
+    // оба вопроса, поэтому проверка тут одна.
+    if (!ensureSession(language))
+        return false;
+    if (m_openText.contains(path))
+        return true;
+    QFile file(path);
+    // Файл не читается — дальше спрашивать не о чем: ответ «нет» честнее,
+    // чем молчание неоткрытого документа.
+    if (!file.open(QIODevice::ReadOnly))
+        return false;
+    // UTF-8 без BOM: так же, как читает документы FileTools; в didOpen уйдёт
+    // ровно то, что сервер смог бы прочитать сам с диска.
+    const QString text = QString::fromUtf8(file.readAll());
+    file.close();
+    openDocument(path, text);
+    return true;
+}
+
+bool LspManager::supportsReferences(const QString &path)
+{
+    // sessionForPath отдаёт только готового клиента: до initialize признаков
+    // нет, и «не умеет» до ответа сервера — правда для вызывающего.
+    LspClient *client = sessionForPath(path);
+    return client && client->supportsReferences();
+}
+
+QString LspManager::serverState(const QString &path) const
+{
+    const QString language = languageForPath(path);
+    if (language.isEmpty())
+        return QStringLiteral("none");
+    const LspClient *client = m_sessions.value(language);
+    if (client && client->isReady())
+        return QStringLiteral("ready");
+    // Живой или ещё не отмеченный как упавший — «поднимается»: prepareDocument
+    // как раз его и запустил, а отказ «сервера нет» сейчас был бы ложью.
+    if (!m_failed.contains(language))
+        return QStringLiteral("starting");
+    return QStringLiteral("none");
+}
+
+bool LspManager::supportsPullDiagnostics(const QString &path)
+{
+    LspClient *client = sessionForPath(path);
+    return client && client->supportsPullDiagnostics();
+}
+
 LspClient *LspManager::sessionForPath(const QString &path)
 {
     LspClient *client = m_sessions.value(m_openLanguage.value(path));
@@ -403,6 +460,16 @@ void LspManager::requestDefinition(const QString &path, int line, int character)
         return;
     if (LspClient *client = sessionForPath(path))
         client->requestDefinition(path, line, character);
+}
+
+void LspManager::requestReferences(const QString &path, int line, int character)
+{
+    // Если сервер не знает документа, запрос молча уйдёт в пустоту: агент
+    // сначала зовёт prepareDocument и по ответу решает, слать ли запрос.
+    if (!m_openText.contains(path))
+        return;
+    if (LspClient *client = sessionForPath(path))
+        client->requestReferences(path, line, character);
 }
 
 void LspManager::requestCompletion(const QString &path, int line, int character)

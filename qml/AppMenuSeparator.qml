@@ -7,11 +7,19 @@ MenuSeparator {
 
     implicitHeight: 9
 
-    contentItem: Rectangle {
-        implicitHeight: 1
-        anchors.verticalCenter: parent.verticalCenter
-        x: 8
-        width: parent.width - 16
-        color: Theme.border
+    // Контрол растягивает contentItem по своей высоте, поэтому implicitHeight
+    // у самого прямоугольника не спасает — линия выходит полосой в 7 px.
+    // Держим её отдельным элементом с заданной высотой: растянется обёртка,
+    // а линия останется в 1 px.
+    contentItem: Item {
+        Rectangle {
+            height: 1
+            anchors.verticalCenter: parent.verticalCenter
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.leftMargin: 8
+            anchors.rightMargin: 8
+            color: Theme.border
+        }
     }
 }

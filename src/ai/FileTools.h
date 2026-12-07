@@ -4,6 +4,7 @@
 #include <QJsonObject>
 #include <QString>
 #include <QStringList>
+#include <QVariantList>
 
 // Файловые инструменты агента (list_dir, read_file, file_skeleton,
 // search_text, edit_file, write_file) без сети, QProcess и QObject: чистые
@@ -88,6 +89,35 @@ QString resolveInProject(const QString &root, const QString &path, bool *ok);
 // Вывод инструмента, который считается ошибкой: карточка красит шапку,
 // а модель получает текст, чтобы поправить аргументы следующего вызова.
 bool looksLikeError(const QString &output);
+
+// Сколько мест отдаёт find_references и сколько символов строки-контекста.
+// Тот же довод, что у kSearchHits: дальше модель всё равно не читает, а шаг
+// дорожает с каждой строкой. Строка обрезается: минифицированный файл иначе
+// положил бы весь вывод в одну строку.
+constexpr int kReferenceLimit = 10;
+constexpr int kReferenceLineLimit = 200;
+
+// Вывод find_references по местам от языкового сервера (Location: path, line,
+// character — строки с нуля): «путь:строка: строка-контекст», путь — от корня
+// проекта. Строки контекста читаются с диска ровно те, что назвал сервер:
+// файл мог быть не открытым, а read_file ради десяти строк звать незачем.
+// Повторные места на одной строке схлопываются, лишние — честной подписью.
+QString formatReferences(const QString &root, const QVariantList &locations);
+
+// Сколько строк диагностики отдаёт инструмент `diagnostics` и сколько символов
+// сообщения. Потолки те же по смыслу, что у references: после двадцатой
+// ошибки шаг дорожает, а текст ошибок компилятора бывает на полэкрана.
+constexpr int kDiagnosticLimit = 20;
+constexpr int kDiagnosticMessageLimit = 200;
+
+// Вывод инструмента `diagnostics` по срезу DiagnosticsModel::allDiagnostics
+// ({file, path, line, column, severity, message, source}, строки с нуля):
+// шапка «ошибок N, предупреждений M» и строки «путь:строка: severity: текст».
+// filterPath непустой — только этот файл (абсолютный путь); пусто — весь
+// проект. Сначала ошибки, потом предупреждения: серити модели уже так
+// отсортированы, но срез от чужого порядка не должен зависеть.
+QString formatDiagnostics(const QString &root, const QString &filterPath,
+                          const QVariantList &items);
 
 // Файлы по маске: «src/*.cpp», «src/**/*.h», «*.qml». Возвращает абсолютные
 // пути (отсортированные), каталоги сборки и зависимостей пропускаются.

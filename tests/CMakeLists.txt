@@ -99,7 +99,14 @@ set(CHUI_TEST_QML_FILES
     ${CMAKE_SOURCE_DIR}/qml/AppButton.qml
     ${CMAKE_SOURCE_DIR}/qml/PromptCard.qml
     ${CMAKE_SOURCE_DIR}/qml/Pill.qml
+    ${CMAKE_SOURCE_DIR}/qml/PillIcon.qml
     ${CMAKE_SOURCE_DIR}/qml/ChatTable.qml
+    # Контекстное меню поля ввода: карточка подключает его своему TextArea,
+    # без файлов AppMenu* модуль в тесте не соберётся.
+    ${CMAKE_SOURCE_DIR}/qml/AppMenu.qml
+    ${CMAKE_SOURCE_DIR}/qml/AppMenuItem.qml
+    ${CMAKE_SOURCE_DIR}/qml/AppMenuSeparator.qml
+    ${CMAKE_SOURCE_DIR}/qml/AppTextContextMenu.qml
 )
 foreach(_chui_qml IN LISTS CHUI_TEST_QML_FILES)
     get_filename_component(_chui_qml_name ${_chui_qml} NAME)

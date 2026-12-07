@@ -166,6 +166,9 @@ Rectangle {
                     debounce.restart()
                 }
 
+                // Контекстное меню — своё, в стиле окна.
+                ContextMenu.menu: AppTextContextMenu { editor: queryField }
+
                 // Фон даём сами: базовый стиль рисует чёрный прямоугольник,
                 // как у фильтра проводника.
                 background: Rectangle {
@@ -317,6 +320,9 @@ Rectangle {
                 verticalAlignment: TextInput.AlignVCenter
                 text: panel.replaceText
                 onTextChanged: panel.replaceText = text
+
+                // Контекстное меню — своё, в стиле окна.
+                ContextMenu.menu: AppTextContextMenu { editor: replaceField }
 
                 background: Rectangle {
                     radius: Theme.radius

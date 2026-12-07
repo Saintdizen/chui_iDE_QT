@@ -8,6 +8,8 @@
 #include "ai/PromptOptions.h"
 #include "ai/ToolSchema.h"
 #include "ai/WebTools.h"
+#include "lsp/DiagnosticsModel.h"
+#include "lsp/LspManager.h"
 
 #include <QDir>
 #include <QDirIterator>
@@ -356,6 +358,31 @@ ChatController::ChatController(QObject *parent)
 void ChatController::setTransport(QNetworkAccessManager *manager)
 {
     m_network = manager ? manager : m_ownedNetwork;
+}
+
+// Агент спрашивает тот же сервер, что и редактор: второй clangd/qmlls на
+// проект — лишняя память и расхождение с первым в диагностике.
+void ChatController::setLsp(LspManager *lsp)
+{
+    if (m_lsp == lsp)
+        return;
+    if (m_lsp)
+        disconnect(m_lsp, nullptr, this, nullptr);
+    m_lsp = lsp;
+    if (!m_lsp)
+        return;
+    connect(m_lsp, &LspManager::references, this,
+            [this](const QString &path, int line, int character, const QVariantList &locations) {
+                finishReferences(path, line, character, locations);
+            });
+}
+
+// Диагностика принадлежит ApplicationController и живёт в UI-потоке; агенту
+// нужен только срез, поэтому связи нет — есть указатель, из которого ветка
+// `diagnostics` берёт список перед вызовом инструмента.
+void ChatController::setDiagnostics(DiagnosticsModel *diagnostics)
+{
+    m_diagnostics = diagnostics;
 }
 
 ChatController::~ChatController()
@@ -930,6 +957,10 @@ void ChatController::beginTurn(const QString &prompt)
     m_stepMessages = QJsonArray();
     m_calls = QJsonArray();
     m_step = 0;
+    // Ожидание ссылок прошлого хода нового вопроса не касается: ответ старого
+    // запроса в чужой шаг не пишется, поколение вызова сдвигается.
+    m_refCall = QJsonObject();
+    ++m_toolSeq;
     // Отложенный шаг прошлого хода нового вопроса не касается: если сводка всё
     // ещё в пути, её ответ не должен отправлять второй запрос вместо этого.
     m_compactPending = false;
@@ -1230,6 +1261,8 @@ void ChatController::cancel()
     if (m_promptRow >= 0)
         closePrompt(QStringLiteral("прервано"));
     ++m_toolSeq;
+    // Запрос ссылок, если он в полёте, уже не наш: его ответ в ленту не нужен.
+    m_refCall = QJsonObject();
     m_calls = QJsonArray();
     m_stepMessages = QJsonArray();
     // Картинки хода — это base64 на мегабайты: после отмены держать их незачем.
@@ -2278,6 +2311,122 @@ void ChatController::appendToolCardAsync(const QString &name, const QString &out
     watcher->setFuture(QtConcurrent::run(m_agentPool, prepareToolFeed, output));
 }
 
+// find_references — «кто это использует»: одна позиция вместо чтения кучи
+// файлов через search_text (там шум в комментариях и лишние read_file).
+// Ответ приходит не сразу, поэтому у вызова свой путь: запрос серверу, затем
+// чтение строк-контекста и completeCallAsync, как у остальных инструментов.
+void ChatController::startReferences(const QJsonObject &call, const QJsonObject &arguments)
+{
+    const QString path = arguments.value(QStringLiteral("path")).toString().trimmed();
+    // Строка — с 1, как у read_file; колонка — тоже с 1 и необязательна:
+    // объявление символа почти всегда одно на строке.
+    const int line = arguments.value(QStringLiteral("line")).toInt(0);
+    const int character = qMax(1, arguments.value(QStringLiteral("character")).toInt(1));
+
+    bool inside = false;
+    const QString absolute = FileTools::resolveInProject(m_projectRoot, path, &inside);
+    if (!inside) {
+        completeCallAsync(call, QStringLiteral("путь вне проекта: %1").arg(path), 0, false);
+        return;
+    }
+    if (line < 1) {
+        completeCallAsync(call,
+                          QStringLiteral("нужна строка с 1: find_references ищет символ в позиции"),
+                          0, false);
+        return;
+    }
+    if (!m_lsp) {
+        completeCallAsync(call,
+                          QStringLiteral("языкового сервера нет: кто это использует — ищи "
+                                         "search_text"),
+                          0, false);
+        return;
+    }
+    // Файл, которого сервер не знает, менеджер откроет сам (этап 0): иначе
+    // запрос ушёл бы в пустоту, а «ссылок нет» было бы ложью.
+    const QString relative = QDir(m_projectRoot).relativeFilePath(absolute);
+    if (!m_lsp->prepareDocument(absolute)) {
+        completeCallAsync(call,
+                          QStringLiteral("%1: языкового сервера для файла нет — ищи search_text")
+                              .arg(relative),
+                          0, false);
+        return;
+    }
+    // Сервер поднимается отдельным процессом: честнее сказать «повтори», чем
+    // выдать «не умеет» на сервер, который ещё не ответил на initialize.
+    if (m_lsp->serverState(absolute) == QLatin1String("starting")) {
+        completeCallAsync(call,
+                          QStringLiteral("сервер ещё запускается: повтори вызов через пару секунд"),
+                          0, false);
+        return;
+    }
+    if (!m_lsp->supportsReferences(absolute)) {
+        completeCallAsync(call,
+                          QStringLiteral("сервер не умеет references: кто это использует — ищи "
+                                         "search_text"),
+                          0, false);
+        return;
+    }
+
+    // Ожидание ответа: позиция запоминается (по ней отличаем свой ответ от
+    // чужого), номер поколения — чтобы «стоп» или новый ход его отменили.
+    m_refCall = call;
+    m_refPath = absolute;
+    m_refLine = line - 1;
+    m_refCharacter = character - 1;
+    m_refSeq = ++m_toolSeq;
+    m_lsp->requestReferences(absolute, m_refLine, m_refCharacter);
+}
+
+void ChatController::finishReferences(const QString &path, int line, int character,
+                                      const QVariantList &locations)
+{
+    if (m_refCall.isEmpty() || !m_busy || m_refSeq != m_toolSeq)
+        return;
+    // Ответ мог прийти на запрос редактора (он спрашивает тем же сигналом) —
+    // чужое место вызов агента не завершает.
+    if (path != m_refPath || line != m_refLine || character != m_refCharacter)
+        return;
+    const QJsonObject call = m_refCall;
+    m_refCall = QJsonObject();
+    const int elapsedMs = int(m_toolClock.elapsed());
+    qInfo("[INFO] TOOL find_references ok=1 %dms refs=%d", elapsedMs, int(locations.size()));
+    // Карточка готовится в фоне, как у остальных инструментов: шаговый цикл
+    // продолжается из её finished.
+    completeCallAsync(call, FileTools::formatReferences(m_projectRoot, locations), elapsedMs,
+                      true);
+}
+
+// diagnostics — не запрос к серверу: языковые серверы присылают ошибки сами
+// (publishDiagnostics), и модель держит последнее, что пришло. Поэтому срез
+// берётся в UI-потоке и сразу, а карточка — общим путём через completeCallAsync.
+void ChatController::startDiagnostics(const QJsonObject &call, const QJsonObject &arguments)
+{
+    const QString path = arguments.value(QStringLiteral("path")).toString().trimmed();
+    QString filter;
+    if (!path.isEmpty()) {
+        bool inside = false;
+        filter = FileTools::resolveInProject(m_projectRoot, path, &inside);
+        if (!inside) {
+            completeCallAsync(call, QStringLiteral("путь вне проекта: %1").arg(path), 0, false);
+            return;
+        }
+    }
+    if (!m_diagnostics) {
+        completeCallAsync(call,
+                          QStringLiteral("диагностики нет: панель «Проблемы» не подключена"),
+                          0, false);
+        return;
+    }
+
+    const QVariantList all = m_diagnostics->allDiagnostics();
+    const int elapsedMs = int(m_toolClock.elapsed());
+    qInfo("[INFO] TOOL diagnostics ok=1 %dms items=%d file=%s", elapsedMs, int(all.size()),
+          filter.isEmpty() ? "project" : qUtf8Printable(QFileInfo(filter).fileName()));
+    completeCallAsync(call, FileTools::formatDiagnostics(m_projectRoot, filter, all), elapsedMs,
+                      true);
+}
+
 // Файловые инструменты считаются в пуле потоков, а не в UI-потоке: search_text
 // обходит тысячи файлов, read_file читает мегабайты — синхронный вызов замирал
 // бы на всё это время. Шаговый цикл продолжается из finished, как и у run_command.
@@ -2877,6 +3026,18 @@ void ChatController::runNextCall()
                                   ? qBound(1000, seconds * 1000, kCommandMaxTimeoutMs)
                                   : kCommandDefaultTimeoutMs;
         startCommand(arguments.value(QStringLiteral("command")).toString(), call, timeoutMs);
+        return;
+    }
+    if (name == QLatin1String("diagnostics")) {
+        // Срез модели считается здесь, в UI-потоке: ошибки уже пришли
+        // push-ом, ждать сервер нечего.
+        startDiagnostics(call, arguments);
+        return;
+    }
+    if (name == QLatin1String("find_references")) {
+        // Ответ ждёт языковой сервер: ветка асинхронная, как у run_command,
+        // но ждём сигнал LspManager, а не finished процесса.
+        startReferences(call, arguments);
         return;
     }
     if (name == QLatin1String("web_fetch") || name == QLatin1String("web_answer")) {

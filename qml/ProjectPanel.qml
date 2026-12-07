@@ -47,6 +47,9 @@ Rectangle {
                 verticalAlignment: TextInput.AlignVCenter
                 onTextChanged: if (panel.treeModel) panel.treeModel.filterText = text
 
+                // Контекстное меню — своё, в стиле окна.
+                ContextMenu.menu: AppTextContextMenu { editor: filterField }
+
                 // Базовый стиль рисует чёрный прямоугольник — фон даём сами,
                 // как у прочих полей окна: surface + тонкая рамка, акцент в фокусе.
                 background: Rectangle {
