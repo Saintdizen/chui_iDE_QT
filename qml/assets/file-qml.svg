@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16">
+  <!-- QML: зелёный лист и «Q» — круг с хвостом. -->
+  <!-- Лист и загнутый угол — тот же контур, что у file.svg: цвет несёт тип,
+       форма остаётся общей, чтобы строки дерева читались одним списком. -->
+  <path d="M3.7 1.9h4.9l3.9 3.5v8.1a1.5 1.5 0 0 1-1.5 1.5H3.7a1.5 1.5 0 0 1-1.5-1.5V3.4a1.5 1.5 0 0 1 1.5-1.5z" fill="#1d5a45" stroke="#3f8f6e" stroke-width="1" stroke-linejoin="round"/>
+  <path d="M8.6 1.95v2.2a1.2 1.2 0 0 0 1.2 1.2h3z" fill="#256b52" stroke="#3f8f6e" stroke-width="1" stroke-linejoin="round"/>
+  <circle cx="7.9" cy="10" r="1.9" fill="none" stroke="#7ef0a8" stroke-width="1.1"/><path d="M9.3 11.4 10.9 13" fill="none" stroke="#7ef0a8" stroke-width="1.1" stroke-linecap="round"/>
+</svg>

@@ -9855,6 +9855,119 @@ void TestDiagnostics::panelAsksForFixesByRow()
     QVERIFY(panel->metaObject()->indexOfSignal("codeActionsRequested(int)") >= 0);
 }
 
+// Иконка строки проводника: тип выбирается по имени файла, поэтому правила
+// живут в FileIcon.qml и проверяются экземпляром того же компонента, который
+// рисует делегат дерева, — а не снимком с экрана.
+class TestFileIcons : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void folderAndItsOpenState();
+    void iconsByExtension();
+    void specialNamesBeatExtension();
+    void unknownIsNeutral();
+    void everyIconIsInResources();
+};
+
+// Экземпляр FileIcon из того же QML-модуля, что поднимает приложение:
+// свойство iconFile — ровно то, что уходит в Image.source.
+static QString iconFileForFileIcon(const QString &name, bool isDir = false,
+                                   bool expanded = false)
+{
+    QQmlEngine engine;
+    QQmlComponent component(&engine);
+    component.setData(QByteArrayLiteral("import QtQuick\n"
+                                        "import ChuiIde\n"
+                                        "FileIcon { }\n"),
+                      QUrl());
+    QScopedPointer<QObject> icon(component.create());
+    if (!icon)
+        return QStringLiteral("<компонент не собрался: %1>").arg(component.errorString());
+    icon->setProperty("fileName", name);
+    icon->setProperty("isDir", isDir);
+    icon->setProperty("expanded", expanded);
+    return icon->property("iconFile").toString();
+}
+
+void TestFileIcons::folderAndItsOpenState()
+{
+    QCOMPARE(iconFileForFileIcon(QStringLiteral("src"), true), QStringLiteral("folder.svg"));
+    QCOMPARE(iconFileForFileIcon(QStringLiteral("src"), true, true),
+             QStringLiteral("folder-open.svg"));
+    // Раскрытие у файла ничего не меняет: состояние — свойство строки-каталога.
+    QCOMPARE(iconFileForFileIcon(QStringLiteral("main.cpp"), false, true),
+             QStringLiteral("file-cpp.svg"));
+}
+
+void TestFileIcons::iconsByExtension()
+{
+    QCOMPARE(iconFileForFileIcon(QStringLiteral("Main.qml")), QStringLiteral("file-qml.svg"));
+    QCOMPARE(iconFileForFileIcon(QStringLiteral("CodeDocument.cpp")),
+             QStringLiteral("file-cpp.svg"));
+    QCOMPARE(iconFileForFileIcon(QStringLiteral("CodeDocument.h")),
+             QStringLiteral("file-h.svg"));
+    QCOMPARE(iconFileForFileIcon(QStringLiteral("tool.c")), QStringLiteral("file-c.svg"));
+    QCOMPARE(iconFileForFileIcon(QStringLiteral("README.md")), QStringLiteral("file-md.svg"));
+    QCOMPARE(iconFileForFileIcon(QStringLiteral("run.sh")), QStringLiteral("file-sh.svg"));
+    QCOMPARE(iconFileForFileIcon(QStringLiteral("icons.qrc")), QStringLiteral("file.svg"));
+    QCOMPARE(iconFileForFileIcon(QStringLiteral("logo.svg")), QStringLiteral("file-image.svg"));
+    QCOMPARE(iconFileForFileIcon(QStringLiteral("notes.txt")), QStringLiteral("file.svg"));
+}
+
+void TestFileIcons::specialNamesBeatExtension()
+{
+    // CMakeLists.txt и LICENSE.md — не текст и не документация: имя важнее
+    // расширения, иначе сборка получала бы серый лист, а лицензия — синий.
+    QCOMPARE(iconFileForFileIcon(QStringLiteral("CMakeLists.txt")),
+             QStringLiteral("file-cmake.svg"));
+    QCOMPARE(iconFileForFileIcon(QStringLiteral("Makefile")), QStringLiteral("file-cmake.svg"));
+    QCOMPARE(iconFileForFileIcon(QStringLiteral("LICENSE.md")),
+             QStringLiteral("file-license.svg"));
+    QCOMPARE(iconFileForFileIcon(QStringLiteral("COPYING")), QStringLiteral("file-license.svg"));
+    QCOMPARE(iconFileForFileIcon(QStringLiteral(".gitignore")), QStringLiteral("file-git.svg"));
+    QCOMPARE(iconFileForFileIcon(QStringLiteral("README")), QStringLiteral("file-md.svg"));
+    // Регистр не важен: QFileSystemModel отдаёт имя как на диске.
+    QCOMPARE(iconFileForFileIcon(QStringLiteral("MAIN.QML")), QStringLiteral("file-qml.svg"));
+}
+
+void TestFileIcons::unknownIsNeutral()
+{
+    QCOMPARE(iconFileForFileIcon(QStringLiteral("data.bin")), QStringLiteral("file.svg"));
+    QCOMPARE(iconFileForFileIcon(QStringLiteral("")), QStringLiteral("file.svg"));
+}
+
+// Каждое имя из карт обязано лежать в qrc:/icons: пропавший файл иначе
+// выглядит просто серым листом, и опечатку видно только глазом.
+void TestFileIcons::everyIconIsInResources()
+{
+    QQmlEngine engine;
+    QQmlComponent component(&engine);
+    component.setData(QByteArrayLiteral("import QtQuick\n"
+                                        "import ChuiIde\n"
+                                        "FileIcon { }\n"),
+                      QUrl());
+    QScopedPointer<QObject> icon(component.create());
+    QVERIFY2(icon, qPrintable(component.errorString()));
+
+    QStringList icons;
+    const QVariantMap byName = icon->property("iconsByName").toMap();
+    for (const QVariant &value : byName)
+        icons << value.toString();
+    const QVariantMap byExt = icon->property("iconsByExtension").toMap();
+    for (const QVariant &value : byExt)
+        icons << value.toString();
+    // Значки, которые выбирает не карта, а сама функция (папки и общий лист).
+    icons << QStringLiteral("folder.svg") << QStringLiteral("folder-open.svg")
+          << QStringLiteral("file.svg");
+    icons.removeDuplicates();
+
+    QVERIFY(icons.size() > 15);
+    for (const QString &name : icons)
+        QVERIFY2(QFile::exists(QStringLiteral(":/icons/") + name),
+                 qPrintable(QStringLiteral("нет в :/icons: %1").arg(name)));
+}
+
 // Вёрстка ответа модели: блоки разбираются здесь, поэтому таблицы, списки
 // и код проверяются без QML — по картам, которые получит делегат ленты.
 class TestMarkdown : public QObject
@@ -10698,6 +10811,10 @@ int main(int argc, char **argv)
     {
         TestPromptCard card;
         failed += QTest::qExec(&card, argc, argv);
+    }
+    {
+        TestFileIcons icons;
+        failed += QTest::qExec(&icons, argc, argv);
     }
     {
         TestMarkdown markdown;

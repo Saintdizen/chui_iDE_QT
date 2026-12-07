@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16">
+  <!-- CMake/Makefile: серо-голубой лист и треугольник сборки. -->
+  <!-- Лист и загнутый угол — тот же контур, что у file.svg: цвет несёт тип,
+       форма остаётся общей, чтобы строки дерева читались одним списком. -->
+  <path d="M3.7 1.9h4.9l3.9 3.5v8.1a1.5 1.5 0 0 1-1.5 1.5H3.7a1.5 1.5 0 0 1-1.5-1.5V3.4a1.5 1.5 0 0 1 1.5-1.5z" fill="#2f4a5c" stroke="#6f9ab0" stroke-width="1" stroke-linejoin="round"/>
+  <path d="M8.6 1.95v2.2a1.2 1.2 0 0 0 1.2 1.2h3z" fill="#3a5a70" stroke="#6f9ab0" stroke-width="1" stroke-linejoin="round"/>
+  <path d="M5.9 12.6 8.1 7.8l2.2 4.8z" fill="none" stroke="#c0e0f0" stroke-width="1.1" stroke-linejoin="round"/>
+</svg>

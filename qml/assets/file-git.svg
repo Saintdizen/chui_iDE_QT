@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16">
+  <!-- Git-файлы: оранжевый лист и ветка с тремя коммитами. -->
+  <!-- Лист и загнутый угол — тот же контур, что у file.svg: цвет несёт тип,
+       форма остаётся общей, чтобы строки дерева читались одним списком. -->
+  <path d="M3.7 1.9h4.9l3.9 3.5v8.1a1.5 1.5 0 0 1-1.5 1.5H3.7a1.5 1.5 0 0 1-1.5-1.5V3.4a1.5 1.5 0 0 1 1.5-1.5z" fill="#663a12" stroke="#b0763a" stroke-width="1" stroke-linejoin="round"/>
+  <path d="M8.6 1.95v2.2a1.2 1.2 0 0 0 1.2 1.2h3z" fill="#7a4618" stroke="#b0763a" stroke-width="1" stroke-linejoin="round"/>
+  <circle cx="6.5" cy="8.7" r="1.1" fill="none" stroke="#ffb070" stroke-width="1"/><circle cx="6.5" cy="11.9" r="1.1" fill="none" stroke="#ffb070" stroke-width="1"/><circle cx="9.9" cy="10.3" r="1.1" fill="none" stroke="#ffb070" stroke-width="1"/><path d="M6.5 9.8v1M7.6 11.6h.5c.9 0 1.1-.4 1.1-1.2" fill="none" stroke="#ffb070" stroke-width="1"/>
+</svg>

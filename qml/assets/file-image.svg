@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16">
+  <!-- Картинки: фиолетовый лист и пейзаж в рамке. -->
+  <!-- Лист и загнутый угол — тот же контур, что у file.svg: цвет несёт тип,
+       форма остаётся общей, чтобы строки дерева читались одним списком. -->
+  <path d="M3.7 1.9h4.9l3.9 3.5v8.1a1.5 1.5 0 0 1-1.5 1.5H3.7a1.5 1.5 0 0 1-1.5-1.5V3.4a1.5 1.5 0 0 1 1.5-1.5z" fill="#43266b" stroke="#8f6bc4" stroke-width="1" stroke-linejoin="round"/>
+  <path d="M8.6 1.95v2.2a1.2 1.2 0 0 0 1.2 1.2h3z" fill="#51307f" stroke="#8f6bc4" stroke-width="1" stroke-linejoin="round"/>
+  <path d="M5.6 12.6l2.1-2.6 1.4 1.6 1.1-1.2 1.4 2.2z" fill="none" stroke="#d9b8ff" stroke-width="1" stroke-linejoin="round"/><circle cx="6.7" cy="9" r=".9" fill="#d9b8ff"/>
+</svg>

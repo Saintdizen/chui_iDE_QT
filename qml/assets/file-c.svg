@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16">
+  <!-- C: синий лист и дуга «C». -->
+  <!-- Лист и загнутый угол — тот же контур, что у file.svg: цвет несёт тип,
+       форма остаётся общей, чтобы строки дерева читались одним списком. -->
+  <path d="M3.7 1.9h4.9l3.9 3.5v8.1a1.5 1.5 0 0 1-1.5 1.5H3.7a1.5 1.5 0 0 1-1.5-1.5V3.4a1.5 1.5 0 0 1 1.5-1.5z" fill="#1c4066" stroke="#4f86c6" stroke-width="1" stroke-linejoin="round"/>
+  <path d="M8.6 1.95v2.2a1.2 1.2 0 0 0 1.2 1.2h3z" fill="#23507f" stroke="#4f86c6" stroke-width="1" stroke-linejoin="round"/>
+  <path d="M10.2 8.9a2.2 2.2 0 1 0 0 3.4" fill="none" stroke="#a8d4ff" stroke-width="1.2" stroke-linecap="round"/>
+</svg>

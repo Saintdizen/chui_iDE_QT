@@ -218,8 +218,8 @@ Rectangle {
                 required property int depth
 
                 // Данные строки — ролями модели (см. FileTreeModel::roleNames):
-                // fileName и filePath отдаёт QFileSystemModel, gitStatus, isDir
-                // и sizeText добавляет прокси. Индекс вида (TreeView.index)
+                // fileName и filePath отдаёт QFileSystemModel, gitStatus и isDir
+                // добавляет прокси. Индекс вида (TreeView.index)
                 // здесь не годится: QFileSystemModel шлёт layoutChanged на
                 // каждое изменение на диске, и в момент перестройки дерева
                 // этот индекс указывал не на ту строку — делегат залипал на
@@ -228,7 +228,6 @@ Rectangle {
                 required property string filePath
                 required property bool isDir
                 required property string gitStatus
-                required property string sizeText
 
                 readonly property bool current: filePath.length > 0
                                                  && filePath === panel.selectedPath
@@ -257,25 +256,37 @@ Rectangle {
                         Layout.fillHeight: true
                     }
 
+                    // Раскрывашка каталога — тот же значок, что в шапке
+                    // карточки вызова (Chevron): линии, а не текстовый глиф,
+                    // который в 9 px читался как точка.
                     Item {
                         Layout.preferredWidth: 12
                         Layout.fillHeight: true
 
-                        Label {
+                        Chevron {
                             anchors.centerIn: parent
                             visible: rowItem.isDir
-                            text: rowItem.expanded ? "\u25be" : "\u25b8"
-                            color: Theme.textDim
-                            font.pixelSize: 9
+                            implicitWidth: 10
+                            implicitHeight: 10
+                            expanded: rowItem.expanded
+                            color: rowItem.current ? Theme.textSecondary
+                                                   : Theme.textDim
+                            // В переиспользуемых делегатах дерева поворот
+                            // без анимации: строка может сменить состояние
+                            // при переиспользовании, и значок не должен
+                            // догонять чужой разворот.
+                            duration: 0
                         }
                     }
 
-                    Image {
+                    // Значок по типу файла: цвет и глиф выбирает FileIcon
+                    // (папка — своей иконкой, раскрытая — приоткрытой).
+                    FileIcon {
                         Layout.preferredWidth: 14
                         Layout.preferredHeight: 14
-                        source: rowItem.isDir ? "qrc:/icons/folder.svg" : "qrc:/icons/file.svg"
-                        fillMode: Image.PreserveAspectFit
-                        smooth: true
+                        fileName: rowItem.fileName
+                        isDir: rowItem.isDir
+                        expanded: rowItem.expanded
                     }
 
                     Label {
@@ -304,14 +315,6 @@ Rectangle {
                         font.bold: true
                         horizontalAlignment: Text.AlignHCenter
                         verticalAlignment: Text.AlignVCenter
-                    }
-
-                    Label {
-                        Layout.preferredWidth: 54
-                        text: rowItem.isDir ? "" : rowItem.sizeText
-                        color: rowItem.current ? Theme.textSecondary : Theme.textDim
-                        font.pixelSize: 10
-                        horizontalAlignment: Text.AlignRight
                     }
                 }
 

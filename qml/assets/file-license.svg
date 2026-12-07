@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16">
+  <!-- Лицензия: серый лист и щит. -->
+  <!-- Лист и загнутый угол — тот же контур, что у file.svg: цвет несёт тип,
+       форма остаётся общей, чтобы строки дерева читались одним списком. -->
+  <path d="M3.7 1.9h4.9l3.9 3.5v8.1a1.5 1.5 0 0 1-1.5 1.5H3.7a1.5 1.5 0 0 1-1.5-1.5V3.4a1.5 1.5 0 0 1 1.5-1.5z" fill="#3f454e" stroke="#7f8894" stroke-width="1" stroke-linejoin="round"/>
+  <path d="M8.6 1.95v2.2a1.2 1.2 0 0 0 1.2 1.2h3z" fill="#4b525c" stroke="#7f8894" stroke-width="1" stroke-linejoin="round"/>
+  <path d="M8 8.2l2.5 1v1.9c0 1.3-1.5 2.2-2.5 2.7-1-.5-2.5-1.4-2.5-2.7V9.2z" fill="none" stroke="#c8d0da" stroke-width="1" stroke-linejoin="round"/>
+</svg>

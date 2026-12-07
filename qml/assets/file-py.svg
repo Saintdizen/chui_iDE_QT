@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16">
+  <!-- Python: синий лист и жёлтые змейки. -->
+  <!-- Лист и загнутый угол — тот же контур, что у file.svg: цвет несёт тип,
+       форма остаётся общей, чтобы строки дерева читались одним списком. -->
+  <path d="M3.7 1.9h4.9l3.9 3.5v8.1a1.5 1.5 0 0 1-1.5 1.5H3.7a1.5 1.5 0 0 1-1.5-1.5V3.4a1.5 1.5 0 0 1 1.5-1.5z" fill="#2b4a66" stroke="#6fa4c8" stroke-width="1" stroke-linejoin="round"/>
+  <path d="M8.6 1.95v2.2a1.2 1.2 0 0 0 1.2 1.2h3z" fill="#356080" stroke="#6fa4c8" stroke-width="1" stroke-linejoin="round"/>
+  <path d="M6.4 9.2c1.7 0 1.1 1.5 2.6 1.5M9.6 11.6c-1.7 0-1.1-1.5-2.6-1.5M6.6 8.8a1.2 1.2 0 0 1 2.4 0M9.4 12a1.2 1.2 0 0 1-2.4 0" fill="none" stroke="#ffd86b" stroke-width="1" stroke-linecap="round"/>
+</svg>

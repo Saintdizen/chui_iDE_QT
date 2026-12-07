@@ -130,6 +130,9 @@ set(CHUI_TEST_QML_FILES
     # панели — Island, без него модуль в тесте не соберётся.
     ${CMAKE_SOURCE_DIR}/qml/Island.qml
     ${CMAKE_SOURCE_DIR}/qml/DiagnosticsPanel.qml
+    # Иконка строки проводника: правила «расширение → значок» проверяются
+    # экземпляром компонента (TestFileIcons), а не снимком дерева.
+    ${CMAKE_SOURCE_DIR}/qml/FileIcon.qml
 )
 foreach(_chui_qml IN LISTS CHUI_TEST_QML_FILES)
     get_filename_component(_chui_qml_name ${_chui_qml} NAME)
@@ -143,5 +146,15 @@ qt_add_qml_module(chui_tests
     QML_FILES ${CHUI_TEST_QML_FILES}
 )
 target_link_libraries(chui_tests PRIVATE Qt6::Quick Qt6::QuickControls2)
+
+# Значки проводника — в тестовом ресурсе тоже: TestFileIcons сверяет, что
+# каждое имя файла из карт FileIcon.qml есть в qrc. Опечатка в имени значка
+# иначе видна только глазом (серый лист вместо цветного).
+file(GLOB CHUI_TEST_ICONS CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/qml/assets/*.svg)
+qt_add_resources(chui_tests chui_icons
+    PREFIX "/icons"
+    BASE ${CMAKE_SOURCE_DIR}/qml/assets
+    FILES ${CHUI_TEST_ICONS}
+)
 
 add_test(NAME chui_tests COMMAND chui_tests)

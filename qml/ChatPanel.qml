@@ -656,7 +656,7 @@ Island {
                 // Поля от краёв панели: без них текст липнет к рамке островка.
                 // Слева — Theme.chatPadding (8, как внутренние поля композера),
                 // справа плюс 6 под полосу прокрутки: она лежит внутри ленты,
-                // и без запаса ложится на правый край карточек и на «подробнее».
+                // и без запаса ложится на правый край карточек и на шеврон раскрытия.
                 anchors.leftMargin: Theme.chatPadding
                 anchors.rightMargin: Theme.chatPadding + 6
                 anchors.topMargin: 4
@@ -1025,7 +1025,7 @@ Island {
                             }
 
                             // Карточка вызова инструмента: шапка
-                            // [✓/✗] [имя] [сводка] [время] [подробнее].
+                            // [✓/✗] [имя] [сводка] [время] [шеврон].
                             // Имя, длительность, статус и сводка живут в модели,
                             // поэтому пересоздание делегата ничего не теряет.
                             Rectangle {
@@ -1089,13 +1089,17 @@ Island {
                                         font.pixelSize: 10
                                     }
 
-                                    Label {
-                                        text: messageRow.toolExpanded ? "▾ свернуть"
-                                                                      : "▸ подробнее"
+                                    // Раскрытие показывает только значок: слово
+                                    // «подробнее» дублировало то, что и так
+                                    // видно по повороту шеврона (тот же
+                                    // значок, что в проводнике — Chevron).
+                                    Chevron {
+                                        Layout.alignment: Qt.AlignVCenter
+                                        implicitWidth: 10
+                                        implicitHeight: 10
+                                        expanded: messageRow.toolExpanded
                                         color: headerMouse.containsMouse ? Theme.accent
-                                                                         : Theme.textTertiary
-                                        font.family: Theme.uiFont
-                                        font.pixelSize: 10
+                                                                        : Theme.textTertiary
                                     }
                                 }
 
@@ -1657,9 +1661,6 @@ Island {
                         // в композер попадают только кликом.
                         activeFocusOnTab: false
                         width: parent.width
-                        placeholderText: "Спросите про код…  Enter — отправить, "
-                                         + "Shift+Enter — новая строка"
-                        placeholderTextColor: Theme.placeholderText
                         color: Theme.text
                         font.family: Theme.uiFont
                         font.pixelSize: 13
@@ -1667,6 +1668,21 @@ Island {
                         padding: 0
                         background: null
                         selectByMouse: true
+
+                        // Подсказка набирается мельче вводимого текста: это справка,
+                        // а не вопрос, и так она помещается в строку целиком.
+                        Text {
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.top: parent.top
+                            visible: input.text.length === 0
+                            text: "Спросите про код…  Enter — отправить, "
+                                  + "Shift+Enter — новая строка"
+                            color: Theme.placeholderText
+                            font.family: Theme.uiFont
+                            font.pixelSize: 11
+                            wrapMode: Text.WordWrap
+                        }
 
                         Keys.onPressed: function (event) {
                             // Открытые подсказки забирают стрелки, Enter и Esc.
@@ -1850,9 +1866,11 @@ Island {
                     Rectangle {
                         id: sendButton
                         Layout.alignment: Qt.AlignVCenter
-                        implicitWidth: 26
-                        implicitHeight: 26
-                        radius: 7
+                        // Размер тот же, что у пилюль и «+»: ряд из одной
+                        // высоты читается как одна полоса управления.
+                        implicitWidth: 22
+                        implicitHeight: 22
+                        radius: 6
                         color: !ChatController.busy
                                ? (sendMouse.containsMouse ? Qt.lighter(Theme.accent, 1.15)
                                                           : Theme.accent)
@@ -1864,7 +1882,7 @@ Island {
                             anchors.centerIn: parent
                             text: ChatController.busy ? "■" : "↑"
                             color: Theme.textHover
-                            font.pixelSize: ChatController.busy ? 9 : 14
+                            font.pixelSize: ChatController.busy ? 8 : 13
                             font.bold: true
                         }
 

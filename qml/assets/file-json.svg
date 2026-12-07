@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16">
+  <!-- JSON: жёлтый лист и фигурные скобки. -->
+  <!-- Лист и загнутый угол — тот же контур, что у file.svg: цвет несёт тип,
+       форма остаётся общей, чтобы строки дерева читались одним списком. -->
+  <path d="M3.7 1.9h4.9l3.9 3.5v8.1a1.5 1.5 0 0 1-1.5 1.5H3.7a1.5 1.5 0 0 1-1.5-1.5V3.4a1.5 1.5 0 0 1 1.5-1.5z" fill="#5c4d12" stroke="#b09a3a" stroke-width="1" stroke-linejoin="round"/>
+  <path d="M8.6 1.95v2.2a1.2 1.2 0 0 0 1.2 1.2h3z" fill="#6e5c18" stroke="#b09a3a" stroke-width="1" stroke-linejoin="round"/>
+  <path d="M7.2 8.3c-.9 0-1.2.3-1.2 1.1v.8c0 .5-.3.8-.8.8.5 0 .8.3.8.8v.8c0 .8.3 1.1 1.2 1.1" fill="none" stroke="#ffd97a" stroke-width="1" stroke-linecap="round"/><path d="M9.2 8.3c.9 0 1.2.3 1.2 1.1v.8c0 .5.3.8.8.8-.5 0-.8.3-.8.8v.8c0 .8-.3 1.1-1.2 1.1" fill="none" stroke="#ffd97a" stroke-width="1" stroke-linecap="round"/>
+</svg>

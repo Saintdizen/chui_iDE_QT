@@ -2,7 +2,25 @@
 <RCC version="1.0">
     <qresource prefix="/icons">
         <file alias="folder.svg">folder.svg</file>
+        <file alias="folder-open.svg">folder-open.svg</file>
         <file alias="file.svg">file.svg</file>
+        <file alias="file-qml.svg">file-qml.svg</file>
+        <file alias="file-cpp.svg">file-cpp.svg</file>
+        <file alias="file-c.svg">file-c.svg</file>
+        <file alias="file-h.svg">file-h.svg</file>
+        <file alias="file-md.svg">file-md.svg</file>
+        <file alias="file-sh.svg">file-sh.svg</file>
+        <file alias="file-cmake.svg">file-cmake.svg</file>
+        <file alias="file-git.svg">file-git.svg</file>
+        <file alias="file-json.svg">file-json.svg</file>
+        <file alias="file-yaml.svg">file-yaml.svg</file>
+        <file alias="file-js.svg">file-js.svg</file>
+        <file alias="file-ts.svg">file-ts.svg</file>
+        <file alias="file-py.svg">file-py.svg</file>
+        <file alias="file-html.svg">file-html.svg</file>
+        <file alias="file-css.svg">file-css.svg</file>
+        <file alias="file-image.svg">file-image.svg</file>
+        <file alias="file-license.svg">file-license.svg</file>
     </qresource>
     <qresource prefix="/assets"/>
 </RCC>

@@ -326,6 +326,8 @@ qt_add_qml_module(chui_ide
         qml/TabStrip.qml
         qml/StatusBar.qml
         qml/PhaseIcon.qml
+        qml/Chevron.qml
+        qml/FileIcon.qml
         qml/WindowControls.qml
         qml/AppButton.qml
         qml/AppTextField.qml
