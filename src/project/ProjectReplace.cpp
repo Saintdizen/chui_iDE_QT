@@ -1,11 +1,14 @@
 #include "project/ProjectReplace.h"
 
+#include "project/ProjectPath.h"
+
 #include <QCryptographicHash>
 #include <QDir>
 #include <QRegularExpression>
 #include <QFile>
 #include <QFileInfo>
 #include <QSaveFile>
+#include <QSet>
 #include <QStringConverter>
 #include <QStringDecoder>
 #include <QStringEncoder>
@@ -27,6 +30,19 @@ constexpr char kUtf8Bom[] = "\xEF\xBB\xBF";
 QString fingerprint(const QByteArray &bytes)
 {
     return QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha1).toHex());
+}
+
+// Файлы, которые трогать нельзя (открыты с несохранёнными правками), — в
+// каноническом виде. protectedPaths приходят из другого компонента обычными
+// строками, а сравнивать их надо с каноническим путём файла: вкладка,
+// открытая по канону, иначе не защитила бы тот же файл, найденный через
+// ссылку внутри дерева.
+QSet<QString> canonicalSet(const QStringList &paths)
+{
+    QSet<QString> set;
+    for (const QString &path : paths)
+        set.insert(ProjectPath::canonical(path));
+    return set;
 }
 
 bool isWordChar(QChar character)
@@ -277,8 +293,17 @@ Plan plan(const QString &root, const QStringList &paths, const QString &needle,
         return result;
 
     QString base = root;
-    while (base.endsWith(QLatin1Char('/')))
+    // Корень «/» не срезаем целиком: пустая строка выключила бы проверку
+    // «внутри проекта» ниже, и замена по панели пошла бы куда угодно.
+    while (base.size() > 1 && base.endsWith(QLatin1Char('/')))
         base.chop(1);
+
+    // Корень канонизируется один раз: проверка «внутри проекта» идёт по
+    // развёрнутым ссылкам — симлинк `link -> /etc`, лежащий в дереве, иначе
+    // выглядел бы обычным подкаталогом, и замена по панели ушла бы наружу.
+    const QString canonicalRoot =
+        base.isEmpty() ? QString() : ProjectPath::canonical(base);
+    const QSet<QString> protectedCanonical = canonicalSet(protectedPaths);
 
     QStringList seen;
     for (const QString &raw : paths) {
@@ -287,16 +312,23 @@ Plan plan(const QString &root, const QStringList &paths, const QString &needle,
             continue;
         seen.append(path);
 
-        const QString shown = (!base.isEmpty() && path.startsWith(base + QLatin1Char('/')))
-                                  ? path.mid(base.size() + 1)
+        const QString prefix = base.endsWith(QLatin1Char('/'))
+                                   ? base
+                                   : base + QLatin1Char('/');
+        const QString shown = (!base.isEmpty() && path.startsWith(prefix))
+                                  ? path.mid(prefix.size())
                                   : path;
         // Замена — только внутри корня проекта: путь из QML не доверенный
         // источник, а писать за пределы проекта панель не имеет права.
-        if (!base.isEmpty() && !path.startsWith(base + QLatin1Char('/'))) {
+        // Сверка каноническая, но сам путь в плане остаётся тем, что пришёл:
+        // по нему ведётся запись, и так его показывает панель.
+        const QString canonicalFile = ProjectPath::canonical(path);
+        if (!canonicalRoot.isEmpty()
+            && !ProjectPath::insideCanonical(canonicalRoot, canonicalFile)) {
             result.skipped.append(QStringLiteral("%1: вне проекта").arg(shown));
             continue;
         }
-        if (protectedPaths.contains(path)) {
+        if (protectedCanonical.contains(canonicalFile)) {
             result.skipped.append(
                 QStringLiteral("%1: открыт с несохранёнными правками").arg(shown));
             continue;
@@ -393,8 +425,11 @@ Report apply(const Plan &plan)
 UndoReport undo(const QVector<Snapshot> &snapshots, const QStringList &protectedPaths)
 {
     UndoReport report;
+    // Сверка та же, что у plan: снимок мог быть записан по пути через ссылку,
+    // а вкладка открыта по каноническому — это один и тот же файл.
+    const QSet<QString> protectedCanonical = canonicalSet(protectedPaths);
     for (const Snapshot &snapshot : snapshots) {
-        if (protectedPaths.contains(snapshot.path)) {
+        if (protectedCanonical.contains(ProjectPath::canonical(snapshot.path))) {
             report.skipped.append(
                 QStringLiteral("%1: открыт с несохранёнными правками").arg(snapshot.file));
             continue;

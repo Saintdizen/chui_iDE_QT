@@ -173,6 +173,8 @@ qt_add_executable(chui_ide
     src/project/ProjectSearchModel.cpp
     src/project/ProjectReplace.h
     src/project/ProjectReplace.cpp
+    src/project/ProjectPath.h
+    src/project/ProjectPath.cpp
     src/project/GitStatus.h
     src/project/GitStatus.cpp
     src/lsp/LspClient.h

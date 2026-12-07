@@ -27,6 +27,9 @@ add_executable(chui_tests
     ${CMAKE_SOURCE_DIR}/src/project/FileTreeModel.cpp
     # Замена по файлам проекта: план, кодировки, атомарная запись.
     ${CMAKE_SOURCE_DIR}/src/project/ProjectReplace.cpp
+    # Границы проекта каноническими путями — общие у замены и файловых
+    # инструментов (FileTools.cpp тоже линкуется в тесты).
+    ${CMAKE_SOURCE_DIR}/src/project/ProjectPath.cpp
     # Языковые серверы: протокол проверяется на заглушке, которая говорит с
     # клиентом теми же рамками Content-Length (бинарник тестов сам себя
     # перезапускает с CHUI_LSP_STUB=1).

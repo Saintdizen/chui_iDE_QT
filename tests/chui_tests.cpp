@@ -33,6 +33,7 @@
 #include "lsp/LspSettings.h"
 #include "project/FileTreeModel.h"
 #include "project/GitStatus.h"
+#include "project/ProjectPath.h"
 #include "project/ProjectReplace.h"
 #include "project/ProjectSearchModel.h"
 #include "terminal/CommandLineTracker.h"
@@ -2743,6 +2744,7 @@ private slots:
     void planCountsAndPreview();
     void applyKeepsEncoding();
     void planSkipsUnsafeFiles();
+    void planCanonicalPaths();
     void applyNoticesChangedFile();
     void undoRefusesLaterChanges();
     void regexWithCaptures();
@@ -2934,6 +2936,59 @@ void TestProjectReplace::planSkipsUnsafeFiles()
     QVERIFY(plan.skipped.join(QLatin1Char(';')).contains(QStringLiteral("не UTF-8")));
     QVERIFY(plan.skipped.join(QLatin1Char(';')).contains(QStringLiteral("несохранёнными")));
     QVERIFY(plan.skipped.join(QLatin1Char(';')).contains(QStringLiteral("вне проекта")));
+}
+
+// «Внутри проекта» проверяется каноническими путями: ссылка `alias -> outside`,
+// лежащая в дереве, иначе прошла бы как обычный каталог, и замена записала бы
+// файл за пределами проекта. Обратная сторона — защита открытых вкладок:
+// protectedPaths приходят из другого компонента обычными строками, поэтому
+// канонизируются обе стороны, и файл, найденный через ссылку внутри дерева,
+// узнаётся как тот же самый.
+void TestProjectReplace::planCanonicalPaths()
+{
+    QTemporaryDir dir;
+    QTemporaryDir outside;
+    QVERIFY(dir.isValid() && outside.isValid());
+    QVERIFY(QDir(dir.path()).mkpath(QStringLiteral("sub")));
+    writeFileText(outside.path(), QStringLiteral("secret.txt"), QByteArrayLiteral("needle\n"));
+    const QString real = writeFileText(dir.path(), QStringLiteral("sub/real.txt"),
+                                       QByteArrayLiteral("needle\n"));
+    const QString plain = writeFileText(dir.path(), QStringLiteral("plain.txt"),
+                                        QByteArrayLiteral("needle\n"));
+    if (!QFile::link(outside.path(), dir.path() + QStringLiteral("/alias"))
+        || !QFile::link(dir.path() + QStringLiteral("/sub"),
+                        dir.path() + QStringLiteral("/inner"))) {
+        QSKIP("символические ссылки не поддерживаются");
+    }
+
+    ProjectReplace::Options options;
+    const ProjectReplace::Plan plan = ProjectReplace::plan(
+        dir.path(),
+        {dir.path() + QStringLiteral("/alias/secret.txt"), // наружу — нельзя
+         dir.path() + QStringLiteral("/inner/real.txt"),   // тот же файл через ссылку
+         plain},                                           // обычный файл проекта
+        QStringLiteral("needle"), QStringLiteral("x"), options, QStringList{real});
+
+    QCOMPARE(plan.files.size(), 1);
+    QCOMPARE(plan.files.first().file, QStringLiteral("plain.txt"));
+    QCOMPARE(plan.skipped.size(), 2);
+    QVERIFY(plan.skipped.join(QLatin1Char(';')).contains(QStringLiteral("вне проекта")));
+    QVERIFY(plan.skipped.join(QLatin1Char(';')).contains(QStringLiteral("несохранёнными")));
+
+    const ProjectReplace::Report report = ProjectReplace::apply(plan);
+    QCOMPARE(report.files, 1);
+    // За ссылкой ничего не тронуто: туда писать было нечего.
+    QFile secret(outside.path() + QStringLiteral("/secret.txt"));
+    QVERIFY(secret.open(QIODevice::ReadOnly));
+    QCOMPARE(secret.readAll(), QByteArrayLiteral("needle\n"));
+    secret.close();
+    QFile protectedOne(real);
+    QVERIFY(protectedOne.open(QIODevice::ReadOnly));
+    QCOMPARE(protectedOne.readAll(), QByteArrayLiteral("needle\n"));
+    protectedOne.close();
+    QFile written(plain);
+    QVERIFY(written.open(QIODevice::ReadOnly));
+    QCOMPARE(written.readAll(), QByteArrayLiteral("x\n"));
 }
 
 void TestProjectReplace::applyNoticesChangedFile()
@@ -6650,6 +6705,47 @@ void TestChatTable::headerIsBoldAndRowsAreSeparated()
     QVERIFY2(secondY > firstY, qPrintable(QStringLiteral("y: %1, %2").arg(firstY).arg(secondY)));
 }
 
+// Границы проекта: корень «/» не должен ломать правило «внутри» — иначе на
+// машине с проектом в корне замена по панели и файловые инструменты агента
+// считали бы чужим всё, а проверка тихо отключалась бы вовсе.
+class TestProjectPath : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void rootOfFilesystemIsInside();
+    void siblingWithSamePrefixIsOutside();
+    void trailingSlashRootWorks();
+};
+
+void TestProjectPath::rootOfFilesystemIsInside()
+{
+    QCOMPARE(ProjectPath::insideCanonical(QStringLiteral("/"),
+                                          QStringLiteral("/etc/passwd")),
+             true);
+    QCOMPARE(ProjectPath::inside(QStringLiteral("/"), QStringLiteral("/etc/passwd")), true);
+    // Сам корень — тоже «внутри».
+    QCOMPARE(ProjectPath::insideCanonical(QStringLiteral("/"), QStringLiteral("/")), true);
+}
+
+void TestProjectPath::siblingWithSamePrefixIsOutside()
+{
+    QCOMPARE(ProjectPath::insideCanonical(QStringLiteral("/tmp/x"),
+                                          QStringLiteral("/tmp/xy/a")),
+             false);
+    QCOMPARE(ProjectPath::insideCanonical(QStringLiteral("/tmp/x"),
+                                          QStringLiteral("/tmp/x/a")),
+             true);
+}
+
+void TestProjectPath::trailingSlashRootWorks()
+{
+    QCOMPARE(ProjectPath::insideCanonical(QStringLiteral("/tmp/x/"),
+                                          QStringLiteral("/tmp/x/a")),
+             true);
+    QCOMPARE(ProjectPath::insideCanonical(QString(), QStringLiteral("/tmp/x/a")), false);
+}
+
 int main(int argc, char **argv)
 {
     // Заглушка языкового сервера: тест сам себя перезапускает в этом режиме,
@@ -6774,6 +6870,10 @@ int main(int argc, char **argv)
     {
         TestTerminalTabs tabs;
         failed += QTest::qExec(&tabs, argc, argv);
+    }
+    {
+        TestProjectPath paths;
+        failed += QTest::qExec(&paths, argc, argv);
     }
 #if defined(Q_OS_UNIX)
     {
