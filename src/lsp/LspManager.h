@@ -80,6 +80,25 @@ public:
     void requestReferences(const QString &path, int line, int character);
     // Автодополнение для того же места. Ответ — сигналом completion().
     void requestCompletion(const QString &path, int line, int character);
+    // Подсказка параметров у каретки. Спрашивают только при объявленном
+    // signatureHelpProvider: без него запрос ушёл бы в пустоту, и попап
+    // параметров не открылся бы никогда — без объяснения почему.
+    void requestSignatureHelp(const QString &path, int line, int character);
+    // Подсказки внутри кода для видимого диапазона строк (с нуля). Ответ —
+    // сигналом inlayHints(); пустой список — сервер ничего не вывел.
+    void requestInlayHints(const QString &path, int startLine, int endLine);
+    bool supportsSignatureHelp(const QString &path);
+    bool supportsInlayHints(const QString &path);
+    // Переименование: prepareRename → rename. Ответы — сигналами
+    // prepareRename() и rename().
+    void requestPrepareRename(const QString &path, int line, int character);
+    void requestRename(const QString &path, int line, int character, const QString &newName);
+    bool supportsRename(const QString &path);
+    // Форматирование диапазона: нужно агенту после своей же правки — выровнять
+    // тронутое, а не весь файл. Ответ — сигналом rangeFormatting().
+    void requestRangeFormatting(const QString &path, int startLine, int startCharacter,
+                                int endLine, int endCharacter);
+    bool supportsRangeFormatting(const QString &path);
 
     void stopAll();
 
@@ -118,6 +137,19 @@ signals:
     // Варианты автодополнения: {label, detail, kind, kindName, sortText,
     // filterText, newText, edit, additionalEdits} — уже в порядке выдачи.
     void completion(const QString &path, int line, int character, const QVariantList &items);
+    // Подсказка параметров: {signatures, activeSignature, activeParameter} —
+    // см. LspClient::signatureHelpResult.
+    void signatureHelp(const QString &path, int line, int character, const QVariantMap &help);
+    // Подсказки в коде: {line, character, label, kindName, paddingLeft,
+    // paddingRight}.
+    void inlayHints(const QString &path, const QVariantList &hints);
+    // Подготовка переименования: {available, line, character, endLine,
+    // endCharacter, placeholder, message}.
+    void prepareRename(const QString &path, int line, int character, const QVariantMap &info);
+    // Правки переименования: {available, message, files:[{path, edits}]}.
+    void rename(const QString &path, int line, int character, const QVariantMap &edit);
+    // Форматирование диапазона: [{line, character, endLine, endCharacter, newText}].
+    void rangeFormatting(const QString &path, const QVariantList &edits);
     // Для статусбара: «clangd: 3 ошибки» и т.п. Решает вызывающий.
     void statusChanged(const QString &text);
 

@@ -79,6 +79,12 @@ public:
     Q_INVOKABLE void requestDefinition(int position);
     // Автодополнение для каретки на position. Ответ — сигналом completionReady.
     Q_INVOKABLE void requestCompletion(int position);
+    // Подсказка параметров у каретки (спрашивается по '(' и ','). Ответ —
+    // сигналом signatureHelpReady.
+    Q_INVOKABLE void requestSignatureHelp(int position);
+    // Подсказки внутри кода для видимого диапазона документа (fromPosition —
+    // начало, toPosition — конец, не включается). Ответ — сигналом inlayHintsReady.
+    Q_INVOKABLE void requestInlayHints(int fromPosition, int toPosition);
 
     // Лист «Языковые серверы»: строка на каждый язык из реестра — заголовок,
     // включённость, программа, аргументы, initializationOptions, корень, что
@@ -135,6 +141,13 @@ signals:
     // не сказал; line/character (с нуля) — место, о котором спрашивали, чтобы
     // интерфейс не показал подсказку не там.
     void hoverInfo(const QString &text, int line, int character);
+    // Подсказка параметров по активному документу: {signatures, activeSignature,
+    // activeParameter}. position — смещение каретки на момент запроса: попап
+    // живёт, только пока каретка внутри того же вызова.
+    void signatureHelpReady(int position, const QVariantMap &help);
+    // Подсказки внутри кода: {line, character, label, kindName, paddingLeft,
+    // paddingRight}. Пустой список — сервер ничего не вывел.
+    void inlayHintsReady(const QVariantList &hints);
     // Переход к определению: путь и строка (с нуля), к которым надо перейти.
     void definitionTarget(const QString &path, int line);
     // Варианты автодополнения по активному документу. position — смещение

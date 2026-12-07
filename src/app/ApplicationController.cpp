@@ -106,6 +106,23 @@ ApplicationController::ApplicationController(QObject *parent)
                     return;
                 emit completionReady(offsetAtLsp(line, character), items);
             });
+    // Подсказка параметров — тоже только по активной вкладке: попап принадлежит
+    // тому редактору, в котором набирают вызов. Позиция возвращается смещением:
+    // QML сам решает, жив ли ещé попап.
+    connect(m_lsp, &LspManager::signatureHelp, this,
+            [this](const QString &path, int line, int character, const QVariantMap &help) {
+                if (!m_activeDocument || m_activeDocument->filePath() != path)
+                    return;
+                emit signatureHelpReady(offsetAtLsp(line, character), help);
+            });
+    // Подсказки в коде: путь в сигнале не нужен — попап один на активную вкладку,
+    // а ответ по другому файлу в этот момент уже устарел.
+    connect(m_lsp, &LspManager::inlayHints, this,
+            [this](const QString &path, const QVariantList &hints) {
+                if (!m_activeDocument || m_activeDocument->filePath() != path)
+                    return;
+                emit inlayHintsReady(hints);
+            });
     // Статус сервера — в строку состояния: без этого «почему нет диагностики»
     // не отличить от «всё чисто».
     connect(m_lsp, &LspManager::statusChanged, this, [this](const QString &text) {
@@ -232,6 +249,29 @@ void ApplicationController::requestCompletion(int position)
     m_lsp->requestCompletion(at.value(QStringLiteral("path")).toString(),
                              at.value(QStringLiteral("line")).toInt(),
                              at.value(QStringLiteral("character")).toInt());
+}
+
+void ApplicationController::requestSignatureHelp(int position)
+{
+    const QVariantMap at = lspPosition(position);
+    if (at.isEmpty())
+        return;
+    m_lsp->requestSignatureHelp(at.value(QStringLiteral("path")).toString(),
+                                at.value(QStringLiteral("line")).toInt(),
+                                at.value(QStringLiteral("character")).toInt());
+}
+
+void ApplicationController::requestInlayHints(int fromPosition, int toPosition)
+{
+    if (!m_activeDocument)
+        return;
+    const QVariantMap from = lspPosition(qMin(fromPosition, toPosition));
+    const QVariantMap to = lspPosition(qMax(fromPosition, toPosition));
+    if (from.isEmpty() || to.isEmpty())
+        return;
+    m_lsp->requestInlayHints(from.value(QStringLiteral("path")).toString(),
+                             from.value(QStringLiteral("line")).toInt(),
+                             to.value(QStringLiteral("line")).toInt());
 }
 
 QVariantList ApplicationController::lspServers() const

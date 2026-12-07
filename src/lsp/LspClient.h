@@ -123,6 +123,27 @@ public:
     // сигналом completionResult(); устаревший ответ отбрасывается так же, как
     // у наведения: пока сервер думал, текст мог измениться.
     void requestCompletion(const QString &path, int line, int character);
+    // Подсказка параметров: сервер отдаёт подписи вызова и номер активного
+    // параметра. Спрашивают по '(' и ',' — то есть там, где редактор и так
+    // понимает, что каретка внутри вызова. Ответ — сигналом
+    // signatureHelpResult().
+    void requestSignatureHelp(const QString &path, int line, int character);
+    // Подсказки внутри кода (выведенные типы, имена параметров, длина массива).
+    // Диапазон — строки с нуля: QML просит только видимую часть, иначе на
+    // большом файле сервер считал бы подсказки для всего документа.
+    void requestInlayHints(const QString &path, int startLine, int endLine);
+
+    // Переименование символа. Сначала prepareRename — можно ли вообще трогать
+    // это место и какое слово сервер считает именем; потом rename с новым
+    // именем — он возвращает правки по всему проекту (WorkspaceEdit).
+    // Подготовка важна для агента: без неё любая ошибка в позиции выглядела бы
+    // как «правок нет», а применять чужие правки вслепую нельзя.
+    void requestPrepareRename(const QString &path, int line, int character);
+    void requestRename(const QString &path, int line, int character, const QString &newName);
+    // Форматирование диапазона: строки и колонки с нуля. Агенту нужно после
+    // своей правки — выровнять только тронутое, а не весь файл.
+    void requestRangeFormatting(const QString &path, int startLine, int startCharacter,
+                                int endLine, int endCharacter);
 
     // Для тестов и лога.
     int receivedCount() const { return m_received; }
@@ -157,6 +178,25 @@ signals:
     // должен интерфейс. Пустой список — вариантов нет.
     void completionResult(const QString &path, int line, int character,
                           const QVariantList &items);
+    // Подсказка параметров: {signatures:[{label, documentation,
+    // parameters:[{label, documentation}]}], activeSignature, activeParameter}.
+    // Пустой signatures — сервер промолчал (каретка не в вызове).
+    void signatureHelpResult(const QString &path, int line, int character,
+                             const QVariantMap &help);
+    // Подсказки в коде: {line, character, label, kindName, paddingLeft,
+    // paddingRight} — координаты LSP, строки и колонки с нуля.
+    void inlayHintsResult(const QString &path, const QVariantList &hints);
+    // Подготовка переименования: {available, line, character, endLine,
+    // endCharacter, placeholder, message}. available=false — сервер переименовать
+    // не даёт, в message причина.
+    void prepareRenameResult(const QString &path, int line, int character,
+                             const QVariantMap &info);
+    // Правки переименования: {available, message, files:[{path,
+    // edits:[{line, character, endLine, endCharacter, newText}]}]}. available=false —
+    // правок нет или сервер предложил операции с файлами (их не применяем).
+    void renameResult(const QString &path, int line, int character, const QVariantMap &edit);
+    // Форматирование диапазона: [{line, character, endLine, endCharacter, newText}].
+    void rangeFormattingResult(const QString &path, const QVariantList &edits);
     void message(const QString &text);
 
 private:
@@ -185,9 +225,15 @@ private:
     void handleDefinitionResponse(int id, const QJsonValue &result);
     void handleReferencesResponse(int id, const QJsonValue &result);
     void handleCompletionResponse(int id, const QJsonValue &result);
+    void handleSignatureHelpResponse(int id, const QJsonValue &result);
+    void handleInlayHintsResponse(int id, const QJsonValue &result);
+    void handlePrepareRenameResponse(int id, const QJsonValue &result);
+    void handleRenameResponse(int id, const QJsonValue &result);
+    void handleRangeFormattingResponse(int id, const QJsonValue &result);
     void handleDiagnostics(const QJsonObject &params);
     // Общий путь запросов с позицией: textDocument/{hover,definition,references,
-    // completion}. extra — дополнительные поля params (у references это context).
+    // completion,signatureHelp}. extra — дополнительные поля params (у references
+    // это context).
     void requestAtPosition(const QString &method, const QString &path, int line, int character,
                            const QJsonObject &extra = QJsonObject());
     // Версия документа та же, что была при запросе: иначе ответ устарел.

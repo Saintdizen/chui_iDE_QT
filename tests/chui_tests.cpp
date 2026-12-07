@@ -6505,6 +6505,160 @@ int runStubLspServer()
             response.insert(QStringLiteral("id"), id);
             response.insert(QStringLiteral("result"), locations);
             send(response);
+        } else if (method == QLatin1String("textDocument/signatureHelp")) {
+            // Две перегрузки: активная — первая, активный параметр — второй,
+            // причём его label приходит офсетами в label подписи (так шлёт
+            // clangd). Клиент обязан превратить их в текст.
+            QJsonObject firstParameter;
+            firstParameter.insert(QStringLiteral("label"), QJsonArray{8, 13});
+            firstParameter.insert(QStringLiteral("documentation"), QStringLiteral("первый"));
+            QJsonObject secondParameter;
+            secondParameter.insert(QStringLiteral("label"), QStringLiteral("const char *b"));
+            QJsonObject first;
+            first.insert(QStringLiteral("label"), QStringLiteral("int foo(int a, const char *b)"));
+            first.insert(QStringLiteral("documentation"), QStringLiteral("делает foo"));
+            first.insert(QStringLiteral("parameters"),
+                         QJsonArray{firstParameter, secondParameter});
+            QJsonObject second;
+            second.insert(QStringLiteral("label"), QStringLiteral("int foo(double a)"));
+            QJsonObject result;
+            result.insert(QStringLiteral("signatures"), QJsonArray{first, second});
+            result.insert(QStringLiteral("activeSignature"), 0);
+            result.insert(QStringLiteral("activeParameter"), 1);
+            QJsonObject response;
+            response.insert(QStringLiteral("jsonrpc"), QStringLiteral("2.0"));
+            response.insert(QStringLiteral("id"), id);
+            response.insert(QStringLiteral("result"), result);
+            send(response);
+        } else if (method == QLatin1String("textDocument/inlayHint")) {
+            // Две подсказки: тип строкой и параметр из частей label. range в
+            // params проверяется тут же — запрос без диапазона бессмыслен.
+            const QJsonObject params = message.value(QStringLiteral("params")).toObject();
+            const QJsonObject range = params.value(QStringLiteral("range")).toObject();
+            if (range.isEmpty()) {
+                QJsonObject response;
+                response.insert(QStringLiteral("jsonrpc"), QStringLiteral("2.0"));
+                response.insert(QStringLiteral("id"), id);
+                response.insert(QStringLiteral("result"), QJsonArray{});
+                send(response);
+                continue;
+            }
+            QJsonObject typePosition;
+            typePosition.insert(QStringLiteral("line"), 1);
+            typePosition.insert(QStringLiteral("character"), 4);
+            QJsonObject typeHint;
+            typeHint.insert(QStringLiteral("position"), typePosition);
+            typeHint.insert(QStringLiteral("label"), QStringLiteral(": int"));
+            typeHint.insert(QStringLiteral("kind"), 1);
+            typeHint.insert(QStringLiteral("paddingRight"), true);
+
+            QJsonObject parameterPosition;
+            parameterPosition.insert(QStringLiteral("line"), 2);
+            parameterPosition.insert(QStringLiteral("character"), 2);
+            QJsonObject parameterPart;
+            parameterPart.insert(QStringLiteral("value"), QStringLiteral("a: "));
+            QJsonObject parameterHint;
+            parameterHint.insert(QStringLiteral("position"), parameterPosition);
+            parameterHint.insert(QStringLiteral("label"), QJsonArray{parameterPart});
+            parameterHint.insert(QStringLiteral("kind"), 2);
+
+            QJsonObject response;
+            response.insert(QStringLiteral("jsonrpc"), QStringLiteral("2.0"));
+            response.insert(QStringLiteral("id"), id);
+            response.insert(QStringLiteral("result"), QJsonArray{typeHint, parameterHint});
+            send(response);
+        } else if (method == QLatin1String("textDocument/prepareRename")) {
+            // Колонка 99 — «здесь переименовать нельзя»: ровно так (result:
+            // null) отвечает clangd на пробел или литерал.
+            const int column = message.value(QStringLiteral("params"))
+                                   .toObject()
+                                   .value(QStringLiteral("position"))
+                                   .toObject()
+                                   .value(QStringLiteral("character"))
+                                   .toInt();
+            QJsonObject response;
+            response.insert(QStringLiteral("jsonrpc"), QStringLiteral("2.0"));
+            response.insert(QStringLiteral("id"), id);
+            if (column == 99) {
+                response.insert(QStringLiteral("result"), QJsonValue::Null);
+                send(response);
+            } else {
+                // Позиция годная: имя — три символа с четвёртой колонки, сервер
+                // сам предлагает подсказку placeholder.
+                QJsonObject start;
+                start.insert(QStringLiteral("line"), 0);
+                start.insert(QStringLiteral("character"), 4);
+                QJsonObject end;
+                end.insert(QStringLiteral("line"), 0);
+                end.insert(QStringLiteral("character"), 7);
+                QJsonObject range;
+                range.insert(QStringLiteral("start"), start);
+                range.insert(QStringLiteral("end"), end);
+                QJsonObject result;
+                result.insert(QStringLiteral("range"), range);
+                result.insert(QStringLiteral("placeholder"), QStringLiteral("foo"));
+                response.insert(QStringLiteral("result"), result);
+                send(response);
+            }
+        } else if (method == QLatin1String("textDocument/rename")) {
+            // Тот же файл через documentChanges: клиент обязан понять обе
+            // формы WorkspaceEdit, а не только changes.
+            const QJsonObject params = message.value(QStringLiteral("params")).toObject();
+            const QString uri = params.value(QStringLiteral("textDocument"))
+                                    .toObject()
+                                    .value(QStringLiteral("uri"))
+                                    .toString();
+            const QString newName = params.value(QStringLiteral("newName")).toString();
+            QJsonObject start;
+            start.insert(QStringLiteral("line"), 0);
+            start.insert(QStringLiteral("character"), 4);
+            QJsonObject end;
+            end.insert(QStringLiteral("line"), 0);
+            end.insert(QStringLiteral("character"), 7);
+            QJsonObject range;
+            range.insert(QStringLiteral("start"), start);
+            range.insert(QStringLiteral("end"), end);
+            QJsonObject edit;
+            edit.insert(QStringLiteral("range"), range);
+            edit.insert(QStringLiteral("newText"), newName);
+            QJsonObject textDocument;
+            textDocument.insert(QStringLiteral("uri"), uri);
+            QJsonObject documentEdit;
+            documentEdit.insert(QStringLiteral("textDocument"), textDocument);
+            documentEdit.insert(QStringLiteral("edits"), QJsonArray{edit});
+            QJsonObject result;
+            result.insert(QStringLiteral("documentChanges"), QJsonArray{documentEdit});
+            QJsonObject response;
+            response.insert(QStringLiteral("jsonrpc"), QStringLiteral("2.0"));
+            response.insert(QStringLiteral("id"), id);
+            response.insert(QStringLiteral("result"), result);
+            send(response);
+        } else if (method == QLatin1String("textDocument/rangeFormatting")) {
+            // Одна правка: отступ в начале файла. Проверяется и то, что
+            // options.tabSize доехал до сервера.
+            const QJsonObject params = message.value(QStringLiteral("params")).toObject();
+            const int tabSize = params.value(QStringLiteral("options"))
+                                    .toObject()
+                                    .value(QStringLiteral("tabSize"))
+                                    .toInt();
+            QJsonObject start;
+            start.insert(QStringLiteral("line"), 0);
+            start.insert(QStringLiteral("character"), 0);
+            QJsonObject end;
+            end.insert(QStringLiteral("line"), 0);
+            end.insert(QStringLiteral("character"), 0);
+            QJsonObject range;
+            range.insert(QStringLiteral("start"), start);
+            range.insert(QStringLiteral("end"), end);
+            QJsonObject edit;
+            edit.insert(QStringLiteral("range"), range);
+            edit.insert(QStringLiteral("newText"),
+                        QString(tabSize, QLatin1Char(' ')));
+            QJsonObject response;
+            response.insert(QStringLiteral("jsonrpc"), QStringLiteral("2.0"));
+            response.insert(QStringLiteral("id"), id);
+            response.insert(QStringLiteral("result"), QJsonArray{edit});
+            send(response);
         } else if (method == QLatin1String("shutdown")) {
             QJsonObject response;
             response.insert(QStringLiteral("jsonrpc"), QStringLiteral("2.0"));
@@ -6556,6 +6710,10 @@ private slots:
     void semanticTokensDecodedByLegend();
     void hoverAndDefinitionRoundTrip();
     void referencesRoundTrip();
+    void signatureHelpRoundTrip();
+    void inlayHintsRoundTrip();
+    void renameRoundTrip();
+    void rangeFormattingRoundTrip();
     void completionParsedFromList();
     void incrementalChangeSentAsRanges();
     void semanticTokensDeltaApplied();
@@ -6728,6 +6886,193 @@ void TestLsp::referencesRoundTrip()
     QCOMPARE(second.value(QStringLiteral("path")).toString(), other);
     QCOMPARE(second.value(QStringLiteral("line")).toInt(), 0);
     QCOMPARE(second.value(QStringLiteral("character")).toInt(), 1);
+
+    client.stop();
+    qunsetenv("CHUI_LSP_STUB");
+}
+
+// Подсказка параметров: активная подпись и номер параметра берутся из ответа,
+// а label параметра, пришедший офсетами в label подписи, разрешается в текст —
+// иначе в попапе было бы «параметр 2/2: [8,13]».
+void TestLsp::signatureHelpRoundTrip()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = writeFile(dir, QStringLiteral("s.qml"),
+                                   QByteArrayLiteral("foo(1, 2)\n"));
+    QVERIFY(!path.isEmpty());
+
+    qputenv("CHUI_LSP_STUB", QByteArrayLiteral("1"));
+    LspClient client;
+    LspClient::ServerConfig config;
+    config.program = QCoreApplication::applicationFilePath();
+    config.languageId = QStringLiteral("test");
+
+    QSignalSpy readySpy(&client, &LspClient::ready);
+    QSignalSpy helpSpy(&client, &LspClient::signatureHelpResult);
+    QVERIFY(client.start(config, dir.path()));
+    QTRY_COMPARE_WITH_TIMEOUT(readySpy.count(), 1, 10000);
+    client.openDocument(path, QStringLiteral("foo(1, 2)\n"));
+
+    client.requestSignatureHelp(path, 0, 7);
+    QTRY_COMPARE_WITH_TIMEOUT(helpSpy.count(), 1, 10000);
+    // Позиция — та, о которой спрашивали: по ней попап понимает, жив ли он.
+    QCOMPARE(helpSpy.at(0).at(0).toString(), path);
+    QCOMPARE(helpSpy.at(0).at(1).toInt(), 0);
+    QCOMPARE(helpSpy.at(0).at(2).toInt(), 7);
+
+    const QVariantMap help = helpSpy.at(0).at(3).toMap();
+    const QVariantList signatures = help.value(QStringLiteral("signatures")).toList();
+    QCOMPARE(signatures.size(), 2);
+    QCOMPARE(help.value(QStringLiteral("activeSignature")).toInt(), 0);
+    QCOMPARE(help.value(QStringLiteral("activeParameter")).toInt(), 1);
+
+    const QVariantMap first = signatures.at(0).toMap();
+    QCOMPARE(first.value(QStringLiteral("label")).toString(),
+             QStringLiteral("int foo(int a, const char *b)"));
+    QCOMPARE(first.value(QStringLiteral("documentation")).toString(),
+             QStringLiteral("делает foo"));
+    const QVariantList parameters = first.value(QStringLiteral("parameters")).toList();
+    QCOMPARE(parameters.size(), 2);
+    // Офсеты [8,13] — это «int a» в label подписи.
+    QCOMPARE(parameters.at(0).toMap().value(QStringLiteral("label")).toString(),
+             QStringLiteral("int a"));
+    QCOMPARE(parameters.at(1).toMap().value(QStringLiteral("label")).toString(),
+             QStringLiteral("const char *b"));
+
+    client.stop();
+    qunsetenv("CHUI_LSP_STUB");
+}
+
+// Подсказки в коде: две формы label (строка и массив частей), вид подсказки
+// и её координаты — всё, что нужно плашке в редакторе.
+void TestLsp::inlayHintsRoundTrip()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = writeFile(dir, QStringLiteral("i.qml"),
+                                   QByteArrayLiteral("const a = 1;\nfoo(a);\n"));
+    QVERIFY(!path.isEmpty());
+
+    qputenv("CHUI_LSP_STUB", QByteArrayLiteral("1"));
+    LspClient client;
+    LspClient::ServerConfig config;
+    config.program = QCoreApplication::applicationFilePath();
+    config.languageId = QStringLiteral("test");
+
+    QSignalSpy readySpy(&client, &LspClient::ready);
+    QSignalSpy hintsSpy(&client, &LspClient::inlayHintsResult);
+    QVERIFY(client.start(config, dir.path()));
+    QTRY_COMPARE_WITH_TIMEOUT(readySpy.count(), 1, 10000);
+    client.openDocument(path, QStringLiteral("const a = 1;\nfoo(a);\n"));
+
+    client.requestInlayHints(path, 1, 1);
+    QTRY_COMPARE_WITH_TIMEOUT(hintsSpy.count(), 1, 10000);
+    QCOMPARE(hintsSpy.at(0).at(0).toString(), path);
+    const QVariantList hints = hintsSpy.at(0).at(1).toList();
+    QCOMPARE(hints.size(), 2);
+
+    const QVariantMap first = hints.at(0).toMap();
+    QCOMPARE(first.value(QStringLiteral("line")).toInt(), 1);
+    QCOMPARE(first.value(QStringLiteral("character")).toInt(), 4);
+    QCOMPARE(first.value(QStringLiteral("label")).toString(), QStringLiteral(": int"));
+    QCOMPARE(first.value(QStringLiteral("kindName")).toString(), QStringLiteral("type"));
+    QVERIFY(first.value(QStringLiteral("paddingRight")).toBool());
+
+    // Части label склеены: QML рисует одну строку.
+    const QVariantMap second = hints.at(1).toMap();
+    QCOMPARE(second.value(QStringLiteral("label")).toString(), QStringLiteral("a: "));
+    QCOMPARE(second.value(QStringLiteral("kindName")).toString(), QStringLiteral("parameter"));
+
+    client.stop();
+    qunsetenv("CHUI_LSP_STUB");
+}
+
+// Переименование — два запроса подряд: подготовка (диапазон имени и
+// placeholder) и сами правки. WorkspaceEdit разбирается из documentChanges:
+// clangd шлёт именно её, а не changes.
+void TestLsp::renameRoundTrip()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = writeFile(dir, QStringLiteral("r.qml"),
+                                   QByteArrayLiteral("int foo = 1;\n"));
+    QVERIFY(!path.isEmpty());
+
+    qputenv("CHUI_LSP_STUB", QByteArrayLiteral("1"));
+    LspClient client;
+    LspClient::ServerConfig config;
+    config.program = QCoreApplication::applicationFilePath();
+    config.languageId = QStringLiteral("test");
+
+    QSignalSpy readySpy(&client, &LspClient::ready);
+    QSignalSpy prepareSpy(&client, &LspClient::prepareRenameResult);
+    QSignalSpy renameSpy(&client, &LspClient::renameResult);
+    QVERIFY(client.start(config, dir.path()));
+    QTRY_COMPARE_WITH_TIMEOUT(readySpy.count(), 1, 10000);
+    client.openDocument(path, QStringLiteral("int foo = 1;\n"));
+
+    client.requestPrepareRename(path, 0, 4);
+    QTRY_COMPARE_WITH_TIMEOUT(prepareSpy.count(), 1, 10000);
+    QCOMPARE(prepareSpy.at(0).at(0).toString(), path);
+    QCOMPARE(prepareSpy.at(0).at(1).toInt(), 0);
+    QCOMPARE(prepareSpy.at(0).at(2).toInt(), 4);
+    const QVariantMap info = prepareSpy.at(0).at(3).toMap();
+    QVERIFY(info.value(QStringLiteral("available")).toBool());
+    QCOMPARE(info.value(QStringLiteral("placeholder")).toString(), QStringLiteral("foo"));
+    QCOMPARE(info.value(QStringLiteral("line")).toInt(), 0);
+    QCOMPARE(info.value(QStringLiteral("character")).toInt(), 4);
+    QCOMPARE(info.value(QStringLiteral("endLine")).toInt(), 0);
+    QCOMPARE(info.value(QStringLiteral("endCharacter")).toInt(), 7);
+
+    client.requestRename(path, 0, 4, QStringLiteral("bar"));
+    QTRY_COMPARE_WITH_TIMEOUT(renameSpy.count(), 1, 10000);
+    const QVariantMap edit = renameSpy.at(0).at(3).toMap();
+    QVERIFY(edit.value(QStringLiteral("available")).toBool());
+    const QVariantList files = edit.value(QStringLiteral("files")).toList();
+    QCOMPARE(files.size(), 1);
+    QCOMPARE(files.at(0).toMap().value(QStringLiteral("path")).toString(), path);
+    const QVariantList edits = files.at(0).toMap().value(QStringLiteral("edits")).toList();
+    QCOMPARE(edits.size(), 1);
+    QCOMPARE(edits.at(0).toMap().value(QStringLiteral("newText")).toString(),
+             QStringLiteral("bar"));
+    QCOMPARE(edits.at(0).toMap().value(QStringLiteral("line")).toInt(), 0);
+    QCOMPARE(edits.at(0).toMap().value(QStringLiteral("character")).toInt(), 4);
+
+    client.stop();
+    qunsetenv("CHUI_LSP_STUB");
+}
+
+// Форматирование диапазона: клиент обязан передать options (tabSize), а ответ
+// разобрать в те же правки, что у переименования: путь применения один.
+void TestLsp::rangeFormattingRoundTrip()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = writeFile(dir, QStringLiteral("f.qml"),
+                                   QByteArrayLiteral("int a = 1;\nint b = 2;\n"));
+    QVERIFY(!path.isEmpty());
+
+    qputenv("CHUI_LSP_STUB", QByteArrayLiteral("1"));
+    LspClient client;
+    LspClient::ServerConfig config;
+    config.program = QCoreApplication::applicationFilePath();
+    config.languageId = QStringLiteral("test");
+
+    QSignalSpy readySpy(&client, &LspClient::ready);
+    QSignalSpy formatSpy(&client, &LspClient::rangeFormattingResult);
+    QVERIFY(client.start(config, dir.path()));
+    QTRY_COMPARE_WITH_TIMEOUT(readySpy.count(), 1, 10000);
+    client.openDocument(path, QStringLiteral("int a = 1;\nint b = 2;\n"));
+
+    client.requestRangeFormatting(path, 0, 0, 1, 0);
+    QTRY_COMPARE_WITH_TIMEOUT(formatSpy.count(), 1, 10000);
+    QCOMPARE(formatSpy.at(0).at(0).toString(), path);
+    const QVariantList edits = formatSpy.at(0).at(1).toList();
+    QCOMPARE(edits.size(), 1);
+    // Заглушка отдаёт столько пробелов, сколько пришло в options.tabSize.
+    QCOMPARE(edits.at(0).toMap().value(QStringLiteral("newText")).toString(),
+             QStringLiteral("    "));
 
     client.stop();
     qunsetenv("CHUI_LSP_STUB");

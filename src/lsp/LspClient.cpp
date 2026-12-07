@@ -308,6 +308,244 @@ QVariantList completionItemsFrom(const QJsonValue &value)
     return out;
 }
 
+// Сколько подсказок внутри кода отдаёт клиент. Потолок нужен не серверу, а
+// QML: строка с сотней подсказок — это сотня Text поверх текста, и прокрутка
+// начинает тормозить. Терять хвост честно: видимая часть обычно много меньше.
+constexpr int kInlayHintLimit = 200;
+
+// documentation у подписи, параметра и подсказки в коде — либо строка, либо
+// MarkupContent {kind, value}. Нужен обычный текст: подсказки рисует Text без
+// разбора Markdown.
+QString markupTextFrom(const QJsonValue &value)
+{
+    if (value.isString())
+        return value.toString();
+    if (value.isObject())
+        return value.toObject().value(QStringLiteral("value")).toString();
+    return {};
+}
+
+// label параметра в SignatureHelp — либо строка, либо [start, end] в офсетах
+// label подписи (так присылает clangd, чтобы клиент сам подсветил кусок).
+QString parameterLabelFrom(const QJsonValue &value, const QString &signatureLabel)
+{
+    if (value.isString())
+        return value.toString();
+    if (value.isArray()) {
+        const QJsonArray offsets = value.toArray();
+        if (offsets.size() == 2) {
+            const int begin = qBound(0, offsets.at(0).toInt(), signatureLabel.size());
+            const int end = qBound(begin, offsets.at(1).toInt(), signatureLabel.size());
+            return signatureLabel.mid(begin, end - begin);
+        }
+    }
+    return {};
+}
+
+// SignatureHelp → {signatures:[{label, documentation, parameters:[{label,
+// documentation}]}], activeSignature, activeParameter}. null — сервер ничего
+// не сказал (каретка не в вызове), и тогда signatures пуст.
+QVariantMap signatureHelpFrom(const QJsonValue &value)
+{
+    QVariantMap help;
+    const QJsonObject object = value.toObject();
+    const QJsonArray signatures = object.value(QStringLiteral("signatures")).toArray();
+    QVariantList items;
+    items.reserve(signatures.size());
+    const int activeSignature = object.value(QStringLiteral("activeSignature")).toInt(0);
+    int activeParameter = object.value(QStringLiteral("activeParameter")).toInt(0);
+    for (int i = 0; i < signatures.size(); ++i) {
+        const QJsonObject signature = signatures.at(i).toObject();
+        const QString label = signature.value(QStringLiteral("label")).toString();
+        QVariantList parameters;
+        const QJsonArray rawParameters =
+            signature.value(QStringLiteral("parameters")).toArray();
+        parameters.reserve(rawParameters.size());
+        for (const QJsonValue &entry : rawParameters) {
+            const QJsonObject parameter = entry.toObject();
+            parameters.append(QVariantMap{
+                {QStringLiteral("label"),
+                 parameterLabelFrom(parameter.value(QStringLiteral("label")), label)},
+                {QStringLiteral("documentation"),
+                 markupTextFrom(parameter.value(QStringLiteral("documentation")))},
+            });
+        }
+        items.append(QVariantMap{
+            {QStringLiteral("label"), label},
+            {QStringLiteral("documentation"),
+             markupTextFrom(signature.value(QStringLiteral("documentation")))},
+            {QStringLiteral("parameters"), parameters},
+        });
+        // activeParameter бывает и на уровне подписи: значение активной
+        // подписи главнее общего, иначе выбор остался бы от другой функции.
+        if (i == activeSignature)
+            activeParameter = signature.value(QStringLiteral("activeParameter")).toInt(
+                activeParameter);
+    }
+    help.insert(QStringLiteral("signatures"), items);
+    help.insert(QStringLiteral("activeSignature"),
+                items.isEmpty() ? -1 : qBound(0, activeSignature, int(items.size()) - 1));
+    help.insert(QStringLiteral("activeParameter"), activeParameter);
+    return help;
+}
+
+// InlayHint[] → {line, character, label, kindName, paddingLeft, paddingRight}.
+// label — строка или массив частей {value}; части склеиваем: выравненные
+// подсказки состояний из кусков сервер шлёт редко, а терять текст нельзя.
+QVariantList inlayHintsFrom(const QJsonValue &value)
+{
+    QVariantList out;
+    const QJsonArray hints = value.toArray();
+    out.reserve(qMin(hints.size(), kInlayHintLimit));
+    for (const QJsonValue &entry : hints) {
+        if (out.size() >= kInlayHintLimit)
+            break;
+        const QJsonObject hint = entry.toObject();
+        const QJsonObject position = hint.value(QStringLiteral("position")).toObject();
+        QString label;
+        const QJsonValue rawLabel = hint.value(QStringLiteral("label"));
+        if (rawLabel.isString()) {
+            label = rawLabel.toString();
+        } else if (rawLabel.isArray()) {
+            for (const QJsonValue &part : rawLabel.toArray())
+                label += part.toObject().value(QStringLiteral("value")).toString();
+        }
+        if (label.isEmpty() || position.isEmpty())
+            continue;
+        const int kind = hint.value(QStringLiteral("kind")).toInt(0);
+        out.append(QVariantMap{
+            {QStringLiteral("line"), position.value(QStringLiteral("line")).toInt()},
+            {QStringLiteral("character"),
+             position.value(QStringLiteral("character")).toInt()},
+            {QStringLiteral("label"), label},
+            // 1 — тип, 2 — параметр; 0 — сервер не сказал, читаем как тип.
+            {QStringLiteral("kindName"),
+             kind == 2 ? QStringLiteral("parameter") : QStringLiteral("type")},
+            {QStringLiteral("paddingLeft"), hint.value(QStringLiteral("paddingLeft")).toBool()},
+            {QStringLiteral("paddingRight"),
+             hint.value(QStringLiteral("paddingRight")).toBool()},
+        });
+    }
+    return out;
+}
+
+// TextEdit[] → [{line, character, endLine, endCharacter, newText}]. Общая
+// разборка для WorkspaceEdit (changes, documentChanges) и для
+// rangeFormatting: обе формы — один и тот же TextEdit.
+QVariantList textEditsFrom(const QJsonArray &edits)
+{
+    QVariantList out;
+    out.reserve(edits.size());
+    for (const QJsonValue &entry : edits) {
+        const QJsonObject textEdit = entry.toObject();
+        const QJsonObject range = textEdit.value(QStringLiteral("range")).toObject();
+        const QJsonObject start = range.value(QStringLiteral("start")).toObject();
+        const QJsonObject end = range.value(QStringLiteral("end")).toObject();
+        if (start.isEmpty() || end.isEmpty())
+            continue;
+        out.append(QVariantMap{
+            {QStringLiteral("line"), start.value(QStringLiteral("line")).toInt()},
+            {QStringLiteral("character"),
+             start.value(QStringLiteral("character")).toInt()},
+            {QStringLiteral("endLine"), end.value(QStringLiteral("line")).toInt()},
+            {QStringLiteral("endCharacter"),
+             end.value(QStringLiteral("character")).toInt()},
+            {QStringLiteral("newText"), textEdit.value(QStringLiteral("newText")).toString()},
+        });
+    }
+    return out;
+}
+
+// prepareRename → {available, line, character, endLine, endCharacter,
+// placeholder, message}. Сервер вправе ответить null (переименовать нельзя),
+// Range (без подсказки имени) или {range, placeholder}.
+QVariantMap prepareRenameFrom(const QJsonValue &value)
+{
+    QVariantMap info;
+    info.insert(QStringLiteral("available"), false);
+    if (!value.isObject()) {
+        info.insert(QStringLiteral("message"),
+                    QStringLiteral("в этой позиции переименовать нельзя"));
+        return info;
+    }
+    const QJsonObject object = value.toObject();
+    // Диапазон либо сам результат, либо поле range вместе с placeholder.
+    const QJsonObject range = object.contains(QStringLiteral("range"))
+                                  ? object.value(QStringLiteral("range")).toObject()
+                                  : object;
+    QJsonObject wrapper;
+    wrapper.insert(QStringLiteral("range"), range);
+    const QVariantList edits = textEditsFrom(QJsonArray{wrapper});
+    if (edits.isEmpty()) {
+        info.insert(QStringLiteral("message"),
+                    QStringLiteral("сервер не назвал диапазон имени"));
+        return info;
+    }
+    const QVariantMap bounds = edits.first().toMap();
+    info.insert(QStringLiteral("available"), true);
+    info.insert(QStringLiteral("line"), bounds.value(QStringLiteral("line")));
+    info.insert(QStringLiteral("character"), bounds.value(QStringLiteral("character")));
+    info.insert(QStringLiteral("endLine"), bounds.value(QStringLiteral("endLine")));
+    info.insert(QStringLiteral("endCharacter"), bounds.value(QStringLiteral("endCharacter")));
+    info.insert(QStringLiteral("placeholder"),
+                object.value(QStringLiteral("placeholder")).toString());
+    return info;
+}
+
+// WorkspaceEdit → {available, message, files:[{path, edits}]}. Операции с файлами
+// (create/rename/delete) агент не применяет: это уже не правка текста, а
+// перекладывание чужих файлов — там нужен git и подтверждение человека.
+QVariantMap workspaceEditFrom(const QJsonValue &value)
+{
+    QVariantMap out;
+    out.insert(QStringLiteral("available"), false);
+    const QJsonObject object = value.toObject();
+    if (object.isEmpty()) {
+        out.insert(QStringLiteral("message"), QStringLiteral("сервер не вернул правок"));
+        return out;
+    }
+
+    QHash<QString, QVariantList> byPath;
+    const QJsonObject changes = object.value(QStringLiteral("changes")).toObject();
+    for (auto it = changes.constBegin(); it != changes.constEnd(); ++it) {
+        const QString path = QUrl(it.key()).toLocalFile();
+        if (!path.isEmpty())
+            byPath[path] += textEditsFrom(it.value().toArray());
+    }
+    for (const QJsonValue &entry : object.value(QStringLiteral("documentChanges")).toArray()) {
+        const QJsonObject change = entry.toObject();
+        if (change.contains(QStringLiteral("kind"))) {
+            out.insert(QStringLiteral("message"),
+                       QStringLiteral("сервер предложил создать/переименовать/удалить файл — "
+                                      "такие правки агент не применяет"));
+            return out;
+        }
+        const QString path =
+            QUrl(change.value(QStringLiteral("textDocument"))
+                     .toObject()
+                     .value(QStringLiteral("uri"))
+                     .toString())
+                .toLocalFile();
+        if (!path.isEmpty())
+            byPath[path] += textEditsFrom(change.value(QStringLiteral("edits")).toArray());
+    }
+
+    QVariantList files;
+    for (auto it = byPath.constBegin(); it != byPath.constEnd(); ++it) {
+        if (it.value().isEmpty())
+            continue;
+        files.append(QVariantMap{{QStringLiteral("path"), it.key()},
+                                 {QStringLiteral("edits"), it.value()}});
+    }
+    if (files.isEmpty()) {
+        out.insert(QStringLiteral("message"), QStringLiteral("сервер вернул пустой набор правок"));
+        return out;
+    }
+    out.insert(QStringLiteral("files"), files);
+    out.insert(QStringLiteral("available"), true);
+    return out;
+}
+
 } // namespace
 
 LspClient::LspClient(QObject *parent)
@@ -716,6 +954,86 @@ void LspClient::requestCompletion(const QString &path, int line, int character)
     requestAtPosition(QStringLiteral("textDocument/completion"), path, line, character);
 }
 
+void LspClient::requestSignatureHelp(const QString &path, int line, int character)
+{
+    requestAtPosition(QStringLiteral("textDocument/signatureHelp"), path, line, character);
+}
+
+void LspClient::requestPrepareRename(const QString &path, int line, int character)
+{
+    requestAtPosition(QStringLiteral("textDocument/prepareRename"), path, line, character);
+}
+
+void LspClient::requestRename(const QString &path, int line, int character,
+                              const QString &newName)
+{
+    const QJsonObject extra{{QStringLiteral("newName"), newName}};
+    requestAtPosition(QStringLiteral("textDocument/rename"), path, line, character, extra);
+}
+
+void LspClient::requestRangeFormatting(const QString &path, int startLine, int startCharacter,
+                                       int endLine, int endCharacter)
+{
+    if (!m_ready || path.isEmpty() || !m_versions.contains(path))
+        return;
+    QJsonObject textDocument;
+    textDocument.insert(QStringLiteral("uri"), QUrl::fromLocalFile(path).toString());
+    QJsonObject start;
+    start.insert(QStringLiteral("line"), qMax(0, startLine));
+    start.insert(QStringLiteral("character"), qMax(0, startCharacter));
+    QJsonObject end;
+    end.insert(QStringLiteral("line"), qMax(0, endLine));
+    end.insert(QStringLiteral("character"), qMax(0, endCharacter));
+    QJsonObject range;
+    range.insert(QStringLiteral("start"), start);
+    range.insert(QStringLiteral("end"), end);
+    // options обязательны по протоколу; отступ — четыре пробела, как у
+    // редактора (QML indentSelection) и всего проекта.
+    QJsonObject options;
+    options.insert(QStringLiteral("tabSize"), 4);
+    options.insert(QStringLiteral("insertSpaces"), true);
+    QJsonObject params;
+    params.insert(QStringLiteral("textDocument"), textDocument);
+    params.insert(QStringLiteral("range"), range);
+    params.insert(QStringLiteral("options"), options);
+
+    const int id = m_nextId++;
+    const QString method = QStringLiteral("textDocument/rangeFormatting");
+    m_requests.insert(id, method);
+    m_requestPaths.insert(id, path);
+    m_requestVersions.insert(id, m_versions.value(path));
+    sendRequest(method, params, id);
+}
+
+void LspClient::requestInlayHints(const QString &path, int startLine, int endLine)
+{
+    if (!m_ready || path.isEmpty() || !m_versions.contains(path))
+        return;
+    QJsonObject textDocument;
+    textDocument.insert(QStringLiteral("uri"), QUrl::fromLocalFile(path).toString());
+    // Конец диапазона — начало следующей строки за последней запрошенной:
+    // range в LSP полуоткрытый, и подсказка в конце строки иначе выпала бы.
+    QJsonObject start;
+    start.insert(QStringLiteral("line"), qMax(0, startLine));
+    start.insert(QStringLiteral("character"), 0);
+    QJsonObject end;
+    end.insert(QStringLiteral("line"), qMax(0, endLine) + 1);
+    end.insert(QStringLiteral("character"), 0);
+    QJsonObject range;
+    range.insert(QStringLiteral("start"), start);
+    range.insert(QStringLiteral("end"), end);
+    QJsonObject params;
+    params.insert(QStringLiteral("textDocument"), textDocument);
+    params.insert(QStringLiteral("range"), range);
+
+    const int id = m_nextId++;
+    const QString method = QStringLiteral("textDocument/inlayHint");
+    m_requests.insert(id, method);
+    m_requestPaths.insert(id, path);
+    m_requestVersions.insert(id, m_versions.value(path));
+    sendRequest(method, params, id);
+}
+
 bool LspClient::responseIsFresh(int id, const QString &path) const
 {
     // Документ закрыли или переписали, пока сервер думал: координаты ответа
@@ -885,6 +1203,16 @@ void LspClient::handleResponse(const QJsonObject &response)
         handleReferencesResponse(id, resultValue);
     } else if (method == QLatin1String("textDocument/completion")) {
         handleCompletionResponse(id, resultValue);
+    } else if (method == QLatin1String("textDocument/signatureHelp")) {
+        handleSignatureHelpResponse(id, resultValue);
+    } else if (method == QLatin1String("textDocument/inlayHint")) {
+        handleInlayHintsResponse(id, resultValue);
+    } else if (method == QLatin1String("textDocument/prepareRename")) {
+        handlePrepareRenameResponse(id, resultValue);
+    } else if (method == QLatin1String("textDocument/rename")) {
+        handleRenameResponse(id, resultValue);
+    } else if (method == QLatin1String("textDocument/rangeFormatting")) {
+        handleRangeFormattingResponse(id, resultValue);
     }
 }
 
@@ -947,10 +1275,10 @@ void LspClient::handleInitializeResult(const QJsonObject &result)
     m_rangeFormattingProvider = providerEnabled(
         capabilities.value(QStringLiteral("documentRangeFormattingProvider")));
 
-    qInfo("[INFO] LSP %s sync=%s delta=%s refs=%d pullDiag=%d",
+    qInfo("[INFO] LSP %s sync=%s delta=%s refs=%d pullDiag=%d sig=%d inlay=%d",
           qUtf8Printable(m_config.languageId), m_syncKind == 2 ? "incremental" : "full",
           m_semanticDelta ? "yes" : "no", int(m_referencesProvider),
-          int(m_pullDiagnostics));
+          int(m_pullDiagnostics), int(m_signatureHelpProvider), int(m_inlayHintProvider));
 }
 
 void LspClient::handleNotification(const QJsonObject &notification)
@@ -1203,6 +1531,72 @@ void LspClient::handleCompletionResponse(int id, const QJsonValue &result)
     qInfo("[INFO] LSP %s completion=%d file=%s", qUtf8Printable(m_config.languageId),
           int(items.size()), qUtf8Printable(QFileInfo(path).fileName()));
     emit completionResult(path, line, character, items);
+}
+
+void LspClient::handleSignatureHelpResponse(int id, const QJsonValue &result)
+{
+    const QString path = m_requestPaths.take(id);
+    const bool fresh = responseIsFresh(id, path);
+    m_requestVersions.remove(id);
+    if (path.isEmpty() || !fresh)
+        return;
+    // Позиция возвращается та, о которой спрашивали: попап живёт только пока
+    // каретка в том же месте вызова.
+    const QVariantMap context = m_requestContexts.take(id);
+    const int line = context.value(QStringLiteral("line")).toInt();
+    const int character = context.value(QStringLiteral("character")).toInt();
+    const QVariantMap help = signatureHelpFrom(result);
+    emit signatureHelpResult(path, line, character, help);
+}
+
+void LspClient::handleInlayHintsResponse(int id, const QJsonValue &result)
+{
+    const QString path = m_requestPaths.take(id);
+    const bool fresh = responseIsFresh(id, path);
+    m_requestVersions.remove(id);
+    if (path.isEmpty() || !fresh)
+        return;
+    const QVariantList hints = inlayHintsFrom(result);
+    emit inlayHintsResult(path, hints);
+}
+
+void LspClient::handlePrepareRenameResponse(int id, const QJsonValue &result)
+{
+    const QString path = m_requestPaths.take(id);
+    const bool fresh = responseIsFresh(id, path);
+    m_requestVersions.remove(id);
+    if (path.isEmpty() || !fresh)
+        return;
+    const QVariantMap context = m_requestContexts.take(id);
+    emit prepareRenameResult(path, context.value(QStringLiteral("line")).toInt(),
+                             context.value(QStringLiteral("character")).toInt(),
+                             prepareRenameFrom(result));
+}
+
+void LspClient::handleRenameResponse(int id, const QJsonValue &result)
+{
+    const QString path = m_requestPaths.take(id);
+    const bool fresh = responseIsFresh(id, path);
+    m_requestVersions.remove(id);
+    if (path.isEmpty() || !fresh)
+        return;
+    const QVariantMap context = m_requestContexts.take(id);
+    emit renameResult(path, context.value(QStringLiteral("line")).toInt(),
+                      context.value(QStringLiteral("character")).toInt(),
+                      workspaceEditFrom(result));
+}
+
+void LspClient::handleRangeFormattingResponse(int id, const QJsonValue &result)
+{
+    const QString path = m_requestPaths.take(id);
+    const bool fresh = responseIsFresh(id, path);
+    m_requestVersions.remove(id);
+    if (path.isEmpty() || !fresh)
+        return;
+    // null — сервер нечего менять: это не ошибка, правок просто нет.
+    const QVariantList edits =
+        result.isArray() ? textEditsFrom(result.toArray()) : QVariantList{};
+    emit rangeFormattingResult(path, edits);
 }
 
 void LspClient::onProcessError(QProcess::ProcessError error)

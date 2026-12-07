@@ -74,6 +74,114 @@ CodeEditorItem {
             controller.requestDefinition(position)
     }
 
+    // ── Подсказка параметров ─────────────────────────────────────────────
+    // Ответ сервера: {signatures: [{label, documentation, parameters}],
+    // activeSignature, activeParameter}. Пустой signatures — попапа нет.
+    property var signatureHelp: ({})
+    readonly property bool signatureOpen: signaturePopup.visible
+
+    // Каретка внутри вызова? Идём назад от неё, считая закрытые скобки:
+    // незакрытая «(» — вызов. Строки и комментарии не разбираем: это только
+    // повод не спрашивать сервер на каждый символ, а не разбор языка.
+    function insideCallAt(position) {
+        const text = view.text
+        let depth = 0
+        const floor = Math.max(0, position - 4000)
+        for (let i = Math.min(position, text.length) - 1; i >= floor; --i) {
+            const ch = text.charAt(i)
+            if (ch === ")")
+                ++depth
+            else if (ch === "(") {
+                if (depth === 0)
+                    return true
+                --depth
+            }
+        }
+        return false
+    }
+
+    function activeSignature() {
+        const list = signatureHelp.signatures || []
+        if (list.length === 0)
+            return null
+        const index = Math.max(0, Math.min(signatureHelp.activeSignature || 0, list.length - 1))
+        return list[index]
+    }
+
+    // Активный параметр — отдельной строкой: в label подписи его не выделить
+    // без разбора офсетов, а имя параметра и есть самое нужное.
+    function signatureParameterText() {
+        const sig = activeSignature()
+        if (!sig)
+            return ""
+        const params = sig.parameters || []
+        const index = signatureHelp.activeParameter || 0
+        if (index < 0 || index >= params.length)
+            return ""
+        return "параметр " + (index + 1) + "/" + params.length + ": "
+                + (params[index].label || "")
+    }
+
+    function closeSignatureHelp() {
+        signatureTimer.stop()
+        signaturePopup.visible = false
+        signatureHelp = ({})
+    }
+
+    function requestSignatureHelpNow() {
+        signatureTimer.stop()
+        if (!controller)
+            return
+        const caret = view.cursorPosition
+        if (!insideCallAt(caret)) {
+            closeSignatureHelp()
+            return
+        }
+        controller.requestSignatureHelp(caret)
+    }
+
+    // ( и , — единственные моменты, когда набор меняет активный параметр;
+    // запрос с паузой, потому что сервер синхронизирует документ с задержкой.
+    function textChangedForSignature() {
+        const caret = view.cursorPosition
+        const typed = caret > 0 ? view.text.charAt(caret - 1) : ""
+        if (typed === "(" || typed === ",") {
+            signatureTimer.restart()
+            return
+        }
+        if (signatureOpen && !insideCallAt(caret))
+            closeSignatureHelp()
+    }
+
+    // Ответ пришёл на место, где каретки уже нет, или каретка вышла из вызова —
+    // попап не про это место.
+    function takeSignatureHelp(position, help) {
+        if (position !== view.cursorPosition || !insideCallAt(position)) {
+            closeSignatureHelp()
+            return
+        }
+        signatureHelp = help || ({})
+        signaturePopup.visible = (signatureHelp.signatures || []).length > 0
+    }
+
+    // ── Подсказки в коде (inlayHint) ──────────────────────────────────────
+    // Сервер присылает выведенные типы и имена параметров; рисуем их плашкой
+    // сразу после позиции. Запрос — только для видимой части документа.
+    property var inlayHints: []
+
+    function requestInlayHintsNow() {
+        inlayTimer.stop()
+        if (!controller)
+            return
+        const top = view.positionAt(4, Math.max(0, fl.contentY))
+        const bottom = view.positionAt(4, fl.contentY + fl.height)
+        controller.requestInlayHints(top, bottom)
+    }
+
+    function takeInlayHints(hints) {
+        inlayHints = hints || []
+    }
+
     // ── Автодополнение ──────────────────────────────────────────────────
     // Варианты приходят от языкового сервера: по Ctrl+Space и сама собой после
     // набора буквы. Попап — отдельный Rectangle поверх текста: внутри Flickable
@@ -576,6 +684,10 @@ CodeEditorItem {
         // (в конце самой длинной строки прокрутка упирается в contentWidth).
         contentWidth: Math.max(view.contentWidth + root.scrollMargin, width)
         contentHeight: Math.max(view.contentHeight + root.scrollMargin, height)
+        // Подсказки в коде живут только в видимой части: после прокрутки
+        // диапазон у сервера другой.
+        onContentYChanged: inlayTimer.restart()
+        onHeightChanged: inlayTimer.restart()
         boundsBehavior: Flickable.StopAtBounds
         flickableDirection: Flickable.AutoFlickDirection
         ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
@@ -809,8 +921,12 @@ CodeEditorItem {
                 // Подсказка наведения относится к прежнему тексту — после
                 // правки её место уже не то.
                 root.hoverText = ""
+                // Подсказки в коде тоже посчитаны по прежнему тексту.
+                root.inlayHints = []
+                inlayTimer.restart()
                 root.searchChanged()
                 root.textChangedForCompletion()
+                root.textChangedForSignature()
             }
 
             // C++ не видит выделение QML-объекта — держим зеркало актуальным.
@@ -820,6 +936,9 @@ CodeEditorItem {
                 // больше не про это место.
                 if (root.completionOpen && !root.completionFits())
                     root.closeCompletion()
+                // Вышли из вызова — подсказка параметров больше не нужна.
+                if (root.signatureOpen && !root.insideCallAt(view.cursorPosition))
+                    root.closeSignatureHelp()
             }
             onSelectionStartChanged: root.syncSelection()
             onSelectionEndChanged: root.syncSelection()
@@ -856,6 +975,16 @@ CodeEditorItem {
         function onCompletionReady(position, items) {
             root.takeCompletion(position, items)
         }
+
+        // Ответ по параметрам вызова: попап открывается, только если каретка
+        // всё ещё в том же вызове.
+        function onSignatureHelpReady(position, help) {
+            root.takeSignatureHelp(position, help)
+        }
+
+        function onInlayHintsReady(hints) {
+            root.takeInlayHints(hints)
+        }
     }
 
     Timer {
@@ -872,6 +1001,26 @@ CodeEditorItem {
         interval: 220
         onTriggered: root.requestCompletionNow()
     }
+
+    // Пауза перед запросом подсказки параметров: та же причина, что у
+    // автодополнения, — сервер получает правку с задержкой.
+    Timer {
+        id: signatureTimer
+        interval: 220
+        onTriggered: root.requestSignatureHelpNow()
+    }
+
+    // Подсказки в коде: спрашиваются после правки и прокрутки, с бо́льшей
+    // паузой — они не так срочны, как попап автодополнения.
+    Timer {
+        id: inlayTimer
+        interval: 350
+        onTriggered: root.requestInlayHintsNow()
+    }
+
+    // Начальный запрос: файл мог быть открыт уже после того, как сервер
+    // поднялся, и без этого подсказки появились бы только после правки.
+    Component.onCompleted: inlayTimer.restart()
 
     // Подсказка наведения: сервер отдаёт текст с разметкой Markdown, но
     // показываем его как есть — подсветки разметки в подсказке нет.
@@ -990,6 +1139,114 @@ CodeEditorItem {
                         root.acceptCompletion()
                     }
                 }
+            }
+        }
+    }
+
+    // Подсказки в коде (inlayHint): плашка сразу после позиции. Координаты
+    // считает TextEdit::positionToRectangle — единственный честный способ
+    // поставить текст внутрь чужой строки, не вставляя его в документ.
+    // Клики не перехватывают: ни у Rectangle, ни у Text нет обработчиков.
+    Repeater {
+        model: root.inlayHints
+
+        delegate: Rectangle {
+            required property var modelData
+            // Координаты — в content-координатах TextEdit; положение в root —
+            // минус прокрутка Flickable.
+            readonly property var place: view.positionToRectangle(
+                root.offsetAt(modelData.line, modelData.character))
+            visible: place.height > 0 && place.y + place.height > fl.contentY
+                     && place.y < fl.contentY + fl.height
+            x: place.x - fl.contentX + (modelData.paddingLeft ? 3 : 0)
+            y: place.y - fl.contentY
+            width: inlayLabel.implicitWidth + 6
+            height: inlayLabel.implicitHeight + 2
+            radius: 3
+            // Тип и параметр разными цветами: типы — постоянный шум, имена
+            // параметров — подсказка при чтении вызова.
+            color: modelData.kindName === "parameter" ? Theme.hover : Theme.control
+            opacity: 0.9
+            z: 5
+
+            Text {
+                id: inlayLabel
+                anchors.centerIn: parent
+                text: modelData.label
+                color: modelData.kindName === "parameter" ? Theme.textSecondary : Theme.textDim
+                font.family: Theme.monoFont
+                font.pixelSize: view.font.pixelSize - 2
+            }
+        }
+    }
+
+    // Подсказка параметров вызова — у каретки, поверх текста. Подписи и номер
+    // активного параметра считает сервер; здесь только показ.
+    Rectangle {
+        id: signaturePopup
+        visible: false
+        x: Math.max(4, Math.min(view.cursorRectangle.x - fl.contentX,
+                                root.width - width - 4))
+        y: {
+            const below = view.cursorRectangle.y + view.cursorRectangle.height
+                          - fl.contentY + 2
+            if (below + height + 4 <= root.height)
+                return below
+            return Math.max(4, view.cursorRectangle.y - fl.contentY - height - 2)
+        }
+        width: Math.min(signatureColumn.implicitWidth + 16, 520)
+        height: signatureColumn.implicitHeight + 10
+        color: Theme.surfacePopup
+        border.color: Theme.border
+        border.width: 1
+        radius: Theme.radius
+        z: 14
+
+        Column {
+            id: signatureColumn
+            x: 8
+            y: 5
+            width: parent.width - 16
+            spacing: 1
+
+            Text {
+                width: parent.width
+                text: {
+                    const sig = root.activeSignature()
+                    return sig ? sig.label : ""
+                }
+                color: Theme.text
+                font.family: Theme.monoFont
+                font.pixelSize: Theme.fontSize - 1
+                textFormat: Text.PlainText
+                elide: Text.ElideRight
+            }
+
+            Text {
+                width: parent.width
+                text: root.signatureParameterText()
+                color: Theme.accent
+                font.family: Theme.monoFont
+                font.pixelSize: Theme.fontSize - 2
+                textFormat: Text.PlainText
+                elide: Text.ElideRight
+            }
+
+            // Документация подписи — обычным текстом: разметку Markdown не
+            // разбираем (как и в подсказке наведения).
+            Text {
+                width: parent.width
+                visible: text.length > 0
+                text: {
+                    const sig = root.activeSignature()
+                    return sig && sig.documentation ? sig.documentation : ""
+                }
+                color: Theme.textDim
+                font.pixelSize: Theme.fontSize - 2
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+                maximumLineCount: 3
+                elide: Text.ElideRight
             }
         }
     }

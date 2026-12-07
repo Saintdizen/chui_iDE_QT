@@ -276,6 +276,11 @@ LspClient *LspManager::ensureSession(const QString &language)
     connect(client, &LspClient::definitionResult, this, &LspManager::definition);
     connect(client, &LspClient::referencesResult, this, &LspManager::references);
     connect(client, &LspClient::completionResult, this, &LspManager::completion);
+    connect(client, &LspClient::signatureHelpResult, this, &LspManager::signatureHelp);
+    connect(client, &LspClient::inlayHintsResult, this, &LspManager::inlayHints);
+    connect(client, &LspClient::prepareRenameResult, this, &LspManager::prepareRename);
+    connect(client, &LspClient::renameResult, this, &LspManager::rename);
+    connect(client, &LspClient::rangeFormattingResult, this, &LspManager::rangeFormatting);
     connect(client, &LspClient::message, this, [this, language](const QString &text) {
         emit statusChanged(QStringLiteral("LSP %1: %2").arg(language, text));
     });
@@ -480,6 +485,81 @@ void LspManager::requestCompletion(const QString &path, int line, int character)
         return;
     if (LspClient *client = sessionForPath(path))
         client->requestCompletion(path, line, character);
+}
+
+void LspManager::requestSignatureHelp(const QString &path, int line, int character)
+{
+    // Требование то же, что у наведения: файл должен быть открыт у сервера,
+    // иначе подписи пришли бы по чужой версии текста.
+    if (!m_openText.contains(path))
+        return;
+    LspClient *client = sessionForPath(path);
+    // Без signatureHelpProvider запрос ушёл бы в пустоту, и попап параметров
+    // не открылся бы никогда — без объяснения почему.
+    if (client && client->supportsSignatureHelp())
+        client->requestSignatureHelp(path, line, character);
+}
+
+void LspManager::requestInlayHints(const QString &path, int startLine, int endLine)
+{
+    if (!m_openText.contains(path))
+        return;
+    LspClient *client = sessionForPath(path);
+    if (client && client->supportsInlayHints())
+        client->requestInlayHints(path, startLine, endLine);
+}
+
+void LspManager::requestPrepareRename(const QString &path, int line, int character)
+{
+    if (!m_openText.contains(path))
+        return;
+    LspClient *client = sessionForPath(path);
+    if (client && client->supportsRename())
+        client->requestPrepareRename(path, line, character);
+}
+
+void LspManager::requestRename(const QString &path, int line, int character,
+                               const QString &newName)
+{
+    if (!m_openText.contains(path) || newName.isEmpty())
+        return;
+    LspClient *client = sessionForPath(path);
+    if (client && client->supportsRename())
+        client->requestRename(path, line, character, newName);
+}
+
+bool LspManager::supportsRename(const QString &path)
+{
+    LspClient *client = sessionForPath(path);
+    return client && client->supportsRename();
+}
+
+void LspManager::requestRangeFormatting(const QString &path, int startLine, int startCharacter,
+                                        int endLine, int endCharacter)
+{
+    if (!m_openText.contains(path))
+        return;
+    LspClient *client = sessionForPath(path);
+    if (client && client->supportsRangeFormatting())
+        client->requestRangeFormatting(path, startLine, startCharacter, endLine, endCharacter);
+}
+
+bool LspManager::supportsRangeFormatting(const QString &path)
+{
+    LspClient *client = sessionForPath(path);
+    return client && client->supportsRangeFormatting();
+}
+
+bool LspManager::supportsSignatureHelp(const QString &path)
+{
+    LspClient *client = sessionForPath(path);
+    return client && client->supportsSignatureHelp();
+}
+
+bool LspManager::supportsInlayHints(const QString &path)
+{
+    LspClient *client = sessionForPath(path);
+    return client && client->supportsInlayHints();
 }
 
 void LspManager::scheduleUpdate(const QString &path)
