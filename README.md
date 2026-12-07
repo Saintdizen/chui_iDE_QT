@@ -476,10 +476,13 @@ prompt=… delta=…`: по этим числам и подобраны поро
   показанных файлов попадают в журнал чтения (см. ниже), так что правка без
   `base_sha1` после обзора сверяется с ними, а не с пустым журналом;
 - `diagnostics` — ошибки и предупреждения языковых серверов как вывод шага:
-  `path` или пусто (весь проект). Своего запроса к серверу нет: модель
-  (`DiagnosticsModel`, та же, что рисует панель «Проблемы») держит
-  последнее, что прислали push-ом, а инструмент берёт её срез
-  (`allDiagnostics` → `ChatController::startDiagnostics`). Вывод — шапка
+  `path` или пусто (всё, что сервер держит открытым). Файлы сначала
+  спрашиваются запросом `textDocument/diagnostic` (`LspManager::requestDiagnostics`,
+  ответ — тем же сигналом, что и push), и только потом берётся срез модели
+  (`DiagnosticsModel`, та же, что рисует панель «Проблемы»;
+  `allDiagnostics` → `ChatController::startDiagnostics`): push после правки
+  агента приходит не всегда, а ждём ответа не дольше 3 с — без сервера
+  ответ тот же, что раньше. Вывод — шапка
   «ошибок N, предупреждений M» и строки «путь:строка: ошибка: текст
   (источник)»: сначала ошибки, потом предупреждения, до 20 строк и 200
   символов на сообщение; пустой ответ — «проблем нет» (с путём, если спросили
@@ -1010,7 +1013,7 @@ JSON-массива: `%2F` в ключе QSettings раскодирует и з�
 
 | Слой | Файл | Что делает |
 |---|---|---|
-| Протокол | `src/lsp/LspClient.*` | рамки `Content-Length`, JSON-RPC, `initialize`/`initialized`, `didOpen/didChange/didClose/didSave` (full или incremental — что объявил сервер), `publishDiagnostics`, `textDocument/semanticTokens/full` и `/full/delta`, ответы на запросы сервера (`workspace/configuration`, `workspace/workspaceFolders`, `client/registerCapability`) |
+| Протокол | `src/lsp/LspClient.*` | рамки `Content-Length`, JSON-RPC, `initialize`/`initialized`, `didOpen/didChange/didClose/didSave` (full или incremental — что объявил сервер), `publishDiagnostics`, `textDocument/diagnostic` (диагностика по запросу: `full`/`unchanged` с `previousResultId`), `textDocument/semanticTokens/full` и `/full/delta`, ответы на запросы сервера (`workspace/configuration`, `workspace/workspaceFolders`, `client/registerCapability`) |
 | Настройки | `src/lsp/LspSettings.*` | реестр языков (расширения, кандидаты программ, аргументы) и файл `lsp.ini`: программа, аргументы, `initializationOptions`, свой корень, включённость |
 | Реестр и запуск | `src/lsp/LspManager.*` | язык → программа в PATH или из настроек; один сервер на язык, старт по первому открытому файлу, `rootUri` = корень проекта или свой; правки копятся за паузой 120 мс и уходят одной пачкой; смена настроек перезапускает только затронутые языки |
 | Модель | `src/lsp/DiagnosticsModel.*` | диагностика по файлам (приход по файлу заменяет его строки), счётчики ошибок/предупреждений, путь от корня |
@@ -1055,10 +1058,22 @@ UI: нижняя панель «Проблемы» (Ctrl+Shift+M или меню
 набору, а клиент применяет её к сохранённому `data`. Позиции — UTF-16: индексы
 совпадают с QString/QTextDocument, пересчёт не нужен.
 
+Диагностика приходит двумя путями и попадает в одно место (сигнал
+`LspManager::diagnostics`): push — `publishDiagnostics`, когда сервер сам
+захочет, и pull — запрос `textDocument/diagnostic`, если сервер объявил
+`diagnosticProvider` (clangd с 3.17 шлёт только по запросу). Спрашиваем после
+`didOpen` и после каждой пачки правок, передавая `previousResultId` прошлого
+ответа — на него сервер вправе ответить `unchanged`; второй запрос до ответа
+не отправляется, вместо него запоминается просьба повторить (как у токенов).
+
 Проверка без сервера и без сети: тест перезапускает сам себя с `CHUI_LSP_STUB=1`,
 и процесс говорит с `LspClient` теми же рамками; заглушка на `didOpen` сначала
 спрашивает клиента про `workspace/configuration` и шлёт диагностику только после
-ответа — так видно, что клиент отвечает на запросы сервера. Отладочные снимки:
+ответа — так видно, что клиент отвечает на запросы сервера. Диагностику по
+запросу заглушка по умолчанию гасит ответом `unchanged` (полный отчёт перебил
+бы push-эхо, которое проверяют тесты правок); полный — по `CHUI_LSP_PULL=1`,
+а текст ошибки там — эхо `previousResultId`, так что виден весь круг.
+Отладочные снимки:
 `CHUI_DEBUG_PROBLEMS=1 CHUI_DEBUG_SHOT=…` — панель «Проблемы»,
 `CHUI_DEBUG_LSP=1 CHUI_DEBUG_SHOT=…` — лист «Языковые серверы».
 
