@@ -129,10 +129,25 @@ void LspManager::setProjectRoot(const QString &path)
     const QString absolute = path.isEmpty() ? QString() : QDir(path).absolutePath();
     if (absolute == m_root)
         return;
+
+    // Правки, ещё не ушедшие серверу, вливаем в текст: иначе stopAll их
+    // выкинет, а новый сервер получил бы в didOpen устаревший текст.
+    const QStringList openPaths = m_openLanguage.keys();
+    for (const QString &openPath : openPaths)
+        foldPendingChanges(openPath);
+    // Сами открытые документы тоже переживают смену корня: редактор не
+    // переоткрывает вкладки, и без повторного didOpen диагностика и
+    // подсказки по ним пропали бы до закрытия/открытия файла.
+    const QHash<QString, QString> openText = m_openText;
+
     // Сервер держит индекс конкретного дерева: с новым корнем его надо поднять
     // заново, иначе он будет отвечать про старый проект.
     stopAll();
     m_root = absolute;
+
+    // Документы уйдут уже новому серверу — каждый в своём языке.
+    for (auto it = openText.constBegin(); it != openText.constEnd(); ++it)
+        openDocument(it.key(), it.value());
 }
 
 QString LspManager::signatureFor(const QString &language) const
@@ -409,8 +424,14 @@ void LspManager::scheduleUpdate(const QString &path)
         timer->setInterval(kUpdateDelayMs);
         connect(timer, &QTimer::timeout, this, [this, path]() {
             LspClient *client = m_sessions.value(m_openLanguage.value(path));
-            if (!client || !client->isReady())
+            if (!client || !client->isReady()) {
+                // Сервер не готов (ещё поднимается или упал): правки не теряем,
+                // а вливаем в текст, который менеджер отдаст didOpen-ом. Без
+                // этого сервер разошёлся бы с редактором до правки следующего
+                // символа. Так же поступает restartLanguage (foldPendingChanges).
+                foldPendingChanges(path);
                 return;
+            }
             const QVector<LspClient::TextChange> changes = m_pendingChanges.take(path);
             if (m_fullUpdates.contains(path)) {
                 // Замена пришла целиком: правки после неё применяем к её тексту
@@ -444,7 +465,8 @@ void LspManager::flushPendingDocuments(LspClient *client, const QString &languag
         if (it.value() != language)
             continue;
         client->openDocument(it.key(), m_openText.value(it.key()));
-        // Документ ушёл серверу целиком — накопленные правки в нём уже есть.
+        // Документ ушёл серверу целиком — накопленные правки в нём уже есть:
+        // неготовый клиент вливает их в m_openText (см. scheduleUpdate).
         m_pendingChanges.remove(it.key());
         m_fullUpdates.remove(it.key());
         client->requestSemanticTokens(it.key());

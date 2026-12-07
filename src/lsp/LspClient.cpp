@@ -1058,7 +1058,9 @@ QVariantList LspClient::decodeSemanticData(const QJsonArray &data) const
 
         QStringList modifiers;
         for (int bit = 0; bit < m_tokenModifiers.size(); ++bit) {
-            if (modifierBits & (1 << bit))
+            // 1u, а не 1: сдвиг в знаковый бит (>= 31) — неопределённое
+            // поведение, а длину списка модификаторов задаёт сервер.
+            if (bit < 32 && (quint32(modifierBits) & (1u << bit)))
                 modifiers.append(m_tokenModifiers.at(bit));
         }
 
