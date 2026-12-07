@@ -172,7 +172,11 @@ QString lspInstallHint(const QString &language)
     if (language == QLatin1String("javascript") || language == QLatin1String("javascriptreact")
         || language == QLatin1String("typescript")
         || language == QLatin1String("typescriptreact")) {
-        return QStringLiteral("npm i -D typescript typescript-language-server");
+        // Именно typescript@5: по умолчанию npm сегодня ставит TypeScript 7,
+        // где нет lib/tsserver.js — typescript-language-server 6.1 падает на
+        // initialize («provides no tsserver.js»). Проверено живьём
+        // (TASKS.md, живая проверка JS/TS-сервера).
+        return QStringLiteral("npm i -D typescript@5 typescript-language-server");
     }
     if (language == QLatin1String("python"))
         return QStringLiteral("pip install python-lsp-server");

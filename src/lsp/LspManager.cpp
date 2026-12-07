@@ -352,8 +352,11 @@ LspClient *LspManager::ensureSession(const QString &language)
     // сказать об этом сейчас дешевле, чем искать причину по пустым подсказкам.
     if (!lspTypeScriptInstalled(root)
         && program.startsWith(QDir(root).filePath(QStringLiteral("node_modules")))) {
-        qInfo("[WARN] LSP %s: рядом нет пакета typescript", qUtf8Printable(language));
-        emit statusChanged(QStringLiteral("LSP %1: нет пакета typescript (%2)")
+        // Говорим именно про tsserver.js: пакет typescript может быть и без
+        // него — так приходит TypeScript 7, где файла нет вовсе.
+        qInfo("[WARN] LSP %s: рядом нет node_modules/typescript/lib/tsserver.js",
+              qUtf8Printable(language));
+        emit statusChanged(QStringLiteral("LSP %1: нет typescript/lib/tsserver.js (%2)")
                                .arg(language, lspInstallHint(config.languageId)));
     }
     return client;

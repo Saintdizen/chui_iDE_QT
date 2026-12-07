@@ -184,6 +184,9 @@ CHUI_DEBUG_DUMP=1 ./build/chui_ide src/main.cpp
 - `CHUI_DEBUG_CLICK=1` — эмулирует клик по дереву (проверка открытия файла).
 - `CHUI_DEBUG_SHOT=/tmp/shot.png` — снимает окно в PNG и выходит: удобно для пиксельных
   проверок геометрии (например, отступов островков) без ручного скриншота.
+- `CHUI_DEBUG_SHOT_MS=<мс>` — сколько ждать до снимка вместо обычных 1500–2400 мс:
+  живому языковому серверу нужно больше (tsserver стартует, потом шлёт диагностику),
+  поэтому живая проверка идёт с `CHUI_DEBUG_SHOT_MS=15000`.
 - `CHUI_DEBUG_MENU=1` — перед снимком открывает меню-гамбургер (проверка попапа;
 без `CHUI_DEBUG_SHOT` снимок падает в `/tmp/chui_menu.png`).
 - `CHUI_DEBUG_CTX=1` — перед снимком открывает контекстное меню панели проекта
@@ -1083,12 +1086,14 @@ JSON-массива: `%2F` в ключе QSettings раскодирует и з�
 Сервер по умолчанию: C/C++ — clangd, QML — qmlls6/qmlls (с `--no-cmake-calls`,
 чтобы правка QML не тянула сборку проекта), Python — pylsp, JS/TS —
 `typescript-language-server --stdio` (его ставит `npm i -g typescript-language-server
-typescript`, node берётся из PATH). Ищется он сначала в `node_modules/.bin` корня
+typescript@5`, node берётся из PATH). Ищется он сначала в `node_modules/.bin` корня
 проекта, потом в PATH: пакет, поставленный в проект (`npm i -D`), в PATH не
 попадает, пока его не запустят через `npx`. Если сервер взят из `node_modules`
-проекта, а пакета `typescript` рядом нет, менеджер пишет об этом в статус до
-запуска: без пакета tsserver поднимается, но на первый запрос отвечает
-`Cannot find module 'typescript'`. В реестре семь языков: cpp, qml, python и
+проекта, а `node_modules/typescript/lib/tsserver.js` рядом нет, менеджер пишет об
+этом в статус до запуска: без этого файла tsserver поднимается, но на первый
+запрос отвечает `Cannot find module 'typescript'`. Именно `typescript@5`:
+по умолчанию npm теперь ставит TypeScript 7, где `tsserver.js` нет вовсе, и
+сервер падает на `initialize` (проверено живьём — см. TASKS.md). В реестре семь языков: cpp, qml, python и
 четыре JS/TS-диалекта — `javascript`, `javascriptreact`, `typescript`,
 `typescriptreact`. Диалект — это languageId протокола, а не отдельный сервер,
 и tsserver разбирает JSX/TSX только со своим: с чужим он ругается на разметку.

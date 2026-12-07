@@ -308,8 +308,12 @@ int main(int argc, char *argv[])
             });
         }
         // С поиском и заменой ждём дольше: пауза-дребезг, проход по дереву,
-        // а у замены ещё и диалог с диффом.
-        const int shotDelay = (debugSearch.isEmpty() && debugReplace.isEmpty()) ? 1500 : 2400;
+        // а у замены ещё и диалог с диффом. Живому языковому серверу нужно
+        // больше (tsserver стартует и только потом шлёт диагностику), поэтому
+        // задержку можно задать руками — CHUI_DEBUG_SHOT_MS=<мс>.
+        const int shotMs = qEnvironmentVariableIntValue("CHUI_DEBUG_SHOT_MS");
+        const int shotDelay =
+            shotMs > 0 ? shotMs : ((debugSearch.isEmpty() && debugReplace.isEmpty()) ? 1500 : 2400);
         QTimer::singleShot(shotDelay, &app, [&engine, &app, shotPath]() {
             for (QObject *root : engine.rootObjects()) {
                 if (auto *window = qobject_cast<QQuickWindow *>(root)) {

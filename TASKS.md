@@ -14,13 +14,31 @@
 - [ ] Остаток на счёте у прочих провайдеров.
   - [ ] Осталось: добавлять нечего до появления API — но и выдумывать остаток
         по цене за токены не надо (решение выше).
-- [ ] Живая проверка JS/TS-сервера.
-  - [ ] Осталось: сервера `typescript-language-server` в этой среде нет (node
-        есть), поэтому проверено только то, что работает без пакета: поиск
-        в `node_modules/.bin` корня, предупреждение об отсутствии пакета
-        `typescript` и подсказка об установке в листе настроек. Ждёт
-        `npm i -D typescript typescript-language-server`, чтобы посмотреть
-        подсказки и диагностику на настоящем `.ts`.
+- [x] Живая проверка JS/TS-сервера.
+  - Сделано: сервер поставлен в проекте (`npm i -D typescript@5
+        typescript-language-server`, 6.1.0 + TS 5.9.3) и проверен на настоящем
+        `.ts` (`QT_QPA_PLATFORM=offscreen`, файл с ошибками типов,
+        `CHUI_DEBUG_SEARCH` + `CHUI_DEBUG_SHOT_MS=15000`). В логе: `LSP
+        typescript started`, `Using Typescript version (workspace) 5.9.3`,
+        `ready tokens=…`, `diagnostics=12 file=broken.ts` — push-диагностика
+        приходит, панель «Проблемы» её получает.
+  - Сделано (возможности): `initialize` объявляет `references`, `rename`,
+        `documentSymbol`, `rangeFormatting`, `signatureHelp`, `inlayHint`,
+        `codeAction` и `executeCommand`; `diagnosticProvider` и
+        `callHierarchyProvider` не объявлены вовсе — pull-диагностики нет,
+        а `call_hierarchy` на TS честно скажет «сервер не умеет».
+        `signatureHelp` живьём отвечает (`sum(left: number, right: number)`
+        на позиции внутри аргументов), `inlayHint` — только с
+        `initializationOptions.preferences` (`includeInlayParameterNameHints`),
+        без них пусто.
+  - [ ] Осталось: подсказки про эти `preferences` в листе настроек LSP нет —
+        поле `initializationOptions` пустое, и без ручного JSON подсказки
+        в редакторе не появляются.
+  - Наблюдение: `npm i -D typescript` сегодня ставит TypeScript 7.0.2, где нет
+        `lib/tsserver.js`, и сервер падает на `initialize` («provides no
+        tsserver.js»). Поэтому подсказка установки и README говорят
+        `typescript@5`, а предупреждение менеджера — про `tsserver.js`, а не
+        про «нет пакета» (проверено живьём на TS 7).
 
 ## Отложено по решению
 
@@ -209,7 +227,10 @@ clangd/qmlls — без них «сделано» остаётся словом.
 - [ ] Этап 3. `signatureHelp` в композере и `inlayHint` в редакторе (пункт
       ниже): подсказка параметров — человеку, агенту она не экономит шаг,
       поэтому после инструментов.
-  - Осталось: живой проверки нет — `qmlls` 6.12 ни `signatureHelpProvider`,
+  - Сделано (JS/TS): `typescript-language-server` 6.1 объявляет оба провайдера;
+    `signatureHelp` живьём отвечает, `inlayHint` отдаёт подсказки только
+    с `initializationOptions.preferences` (см. «Живая проверка JS/TS-сервера»).
+  - Осталось: живой проверки на `qmlls` нет — 6.12 ни `signatureHelpProvider`,
     ни `inlayHintProvider` не объявляет.
 - [ ] Этап 4. `rename` по проекту и `rangeFormatting` после правки.
   - Внутри этапа сначала formatting, потом rename: форматирование чинит
@@ -267,7 +288,10 @@ clangd/qmlls — без них «сделано» остаётся словом.
     честное «сервер не умеет». Тесты — `callHierarchyFindsCallees` и
     `callHierarchyRefusesMissingDirection` на заглушке.
   - Осталось: живая проверка на clangd (в среде только `qmlls`), в том числе
-    что clangd вообще объявляет `outgoingCalls`.
+    что clangd вообще объявляет `outgoingCalls`. На JS/TS проверено живьём:
+    `typescript-language-server` 6.1 `callHierarchyProvider` не объявляет
+    вовсе, так что там инструмент отвечает «сервер не умеет» — честно, но
+    пользы ноль.
 - [ ] Индекс символов проекта, а не только карта файла.
   - Сейчас: `file_skeleton` строит карту одного файла, `search_text` ищет
     по тексту и честно предупреждает «индекс обрезан»
@@ -299,11 +323,23 @@ clangd/qmlls — без них «сделано» остаётся словом.
     откат только через git, а в дереве без git отката нет.
   - Надо: хранить последнюю версию правимого файла (каталог в
     `QStandardPaths`), кнопка «вернуть как было» в ленте шага.
-- [ ] Цена схемы инструментов на шаг.
-  - Сейчас: `ToolSchema::definitions` едет целиком каждый шаг
-    (`ChatController.cpp:1855`), и это платится на каждом витке цикла.
-  - Надо: подмножество по роду задачи (сеть / файлы / команды) и замер
-    выигрыша той же линейкой `ChatUsage`, а не на глаз.
+- [x] Цена схемы инструментов на шаг.
+  - Сделано: `ToolSchema::definitions(access, scope)` — род задачи берётся из
+    команды композера (`m_commandHint`), а не угадывается по тексту запроса.
+    `/explain`, `/review` и `/plan` теряют запись, команды и `git_diff`
+    (11 инструментов вместо 18), `/tests` — сеть; `/fix` и отсутствие
+    команды дают полную схему. `rules(access, scope)` режет и правила:
+    про `edit_file`, сеть, `test_command` и `rename_symbol` в read-only
+    роде задачи не говорится.
+  - Замер той же линейкой (`TestToolSchema::scopeDropsUnneededTools`,
+    `ChatUsage::estimateTokens`): 1658 → 901 токен, выигрыш ≈757 на каждом
+    шаге цикла; правила для `/explain` короче полных (334). Живой лог —
+    `[INFO] SCHEMA scope=/explain tools=11 tokens≈901` в `toolsTokens()`.
+    Ключ кэша цены схемы теперь включает команду: иначе после смены команды
+    бюджет считался бы по старой цифре.
+  - Осталось: живого прогона с моделью нет (ключа в среде нет): что модель
+    в подмножестве не тупит (в `/explain` видит `web_fetch`, но не видит
+    `run_command`), проверено только тестом, а не живым шагом.
 - [x] Линт/сборка как обязательный шаг после правки.
   - Сделано: правило в `ToolSchema::rules` (только полный доступ) —
     «После правки .cpp/.qml — diagnostics, потом test_command, и «готово»».

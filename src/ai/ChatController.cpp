@@ -1965,7 +1965,7 @@ QString ChatController::systemPrompt() const
     // каждого инструмента: схема едет на каждом шаге цикла, и повторять в ней
     // одно и то же семь раз дорого (замер — в тесте TestToolSchema).
     if (toolsEnabled())
-        system += QLatin1Char(' ') + ToolSchema::rules(m_settings.access);
+        system += QLatin1Char(' ') + ToolSchema::rules(m_settings.access, m_commandHint);
     // Команда композера уточняет задачу на весь ход, не меняя режим.
     if (!m_commandHint.isEmpty())
         system += QLatin1Char(' ') + commandInstruction(m_commandHint);
@@ -2096,13 +2096,22 @@ int ChatController::toolsTokens() const
 {
     if (!toolsEnabled())
         return 0;
+    // Команда входит в ключ: тот же проект в новом ходу может прийти
+    // с /explain — схема там короче, и старая цифра соврала бы в бюджете.
     const QString key = m_settings.mode + QLatin1Char('|') + m_settings.access + QLatin1Char('|')
-                        + m_projectRoot;
+                        + m_commandHint + QLatin1Char('|') + m_projectRoot;
     if (m_toolsTokensKey == key)
         return m_toolsTokens;
     m_toolsTokensKey = key;
+    const QJsonArray schema = toolsSchema();
     m_toolsTokens = ContextBudget::textTokens(
-        QString::fromUtf8(QJsonDocument(toolsSchema()).toJson(QJsonDocument::Compact)));
+        QString::fromUtf8(QJsonDocument(schema).toJson(QJsonDocument::Compact)));
+    // Цифра для живого лога: сколько инструментов и токенов стоит схема этого
+    // хода. Сравнивать с полной (TestToolSchema печатает её потолок) — и есть
+    // замер выигрыша подмножества той же линейкой, что у остального бюджета.
+    qInfo("[INFO] SCHEMA scope=%s tools=%d tokens≈%d",
+          qUtf8Printable(m_commandHint.isEmpty() ? QStringLiteral("-") : m_commandHint),
+          int(schema.size()), m_toolsTokens);
     return m_toolsTokens;
 }
 
@@ -2439,7 +2448,10 @@ bool ChatController::toolsEnabled() const
 // замер их цены в токенах), контроллер только решает, когда их давать.
 QJsonArray ChatController::toolsSchema() const
 {
-    return ToolSchema::definitions(m_settings.access);
+    // Род задачи — команда композера на этот ход (/explain, /review, /plan,
+    // /tests): подмножество схемы вместо всех инструментов, потому что цена
+    // схемы платится на каждом шаге цикла. Без команды — вся схема.
+    return ToolSchema::definitions(m_settings.access, m_commandHint);
 }
 
 // Карточка инструмента. Сводка и блоки приходят готовыми из ToolFeed: весь

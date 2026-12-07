@@ -4042,6 +4042,7 @@ private slots:
     void accessGatesWriteTools();
     void everyToolHasNameArgsAndOneLine();
     void schemaAndRulesFitBudget();
+    void scopeDropsUnneededTools();
 };
 
 void TestToolSchema::accessGatesWriteTools()
@@ -4139,6 +4140,76 @@ void TestToolSchema::schemaAndRulesFitBudget()
     const int askTokens = schemaTokens(ToolSchema::definitions(QStringLiteral("ask")));
     QVERIFY(askTokens < tokens);
     QVERIFY(!ToolSchema::rules(QStringLiteral("ask")).isEmpty());
+}
+
+// Род задачи, названный человеком командой композера, режет и схему, и правила:
+// /explain и /review не правят файлы, /plan не запускает команд, /tests не ходит
+// в сеть. Без команды (или с чужой) схема полная: род задачи не угадывается по
+// тексту запроса — неполная схема на неверной догадке дороже экономии.
+void TestToolSchema::scopeDropsUnneededTools()
+{
+    const QJsonArray full = ToolSchema::definitions(QStringLiteral("full"));
+    const int fullTokens = schemaTokens(full);
+    const QStringList fullNames = toolNames(full);
+    // Команды нет или она не из списка композера — ровно та же схема.
+    QCOMPARE(toolNames(ToolSchema::definitions(QStringLiteral("full"))), fullNames);
+    QCOMPARE(toolNames(ToolSchema::definitions(QStringLiteral("full"), QStringLiteral("/nope"))),
+             fullNames);
+    QCOMPARE(ToolSchema::rules(QStringLiteral("full"), QStringLiteral("/nope")),
+             ToolSchema::rules(QStringLiteral("full")));
+
+    // Чтение, символы, вопрос и сеть остаются: объяснение их не меняет.
+    const QStringList readTools = {QStringLiteral("list_dir"), QStringLiteral("read_file"),
+                                   QStringLiteral("file_skeleton"), QStringLiteral("search_text"),
+                                   QStringLiteral("read_files"),
+                                   QStringLiteral("find_references"),
+                                   QStringLiteral("call_hierarchy"), QStringLiteral("diagnostics"),
+                                   QStringLiteral("ask_user"), QStringLiteral("web_fetch"),
+                                   QStringLiteral("web_answer")};
+    // Запись, команды и дифф — в этих родах задачи не нужны.
+    const QStringList writeTools = {QStringLiteral("edit_file"), QStringLiteral("write_file"),
+                                    QStringLiteral("rename_symbol"),
+                                    QStringLiteral("code_action"),
+                                    QStringLiteral("run_command"),
+                                    QStringLiteral("test_command"), QStringLiteral("git_diff")};
+    for (const QString &scope : {QStringLiteral("/explain"), QStringLiteral("/review"),
+                                 QStringLiteral("/plan")}) {
+        const QJsonArray schema = ToolSchema::definitions(QStringLiteral("full"), scope);
+        const QStringList names = toolNames(schema);
+        for (const QString &name : readTools)
+            QVERIFY2(names.contains(name), qPrintable(scope + QLatin1Char(' ') + name));
+        for (const QString &name : writeTools)
+            QVERIFY2(!names.contains(name), qPrintable(scope + QLatin1Char(' ') + name));
+        const int tokens = schemaTokens(schema);
+        QVERIFY2(tokens < fullTokens, qPrintable(scope));
+        // Той же линейкой, что и весь бюджет (ChatUsage): выигрыш виден цифрой.
+        qInfo("[INFO] SCHEMA scope=%s tools=%d tokens≈%d full≈%d win≈%d",
+              qUtf8Printable(scope), int(schema.size()), tokens, fullTokens,
+              fullTokens - tokens);
+        // Правила режутся тем же родом задачи: про edit_file и сеть там нечего
+        // повторять на каждом шаге.
+        const QString scopedRules = ToolSchema::rules(QStringLiteral("full"), scope);
+        QVERIFY(ChatUsage::estimateTokens(scopedRules)
+                < ChatUsage::estimateTokens(ToolSchema::rules(QStringLiteral("full"))));
+    }
+
+    // /tests — другое подмножество: тесты пишутся по коду проекта, поэтому
+    // запись, команды и правка остаются, а сеть уходит.
+    const QJsonArray tests = ToolSchema::definitions(QStringLiteral("full"),
+                                                     QStringLiteral("/tests"));
+    const QStringList testsNames = toolNames(tests);
+    for (const QString &name :
+         {QStringLiteral("edit_file"), QStringLiteral("test_command"),
+          QStringLiteral("run_command"), QStringLiteral("code_action")})
+        QVERIFY2(testsNames.contains(name), qPrintable(name));
+    for (const QString &name : {QStringLiteral("web_fetch"), QStringLiteral("web_answer")})
+        QVERIFY2(!testsNames.contains(name), qPrintable(name));
+
+    // /fix — весь набор: и чтение, и правка, и сеть, и правила целиком.
+    QCOMPARE(toolNames(ToolSchema::definitions(QStringLiteral("full"), QStringLiteral("/fix"))),
+             fullNames);
+    QCOMPARE(ToolSchema::rules(QStringLiteral("full"), QStringLiteral("/fix")),
+             ToolSchema::rules(QStringLiteral("full")));
 }
 
 namespace {
@@ -8944,7 +9015,9 @@ void TestLspSettings::installHints()
 {
     // Подсказка — только там, где сервер ставится пакетным менеджером языка:
     // у clangd и qmlls её нет (они приходят с дистрибутивом и Qt).
-    const QString npm = QStringLiteral("npm i -D typescript typescript-language-server");
+    // typescript@5, а не просто typescript: живём проверено, что npm сегодня
+    // ставит TypeScript 7 без lib/tsserver.js, и сервер не стартует.
+    const QString npm = QStringLiteral("npm i -D typescript@5 typescript-language-server");
     for (const QString &language :
          {QStringLiteral("javascript"), QStringLiteral("javascriptreact"),
           QStringLiteral("typescript"), QStringLiteral("typescriptreact")})

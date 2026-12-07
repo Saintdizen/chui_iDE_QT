@@ -1,6 +1,7 @@
 #include "ai/ToolSchema.h"
 
 #include <QJsonObject>
+#include <QStringList>
 
 namespace {
 // Свойство схемы; пустое описание не пишем вовсе — это лишние токены в каждом
@@ -13,11 +14,51 @@ QJsonObject typed(const QString &type, const QString &description)
     return property;
 }
 
+// Инструменты, которые роду задачи не нужны. Род задачи называет человек
+// командой композера — угадывать его по тексту запроса нечем и незачем:
+// неполная схема на неверной догадке стоит дороже сэкономленных токенов.
+// Пустой список (команды нет или она чужая) — вся схема, как раньше.
+QStringList toolsNotForScope(const QString &scope)
+{
+    // /explain, /review и /plan не меняют файлы и не запускают команд:
+    // запись, правка через сервер и git_diff им не нужны. Сеть остаётся —
+    // объяснение часто опирается на документацию по известному адресу.
+    if (scope == QLatin1String("/explain") || scope == QLatin1String("/review")
+        || scope == QLatin1String("/plan"))
+        return {QStringLiteral("edit_file"), QStringLiteral("write_file"),
+                QStringLiteral("rename_symbol"), QStringLiteral("code_action"),
+                QStringLiteral("run_command"), QStringLiteral("test_command"),
+                QStringLiteral("git_diff")};
+    // /tests — по коду проекта: сеть (внешняя страница в запросе) не нужна,
+    // а запись, команды и правка остаются.
+    if (scope == QLatin1String("/tests"))
+        return {QStringLiteral("web_fetch"), QStringLiteral("web_answer")};
+    return {};
+}
+
+QJsonArray forScope(const QJsonArray &tools, const QString &scope)
+{
+    const QStringList dropped = toolsNotForScope(scope);
+    if (dropped.isEmpty())
+        return tools;
+    QJsonArray filtered;
+    for (const QJsonValue &value : tools) {
+        const QString name = value.toObject()
+                                 .value(QStringLiteral("function"))
+                                 .toObject()
+                                 .value(QStringLiteral("name"))
+                                 .toString();
+        if (!dropped.contains(name))
+            filtered.append(value);
+    }
+    return filtered;
+}
+
 } // namespace
 
 namespace ToolSchema {
 
-QJsonArray definitions(const QString &access)
+QJsonArray definitions(const QString &access, const QString &scope)
 {
     const auto makeTool = [](const QString &name, const QString &description,
                              const QJsonObject &properties, const QJsonArray &required) {
@@ -239,10 +280,12 @@ QJsonArray definitions(const QString &access)
                          stringProperty(QStringLiteral("вопрос или термин"))}},
             QJsonArray{QStringLiteral("query")}));
     }
-    return tools;
+    // Род задачи режет готовый список, а не порядок сборки: доступ решает,
+    // какие инструменты есть вообще, команда — какие нужны в этой задаче.
+    return forScope(tools, scope);
 }
 
-QString rules(const QString &access)
+QString rules(const QString &access, const QString &scope)
 {
     // Один блок вместо повторения в каждом описании: диапазоны чтения, sha1
     // и выбор между edit_file и write_file — это правила работы, а не свойства
@@ -255,17 +298,35 @@ QString rules(const QString &access)
         "по маске, полного текста оттуда не жди. «Кто использует» — find_references, "
         "«кто зовёт» — call_hierarchy (строка и колонка с 1), а не search_text.");
     if (access == QLatin1String("full")) {
-        text += QStringLiteral(
-            " В edit_file find бери дословно из read_file (одно вхождение), base_sha1 — из "
-            "шапки того же чтения (годится и sha1 из шапки обзора read_files); файл, "
-            "изменённый после чтения (и run_command), "
-            "сначала перечитай. Несколько правок одного файла — одним вызовом через edits; "
-            "write_file — новый файл или перезапись целиком. web_fetch — только по "
-            "известному адресу (поиска нет), web_answer — факт, не ссылки; страница — "
-            "текстом, до 12 КБ. После правки .cpp/.qml — diagnostics, потом test_command, "
-            "и «готово». "
-            "Переименование — rename_symbol (строка и колонка с 1), не серия edit_file.");
+        // Род задачи режет и правила: в /explain нет ни записи, ни сетевого
+        // блока, и повторять их в system на каждом шаге — платить зря.
+        const QStringList dropped = toolsNotForScope(scope);
+        if (!dropped.contains(QStringLiteral("edit_file"))) {
+            text += QStringLiteral(
+                " В edit_file find бери дословно из read_file (одно вхождение), base_sha1 — из "
+                "шапки того же чтения (годится и sha1 из шапки обзора read_files); файл, "
+                "изменённый после чтения (и run_command), "
+                "сначала перечитай. Несколько правок одного файла — одним вызовом через edits; "
+                "write_file — новый файл или перезапись целиком. ");
+        }
+        if (!dropped.contains(QStringLiteral("web_fetch"))) {
+            text += QStringLiteral("web_fetch — только по известному адресу (поиска нет), "
+                                   "web_answer — факт, не ссылки; страница — "
+                                   "текстом, до 12 КБ. ");
+        }
+        if (!dropped.contains(QStringLiteral("test_command"))) {
+            text += QStringLiteral("После правки .cpp/.qml — diagnostics, потом test_command, "
+                                   "и «готово». ");
+        }
+        if (!dropped.contains(QStringLiteral("rename_symbol"))) {
+            text += QStringLiteral("Переименование — rename_symbol (строка и колонка с 1), "
+                                   "не серия edit_file.");
+        }
     }
+    // Хвостовой пробел после склейки кусков убираем: правила едут в system
+    // каждый шаг, а пустой хвост в них — та же цена без смысла.
+    while (text.endsWith(QLatin1Char(' ')))
+        text.chop(1);
     return text;
 }
 
