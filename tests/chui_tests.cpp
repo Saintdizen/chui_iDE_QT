@@ -7640,6 +7640,86 @@ void TestProjectPath::trailingSlashRootWorks()
     QCOMPARE(ProjectPath::insideCanonical(QString(), QStringLiteral("/tmp/x/a")), false);
 }
 
+// Открытие и запись файла: байты, которых пользователь не менял (BOM, CRLF),
+// должны пережить Ctrl+S, а не-текст — не открываться вовсе.
+class TestDocumentIO : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void keepsBomAndCrlf();
+    void reloadOnlyWhenChanged();
+    void refusesBinary();
+    void refusesHugeFile();
+};
+
+void TestDocumentIO::keepsBomAndCrlf()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QByteArray original("\xEF\xBB\xBFint a;\r\nint b;\r\n");
+    const QString path = writeFile(dir, QStringLiteral("a.cpp"), original);
+    QVERIFY(!path.isEmpty());
+
+    CodeDocument document;
+    QString error;
+    QVERIFY2(document.load(path, &error), qPrintable(error));
+    // В буфере — обычный перевод строки и без BOM.
+    QCOMPARE(document.contents(), QStringLiteral("int a;\nint b;\n"));
+
+    QVERIFY2(document.save(&error), qPrintable(error));
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    QCOMPARE(file.readAll(), original);
+}
+
+void TestDocumentIO::reloadOnlyWhenChanged()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = writeFile(dir, QStringLiteral("a.txt"), QByteArrayLiteral("one\n"));
+    QVERIFY(!path.isEmpty());
+
+    CodeDocument document;
+    QVERIFY(document.load(path));
+    // Своё же сохранение и простое событие файла не должны перечитывать буфер.
+    QCOMPARE(document.reloadIfChanged(), false);
+
+    QVERIFY(!writeFile(dir, QStringLiteral("a.txt"), QByteArrayLiteral("two\r\n")).isEmpty());
+    QString error;
+    QVERIFY2(document.reloadIfChanged(&error), qPrintable(error));
+    QCOMPARE(document.contents(), QStringLiteral("two\n"));
+    QVERIFY(!document.isModified());
+    // Повторно перечитывать нечего.
+    QCOMPARE(document.reloadIfChanged(), false);
+}
+
+void TestDocumentIO::refusesBinary()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = writeFile(dir, QStringLiteral("data.bin"), QByteArray("abc\0def", 7));
+    QVERIFY(!path.isEmpty());
+
+    CodeDocument document;
+    QString error;
+    QCOMPARE(document.load(path, &error), false);
+    QVERIFY(error.contains(QStringLiteral("двоичн")));
+}
+
+void TestDocumentIO::refusesHugeFile()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = writeSparseFile(dir, QStringLiteral("huge.txt"), 16 * 1024 * 1024 + 1);
+    QVERIFY(!path.isEmpty());
+
+    CodeDocument document;
+    QString error;
+    QCOMPARE(document.load(path, &error), false);
+    QVERIFY2(error.contains(QStringLiteral("потолк")), qPrintable(error));
+}
+
 int main(int argc, char **argv)
 {
     // Заглушка языкового сервера: тест сам себя перезапускает в этом режиме,
@@ -7776,6 +7856,10 @@ int main(int argc, char **argv)
     {
         TestProjectPath paths;
         failed += QTest::qExec(&paths, argc, argv);
+    }
+    {
+        TestDocumentIO documents;
+        failed += QTest::qExec(&documents, argc, argv);
     }
 #if defined(Q_OS_UNIX)
     {

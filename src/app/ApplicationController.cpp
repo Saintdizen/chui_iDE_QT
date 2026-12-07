@@ -10,6 +10,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QFileSystemWatcher>
 #include <QJsonDocument>
 #include <QProcess>
 #include <QRegularExpression>
@@ -23,7 +24,12 @@ ApplicationController::ApplicationController(QObject *parent)
     , m_lsp(new LspManager(this))
     , m_diagnostics(new DiagnosticsModel(this))
     , m_documents(new DocumentModel(this))
+    , m_fileWatcher(new QFileSystemWatcher(this))
 {
+    // Файлы открытых вкладок: изменение снаружи (git checkout, генератор,
+    // другой редактор) должно доехать до буфера, а не ждать переоткрытия.
+    connect(m_fileWatcher, &QFileSystemWatcher::fileChanged, this,
+            &ApplicationController::onWatchedFileChanged);
     connect(m_fileTree, &FileTreeModel::fileActivated, this, [this](const QString &path) {
         openPath(path);
     });
@@ -429,8 +435,12 @@ QVariantMap ApplicationController::replaceInFound(const QString &needle,
     // Открытые вкладки: в план не попали файлы с несохранёнными правками, поэтому
     // перечитать остальные безопасно — иначе редактор показывал бы старый текст.
     for (const QString &path : report.written) {
-        if (CodeDocument *document = documentByPath(path))
+        if (CodeDocument *document = documentByPath(path)) {
             document->reload();
+            // Сервер держит свой текст: без didChange он отвечал бы по старой
+            // версии файла до следующей правки в редакторе.
+            m_lsp->updateDocument(path, document->contents());
+        }
     }
     // Запись файлов меняет рабочее дерево — буквы в проводнике должны совпасть.
     if (m_fileTree)
@@ -481,8 +491,10 @@ QVariantMap ApplicationController::undoReplace()
     // показывал бы строки, которых на диске уже нет.
     ProjectIndex::invalidate(m_projectPath);
     for (const QString &path : report.restored) {
-        if (CodeDocument *document = documentByPath(path))
+        if (CodeDocument *document = documentByPath(path)) {
             document->reload();
+            m_lsp->updateDocument(path, document->contents());
+        }
     }
     if (m_fileTree)
         m_fileTree->refreshGitStatus();
@@ -549,28 +561,106 @@ void ApplicationController::openPath(const QString &path)
         }
     }
 
-    QFile file(abs);
-    if (!file.open(QIODevice::ReadOnly)) {
-        postStatus(QStringLiteral("Не удалось открыть: %1").arg(abs));
+    auto *doc = new CodeDocument(this);
+    // Через load, а не setFileContent: только он ловит CRLF и BOM и отказывает
+    // двоичному файлу или файлу больше потолка. Иначе первый Ctrl+S переписал бы
+    // CRLF-файл целиком, а бинарник в буфере превратился бы в мусор.
+    QString error;
+    if (!doc->load(abs, &error)) {
+        delete doc;
+        postStatus(error.isEmpty() ? QStringLiteral("Не удалось открыть: %1").arg(abs) : error);
         return;
     }
-    const QByteArray data = file.readAll();
-    file.close();
-
-    auto *doc = new CodeDocument(this);
-    doc->setFileContent(abs, QString::fromUtf8(data));
 
     m_ownedDocuments.append(doc);
     const int index = m_documents->append(doc);
     connect(doc, &CodeDocument::saved, this, [this, doc]() {
         postStatus(QStringLiteral("Сохранено: %1").arg(doc->filePath()));
+        // QSaveFile пишет через переименование, а наблюдатель перестаёт следить
+        // за переименованным файлом — возвращаем путь под наблюдение.
+        watchDocument(doc);
     });
+    // Путь меняется при «Сохранить как…»: наблюдение идёт за новым.
+    connect(doc, &CodeDocument::filePathChanged, this, [this, doc]() { watchDocument(doc); });
     // Языковой сервер узнаёт о файле только сейчас: до этого документа нет.
     attachLsp(doc);
+    watchDocument(doc);
 
     emit documentAdded(index);
     setActiveIndexInternal(index);
     postStatus(QStringLiteral("Открыт: %1").arg(abs));
+}
+
+void ApplicationController::watchDocument(CodeDocument *document)
+{
+    if (!document || !m_fileWatcher)
+        return;
+    const QString path = document->filePath();
+    // «Сохранить как…» перевело документ на другой файл: за старым больше не
+    // следим (вкладка на путь одна, другой документ его не держит).
+    const QString previous = m_watchedPaths.take(document);
+    if (!previous.isEmpty() && previous != path)
+        m_fileWatcher->removePath(previous);
+    if (path.isEmpty())
+        return;
+    m_fileWatcher->addPath(path);
+    m_watchedPaths.insert(document, path);
+}
+
+void ApplicationController::unwatchDocument(CodeDocument *document)
+{
+    if (!document || !m_fileWatcher)
+        return;
+    const QString path = m_watchedPaths.take(document);
+    if (!path.isEmpty())
+        m_fileWatcher->removePath(path);
+}
+
+void ApplicationController::onWatchedFileChanged(const QString &path)
+{
+    CodeDocument *document = nullptr;
+    for (auto it = m_watchedPaths.constBegin(); it != m_watchedPaths.constEnd(); ++it) {
+        if (it.value() == path) {
+            document = it.key();
+            break;
+        }
+    }
+    if (!document) {
+        // Вкладку уже закрыли — путь просто снимаем.
+        m_fileWatcher->removePath(path);
+        return;
+    }
+
+    const QString name = QFileInfo(path).fileName();
+    if (!QFileInfo::exists(path)) {
+        // Переименование или удаление: дальше наблюдать не за чем.
+        postStatus(QStringLiteral("%1 удалён на диске — буфер остался открыт").arg(name));
+        m_fileWatcher->removePath(path);
+        return;
+    }
+
+    // Собственное сохранение тоже приходит сюда: его отсекает reloadIfChanged
+    // (сравнение с буфером), иначе каждый Ctrl+S сбрасывал бы undo.
+    if (document->isModified()) {
+        postStatus(QStringLiteral("%1 изменён на диске; в буфере есть правки — "
+                                  "сохранение перезапишет файл")
+                       .arg(name));
+        return;
+    }
+
+    QString error;
+    if (document->reloadIfChanged(&error)) {
+        postStatus(QStringLiteral("%1 перечитан: файл изменён на диске").arg(name));
+        // Индекс держит текст файлов в памяти, а сервер — свою версию документа.
+        ProjectIndex::invalidate(m_projectPath);
+        m_lsp->updateDocument(document->filePath(), document->contents());
+        if (m_fileTree)
+            m_fileTree->refreshGitStatus();
+    } else if (!error.isEmpty()) {
+        postStatus(error);
+    }
+    // После переименования файл мог выпасть из наблюдения — возвращаем.
+    m_fileWatcher->addPath(path);
 }
 
 void ApplicationController::setProjectPath(const QString &path)
@@ -602,6 +692,7 @@ void ApplicationController::closeTab(int index)
     // он будет держать в памяти его текст, а диагностика останется в панели.
     m_lsp->closeDocument(doc->filePath());
     m_diagnostics->clearFile(doc->filePath());
+    unwatchDocument(doc);
     m_ownedDocuments.removeAll(doc);
     doc->deleteLater();
 
@@ -683,6 +774,8 @@ bool ApplicationController::save()
         postStatus(QStringLiteral("Не удалось сохранить: %1").arg(doc->filePath()));
         return false;
     }
+    // QSaveFile пишет через переименование: наблюдатель мог потерять файл.
+    watchDocument(doc);
     return true;
 }
 
@@ -707,6 +800,10 @@ bool ApplicationController::saveAs(const QUrl &url)
         m_lsp->closeDocument(before);
         m_lsp->openDocument(doc->filePath(), doc->contents());
         m_diagnostics->clearFile(before);
+        // Новый путь появился на диске — за ним надо следить (filePathChanged
+        // мог пройти раньше, чем файл был создан).
+        watchDocument(doc);
+        ProjectIndex::invalidate(m_projectPath);
     }
     return true;
 }

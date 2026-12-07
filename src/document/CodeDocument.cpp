@@ -18,6 +18,14 @@ QString textFrom(const QTextDocument *doc)
 {
     return doc ? doc->toPlainText() : QString();
 }
+
+// Потолок открытия: редактор правит текст, а не данные. Файл в десятки
+// мегабайт — это OOM на QTextDocument и минуты раскраски (AST + LSP); честный
+// отказ лучше зависшего окна.
+constexpr qint64 kMaxOpenBytes = 16 * 1024 * 1024;
+// Столько первых байт смотрим на NUL: бинарник в редакторе — мусор из U+FFFD,
+// а Ctrl+S превращает его в настоящую порчу файла.
+constexpr int kBinaryProbeBytes = 8192;
 } // namespace
 
 CodeDocument::CodeDocument(QObject *parent)
@@ -151,6 +159,9 @@ QString CodeDocument::fileName() const
 
 void CodeDocument::setFileContent(const QString &filePath, const QString &contents)
 {
+    // Содержимое пришло готовым: ни BOM, ни CRLF в нём уже нет.
+    m_crlf = false;
+    m_bom = false;
     m_readOnly = !filePath.isEmpty() && !QFileInfo(filePath).isWritable();
     setFilePath(filePath.isEmpty() ? QString() : QFileInfo(filePath).absoluteFilePath());
     setContents(contents);
@@ -177,29 +188,56 @@ QUrl CodeDocument::fileUrl() const
     return m_filePath.isEmpty() ? QUrl() : QUrl::fromLocalFile(m_filePath);
 }
 
-bool CodeDocument::load(const QString &filePath, QString *error)
+bool CodeDocument::readDiskContents(const QString &filePath, QString *contents, QString *error)
 {
     QFile file(filePath);
     if (!file.open(QIODevice::ReadOnly)) {
-        const QString msg = QStringLiteral("Не удалось открыть %1: %2")
-                                .arg(filePath, file.errorString());
         if (error)
-            *error = msg;
+            *error = QStringLiteral("Не удалось открыть %1: %2").arg(filePath, file.errorString());
+        return false;
+    }
+    if (file.size() > kMaxOpenBytes) {
+        if (error)
+            *error = QStringLiteral("%1 не открыт: %2 МБ больше потолка %3 МБ")
+                         .arg(filePath)
+                         .arg(double(file.size()) / (1024.0 * 1024.0), 0, 'f', 1)
+                         .arg(kMaxOpenBytes / (1024 * 1024));
         return false;
     }
 
     QByteArray raw = file.readAll();
     file.close();
 
-    // BOM иначе попадает в текст документа первым невидимым символом.
+    // Проверка до декодирования: NUL в текстовом файле не встречается, а
+    // fromUtf8 на бинарнике даёт нечитаемые U+FFFD, которые легко сохранить
+    // обратно поверх файла.
+    if (raw.left(kBinaryProbeBytes).contains('\0')) {
+        if (error)
+            *error = QStringLiteral("%1 не открыт: похоже на двоичный файл").arg(filePath);
+        return false;
+    }
+
+    // BOM иначе попадает в текст документа первым невидимым символом, но
+    // помним его: сохранение вернёт байты на место.
     const bool hadBom = raw.startsWith("\xEF\xBB\xBF");
     if (hadBom)
         raw.remove(0, 3);
 
+    m_bom = hadBom;
     m_crlf = raw.contains("\r\n");
-    QString contents = QString::fromUtf8(raw);
+    QString text = QString::fromUtf8(raw);
     if (m_crlf)
-        contents.remove(QLatin1Char('\r'));
+        text.remove(QLatin1Char('\r'));
+    if (contents)
+        *contents = text;
+    return true;
+}
+
+bool CodeDocument::load(const QString &filePath, QString *error)
+{
+    QString contents;
+    if (!readDiskContents(filePath, &contents, error))
+        return false;
 
     m_readOnly = !QFileInfo(filePath).isWritable();
     setFilePath(QFileInfo(filePath).absoluteFilePath());
@@ -235,6 +273,9 @@ bool CodeDocument::saveAs(const QString &filePath, QString *error)
     QByteArray data = contents().toUtf8();
     if (m_crlf)
         data.replace('\n', "\r\n");
+    // BOM возвращаем: файл был с ним, а меняли мы текст, а не кодировку.
+    if (m_bom)
+        data.prepend("\xEF\xBB\xBF");
     if (file.write(data) != data.size()) {
         const QString msg = QStringLiteral("Ошибка записи %1").arg(filePath);
         if (error)
@@ -266,6 +307,31 @@ void CodeDocument::reload()
 {
     if (!m_filePath.isEmpty())
         load(m_filePath);
+}
+
+bool CodeDocument::reloadIfChanged(QString *error)
+{
+    if (m_filePath.isEmpty())
+        return false;
+    QString contents;
+    QString why;
+    if (!readDiskContents(m_filePath, &contents, &why)) {
+        if (error)
+            *error = why;
+        return false;
+    }
+    // Сравниваем уже нормализованный текст: собственное сохранение (QSaveFile)
+    // тоже поднимает fileChanged, и безусловное перечитывание сбрасывало бы
+    // undo и положение каретки после каждого Ctrl+S.
+    if (contents == this->contents())
+        return false;
+
+    m_readOnly = !QFileInfo(m_filePath).isWritable();
+    setContents(contents);
+    m_textDocument->setModified(false);
+    setModified(false);
+    emit contentsReloaded(contents);
+    return true;
 }
 
 void CodeDocument::setModified(bool modified)

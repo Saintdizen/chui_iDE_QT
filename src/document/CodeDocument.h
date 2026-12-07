@@ -63,6 +63,11 @@ public:
     bool save(QString *error = nullptr);
     bool saveAs(const QString &filePath, QString *error = nullptr);
     void reload();
+    // Перечитывает файл, только если содержимое на диске действительно
+    // отличается от буфера (true — перечитали). Нужно наблюдению за файлом:
+    // собственное сохранение тоже приходит как fileChanged, а перечитывание
+    // на каждое Ctrl+S сбрасывало бы undo и каретку на ровном месте.
+    bool reloadIfChanged(QString *error = nullptr);
 
     // Вызывается из C++ при правке текста в редакторе.
     void setModified(bool modified);
@@ -88,6 +93,10 @@ signals:
 
 private:
     void setFilePath(const QString &path);
+    // Чтение файла в текст буфера: снятие BOM (запоминается в m_bom),
+    // нормализация CRLF в \n (запоминается в m_crlf), потолок размера и
+    // отказ от двоичных файлов. Общий путь для load и reloadIfChanged.
+    bool readDiskContents(const QString &filePath, QString *contents, QString *error);
     void initDocument();
     void onTextChanged();
     // Подсветка по AST: перезапускает паузу после правки (0 — сразу, как для
@@ -114,4 +123,7 @@ private:
     bool m_readOnly = false;
     // Файл был с CRLF: сохраняем в том же виде, чтобы не переписывать его целиком.
     bool m_crlf = false;
+    // Файл начинался с BOM: без этого первый же Ctrl+S выкидывал бы его из
+    // файла, меняя байты, которых пользователь не касался.
+    bool m_bom = false;
 };

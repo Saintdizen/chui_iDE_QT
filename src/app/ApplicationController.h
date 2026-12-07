@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QHash>
 #include <QObject>
 #include <QString>
 #include <QUrl>
@@ -14,6 +15,7 @@
 #include "project/ProjectSearchModel.h"
 
 class LspManager;
+class QFileSystemWatcher;
 
 // ApplicationController — фасад приложения для QML: вкладки документов, модель
 // дерева проекта, активный документ.
@@ -153,6 +155,12 @@ private:
     QStringList dirtyPaths() const;
     // Связка документа с языковым сервером: открыть, следить за правками.
     void attachLsp(CodeDocument *document);
+    // Наблюдение за файлом открытой вкладки. Правку «снаружи» (git checkout,
+    // генератор, агент, другой редактор) иначе никто не замечал, и следующее
+    // Ctrl+S молча откатывало бы чужую работу.
+    void watchDocument(CodeDocument *document);
+    void unwatchDocument(CodeDocument *document);
+    void onWatchedFileChanged(const QString &path);
     // Место в активном документе в LSP-координатах: {path, line, character}.
     // Пустой результат — активного документа нет.
     QVariantMap lspPosition(int position) const;
@@ -178,6 +186,10 @@ private:
     CodeDocument *m_activeDocument = nullptr;
     QString m_projectPath;
     int m_untitledCounter = 0;
+    // Файлы открытых вкладок под наблюдением: путь может измениться
+    // («Сохранить как…»), поэтому запоминаем, за чем именно следим.
+    QFileSystemWatcher *m_fileWatcher = nullptr;
+    QHash<CodeDocument *, QString> m_watchedPaths;
     // Журнал последней замены по проекту: снимки «до» для отката. Хранится
     // только последняя пачка — undo-стека глубже у приложения нет, а память
     // растёт на размер файлов (потолок одного файла — kMaxFileSize).
