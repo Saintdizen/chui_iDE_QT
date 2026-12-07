@@ -690,6 +690,15 @@ bool LspClient::start(const ServerConfig &config, const QString &rootPath)
     m_tokenResultIds.clear();
     m_tokenRequests.clear();
     m_tokenRefetch.clear();
+    // Новый процесс считает resultId заново: прошлые ему чужие, и запрос с ними
+    // получил бы отказ или «unchanged» вместо свежей диагностики. Пометки
+    // «в полёте» тоже снимаем — ответов на них уже не будет.
+    m_diagResultIds.clear();
+    m_diagRequests.clear();
+    m_diagRefetch.clear();
+    // stop() поднимал флаг, чтобы плановый выход не считался падением; у нового
+    // процесса падение должно быть слышно снова.
+    m_stopping = false;
 
     m_process = new QProcess(this);
     m_process->setProgram(config.program);

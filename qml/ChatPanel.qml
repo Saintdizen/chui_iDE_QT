@@ -512,6 +512,18 @@ Island {
         onTriggered: panel.composerNotice = ""
     }
 
+    // Заметки о настройках (бюджет урезан окном модели, уровень сброшен) живут
+    // в ChatController; раньше их было видно только в разделе AI окна
+    // «Настройки». Подсказка разовая, как и остальные новости композера:
+    // постоянная строка под полем читалась бы как часть интерфейса.
+    Connections {
+        target: ChatController
+        function onSettingsNoteChanged() {
+            if (ChatController.settingsNote.length > 0)
+                panel.notice(ChatController.settingsNote);
+        }
+    }
+
     // Пауза в наборе перед поиском файлов для «@»: обход проекта не на каждую букву.
     Timer {
         id: fileDebounce

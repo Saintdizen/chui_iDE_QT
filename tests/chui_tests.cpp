@@ -4113,7 +4113,9 @@ void TestToolSchema::everyToolHasNameArgsAndOneLine()
 // (web_fetch/web_answer), затем find_references (четырнадцатый инструмент:
 // позиция спрашивается у сервера, а не по тексту) и diagnostics (пятнадцатый:
 // срез готовой модели плюс одно предложение правила про «после правки сначала
-// диагностика») — у остальных описания не выросли.
+// диагностика») — у остальных описания не выросли. Дальше то же правило назвало
+// и test_command (329 → 334): диагностика без теста оставляла «готово»
+// непроверенным.
 void TestToolSchema::schemaAndRulesFitBudget()
 {
     const QJsonArray full = ToolSchema::definitions(QStringLiteral("full"));
@@ -4124,9 +4126,10 @@ void TestToolSchema::schemaAndRulesFitBudget()
           ruleTokens, tokens + ruleTokens);
     QVERIFY(!rules.isEmpty());
     QVERIFY(tokens > 0);
-    // Цифры — замер по 18 инструментам: `call_hierarchy` добавил ~97 токенов
-    // (1653 + 329 = 1982). Дальше каждый новый инструмент — повод переписать
-    // существующее описание, а не поднять потолок молча.
+    // Цифры — замер по 18 инструментам: 1658 + 334 = 1992 (`call_hierarchy`
+    // добавил ~97 токенов, правило про test_command — ещё 5). Дальше каждый новый
+    // инструмент — повод переписать существующее описание, а не поднять потолок
+    // молча.
     QVERIFY2(tokens <= 1670, qPrintable(QStringLiteral("схема %1 токенов").arg(tokens)));
     QVERIFY2(ruleTokens <= 340, qPrintable(QStringLiteral("правила %1 токенов").arg(ruleTokens)));
     QVERIFY2(tokens + ruleTokens <= 2000,
@@ -7917,6 +7920,7 @@ private slots:
     void renameRoundTrip();
     void rangeFormattingRoundTrip();
     void pullDiagnosticsRoundTrip();
+    void pullDiagnosticsRestartForgetsResultId();
     void completionParsedFromList();
     void incrementalChangeSentAsRanges();
     void semanticTokensDeltaApplied();
@@ -8298,6 +8302,68 @@ void TestLsp::pullDiagnosticsRoundTrip()
 
     client.requestDiagnostics(path);
     QTRY_VERIFY_WITH_TIMEOUT(!pullItem(QStringLiteral("pull:pull-1")).isEmpty(), 10000);
+
+    client.stop();
+    qunsetenv("CHUI_LSP_STUB");
+    qunsetenv("CHUI_LSP_PULL");
+}
+
+// Перезапуск сервера не должен наследовать resultId прошлого процесса: новый
+// сервер считает их заново, и запрос с чужим id вернул бы отказ или «unchanged»
+// — панель «Проблемы» осталась бы с диагностикой старого сервера.
+void TestLsp::pullDiagnosticsRestartForgetsResultId()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path =
+        writeFile(dir, QStringLiteral("restart.qml"), QByteArrayLiteral("int a;\n"));
+    QVERIFY(!path.isEmpty());
+
+    qputenv("CHUI_LSP_STUB", QByteArrayLiteral("1"));
+    qputenv("CHUI_LSP_PULL", QByteArrayLiteral("1"));
+    LspClient client;
+    LspClient::ServerConfig config;
+    config.program = QCoreApplication::applicationFilePath();
+    config.languageId = QStringLiteral("test");
+
+    QSignalSpy readySpy(&client, &LspClient::ready);
+    QSignalSpy diagSpy(&client, &LspClient::diagnostics);
+
+    // Заглушка кладёт previousResultId в текст ошибки: «pull:<id>». Собираем
+    // только её ответы (push от заглушки приходит с source=stub), по порядку —
+    // так видно и первый ответ, и ответ после перезапуска.
+    auto pullMessages = [&diagSpy]() {
+        QStringList messages;
+        for (int i = 0; i < diagSpy.count(); ++i) {
+            const QVariantList items = diagSpy.at(i).at(1).toList();
+            for (const QVariant &value : items) {
+                const QVariantMap item = value.toMap();
+                if (item.value(QStringLiteral("source")).toString() ==
+                    QLatin1String("stub-pull"))
+                    messages.append(item.value(QStringLiteral("message")).toString());
+            }
+        }
+        return messages;
+    };
+
+    QVERIFY(client.start(config, dir.path()));
+    QTRY_COMPARE_WITH_TIMEOUT(readySpy.count(), 1, 10000);
+    client.openDocument(path, QStringLiteral("int a;\n"));
+    client.requestDiagnostics(path);
+    QTRY_VERIFY_WITH_TIMEOUT(pullMessages().size() >= 1, 10000);
+    QCOMPARE(pullMessages().value(0), QStringLiteral("pull:"));
+
+    // Остановка и подъём на том же объекте клиента: так видно, что состояние
+    // прошлого процесса не переехало в новый.
+    client.stop();
+    QVERIFY(client.start(config, dir.path()));
+    QTRY_COMPARE_WITH_TIMEOUT(readySpy.count(), 2, 10000);
+    client.openDocument(path, QStringLiteral("int a;\n"));
+    client.requestDiagnostics(path);
+    QTRY_VERIFY_WITH_TIMEOUT(pullMessages().size() >= 2, 10000);
+    // Второй процесс начинает счёт заново. Прислали бы ему «pull-1» прошлого —
+    // здесь оказалось бы «pull:pull-1».
+    QCOMPARE(pullMessages().value(1), QStringLiteral("pull:"));
 
     client.stop();
     qunsetenv("CHUI_LSP_STUB");
