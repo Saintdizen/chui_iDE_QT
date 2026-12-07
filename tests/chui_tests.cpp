@@ -4034,7 +4034,8 @@ void TestToolSchema::accessGatesWriteTools()
     // Сеть — тоже только при полном доступе: вопрос и адрес уходят наружу.
     for (const QString &name :
          {QStringLiteral("edit_file"), QStringLiteral("write_file"), QStringLiteral("run_command"),
-          QStringLiteral("web_fetch"), QStringLiteral("web_answer")}) {
+          QStringLiteral("code_action"), QStringLiteral("web_fetch"),
+          QStringLiteral("web_answer")}) {
         QVERIFY2(full.contains(name), qPrintable(name));
         QVERIFY2(!ask.contains(name), qPrintable(name));
     }
@@ -4071,9 +4072,10 @@ void TestToolSchema::everyToolHasNameArgsAndOneLine()
     }
 }
 
-// Потолки из замера: 16 инструментов — схема 1428, правила 329, вместе 1757.
-// Последнее поднятие — rename_symbol (шестнадцатый: переименование силами
-// сервера вместо серии edit_file); до него было 1293 + 303 = 1596.
+// Потолки из замера: 17 инструментов — схема 1556, правила 329, вместе 1885.
+// Последнее поднятие — code_action (семнадцатый: быстрые правки к диагностике
+// силами сервера, без угадывания по тексту ошибки); до него было
+// 1428 + 329 = 1757 на шестнадцати (rename_symbol).
 // Прежняя история: схема 13 инструментов — 1132 токена, правила — 257
 // (оценка откалибрована по cl100k/o200k — см. ChatUsage.cpp). Правила едут
 // в system на каждом шаге цикла, поэтому их цена и мерится отдельно.
@@ -4093,10 +4095,10 @@ void TestToolSchema::schemaAndRulesFitBudget()
           ruleTokens, tokens + ruleTokens);
     QVERIFY(!rules.isEmpty());
     QVERIFY(tokens > 0);
-    // Цифры — замер по 16 инструментам: 1428 + 329 = 1757, запас небольшой.
-    QVERIFY2(tokens <= 1440, qPrintable(QStringLiteral("схема %1 токенов").arg(tokens)));
+    // Цифры — замер по 17 инструментам: 1556 + 329 = 1885, запас небольшой.
+    QVERIFY2(tokens <= 1570, qPrintable(QStringLiteral("схема %1 токенов").arg(tokens)));
     QVERIFY2(ruleTokens <= 340, qPrintable(QStringLiteral("правила %1 токенов").arg(ruleTokens)));
-    QVERIFY2(tokens + ruleTokens <= 1770,
+    QVERIFY2(tokens + ruleTokens <= 1900,
              qPrintable(QStringLiteral("вместе %1 токенов").arg(tokens + ruleTokens)));
 
     // Доступ без правки — схема короче: описаний записи в ней нет.
@@ -4253,6 +4255,7 @@ private slots:
     void findReferencesGoesThroughServer();
     void renameSymbolWritesFiles();
     void renameSymbolRefusesWhenServerSaysNo();
+    void codeActionListsThenApplies();
     void editFileFormatsThroughServer();
     void diagnosticsReachModel();
     void diagnosticsPullsFromServer();
@@ -4846,6 +4849,71 @@ void TestChatController::renameSymbolRefusesWhenServerSaysNo()
     QFile file(a);
     QVERIFY(file.open(QIODevice::ReadOnly));
     QCOMPARE(QString::fromUtf8(file.readAll()), QStringLiteral("int foo = 1;\n"));
+    file.close();
+
+    manager.stopAll();
+    f.chat->setLsp(nullptr);
+    qunsetenv("CHUI_LSP_STUB");
+    qunsetenv("CHUI_LSP_QML");
+    qunsetenv("CHUI_LSP_INI");
+}
+
+// code_action — два ответа сервера подряд, как у rename: без index агент
+// получает список действий с номерами, с index — применяет выбранное. Проверяется
+// и то, что правки легли в файл, и что недоступное действие честно помечено.
+void TestChatController::codeActionListsThenApplies()
+{
+    ChatFixture f;
+    const QString a = f.project.filePath(QStringLiteral("act.qml"));
+    QVERIFY(writeFile(f.project, QStringLiteral("act.qml"), QByteArrayLiteral("int foo = 1;\n")) ==
+            a);
+
+    QTemporaryDir lspDir;
+    QVERIFY(lspDir.isValid());
+    qputenv("CHUI_LSP_INI", QFile::encodeName(lspDir.filePath(QStringLiteral("lsp.ini"))));
+    qputenv("CHUI_LSP_STUB", QByteArrayLiteral("1"));
+    qputenv("CHUI_LSP_QML", QCoreApplication::applicationFilePath().toUtf8());
+
+    LspManager manager;
+    manager.setProjectRoot(f.project.path());
+    f.chat->setLsp(&manager);
+    QVERIFY(manager.prepareDocument(a));
+    QTRY_VERIFY_WITH_TIMEOUT(manager.supportsCodeActions(a), 10000);
+
+    // Три ответа модели: список, применение выбранного номера и итог.
+    f.network.replies = {
+        chatReply(QString(),
+                  {toolCall(QStringLiteral("call_actions"), QStringLiteral("code_action"),
+                            QJsonObject{{QStringLiteral("path"), QStringLiteral("act.qml")},
+                                        {QStringLiteral("line"), 1}})}),
+        chatReply(QString(),
+                  {toolCall(QStringLiteral("call_apply"), QStringLiteral("code_action"),
+                            QJsonObject{{QStringLiteral("path"), QStringLiteral("act.qml")},
+                                        {QStringLiteral("line"), 1},
+                                        {QStringLiteral("index"), 1}})}),
+        chatReply(QStringLiteral("готово"))};
+    f.chat->sendRequest(
+        QVariantMap{{QStringLiteral("text"), QStringLiteral("поправь ошибку в act.qml")}});
+    QTRY_VERIFY_WITH_TIMEOUT(!f.chat->busy(), 30000);
+
+    // Список: номера с 1 (по ним и повторяют вызов) и причина недоступности
+    // второго действия — без неё модель тыкала бы в него вслепую.
+    const QJsonObject listed =
+        findMessage(f.lastMessages(), QStringLiteral("tool"), QStringLiteral("call_actions"));
+    const QString listText = listed.value(QStringLiteral("content")).toString();
+    QVERIFY2(listText.contains(QStringLiteral("1. Добавить #include <cstdio> [quickfix]")),
+             qPrintable(listText));
+    QVERIFY2(listText.contains(QStringLiteral("недоступно: нужен C++20")), qPrintable(listText));
+    QVERIFY2(listText.contains(QStringLiteral("повтори вызов с index")), qPrintable(listText));
+
+    // Применение: правка сервера на диске, а не только в карточке.
+    const int row = lastToolRow(*f.chat);
+    QVERIFY(row >= 0);
+    QCOMPARE(f.role(row, ChatController::ToolNameRole).toString(), QStringLiteral("code_action"));
+    QCOMPARE(f.role(row, ChatController::ToolOkRole).toBool(), true);
+    QFile file(a);
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    QCOMPARE(QString::fromUtf8(file.readAll()), QStringLiteral("#include <cstdio>\nint foo = 1;\n"));
     file.close();
 
     manager.stopAll();
@@ -6694,6 +6762,8 @@ int runStubLspServer()
             capabilities.insert(QStringLiteral("renameProvider"),
                                 QJsonObject{{QStringLiteral("prepareProvider"), true}});
             capabilities.insert(QStringLiteral("documentRangeFormattingProvider"), true);
+            // Без codeActionProvider агент даже не спросил бы быстрых правок.
+            capabilities.insert(QStringLiteral("codeActionProvider"), true);
             QJsonObject result;
             result.insert(QStringLiteral("capabilities"), capabilities);
             QJsonObject response;
@@ -7018,6 +7088,45 @@ int runStubLspServer()
             response.insert(QStringLiteral("jsonrpc"), QStringLiteral("2.0"));
             response.insert(QStringLiteral("id"), id);
             response.insert(QStringLiteral("result"), result);
+            send(response);
+        } else if (method == QLatin1String("textDocument/codeAction")) {
+            // Два действия: первое с готовым edit (вставка строки в начало файла),
+            // второе сервер пометил недоступным — агент обязан показать причину
+            // и не пытаться его применить.
+            const QString uri = message.value(QStringLiteral("params"))
+                                    .toObject()
+                                    .value(QStringLiteral("textDocument"))
+                                    .toObject()
+                                    .value(QStringLiteral("uri"))
+                                    .toString();
+            QJsonObject start;
+            start.insert(QStringLiteral("line"), 0);
+            start.insert(QStringLiteral("character"), 0);
+            QJsonObject insertRange;
+            insertRange.insert(QStringLiteral("start"), start);
+            insertRange.insert(QStringLiteral("end"), start);
+            QJsonObject insert;
+            insert.insert(QStringLiteral("range"), insertRange);
+            insert.insert(QStringLiteral("newText"), QStringLiteral("#include <cstdio>\n"));
+            QJsonObject changes;
+            changes.insert(uri, QJsonArray{insert});
+            QJsonObject edit;
+            edit.insert(QStringLiteral("changes"), changes);
+            QJsonObject include;
+            include.insert(QStringLiteral("title"), QStringLiteral("Добавить #include <cstdio>"));
+            include.insert(QStringLiteral("kind"), QStringLiteral("quickfix"));
+            include.insert(QStringLiteral("isPreferred"), true);
+            include.insert(QStringLiteral("edit"), edit);
+            QJsonObject reason;
+            reason.insert(QStringLiteral("reason"), QStringLiteral("нужен C++20"));
+            QJsonObject constAction;
+            constAction.insert(QStringLiteral("title"), QStringLiteral("Сделать const"));
+            constAction.insert(QStringLiteral("kind"), QStringLiteral("refactor"));
+            constAction.insert(QStringLiteral("disabled"), reason);
+            QJsonObject response;
+            response.insert(QStringLiteral("jsonrpc"), QStringLiteral("2.0"));
+            response.insert(QStringLiteral("id"), id);
+            response.insert(QStringLiteral("result"), QJsonArray{include, constAction});
             send(response);
         } else if (method == QLatin1String("textDocument/rangeFormatting")) {
             // Одна правка: отступ в начале файла. Проверяется и то, что

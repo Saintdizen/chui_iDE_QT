@@ -183,6 +183,22 @@ QJsonArray definitions(const QString &access)
                  stringProperty(QStringLiteral("новое имя символа"))}},
             QJsonArray{QStringLiteral("path"), QStringLiteral("line"),
                        QStringLiteral("new_name")}));
+        // Быстрые правки к диагностике: сервер знает и вид ошибки, и что он умеет
+        // исправить, поэтому добавление #include или импорта — его работа, а не
+        // угадывание модели по тексту ошибки. Пишет файлы, значит тоже полный доступ.
+        tools.append(makeTool(
+            QStringLiteral("code_action"),
+            QStringLiteral("Быстрые правки сервера к диагностике: без index — список, "
+                           "с index — применить."),
+            QJsonObject{
+                {QStringLiteral("path"), pathProperty},
+                {QStringLiteral("line"),
+                 intProperty(QStringLiteral("строка диагностики, с 1"))},
+                {QStringLiteral("character"),
+                 intProperty(QStringLiteral("колонка, с 1 (по умолчанию 1)"))},
+                {QStringLiteral("index"),
+                 intProperty(QStringLiteral("номер действия из списка"))}},
+            QJsonArray{QStringLiteral("path"), QStringLiteral("line")}));
         // Запуск команд — только при полном доступе: это выполнение произвольного
         // кода на машине пользователя, к тому же класс прав не меньше, чем у записи.
         tools.append(makeTool(
