@@ -161,13 +161,41 @@ constexpr int kSyncMarkdownLimit = 1024;
 constexpr int kCommandDefaultTimeoutMs = 60000;
 constexpr int kCommandMaxTimeoutMs = 120000;
 
+// Оболочка, которой отдаётся команда инструмента. На Unix — /bin/sh -c
+// (единственное, что есть всегда); на Windows — cmd.exe /c, иначе run_command
+// и git_diff на нём просто не запускаются.
+QString shellProgram()
+{
+#ifdef Q_OS_WIN
+    return QStringLiteral("cmd.exe");
+#else
+    return QStringLiteral("/bin/sh");
+#endif
+}
+
+QStringList shellArguments(const QString &command)
+{
+#ifdef Q_OS_WIN
+    return {QStringLiteral("/c"), command};
+#else
+    return {QStringLiteral("-c"), command};
+#endif
+}
+
 // Путь в shell-команде: одинарные кавычки, внутренняя кавычка — через '\''.
 // Именно поэтому git_diff собирает команду сам, а не ждёт строку от модели.
 QString shellQuote(const QString &text)
 {
+#ifdef Q_OS_WIN
+    // cmd.exe: своих кавычек в пути не бывает, но пробелы — обычное дело.
+    QString quoted = text;
+    quoted.replace(QLatin1Char('"'), QLatin1String("\"\""));
+    return QLatin1Char('"') + quoted + QLatin1Char('"');
+#else
     QString quoted = text;
     quoted.replace(QLatin1String("'"), QLatin1String("'\\''"));
     return QLatin1Char('\'') + quoted + QLatin1Char('\'');
+#endif
 }
 
 // Подсказка по коду ответа DeepSeek: 401 — ключ, 402 — баланс, 429 — лимит и т.д.
@@ -2385,12 +2413,16 @@ void ChatController::completeCallAsync(const QJsonObject &call, const QString &o
 
 // Пустая строка — команду запускать можно, иначе причина отказа. Отказ уходит
 // модели текстом: она поправит вызов, а пользователь увидит, почему нельзя.
-QString ChatController::commandRefusal(const QString &command) const
+QString ChatController::commandRefusal(const QString &command, bool trusted) const
 {
     const QString trimmed = command.trimmed();
     if (trimmed.isEmpty())
         return QStringLiteral("пустая команда");
-    if (m_settings.access != QLatin1String("full"))
+    // trusted — команда собрана инструментом (git_diff), а не моделью: запрет
+    // «Спрашивать» существует потому, что run_command исполняет чужой текст,
+    // а у git_diff текст свой и фиксированный. Иначе инструмент был бы
+    // объявлен доступным в этом режиме и всегда отказывал.
+    if (!trusted && m_settings.access != QLatin1String("full"))
         return QStringLiteral("запуск команд запрещён: доступ «Спрашивать». "
                               "Предложи команду текстом.");
     // Повышение прав — единственная проверка, которая не про политику доступа,
@@ -2404,9 +2436,10 @@ QString ChatController::commandRefusal(const QString &command) const
     return {};
 }
 
-void ChatController::startCommand(const QString &command, const QJsonObject &call, int timeoutMs)
+void ChatController::startCommand(const QString &command, const QJsonObject &call, int timeoutMs,
+                                 bool trusted)
 {
-    const QString refusal = commandRefusal(command);
+    const QString refusal = commandRefusal(command, trusted);
     if (!refusal.isEmpty()) {
         qInfo("[INFO] COMMAND refused: %s", qUtf8Printable(refusal.left(60)));
         completeCallAsync(call, refusal, 0, false);
@@ -2421,6 +2454,7 @@ void ChatController::startCommand(const QString &command, const QJsonObject &cal
     m_commandTimeoutMs = timeoutMs;
 
     m_command = new QProcess(this);
+    m_commandPid = 0;
     m_command->setWorkingDirectory(m_projectRoot);
     m_command->setProcessEnvironment(commandEnvironment());
     // stdout и stderr в один поток: модели важен порядок, а не канал.
@@ -2429,6 +2463,12 @@ void ChatController::startCommand(const QString &command, const QJsonObject &cal
     // Своя группа процессов: «стоп» и таймаут убивают и потомков — make → gcc
     // не должны доживать до конца сборки после того, как пользователь ушёл.
     m_command->setChildProcessModifier([] { ::setsid(); });
+    // pid — он же pgid: setsid сделал ребёнка лидером группы, и kill(-pid)
+    // гасит именно её (см. abortCommand).
+    connect(m_command, &QProcess::started, this, [this] {
+        if (m_command)
+            m_commandPid = qint64(m_command->processId());
+    });
 #endif
     connect(m_command, &QProcess::readyRead, this, &ChatController::drainCommand);
     connect(m_command, &QProcess::finished, this,
@@ -2458,7 +2498,7 @@ void ChatController::startCommand(const QString &command, const QJsonObject &cal
         });
     }
     m_commandTimeout->start(timeoutMs);
-    m_command->start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), command});
+    m_command->start(shellProgram(), shellArguments(command));
 }
 
 // Чтение порциями: `yes` или `cat` мегабайтного лога не должны съесть память.
@@ -2481,6 +2521,7 @@ void ChatController::finishCommand(int exitCode, bool timedOut, const QString &s
     if (m_command) {
         QProcess *process = m_command;
         m_command = nullptr;
+        m_commandPid = 0;
         process->disconnect(this);
         process->deleteLater();
     }
@@ -2515,6 +2556,14 @@ void ChatController::abortCommand()
     QProcess *process = m_command;
     m_command = nullptr;
     process->disconnect(this);
+#ifdef Q_OS_UNIX
+    // Группа целиком: setsid сделал sh её лидером, поэтому -pid — это и есть
+    // make со всеми его gcc. Одиночный kill() гасил только sh, а потомки
+    // продолжали сборку после «стоп».
+    if (m_commandPid > 0)
+        ::kill(-pid_t(m_commandPid), SIGKILL);
+#endif
+    m_commandPid = 0;
     process->kill();
     process->deleteLater();
 }
@@ -2817,7 +2866,8 @@ void ChatController::runNextCall()
             args.append(QStringLiteral("--"));
             args.append(shellQuote(relative));
         }
-        startCommand(args.join(QLatin1Char(' ')), call, kCommandDefaultTimeoutMs);
+        startCommand(args.join(QLatin1Char(' ')), call, kCommandDefaultTimeoutMs,
+                     /*trusted=*/true);
         return;
     }
     if (name == QLatin1String("run_command")) {

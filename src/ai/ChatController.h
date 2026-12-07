@@ -472,8 +472,11 @@ private:
     // сколько байт и токенов реально ушло модели за текущий шаг.
     void noteToolOutput(const QString &name, const QString &content);
     // Пустая строка — команду запускать можно, иначе причина отказа.
-    QString commandRefusal(const QString &command) const;
-    void startCommand(const QString &command, const QJsonObject &call, int timeoutMs);
+    // trusted — команда собрана инструментом (`git_diff`), а не моделью:
+    // политика доступа её не касается, проверка на sudo остаётся.
+    QString commandRefusal(const QString &command, bool trusted = false) const;
+    void startCommand(const QString &command, const QJsonObject &call, int timeoutMs,
+                      bool trusted = false);
     void drainCommand();
     void finishCommand(int exitCode, bool timedOut, const QString &startError);
     // Убивает команду вместе с её группой процессов (таймаут, «стоп», новый ход).
@@ -561,6 +564,10 @@ private:
     // Живая команда: указатель нужен, чтобы таймаут и cancel() могли убить
     // процесс, а не только оборвать HTTP-ответ.
     QProcess *m_command = nullptr;
+    // pid лидера группы процессов (setsid в startCommand). По нему «стоп» и
+    // таймаут убивают всю группу, а не только sh: иначе make → gcc доживают
+    // сборку после того, как пользователь её отменил.
+    qint64 m_commandPid = 0;
     QTimer *m_commandTimeout = nullptr;
     QByteArray m_commandOutput;
     QJsonObject m_commandCall;

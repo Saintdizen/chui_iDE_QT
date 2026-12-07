@@ -426,14 +426,39 @@ QString winErrorText(const QString &what)
     return QStringLiteral("%1: код %2").arg(what).arg(::GetLastError());
 }
 
+// Кавычки — по правилам разбора командной строки Windows (CommandLineToArgvW
+// и CRT): слэши перед кавычкой удваиваются, кавычка экранируется, хвостовые
+// слэши удваиваются, иначе `C:\Program Files\dir\` «съедает» закрывающую
+// кавычку и склеивается со следующим аргументом.
 QString quoteArgument(const QString &argument)
 {
     if (!argument.isEmpty() && !argument.contains(QLatin1Char(' ')) && !argument.contains(QLatin1Char('\t'))
         && !argument.contains(QLatin1Char('"')))
         return argument;
-    QString quoted = argument;
-    quoted.replace(QLatin1Char('"'), QStringLiteral("\\\""));
-    return QLatin1Char('"') + quoted + QLatin1Char('"');
+    QString quoted;
+    quoted.reserve(argument.size() + 2);
+    quoted += QLatin1Char('"');
+    int backslashes = 0;
+    for (const QChar ch : argument) {
+        if (ch == QLatin1Char('\\')) {
+            ++backslashes;
+            continue;
+        }
+        if (ch == QLatin1Char('"')) {
+            quoted += QString(backslashes * 2 + 1, QLatin1Char('\\'));
+            quoted += ch;
+            backslashes = 0;
+            continue;
+        }
+        if (backslashes > 0) {
+            quoted += QString(backslashes, QLatin1Char('\\'));
+            backslashes = 0;
+        }
+        quoted += ch;
+    }
+    quoted += QString(backslashes * 2, QLatin1Char('\\'));
+    quoted += QLatin1Char('"');
+    return quoted;
 }
 
 } // namespace
