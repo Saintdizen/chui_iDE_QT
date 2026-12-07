@@ -40,6 +40,14 @@ int windowForModel(const QString &model);
 // Доля tokens от window в процентах (0 — окно неизвестно).
 int percentOf(int tokens, int window);
 
+// Потолок ответа при таком окне: запрошенное (уровень размышлений, maxTokens)
+// урезается до остатка окна после вопроса (used), но не ниже kMinAnswer.
+// Иначе «Высокая» на модели с окном в 4К шлёт max_tokens=8192 и получает отказ
+// сервера — шаг падает молча. asked = 0 («не навязывать») остаётся нулём, а
+// окно 0 (неизвестно) ничего не урезает.
+constexpr int kMinAnswer = 256;
+int fitAnswerTokens(int asked, int window, int used);
+
 // Токены текста. Оценка та же, что у ChatUsage::estimateTokens, и это
 // намеренно: бюджет и замер цены вывода инструментов (лог BUDGET) обязаны
 // считаться одной линейкой, иначе пороги в TASKS.md разъезжаются.

@@ -305,6 +305,7 @@ LspClient *LspManager::ensureSession(const QString &language)
     connect(client, &LspClient::hoverResult, this, &LspManager::hover);
     connect(client, &LspClient::definitionResult, this, &LspManager::definition);
     connect(client, &LspClient::referencesResult, this, &LspManager::references);
+    connect(client, &LspClient::callHierarchyResult, this, &LspManager::callHierarchy);
     connect(client, &LspClient::completionResult, this, &LspManager::completion);
     connect(client, &LspClient::signatureHelpResult, this, &LspManager::signatureHelp);
     connect(client, &LspClient::inlayHintsResult, this, &LspManager::inlayHints);
@@ -463,6 +464,18 @@ bool LspManager::supportsReferences(const QString &path)
     return client && client->supportsReferences();
 }
 
+bool LspManager::supportsCallHierarchy(const QString &path)
+{
+    LspClient *client = sessionForPath(path);
+    return client && client->supportsCallHierarchy();
+}
+
+bool LspManager::supportsIncomingCalls(const QString &path)
+{
+    LspClient *client = sessionForPath(path);
+    return client && client->supportsIncomingCalls();
+}
+
 QString LspManager::serverState(const QString &path) const
 {
     const QString language = languageForPath(path);
@@ -518,6 +531,16 @@ void LspManager::requestReferences(const QString &path, int line, int character)
         return;
     if (LspClient *client = sessionForPath(path))
         client->requestReferences(path, line, character);
+}
+
+void LspManager::requestCallHierarchy(const QString &path, int line, int character)
+{
+    // Требование то же, что у references: неоткрытый документ — запрос в
+    // пустоту, а «никто не зовёт» было бы ложью.
+    if (!m_openText.contains(path))
+        return;
+    if (LspClient *client = sessionForPath(path))
+        client->requestCallHierarchy(path, line, character);
 }
 
 void LspManager::requestCompletion(const QString &path, int line, int character)

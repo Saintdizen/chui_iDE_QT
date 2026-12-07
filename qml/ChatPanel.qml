@@ -600,7 +600,9 @@ Island {
     readonly property bool reasoningAvailable: ChatController.reasoningAvailable
                                               || ChatController.reasoning
     // Уровень — это не отдельный параметр API: он включает reasoning-модель
-    // и задаёт бюджет её ответа (1024/4096/8192 ток. — AiSettings::effortTokens).
+    // и задаёт бюджет её ответа (AiSettings::effortTokens). Сами цифры в
+    // подсказку приходят из C++ (ChatController.effortBudgetText): зашитые здесь
+    // разъехались бы с таблицей и не знали бы про окно модели.
     // Пока такой модели нет, список пуст: выбирать нечего.
     // Лампочка одна, а цвет — по уровню: серый у «Авто» (бюджет из настроек),
     // темнее к «Низкой», фирменный фиолетовый у «Высокой».
@@ -640,9 +642,11 @@ Island {
                 anchors.fill: parent
                 clip: true
                 // Поля от краёв панели: без них текст липнет к рамке островка.
-                // Слева 12 (+6 от Column) и справа 12 — под полосу прокрутки.
+                // Слева — Theme.chatPadding (8, как внутренние поля композера),
+                // справа плюс 6 под полосу прокрутки: она лежит внутри ленты,
+                // и без запаса ложится на правый край карточек и на «подробнее».
                 anchors.leftMargin: Theme.chatPadding
-                anchors.rightMargin: Theme.chatPadding
+                anchors.rightMargin: Theme.chatPadding + 6
                 anchors.topMargin: 4
                 // Плотность меняет ритм ленты и сами делегаты. База — 12 px:
                 // 16 между репликами добавляет topGap делегата.
@@ -842,15 +846,15 @@ Island {
                         anchors.right: messageRow.mine ? parent.right : undefined
                         anchors.left: messageRow.mine ? undefined : parent.left
 
-                        // Внутренние поля пузыря: 14 по горизонтали и 12 по
-                        // вертикали. У плоского полотна полей нет — воздух
-                        // даёт отступ самого ListView.
+                        // Внутренние поля пузыря: 12 по горизонтали и 10 по
+                        // вертикали — под мелкий шрифт ленты (12 px). У плоского
+                        // полотна полей нет — воздух даёт отступ самого ListView.
                         // Служебные строки (ответ, карточка вопроса, цена шага)
                         // живут без полей: воздух даёт отступ самого ListView.
                         readonly property bool flat: messageRow.plain || messageRow.isPrompt
                                                      || messageRow.isUsage
-                        readonly property int padH: flat ? 0 : 14
-                        readonly property int padV: flat ? 0 : 12
+                        readonly property int padH: flat ? 0 : 12
+                        readonly property int padV: flat ? 0 : 10
 
                         // Плоское полотно и карточка ошибки — во всю ленту,
                         // «обнимающие» — по измеренному тексту, но не шире
@@ -914,10 +918,12 @@ Island {
                                     anchors.left: parent.left
                                     anchors.right: parent.right
                                     anchors.top: parent.top
-                                    topPadding: 6
-                                    bottomPadding: 6
-                                    leftPadding: 12
-                                    rightPadding: 12
+                                    // Те же поля, что у шапки инструмента и блока
+                                    // кода: карточки ленты не должны гулять.
+                                    topPadding: Theme.chatCardPadding
+                                    bottomPadding: Theme.chatCardPadding
+                                    leftPadding: Theme.chatCardPadding
+                                    rightPadding: Theme.chatCardPadding
                                     spacing: 4
 
                                     // Шапка-хитбокс: клик по пустому месту
@@ -1015,7 +1021,8 @@ Island {
                                 anchors.left: parent.left
                                 anchors.right: parent.right
                                 visible: messageRow.isTool
-                                height: toolHeaderRow.implicitHeight + 12
+                                // Высота шапки — строка плюс поля сверху и снизу.
+                                height: toolHeaderRow.implicitHeight + 2 * Theme.chatCardPadding
                                 color: Theme.chatCard
                                 topLeftRadius: Theme.chatCardRadius
                                 topRightRadius: Theme.chatCardRadius
@@ -1031,9 +1038,9 @@ Island {
                                     anchors.left: parent.left
                                     anchors.right: parent.right
                                     anchors.top: parent.top
-                                    anchors.leftMargin: 12
-                                    anchors.rightMargin: 12
-                                    anchors.topMargin: 6
+                                    anchors.leftMargin: Theme.chatCardPadding
+                                    anchors.rightMargin: Theme.chatCardPadding
+                                    anchors.topMargin: Theme.chatCardPadding
                                     spacing: 6
 
                                     Label {
@@ -1126,7 +1133,7 @@ Island {
                                 // второй раз (блоками markdown) он не нужен.
                                 visible: (!messageRow.isTool || messageRow.toolExpanded)
                                          && !messageRow.isPrompt && !messageRow.isUsage
-                                topPadding: messageRow.isTool ? 6 : 0
+                                topPadding: messageRow.isTool ? Theme.chatCardPadding : 0
                                 // Воздух между блоками зависит от пары соседей:
                                 // перед заголовком — больше, вокруг кода — больше.
                                 // Раньше spacing был плоский, поэтому заголовки
@@ -1163,9 +1170,11 @@ Island {
                                         readonly property var tableAligns: modelData.aligns || []
                                         readonly property var colWeights: modelData.widths || []
                                         // Заголовки расходятся по размеру: h1 > h2 > h3+,
-                                        // но остаются крупнее основного текста 14 px.
+                                        // но остаются не мельче основного текста чата.
                                         readonly property int fontSize: blockKind === "heading"
-                                            ? ([18, 16, 14][Math.min(level, 3) - 1]) : Theme.chatFontSize
+                                            ? ([Theme.chatFontSize + 4, Theme.chatFontSize + 2,
+                                                Theme.chatFontSize][Math.min(level, 3) - 1])
+                                              : Theme.chatFontSize
                                         readonly property color blockColor:
                                             blockKind === "quote" ? Theme.textSecondary
                                                                   : messageRow.isError ? Theme.textError
@@ -1300,9 +1309,17 @@ Island {
                                                     && codeLabel.implicitHeight > 12 * codeLineStep
                                                 readonly property int codeLineStep:
                                                     Math.round(codeLabel.font.pixelSize * Theme.lineHeight)
+                                                // Свёрнутый вывод: шапка + зазор + 12 строк.
+                                                // Считаем от вёрстки, а не магическим «26»:
+                                                // иначе высота обрезки разъезжается с полями
+                                                // карточки при смене шрифта.
+                                                readonly property real clippedHeight:
+                                                    codeHeaderRow.implicitHeight + codeInner.spacing
+                                                    + 12 * codeLineStep
                                                 height: visible ? Math.min(codeInner.implicitHeight,
-                                                                           clipped ? 12 * codeLineStep + 26
-                                                                                   : codeInner.implicitHeight) + 12 : 0
+                                                                           clipped ? clippedHeight
+                                                                                   : codeInner.implicitHeight)
+                                                                  + 2 * Theme.chatCardPadding : 0
                                                 radius: 4
                                                 color: Theme.codeBlockBackground
                                                 border.width: 1
@@ -1311,12 +1328,16 @@ Island {
 
                                                 Column {
                                                     id: codeInner
-                                                    x: 6
-                                                    y: 6
-                                                    width: parent.width - 12
+                                                    x: Theme.chatCardPadding
+                                                    y: Theme.chatCardPadding
+                                                    width: parent.width - 2 * Theme.chatCardPadding
                                                     spacing: 4
 
+                                                    // Шапка блока: язык и «копировать».
+                                                    // Её высота нужна и обрезке свёрнутого
+                                                    // вывода (см. clippedHeight выше).
                                                     RowLayout {
+                                                        id: codeHeaderRow
                                                         width: parent.width
                                                         spacing: 6
 
@@ -1775,7 +1796,8 @@ Island {
                             selectable: panel.reasoningAvailable
                             placeholder: "нет модели"
                             hint: panel.reasoningAvailable
-                                  ? "уровень включает модель с размышлениями и задаёт бюджет ответа: 1024 / 4096 / 8192 ток."
+                                  ? "уровень включает модель с размышлениями и задаёт бюджет ответа: "
+                                    + ChatController.effortBudgetText
                                   : "у провайдера нет модели с размышлениями (reason*/think*/*-pro) — включать нечего"
                             onPicked: function (key) { ChatController.effort = key; }
                         }

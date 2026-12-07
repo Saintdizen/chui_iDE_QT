@@ -50,7 +50,8 @@ Rectangle {
         card.skipped();
     }
 
-    implicitHeight: promptColumn.implicitHeight + 20
+    // Высота колонки плюс поля карточки сверху и снизу (2 × 8).
+    implicitHeight: promptColumn.implicitHeight + 16
     color: Theme.chatCard
     topLeftRadius: Theme.chatCardRadius
     topRightRadius: Theme.chatCardRadius
@@ -66,8 +67,10 @@ Rectangle {
     ColumnLayout {
         id: promptColumn
         anchors.fill: parent
-        anchors.margins: 10
-        spacing: 8
+        // Поля те же, что у композера (8): карточка вопроса стоит в ленте на
+        // одной линии с остальными карточками, без лишней рамки внутри рамки.
+        anchors.margins: 8
+        spacing: 6
 
         // Шапка: вопрос — это пауза хода, и пока ответа нет, об этом стоит
         // сказать прямо. Остаток времени — из модели, рядом с признаком паузы.

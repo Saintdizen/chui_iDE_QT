@@ -109,13 +109,18 @@ bool looksLikeHtml(const QByteArray &body, const QString &contentType)
 
 namespace WebTools {
 
-QString checkUrl(const QString &url)
+QString checkUrl(const QString &url, QString *normalized)
 {
     const QString trimmed = url.trimmed();
     if (trimmed.isEmpty())
         return QStringLiteral("пустой url");
-    // StrictMode: пробелы и мусор в адресе — отказ, а не «починю как получится».
-    const QUrl parsed(trimmed, QUrl::StrictMode);
+    // TolerantMode — только ради того, что не влияет на безопасность: пробел и
+    // не-ASCII в пути/запросе («…/Qt (framework)»), на которых строгий разбор
+    // отправлял ссылку в отказ. Всё, что решает судьбу запроса (схема, логин,
+    // хост, порт), проверяется по компонентам этого же разбора, а в сеть уходит
+    // канонический адрес (toEncoded): путь кодируется процентами, так что запрос
+    // идёт ровно по проверенному адресу, а не по «как получилось».
+    const QUrl parsed(trimmed, QUrl::TolerantMode);
     if (!parsed.isValid())
         return QStringLiteral("url не разобрался: %1").arg(parsed.errorString());
     const QString scheme = parsed.scheme().toLower();
@@ -134,6 +139,10 @@ QString checkUrl(const QString &url)
     const int port = parsed.port();
     if (port != -1 && port != 80 && port != 443)
         return QStringLiteral("порт %1 не разрешён: только 80 и 443").arg(port);
+    // Канонический адрес для запроса: пробел в пути станет %20, а пустой
+    // фрагмент не превратит адрес в «…/#».
+    if (normalized)
+        *normalized = QString::fromUtf8(parsed.toEncoded(QUrl::RemoveFragment));
     return QString();
 }
 

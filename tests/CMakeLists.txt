@@ -116,6 +116,16 @@ set(CHUI_TEST_QML_FILES
     ${CMAKE_SOURCE_DIR}/qml/AppMenuItem.qml
     ${CMAKE_SOURCE_DIR}/qml/AppMenuSeparator.qml
     ${CMAKE_SOURCE_DIR}/qml/AppTextContextMenu.qml
+    # Окно настроек: разделы слева, страницы справа. Проверяется на тех же
+    # файлах, что и в приложении (TestSettingsDialog): openSection, сброс на
+    # первый раздел и листание стрелками/Tab — то, что иначе видно только
+    # глазами по снимкам.
+    ${CMAKE_SOURCE_DIR}/qml/AppDialog.qml
+    ${CMAKE_SOURCE_DIR}/qml/AppTextField.qml
+    ${CMAKE_SOURCE_DIR}/qml/SettingsDialog.qml
+    ${CMAKE_SOURCE_DIR}/qml/SettingsLspPage.qml
+    ${CMAKE_SOURCE_DIR}/qml/SettingsPythonPage.qml
+    ${CMAKE_SOURCE_DIR}/qml/SettingsAiPage.qml
 )
 foreach(_chui_qml IN LISTS CHUI_TEST_QML_FILES)
     get_filename_component(_chui_qml_name ${_chui_qml} NAME)

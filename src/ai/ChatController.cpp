@@ -43,6 +43,15 @@
 namespace {
 // Больше контекста модели всё равно не влезет в окно, а запрос станет дорогим.
 constexpr int kContextLimit = 20000;
+
+// Почему уровня размышлений нет, хотя он записан в ai.ini или задан
+// CHUI_AI_EFFORT: быстрая модель думать не умеет, и молчать об этом нельзя —
+// человек ищет настройку, которой уже нет (TASKS.md, «Сброс уровня молчит»).
+QString effortResetNote()
+{
+    return QStringLiteral("уровень размышлений сброшен: выбранная модель не думает — "
+                          "включите модель с «reason»/«think» в имени.");
+}
 constexpr int kHistoryLimit = 20;
 // Сжатие контекста (см. ChatController::compactContext). Сводка — не ответ
 // человеку: 800 токенов хватает на «что просили, что читали, что правили,
@@ -340,8 +349,15 @@ ChatController::ChatController(QObject *parent)
     // запасной путь для тех, кто не хочет трогать настройки в окне.
     m_settings = AiSettings::load();
     // Противоречивый конфиг (CHUI_AI_EFFORT=high, а модель в нём — быстрая):
-    // уровень размышлений без думающей модели ничего не значит.
-    normalizeEffortForModel();
+    // уровень размышлений без думающей модели ничего не значит. Сброс не
+    // молчит: иначе человек с CHUI_AI_EFFORT=high и быстрой моделью не
+    // понимает, почему уровня нет. Файл переписываем только если он есть:
+    // иначе первый запуск создавал бы ai.ini ради одной строки.
+    if (normalizeEffortForModel()) {
+        m_settingsNote = effortResetNote();
+        if (QFile::exists(AiSettings::filePath()))
+            m_settings.save();
+    }
     // Окно контекста — из таблицы провайдеров (ContextBudget): по нему считается
     // и процент в окне «Информация о сессии», и порог автосжатия.
     m_contextWindow = resolveContextWindow(m_settings.model);
@@ -359,6 +375,18 @@ ChatController::ChatController(QObject *parent)
     const int seconds = qEnvironmentVariableIntValue("CHUI_AI_PROMPT_TIMEOUT");
     const bool hasEnv = !qEnvironmentVariableIsEmpty("CHUI_AI_PROMPT_TIMEOUT");
     m_promptTimeoutMs = hasEnv ? qMax(0, seconds) * 1000 : kPromptTimeoutMs;
+
+    // Сеть: таймаут одного вызова и бюджет вызовов на ход — тем же путём через
+    // окружение. Без него тест таймаута шёл бы двадцать секунд, а человек с
+    // медленным прокси не мог бы поднять потолок.
+    const int fetchSeconds = qEnvironmentVariableIntValue("CHUI_AI_FETCH_TIMEOUT");
+    m_webTimeoutMs = qEnvironmentVariableIsEmpty("CHUI_AI_FETCH_TIMEOUT")
+                         ? WebTools::kFetchTimeoutMs
+                         : qMax(0, fetchSeconds) * 1000;
+    const int webCalls = qEnvironmentVariableIntValue("CHUI_AI_WEB_CALLS");
+    m_webCallBudget = qEnvironmentVariableIsEmpty("CHUI_AI_WEB_CALLS")
+                          ? WebTools::kFetchCallsPerTurn
+                          : qMax(1, webCalls);
 
     // Тик остатка времени на карточке вопроса: раз в секунду, пока вопрос
     // висит. Отдельный таймер, а не QML: карточка живёт в делегате с
@@ -412,6 +440,10 @@ void ChatController::setLsp(LspManager *lsp)
     connect(m_lsp, &LspManager::references, this,
             [this](const QString &path, int line, int character, const QVariantList &locations) {
                 finishReferences(path, line, character, locations);
+            });
+    connect(m_lsp, &LspManager::callHierarchy, this,
+            [this](const QString &path, int line, int character, const QVariantMap &hierarchy) {
+                finishCallHierarchy(path, line, character, hierarchy);
             });
     connect(m_lsp, &LspManager::prepareRename, this,
             [this](const QString &path, int line, int character, const QVariantMap &info) {
@@ -557,6 +589,11 @@ void ChatController::setModelName(const QString &model)
     if (trimmed.isEmpty() || trimmed == m_settings.model)
         return;
     m_settings.model = trimmed;
+    // Ручной выбор быстрой модели — это и есть та модель, в которую вернёт
+    // снятие уровня: запоминаем её до того, как normalizeEffortForModel
+    // погасит сам уровень (см. AiSettings::setReasoning).
+    if (!m_settings.reasoning())
+        m_settings.prevModel = trimmed;
     normalizeEffortForModel();
     m_settings.save();
     // У другой модели другое окно — порог сжатия считается от него.
@@ -620,10 +657,53 @@ void ChatController::setReasoning(bool on)
 
 // Выбранная быстрая модель не умеет думать: уровень размышлений при ней
 // ничего не значит, поэтому бюджет возвращается в «Авто» (maxTokens из настроек).
-void ChatController::normalizeEffortForModel()
+// true — уровень действительно сбросили: об этом надо сказать человеку.
+bool ChatController::normalizeEffortForModel()
 {
-    if (!m_settings.reasoning())
-        m_settings.effort = QStringLiteral("auto");
+    if (m_settings.reasoning() || m_settings.effort == QLatin1String("auto"))
+        return false;
+    m_settings.effort = QStringLiteral("auto");
+    return true;
+}
+
+// Бюджет ответа: уровень размышлений (1024/4096/8192) или maxTokens из настроек,
+// урезанный по окну модели. Раньше «Высокая» на модели с окном в 4К слала
+// max_tokens=8192 и получала отказ сервера — шаг падал молча (TASKS.md).
+int ChatController::responseBudget() const
+{
+    const int asked = m_settings.effortTokens() > 0 ? m_settings.effortTokens()
+                                                    : m_settings.maxTokens;
+    return ContextBudget::fitAnswerTokens(asked, m_contextWindow, contextTokens());
+}
+
+// Сработал кламп бюджета по окну модели? Сказать человеку — один раз за ход
+// (в settingsNote его видно в разделе AI, в журнале — целиком). Молча урезанный
+// бюджет — это «Высокая», которая на деле думает как «Низкая» (TASKS.md).
+void ChatController::noteClampedBudget()
+{
+    const int asked = m_settings.effortTokens() > 0 ? m_settings.effortTokens()
+                                                    : m_settings.maxTokens;
+    const int budget = responseBudget();
+    if (asked <= 0 || budget >= asked || m_budgetNoteShown)
+        return;
+    m_budgetNoteShown = true;
+    qInfo("[INFO] BUDGET clamp %d -> %d по окну %d", asked, budget, m_contextWindow);
+    setSettingsNote(QStringLiteral("бюджет ответа урезан по окну модели: %1 вместо %2 ток.")
+                        .arg(budget)
+                        .arg(asked));
+}
+
+// Цифры для подсказки пилюли уровня. Заодно видно, что окно модели может
+// урезать обещанный бюджет: «1024 / 4096 / 4096 ток.» на маленьком окне.
+QString ChatController::effortBudgetText() const
+{
+    QStringList parts;
+    for (const QString &level : {QStringLiteral("low"), QStringLiteral("medium"),
+                                 QStringLiteral("high")}) {
+        parts.append(QString::number(ContextBudget::fitAnswerTokens(
+            AiSettings::effortTokensFor(level), m_contextWindow, contextTokens())));
+    }
+    return QStringLiteral("%1 ток.").arg(parts.join(QStringLiteral(" / ")));
 }
 
 void ChatController::setMode(const QString &mode)
@@ -775,8 +855,9 @@ void ChatController::applySettings(const QString &apiKey, const QString &baseUrl
     m_settings.maxTokens = maxTokens;
     m_settings.temperature = temperature;
     // Настройки приходят из шторки одной кучей: если там выбрана быстрая
-    // модель, уровень размышлений от прежней не переносится.
-    normalizeEffortForModel();
+    // модель, уровень размышлений от прежней не переносится — и об этом
+    // говорим словами, а не молчим (ниже — в settingsNote).
+    const bool effortReset = normalizeEffortForModel();
     m_settings.save();
     m_contextWindow = resolveContextWindow(m_settings.model);
 
@@ -784,9 +865,11 @@ void ChatController::applySettings(const QString &apiKey, const QString &baseUrl
     emit settingsChanged();
     emit contextChanged();
     setStatus(defaultStatus());
-    setSettingsNote(m_settings.isCustomBase() || !m_settings.apiKey.isEmpty()
-                        ? QStringLiteral("сохранено в %1").arg(AiSettings::filePath())
-                        : QStringLiteral("ключ пуст: чат будет просить настройки"));
+    setSettingsNote(effortReset
+                        ? effortResetNote()
+                        : (m_settings.isCustomBase() || !m_settings.apiKey.isEmpty()
+                               ? QStringLiteral("сохранено в %1").arg(AiSettings::filePath())
+                               : QStringLiteral("ключ пуст: чат будет просить настройки")));
 }
 
 void ChatController::testConnection()
@@ -1034,6 +1117,7 @@ void ChatController::beginTurn(const QString &prompt)
     // Ожидание ссылок прошлого хода нового вопроса не касается: ответ старого
     // запроса в чужой шаг не пишется, поколение вызова сдвигается.
     m_refCall = QJsonObject();
+    m_callCall = QJsonObject();
     m_renameCall = QJsonObject();
     m_renamePrepared = false;
     // Диагностику по запросу тоже больше не ждём: ответ в отменённый шаг не
@@ -1050,6 +1134,10 @@ void ChatController::beginTurn(const QString &prompt)
     // инструментов тоже с нуля: prompt прошлого хода к новому не относится.
     m_turnUsage = ChatUsage::Usage();
     m_stepUsage = ChatUsage::Usage();
+    // Сеть — тоже по ходу: бюджет вызовов прошлого хода к новому не относится.
+    m_webCalls = 0;
+    // Про урезанный бюджет ответа в новом ходу говорим заново.
+    m_budgetNoteShown = false;
     m_prevPrompt = 0;
     m_toolNames.clear();
     m_toolOutBytes = 0;
@@ -1344,6 +1432,7 @@ void ChatController::cancel()
     ++m_toolSeq;
     // Запрос ссылок, если он в полёте, уже не наш: его ответ в ленту не нужен.
     m_refCall = QJsonObject();
+    m_callCall = QJsonObject();
     m_renameCall = QJsonObject();
     m_renamePrepared = false;
     // Диагностику по запросу тоже больше не ждём: ответ в отменённый шаг не
@@ -1952,9 +2041,10 @@ QByteArray ChatController::buildBody() const
             body.insert(QStringLiteral("tools"), tools);
     }
     // Степень размышлений — это бюджет ответа: отдельного параметра
-    // «глубина» нет, max_tokens ограничивает длину цепочки.
-    const int tokens = m_settings.effortTokens() > 0 ? m_settings.effortTokens()
-                                                    : m_settings.maxTokens;
+    // «глубина» нет, max_tokens ограничивает длину цепочки. Потолок уже урезан
+    // по окну модели (см. responseBudget): иначе локальная модель с окном в 4К
+    // получала бы 8192 и отказывала, а шаг падал бы молча.
+    const int tokens = responseBudget();
     if (tokens > 0)
         body.insert(QStringLiteral("max_tokens"), tokens);
     // Reasoning-модели не поддерживают temperature/top_p — параметры игнорируются, лишнее не шлём.
@@ -2483,6 +2573,86 @@ void ChatController::finishReferences(const QString &path, int line, int charact
     // продолжается из её finished.
     completeCallAsync(call, FileTools::formatReferences(m_projectRoot, locations), elapsedMs,
                       true);
+}
+
+// call_hierarchy — «кто это зовёт»: обратный ход к find_references, который
+// уводит вниз по символу. Путь тот же: запрос серверу, два его ответа
+// (prepareCallHierarchy, затем incomingCalls) и completeCallAsync с готовым
+// списком вызывающих — без чтения файлов моделью.
+void ChatController::startCallHierarchy(const QJsonObject &call, const QJsonObject &arguments)
+{
+    const QString path = arguments.value(QStringLiteral("path")).toString().trimmed();
+    const int line = arguments.value(QStringLiteral("line")).toInt(0);
+    const int character = qMax(1, arguments.value(QStringLiteral("character")).toInt(1));
+
+    bool inside = false;
+    const QString absolute = FileTools::resolveInProject(m_projectRoot, path, &inside);
+    if (!inside) {
+        completeCallAsync(call, QStringLiteral("путь вне проекта: %1").arg(path), 0, false);
+        return;
+    }
+    if (line < 1) {
+        completeCallAsync(
+            call, QStringLiteral("нужна строка с 1: call_hierarchy ищет символ в позиции"), 0,
+            false);
+        return;
+    }
+    if (!m_lsp) {
+        completeCallAsync(call,
+                          QStringLiteral("языкового сервера нет: кто это зовёт — ищи "
+                                         "search_text"),
+                          0, false);
+        return;
+    }
+    const QString relative = QDir(m_projectRoot).relativeFilePath(absolute);
+    if (!m_lsp->prepareDocument(absolute)) {
+        completeCallAsync(call,
+                          QStringLiteral("%1: языкового сервера для файла нет — ищи search_text")
+                              .arg(relative),
+                          0, false);
+        return;
+    }
+    if (m_lsp->serverState(absolute) == QLatin1String("starting")) {
+        completeCallAsync(
+            call, QStringLiteral("сервер ещё запускается: повтори вызов через пару секунд"), 0,
+            false);
+        return;
+    }
+    if (!m_lsp->supportsCallHierarchy(absolute)) {
+        completeCallAsync(call,
+                          QStringLiteral("сервер не умеет callHierarchy: кто это зовёт — ищи "
+                                         "search_text"),
+                          0, false);
+        return;
+    }
+
+    m_callCall = call;
+    m_callPath = absolute;
+    m_callLine = line - 1;
+    m_callCharacter = character - 1;
+    m_callSeq = ++m_toolSeq;
+    m_lsp->requestCallHierarchy(absolute, m_callLine, m_callCharacter);
+}
+
+void ChatController::finishCallHierarchy(const QString &path, int line, int character,
+                                         const QVariantMap &hierarchy)
+{
+    if (m_callCall.isEmpty() || !m_busy || m_callSeq != m_toolSeq)
+        return;
+    // Тем же сигналом отвечает сервер и на запрос редактора — чужое место
+    // вызов агента не завершает.
+    if (path != m_callPath || line != m_callLine || character != m_callCharacter)
+        return;
+    const QJsonObject call = m_callCall;
+    m_callCall = QJsonObject();
+    const int elapsedMs = int(m_toolClock.elapsed());
+    const bool available = hierarchy.value(QStringLiteral("available")).toBool();
+    const int count = hierarchy.value(QStringLiteral("calls")).toList().size();
+    qInfo("[INFO] TOOL call_hierarchy ok=%d %dms calls=%d", int(available), elapsedMs, count);
+    // available=false — вызов закрывается ошибкой с причиной в тексте: модель
+    // должна знать, что ответа нет, а не считать пустой список «никто не зовёт».
+    completeCallAsync(call, FileTools::formatCallHierarchy(m_projectRoot, hierarchy), elapsedMs,
+                      available);
 }
 
 // diagnostics — срез модели панели «Проблемы». Push-диагностика приходит когда
@@ -3375,6 +3545,20 @@ void ChatController::startWeb(const QJsonObject &call, const QString &name,
         return;
     }
 
+    // Бюджет сети на ход. Кончился — вызов закрывается ошибкой, а не «стоп»:
+    // прочитанное уже у модели, и шаг должен дойти до ответа, а не замереть.
+    if (m_webCalls >= m_webCallBudget) {
+        completeCallAsync(call,
+                          QStringLiteral("бюджет сети на ход исчерпан: %1 вызовов из %2. "
+                                         "Дальше — отвечай по уже прочитанному или спроси "
+                                         "человека, что открыть.")
+                              .arg(m_webCalls)
+                              .arg(m_webCallBudget),
+                          0, false);
+        return;
+    }
+    ++m_webCalls;
+
     QUrl url;
     m_webQuery.clear();
     if (name == QLatin1String("web_answer")) {
@@ -3397,12 +3581,15 @@ void ChatController::startWeb(const QJsonObject &call, const QString &name,
         m_webAnswer = true;
     } else {
         const QString raw = arguments.value(QStringLiteral("url")).toString();
-        const QString refusal = WebTools::checkUrl(raw);
+        // Адрес из checkUrl — уже кодированный (пробел в пути стал %20):
+        // в сеть уходит ровно то, что проверили, а не «как разберётся QUrl».
+        QString normalized;
+        const QString refusal = WebTools::checkUrl(raw, &normalized);
         if (!refusal.isEmpty()) {
             completeCallAsync(call, refusal, 0, false);
             return;
         }
-        url = QUrl(raw.trimmed());
+        url = QUrl(normalized);
         m_webAnswer = false;
     }
 
@@ -3447,15 +3634,15 @@ void ChatController::requestWeb(const QUrl &url, int hop)
             qInfo("[INFO] WEB timeout %s", qUtf8Printable(m_webUrl.toString()));
             abortWeb();
             finishWeb(QStringLiteral("таймаут %1 с: %2")
-                          .arg(WebTools::kFetchTimeoutMs / 1000)
+                          .arg(m_webTimeoutMs / 1000)
                           .arg(m_webUrl.toString()),
                       false);
         });
     }
     // Таймаут — на весь вызов, а не на каждый хоп: иначе пять редиректов
     // растянули бы шаг на пять раз по двадцать секунд.
-    if (!m_webTimeout->isActive())
-        m_webTimeout->start(WebTools::kFetchTimeoutMs);
+    if (m_webTimeoutMs > 0 && !m_webTimeout->isActive())
+        m_webTimeout->start(m_webTimeoutMs);
 
     m_webReply = m_network->get(request);
     QNetworkReply *reply = m_webReply;
@@ -3503,10 +3690,12 @@ void ChatController::handleWebReply(QNetworkReply *reply)
                       false);
             return;
         }
-        // toEncoded, а не toString: QUrl отдаёт query раскодированным, и «%20»
-        // в адресе редиректа становился пробелом — собранный нами же адрес
-        // получал отказ «url не разобрался» (checkUrl разбирает StrictMode).
-        const QString refusal = WebTools::checkUrl(QString::fromUtf8(next.toEncoded()));
+        // Проверяем и идём дальше по каноническому адресу (toEncoded):
+        // QUrl отдаёт query раскодированным, и «%20» в адресе редиректа
+        // становился пробелом — запрос ушёл бы по другому адресу, чем
+        // проверили (checkUrl теперь сам возвращает кодированный).
+        QString checked;
+        const QString refusal = WebTools::checkUrl(QString::fromUtf8(next.toEncoded()), &checked);
         if (!refusal.isEmpty()) {
             reply->deleteLater();
             finishWeb(QStringLiteral("редирект на запрещённый адрес (%1): %2")
@@ -3516,7 +3705,7 @@ void ChatController::handleWebReply(QNetworkReply *reply)
         }
         m_webBody.clear();
         reply->deleteLater();
-        requestWeb(next, m_webHop + 1);
+        requestWeb(QUrl(checked), m_webHop + 1);
         return;
     }
 
@@ -3687,6 +3876,12 @@ void ChatController::runNextCall()
         startReferences(call, arguments);
         return;
     }
+    if (name == QLatin1String("call_hierarchy")) {
+        // Обратный ход к find_references: не «кто это использует», а «кто это
+        // зовёт» — два ответа сервера подряд, как у rename.
+        startCallHierarchy(call, arguments);
+        return;
+    }
     if (name == QLatin1String("web_fetch") || name == QLatin1String("web_answer")) {
         // Сеть — свой асинхронный путь: QNetworkReply вместо QProcess, но
         // шаговый цикл продолжается так же, из finished (см. finishWeb).
@@ -3713,6 +3908,10 @@ void ChatController::postStep()
     request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
     if (!m_settings.apiKey.isEmpty())
         request.setRawHeader("Authorization", "Bearer " + m_settings.apiKey.toUtf8());
+
+    // Бюджет мог быть урезан окном модели — говорим об этом один раз за ход:
+    // иначе «Высокая» на модели с окном в 4К молча отвечает бюджетом 256.
+    noteClampedBudget();
 
     // Запрос ушёл — до ответа сервера ход именно «думает», сколько бы
     // инструментов ни было на предыдущих шагах.

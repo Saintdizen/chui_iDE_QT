@@ -92,6 +92,11 @@ public:
     // Быстрые правки к диагностике. Без объявленного codeActionProvider запрос
     // ушёл бы в пустоту, а агент принял бы молчание за «правок нет».
     bool supportsCodeActions() const { return m_codeActionProvider; }
+    // Иерархия вызовов: «кто это зовёт». Одного prepareCallHierarchy мало —
+    // сервер должен уметь и callHierarchy/incomingCalls, иначе второй запрос
+    // уйдёт в пустоту.
+    bool supportsCallHierarchy() const { return m_callHierarchyProvider; }
+    bool supportsIncomingCalls() const { return m_callHierarchyProvider && m_incomingCallsProvider; }
 
     // Документы. Путь — локальный файл; версия считается внутри клиента.
     void openDocument(const QString &path, const QString &text);
@@ -163,6 +168,11 @@ public:
     // или workspace/executeCommand (что объявил сервер).
     void requestApplyCodeAction(const QString &path, int line, int character,
                                 int index);
+    // «Кто это зовёт»: prepareCallHierarchy по позиции, затем
+    // callHierarchy/incomingCalls по первому найденному символу — два ответа
+    // сервера на один вызов. Ответ — сигналом callHierarchyResult(); у чужих
+    // звонков есть диапазон вызова, по нему видно, где именно зовут.
+    void requestCallHierarchy(const QString &path, int line, int character);
     // Диагностика по запросу (3.17): push приходит когда захочет сервер, а этот
     // запрос отвечает сразу после правки. Уходит previousResultId прошлого
     // ответа — на него сервер может ответить «unchanged» и не слать список.
@@ -238,6 +248,13 @@ public:
     // править файлы нечего (executeCommand вернул null).
     void codeActionEditResult(const QString &path, int line, int character,
                               const QVariantMap &edit);
+    // Иерархия вызовов: {available, message, item:{name, kindName, path,
+    // line, character}, calls:[{name, kindName, path, line, character,
+    // fromRanges:[{line, character, endLine, endCharacter}]}]}. available=false
+    // — сервер не умеет или символа в позиции нет, причина в message. Пустой
+    // calls — символ есть, но его никто не зовёт.
+    void callHierarchyResult(const QString &path, int line, int character,
+                             const QVariantMap &hierarchy);
     void message(const QString &text);
 
   private:
@@ -274,6 +291,8 @@ public:
     void handleRenameResponse(int id, const QJsonValue &result);
     void handleRangeFormattingResponse(int id, const QJsonValue &result);
     void handleCodeActionsResponse(int id, const QJsonValue &result);
+    void handleCallHierarchyPrepareResponse(int id, const QJsonValue &result);
+    void handleIncomingCallsResponse(int id, const QJsonValue &result);
     // Общий хвост применения действия: у resolved-действия и у ответа
     // workspace/executeCommand приходит один и тот же WorkspaceEdit.
     void handleCodeActionEditResponse(int id, const QString &method,
@@ -341,6 +360,12 @@ public:
     // нет).
     bool m_codeActionResolve = false;
     bool m_executeCommandProvider = false;
+    bool m_callHierarchyProvider = false;
+    bool m_incomingCallsProvider = false;
+    // Символ, про который спросили incomingCalls (по id запроса): сервер ждёт
+    // его обратно целиком в поле item, а взять его можно только из ответа на
+    // prepareCallHierarchy.
+    QHash<int, QJsonObject> m_callItems;
     // Последний набор действий по позиции (ключ — path, строка, колонка): по
     // нему requestApplyCodeAction берёт действие с нужным номером. Действие
     // целиком нужно, чтобы отправить его в resolve — там повторяют объект как

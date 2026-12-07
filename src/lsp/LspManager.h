@@ -61,6 +61,11 @@ public:
     // по этому ответу агент выбирает инструмент (find_references против
     // search_text), поэтому «не знаю» здесь говорить некому.
     bool supportsReferences(const QString &path);
+    // Иерархия вызовов: умеет ли сервер готовить символ и искать его вызовы.
+    // Два признака отдельно: сервер вправе уметь prepareCallHierarchy и не
+    // уметь incomingCalls (тогда «кто зовёт» честно недоступно).
+    bool supportsCallHierarchy(const QString &path);
+    bool supportsIncomingCalls(const QString &path);
     // Готовность сервера для файла: ready | starting | none. Агенту нужно
     // отличать «ещё поднимается» (вызов стоит повторить) от «сервера нет»
     // (идти в search_text): supportsReferences на оба ответит false.
@@ -85,6 +90,10 @@ public:
     // prepareDocument): иначе запрос молча уйдёт в пустоту. Ответ — сигналом
     // references(); места могут быть в файлах, которых сервер не открывал.
     void requestReferences(const QString &path, int line, int character);
+    // «Кто это зовёт»: prepareCallHierarchy + callHierarchy/incomingCalls двумя
+    // ответами сервера. Документ должен быть открыт (см. prepareDocument).
+    // Ответ — сигналом callHierarchy().
+    void requestCallHierarchy(const QString &path, int line, int character);
     // Автодополнение для того же места. Ответ — сигналом completion().
     void requestCompletion(const QString &path, int line, int character);
     // Подсказка параметров у каретки. Спрашивают только при объявленном
@@ -148,6 +157,11 @@ signals:
     // Ссылки: {path, line, character, endLine, endCharacter}. Пустой список —
     // сервер ответил «нигде не используется», а не промолчал.
     void references(const QString &path, int line, int character, const QVariantList &locations);
+    // Иерархия вызовов: {available, message, item, calls} — см.
+    // LspClient::callHierarchyResult. Пустой calls — символ есть, но его никто
+    // не зовёт; available=false — сервер не умеет, причина в message.
+    void callHierarchy(const QString &path, int line, int character,
+                       const QVariantMap &hierarchy);
     // Варианты автодополнения: {label, detail, kind, kindName, sortText,
     // filterText, newText, edit, additionalEdits} — уже в порядке выдачи.
     void completion(const QString &path, int line, int character, const QVariantList &items);

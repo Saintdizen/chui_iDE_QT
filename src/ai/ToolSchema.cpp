@@ -79,6 +79,15 @@ QJsonArray definitions(const QString &access)
                     {QStringLiteral("line"), intProperty(QStringLiteral("строка с 1"))},
                     {QStringLiteral("character"), intProperty(QStringLiteral("колонка с 1"))}},
         QJsonArray{QStringLiteral("path"), QStringLiteral("line")}));
+    // Обратный ход к find_references: «кто это зовёт» — дешевле search_text и
+    // точнее (языковой сервер знает вызовы, а не упоминания).
+    tools.append(makeTool(
+        QStringLiteral("call_hierarchy"),
+        QStringLiteral("Кто вызывает символ в позиции: имя вызывающего, путь и строка вызова."),
+        QJsonObject{{QStringLiteral("path"), pathProperty},
+                    {QStringLiteral("line"), intProperty(QStringLiteral("строка с 1"))},
+                    {QStringLiteral("character"), intProperty(QStringLiteral("колонка с 1"))}},
+        QJsonArray{QStringLiteral("path"), QStringLiteral("line")}));
     // Диагностика — тоже чтение: инструмент ничего не запускает, а срез модели
     // берётся после запроса к серверу (textDocument/diagnostic) — push после
     // правки агента приходит не всегда. Пустой path — весь проект.
@@ -238,8 +247,8 @@ QString rules(const QString &access)
         "Как работать инструментами: файл читай частями — сначала list_dir, file_skeleton "
         "или search_text, потом read_file с start_line/end_line (до 400 строк и 12 КБ за "
         "ответ; в конце ответа сказано, откуда продолжать). read_files — только обзор "
-        "по маске, полного текста оттуда не жди. «Кто использует» — find_references "
-        "(строка и колонка с 1), а не search_text.");
+        "по маске, полного текста оттуда не жди. «Кто использует» — find_references, "
+        "«кто зовёт» — call_hierarchy (строка и колонка с 1), а не search_text.");
     if (access == QLatin1String("full")) {
         text += QStringLiteral(
             " В edit_file find бери дословно из read_file (одно вхождение), base_sha1 — из "

@@ -29,6 +29,10 @@ struct AiSettings
     // главнее: visionManual = true — и сервер флаг больше не перекрывает.
     bool vision = false;
     bool visionManual = false;
+    // Модель, с которой человек включил размышления: «снял размышления» должен
+    // вести туда, откуда пришёл, а не в первый не-reasoning id из списка
+    // (раньше была именно эта потеря — с qwen2.5-coder:32b на deepseek-flash).
+    QString prevModel;
 
     static QString normalizeMode(const QString &value);
     static QString normalizeAccess(const QString &value);
@@ -37,6 +41,9 @@ struct AiSettings
     // Бюджет ответа под выбранную глубину; 0 — брать maxTokens из конфига.
     // Отдельного параметра «силы размышлений» у провайдеров нет: уровень
     // включает думающую модель (isReasoningModel) и задаёт ей бюджет.
+    // effortTokensFor — та же таблица по строке уровня: и интерфейсу, и
+    // окружению нужны цифры без созданного объекта настроек.
+    static int effortTokensFor(const QString &effort);
     int effortTokens() const;
 
     // Режим «размышлений» у провайдеров кодируется именем модели: у DeepSeek

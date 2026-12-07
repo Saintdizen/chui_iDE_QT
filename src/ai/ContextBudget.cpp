@@ -65,6 +65,21 @@ int percentOf(int tokens, int window)
     return int(qint64(tokens) * 100 / window);
 }
 
+int fitAnswerTokens(int asked, int window, int used)
+{
+    // 0 — «не навязывать»: max_tokens не шлётся вовсе (см. buildBody).
+    if (asked <= 0)
+        return 0;
+    // Окно неизвестно — спорить не с чем.
+    if (window <= 0)
+        return asked;
+    // Остаток окна после вопроса: ответ и размышления живут в том же окне.
+    // Минус — значит вопрос уже не влезает; тогда даём kMinAnswer и ждём, что
+    // сжатие (порог 75%) сработает на следующем шаге, а не 400 вместо ответа.
+    const int room = window - qMax(0, used);
+    return qBound(kMinAnswer, asked, qMax(kMinAnswer, room));
+}
+
 int windowForModel(const QString &model)
 {
     // Таблица по документации провайдеров (окно входа, токенов). Значения

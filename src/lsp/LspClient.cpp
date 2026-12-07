@@ -142,6 +142,60 @@ QString completionKindName(int kind)
     }
 }
 
+// Имена видов для SymbolKind — им пользуется иерархия вызовов (CallHierarchyItem
+// устроен как SymbolInformation: name + kind). Таблица не та же, что у
+// CompletionItemKind: номера в протоколе разные, и общая запутала бы оба места.
+QString symbolKindName(int kind)
+{
+    switch (kind) {
+    case 1:  return QStringLiteral("file");
+    case 2:  return QStringLiteral("module");
+    case 3:  return QStringLiteral("namespace");
+    case 4:  return QStringLiteral("package");
+    case 5:  return QStringLiteral("class");
+    case 6:  return QStringLiteral("method");
+    case 7:  return QStringLiteral("property");
+    case 8:  return QStringLiteral("field");
+    case 9:  return QStringLiteral("constructor");
+    case 10: return QStringLiteral("enum");
+    case 11: return QStringLiteral("interface");
+    case 12: return QStringLiteral("function");
+    case 13: return QStringLiteral("variable");
+    case 14: return QStringLiteral("constant");
+    case 22: return QStringLiteral("struct");
+    case 23: return QStringLiteral("event");
+    case 24: return QStringLiteral("operator");
+    case 25: return QStringLiteral("typeParameter");
+    default: return QStringLiteral("symbol");
+    }
+}
+
+// CallHierarchyItem → {name, kindName, detail, path, line, character}: путь и
+// позиция — те же координаты, что у definition (строки и колонки с нуля),
+// поэтому сводятся тем же правилом «uri + range.start».
+QVariantMap callHierarchyItemFrom(const QJsonObject &item)
+{
+    QVariantMap out;
+    out.insert(QStringLiteral("name"), item.value(QStringLiteral("name")).toString());
+    out.insert(QStringLiteral("kindName"),
+               symbolKindName(item.value(QStringLiteral("kind")).toInt()));
+    const QString detail = item.value(QStringLiteral("detail")).toString();
+    if (!detail.isEmpty())
+        out.insert(QStringLiteral("detail"), detail);
+    // selectionRange — где стоит само имя (range у части серверов шире: вся
+    // функция с телом), а агенту нужна строка с именем.
+    QJsonObject range = item.value(QStringLiteral("selectionRange")).toObject();
+    if (range.isEmpty())
+        range = item.value(QStringLiteral("range")).toObject();
+    const QJsonObject start = range.value(QStringLiteral("start")).toObject();
+    const QString path = QUrl(item.value(QStringLiteral("uri")).toString()).toLocalFile();
+    if (!path.isEmpty())
+        out.insert(QStringLiteral("path"), path);
+    out.insert(QStringLiteral("line"), start.value(QStringLiteral("line")).toInt());
+    out.insert(QStringLiteral("character"), start.value(QStringLiteral("character")).toInt());
+    return out;
+}
+
 // Сниппет ($1, ${2:имя}, ${3|a,b|}, экранирование) вставлять в текст нельзя:
 // в редакторе нет подстановки табуляторов, и в файл попали бы сами метки.
 // Оставляем только то, что читается как обычный текст: имя из ${1:имя},
@@ -1209,6 +1263,15 @@ void LspClient::sendCodeActionEdit(const QString &path, int line, int character,
     emit codeActionEditResult(path, line, character, out);
 }
 
+void LspClient::requestCallHierarchy(const QString &path, int line, int character)
+{
+    // Сервер, который не умеет ни того, ни другого, спрашивать нечего: молчание
+    // вернулось бы как «никто не зовёт», а это неправда.
+    if (!m_ready || !supportsCallHierarchy() || path.isEmpty() || !m_versions.contains(path))
+        return;
+    requestAtPosition(QStringLiteral("textDocument/prepareCallHierarchy"), path, line, character);
+}
+
 void LspClient::requestInlayHints(const QString &path, int startLine, int endLine)
 {
     if (!m_ready || path.isEmpty() || !m_versions.contains(path))
@@ -1415,6 +1478,22 @@ void LspClient::handleResponse(const QJsonObject &response)
                 emit codeActionEditResult(path, line, character, out);
             }
         }
+        // Отказ иерархии вызовов — тоже ответ: без него агент ждал бы сигнала,
+        // которого уже не будет, и шаг стоял бы до таймаута.
+        if (method == QLatin1String("textDocument/prepareCallHierarchy") ||
+            method == QLatin1String("callHierarchy/incomingCalls")) {
+            const QString path = m_requestPaths.take(id);
+            m_requestVersions.remove(id);
+            m_callItems.remove(id);
+            const QVariantMap context = m_requestContexts.take(id);
+            QVariantMap out;
+            out.insert(QStringLiteral("available"), false);
+            out.insert(QStringLiteral("message"),
+                       QStringLiteral("%1: %2").arg(
+                           method, error.value(QStringLiteral("message")).toString()));
+            emit callHierarchyResult(path, context.value(QStringLiteral("line")).toInt(),
+                                     context.value(QStringLiteral("character")).toInt(), out);
+        }
         return;
     }
 
@@ -1453,6 +1532,10 @@ void LspClient::handleResponse(const QJsonObject &response)
         handleRangeFormattingResponse(id, resultValue);
     } else if (method == QLatin1String("textDocument/codeAction")) {
         handleCodeActionsResponse(id, resultValue);
+    } else if (method == QLatin1String("textDocument/prepareCallHierarchy")) {
+        handleCallHierarchyPrepareResponse(id, resultValue);
+    } else if (method == QLatin1String("callHierarchy/incomingCalls")) {
+        handleIncomingCallsResponse(id, resultValue);
     } else if (method == QLatin1String("codeAction/resolve") ||
                method == QLatin1String("workspace/executeCommand")) {
         handleCodeActionEditResponse(id, method, resultValue);
@@ -1526,13 +1609,20 @@ void LspClient::handleInitializeResult(const QJsonObject &result)
     m_codeActionResolve = codeAction.toObject().value(QStringLiteral("resolveProvider")).toBool();
     m_executeCommandProvider =
         providerEnabled(capabilities.value(QStringLiteral("executeCommandProvider")));
+    // Иерархия вызовов: сам признак (у clangd — объект {"dynamicRegistration":true}),
+    // а incomingCalls — отдельным полем того же объекта: сервер вправе уметь
+    // готовить символ и не уметь искать звонки.
+    const QJsonValue callHierarchy = capabilities.value(QStringLiteral("callHierarchyProvider"));
+    m_callHierarchyProvider = providerEnabled(callHierarchy);
+    m_incomingCallsProvider =
+        callHierarchy.toObject().value(QStringLiteral("incomingCalls")).toBool(true);
 
     qInfo("[INFO] LSP %s sync=%s delta=%s refs=%d pullDiag=%d sig=%d inlay=%d "
-          "codeAction=%d resolve=%d exec=%d",
+          "codeAction=%d resolve=%d exec=%d callHier=%d",
           qUtf8Printable(m_config.languageId), m_syncKind == 2 ? "incremental" : "full",
           m_semanticDelta ? "yes" : "no", int(m_referencesProvider), int(m_pullDiagnostics),
           int(m_signatureHelpProvider), int(m_inlayHintProvider), int(m_codeActionProvider),
-          int(m_codeActionResolve), int(m_executeCommandProvider));
+          int(m_codeActionResolve), int(m_executeCommandProvider), int(m_callHierarchyProvider));
 }
 
 void LspClient::handleNotification(const QJsonObject &notification)
@@ -1927,6 +2017,116 @@ void LspClient::handleCodeActionsResponse(int id, const QJsonValue &result)
     qInfo("[INFO] LSP %s codeActions=%d file=%s", qUtf8Printable(m_config.languageId),
           int(items.size()), qUtf8Printable(QFileInfo(path).fileName()));
     emit codeActionsResult(path, line, character, items);
+}
+
+// Ответ на prepareCallHierarchy: сервер называет символ в позиции (или
+// несколько — перегрузки). Берём первый и сразу спрашиваем, кто его зовёт:
+// агенту нужен ответ «кто зовёт», а не промежуточный список символов.
+void LspClient::handleCallHierarchyPrepareResponse(int id, const QJsonValue &result)
+{
+    const QString path = m_requestPaths.take(id);
+    const bool fresh = responseIsFresh(id, path);
+    m_requestVersions.remove(id);
+    if (path.isEmpty() || !fresh)
+        return;
+    const QVariantMap context = m_requestContexts.take(id);
+    const int line = context.value(QStringLiteral("line")).toInt();
+    const int character = context.value(QStringLiteral("character")).toInt();
+
+    QJsonObject item;
+    if (result.isArray()) {
+        // Пустой массив — символа в позиции нет: сервер честно ответил, что
+        // спрашивать некого.
+        const QJsonArray items = result.toArray();
+        if (!items.isEmpty())
+            item = items.at(0).toObject();
+    } else if (result.isObject()) {
+        // Часть серверов отвечает одним item вместо массива.
+        item = result.toObject();
+    }
+
+    QVariantMap out;
+    if (item.value(QStringLiteral("name")).toString().isEmpty()) {
+        out.insert(QStringLiteral("available"), false);
+        out.insert(QStringLiteral("message"),
+                   QStringLiteral("в этой позиции символа нет: call_hierarchy спрашивает имя "
+                                  "под курсором (строка и колонка с 1)"));
+        emit callHierarchyResult(path, line, character, out);
+        return;
+    }
+    if (!supportsIncomingCalls()) {
+        out.insert(QStringLiteral("available"), false);
+        out.insert(QStringLiteral("message"),
+                   QStringLiteral("сервер умеет готовить символ, но не умеет искать вызовы "
+                                  "(callHierarchy/incomingCalls не объявлен)"));
+        emit callHierarchyResult(path, line, character, out);
+        return;
+    }
+
+    // Символ уходит серверу обратно целиком: в нём есть поля, которых мы не
+    // понимаем (data, tags), а сервер ищет вызовы именно по ним.
+    const int nextId = m_nextId++;
+    const QString method = QStringLiteral("callHierarchy/incomingCalls");
+    m_requests.insert(nextId, method);
+    m_requestPaths.insert(nextId, path);
+    m_requestVersions.insert(nextId, m_versions.value(path));
+    m_requestContexts.insert(nextId, QVariantMap{
+                                          {QStringLiteral("line"), line},
+                                          {QStringLiteral("character"), character},
+                                      });
+    m_callItems.insert(nextId, item);
+    QJsonObject params;
+    params.insert(QStringLiteral("item"), item);
+    sendRequest(method, params, nextId);
+}
+
+void LspClient::handleIncomingCallsResponse(int id, const QJsonValue &result)
+{
+    const QString path = m_requestPaths.take(id);
+    const bool fresh = responseIsFresh(id, path);
+    m_requestVersions.remove(id);
+    const QJsonObject item = m_callItems.take(id);
+    if (path.isEmpty() || !fresh)
+        return;
+    const QVariantMap context = m_requestContexts.take(id);
+    const int line = context.value(QStringLiteral("line")).toInt();
+    const int character = context.value(QStringLiteral("character")).toInt();
+
+    QVariantMap out;
+    out.insert(QStringLiteral("available"), true);
+    out.insert(QStringLiteral("item"), callHierarchyItemFrom(item));
+    QVariantList calls;
+    if (result.isArray()) {
+        for (const QJsonValue &entry : result.toArray()) {
+            const QJsonObject call = entry.toObject();
+            QVariantMap mapped = callHierarchyItemFrom(call.value(QStringLiteral("from")).toObject());
+            if (mapped.value(QStringLiteral("name")).toString().isEmpty())
+                continue;
+            // fromRanges — места внутри вызывающего файла, где стоит вызов.
+            // Один файл может звать символ несколько раз: без диапазонов агент
+            // пошёл бы читать весь файл.
+            QVariantList ranges;
+            for (const QJsonValue &rangeValue : call.value(QStringLiteral("fromRanges")).toArray()) {
+                const QJsonObject range = rangeValue.toObject();
+                const QJsonObject start = range.value(QStringLiteral("start")).toObject();
+                const QJsonObject end = range.value(QStringLiteral("end")).toObject();
+                ranges.append(QVariantMap{
+                    {QStringLiteral("line"), start.value(QStringLiteral("line")).toInt()},
+                    {QStringLiteral("character"), start.value(QStringLiteral("character")).toInt()},
+                    {QStringLiteral("endLine"), end.value(QStringLiteral("line")).toInt()},
+                    {QStringLiteral("endCharacter"),
+                     end.value(QStringLiteral("character")).toInt()},
+                });
+            }
+            if (!ranges.isEmpty())
+                mapped.insert(QStringLiteral("fromRanges"), ranges);
+            calls.append(mapped);
+        }
+    }
+    out.insert(QStringLiteral("calls"), calls);
+    qInfo("[INFO] LSP %s incomingCalls=%d file=%s", qUtf8Printable(m_config.languageId),
+          int(calls.size()), qUtf8Printable(QFileInfo(path).fileName()));
+    emit callHierarchyResult(path, line, character, out);
 }
 
 void LspClient::handleCodeActionEditResponse(int id, const QString &method,

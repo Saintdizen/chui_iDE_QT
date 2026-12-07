@@ -191,6 +191,8 @@ qt_add_executable(chui_ide
     src/app/ApplicationController.cpp
     src/app/ClipboardHelper.h
     src/app/ClipboardHelper.cpp
+    src/app/SystemIcons.h
+    src/app/SystemIcons.cpp
     src/document/CodeDocument.h
     src/document/CodeDocument.cpp
     src/document/DocumentModel.h

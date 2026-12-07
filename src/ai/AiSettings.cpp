@@ -57,6 +57,9 @@ AiSettings AiSettings::load()
     // значение ручным нельзя: save() писал vision всегда, и подстановка из
     // /models оказалась бы выключена у всех навсегда. По умолчанию false.
     settings.visionManual = ini.value(QStringLiteral("visionManual")).toBool();
+    // Прежняя модель до включения размышлений: без неё «снял уровень» уводит
+    // в первый не-reasoning id списка (см. setReasoning).
+    settings.prevModel = ini.value(QStringLiteral("prevModel")).toString();
     ini.endGroup();
 
     while (settings.baseUrl.endsWith(QLatin1Char('/')))
@@ -85,6 +88,7 @@ void AiSettings::save() const
     ini.setValue(QStringLiteral("density"), normalizeDensity(density));
     ini.setValue(QStringLiteral("vision"), vision);
     ini.setValue(QStringLiteral("visionManual"), visionManual);
+    ini.setValue(QStringLiteral("prevModel"), prevModel);
     ini.endGroup();
     ini.sync();
 
@@ -172,6 +176,21 @@ bool AiSettings::setReasoning(bool on, const QStringList &known)
     if (on == reasoning())
         return true;
 
+    if (on) {
+        // Включение: запоминаем модель, к которой человек вернётся, когда
+        // уровень снимет (её же сохраняем в ai.ini — prevModel).
+        if (!model.isEmpty() && !isReasoningModel(model))
+            prevModel = model;
+    } else if (!prevModel.isEmpty() && !isReasoningModel(prevModel)
+               && (known.isEmpty() || known.contains(prevModel))) {
+        // Выключение — туда, откуда пришли, а не в первый не-reasoning id:
+        // раньше здесь всегда оказывался deepseek-flash, даже если работали
+        // на qwen2.5-coder:32b. Модель, которой у провайдера больше нет
+        // (её нет в known), кандидатом не считается — иначе получили бы 400.
+        model = prevModel;
+        return true;
+    }
+
     for (const QString &id : known) {
         if (isReasoningModel(id) != on)
             continue;
@@ -219,7 +238,7 @@ QString AiSettings::normalizeDensity(const QString &value)
 
 // Отдельного параметра «глубины размышлений» в API нет: усилие задаёт лишь
 // потолок ответа. auto — не навязывать ничего, берём maxTokens из конфига.
-int AiSettings::effortTokens() const
+int AiSettings::effortTokensFor(const QString &effort)
 {
     if (effort == QStringLiteral("low"))
         return 1024;
@@ -228,4 +247,9 @@ int AiSettings::effortTokens() const
     if (effort == QStringLiteral("high"))
         return 8192;
     return 0;
+}
+
+int AiSettings::effortTokens() const
+{
+    return effortTokensFor(normalizeEffort(effort));
 }

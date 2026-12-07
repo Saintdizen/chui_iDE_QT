@@ -72,6 +72,7 @@
 #include <utility>
 #include <QTextLayout>
 #include <QQmlComponent>
+#include <QQmlContext>
 #include <QQmlEngine>
 #include <QQuickItem>
 #include <QQuickWindow>
@@ -3763,6 +3764,9 @@ struct FakeReplySpec
     QNetworkReply::NetworkError error = QNetworkReply::NoError;
     // Текст ошибки: то, что в настоящем ответе приходит от сервера/DNS.
     QString errorText = QStringLiteral("подмена транспорта: ошибка сети");
+    // Ответ, который не завершается никогда: так проверяется таймаут вызова без
+    // двадцати секунд ожидания.
+    bool hang = false;
 };
 
 class FakeReply : public QNetworkReply
@@ -3787,6 +3791,9 @@ public:
             setError(spec.error, spec.errorText);
             setErrorString(spec.errorText);
         }
+        // Зависший ответ: finished не придёт вовсе — вызов закроет таймаут.
+        if (spec.hang)
+            return;
         // finished — отложенно: контроллер успевает подключиться к сигналу.
         QMetaObject::invokeMethod(
             this,
@@ -3855,6 +3862,27 @@ void TestWebTools::checkUrlAllowsOnlyPublicHttp()
     QVERIFY(WebTools::checkUrl(QStringLiteral("https://doc.qt.io/qt-6/qurl.html")).isEmpty());
     QVERIFY(WebTools::checkUrl(QStringLiteral("http://example.com:80/a?b=1")).isEmpty());
     QVERIFY(WebTools::checkUrl(QStringLiteral("https://example.com./")).isEmpty());
+
+    // Пробел и не-ASCII в пути — обычное дело в том, что приносит модель:
+    // адрес не отвергается, а приводится к процентам, и в сеть уходит именно
+    // канонический вариант (что проверили — то и отправили).
+    QString normalized;
+    QVERIFY2(WebTools::checkUrl(QStringLiteral("https://ru.wikipedia.org/wiki/Qt (framework)"),
+                                &normalized)
+                 .isEmpty(),
+             qPrintable(normalized));
+    QCOMPARE(normalized, QStringLiteral("https://ru.wikipedia.org/wiki/Qt%20(framework)"));
+    QVERIFY(WebTools::checkUrl(QStringLiteral("https://example.com/путь?q=привет"), &normalized)
+                .isEmpty());
+    QVERIFY2(!normalized.contains(QLatin1Char(' ')), qPrintable(normalized));
+    // Фрагмент на сервер не уходит — и в каноническом адресе его нет.
+    QVERIFY(WebTools::checkUrl(QStringLiteral("https://example.com/a#top"), &normalized)
+                .isEmpty());
+    QCOMPARE(normalized, QStringLiteral("https://example.com/a"));
+    // Терпимый разбор проверки не смягчает: логин, порт и localhost — отказ.
+    QVERIFY(!WebTools::checkUrl(QStringLiteral("https://user:pass@example.com/a b")).isEmpty());
+    QVERIFY(!WebTools::checkUrl(QStringLiteral("http://example.com:22/a b")).isEmpty());
+    QVERIFY(!WebTools::checkUrl(QStringLiteral("http://localhost/a b")).isEmpty());
 
     // Не http(s): ftp, file и имя без схемы — отказ, а не «починю как получится».
     for (const QString &bad :
@@ -4021,12 +4049,13 @@ void TestToolSchema::accessGatesWriteTools()
     const QStringList full = toolNames(ToolSchema::definitions(QStringLiteral("full")));
     const QStringList ask = toolNames(ToolSchema::definitions(QStringLiteral("ask")));
     // Чтение и вопрос — при любом доступе; правка и запуск команд — только полные.
-    // find_references и diagnostics здесь же: первый только спрашивает сервер
-    // и читает строки, второй читает уже пришедшую модель.
+    // find_references, call_hierarchy и diagnostics здесь же: первые два только
+    // спрашивают сервер и читают строки, третий читает уже пришедшую модель.
     for (const QString &name :
          {QStringLiteral("list_dir"), QStringLiteral("read_file"), QStringLiteral("file_skeleton"),
           QStringLiteral("search_text"), QStringLiteral("read_files"),
-          QStringLiteral("find_references"), QStringLiteral("diagnostics"),
+          QStringLiteral("find_references"), QStringLiteral("call_hierarchy"),
+          QStringLiteral("diagnostics"),
           QStringLiteral("test_command"), QStringLiteral("git_diff"), QStringLiteral("ask_user")}) {
         QVERIFY2(full.contains(name), qPrintable(name));
         QVERIFY2(ask.contains(name), qPrintable(name));
@@ -4095,10 +4124,12 @@ void TestToolSchema::schemaAndRulesFitBudget()
           ruleTokens, tokens + ruleTokens);
     QVERIFY(!rules.isEmpty());
     QVERIFY(tokens > 0);
-    // Цифры — замер по 17 инструментам: 1556 + 329 = 1885, запас небольшой.
-    QVERIFY2(tokens <= 1570, qPrintable(QStringLiteral("схема %1 токенов").arg(tokens)));
+    // Цифры — замер по 18 инструментам: `call_hierarchy` добавил ~97 токенов
+    // (1653 + 329 = 1982). Дальше каждый новый инструмент — повод переписать
+    // существующее описание, а не поднять потолок молча.
+    QVERIFY2(tokens <= 1670, qPrintable(QStringLiteral("схема %1 токенов").arg(tokens)));
     QVERIFY2(ruleTokens <= 340, qPrintable(QStringLiteral("правила %1 токенов").arg(ruleTokens)));
-    QVERIFY2(tokens + ruleTokens <= 1900,
+    QVERIFY2(tokens + ruleTokens <= 2000,
              qPrintable(QStringLiteral("вместе %1 токенов").arg(tokens + ruleTokens)));
 
     // Доступ без правки — схема короче: описаний записи в ней нет.
@@ -4156,8 +4187,13 @@ struct ChatFixture
 
     // contextTokens — окно модели в токенах (CHUI_AI_CONTEXT_TOKENS): маленькое
     // окно позволяет проверить автосжатие на нескольких сообщениях.
+    // fetchTimeoutSeconds — таймаут сети (CHUI_AI_FETCH_TIMEOUT): без него тест
+    // таймаута шёл бы настоящие двадцать секунд. webCalls — бюджет сети на ход
+    // (CHUI_AI_WEB_CALLS).
     explicit ChatFixture(const QByteArray &promptTimeoutSeconds = QByteArray(),
-                         const QByteArray &contextTokens = QByteArray())
+                         const QByteArray &contextTokens = QByteArray(),
+                         const QByteArray &fetchTimeoutSeconds = QByteArray(),
+                         const QByteArray &webCalls = QByteArray())
     {
         qputenv("CHUI_AI_INI", QFile::encodeName(config.filePath(QStringLiteral("ai.ini"))));
         // Окружение не должно подсовывать ключ и базу помимо теста.
@@ -4174,6 +4210,15 @@ struct ChatFixture
             qunsetenv("CHUI_AI_CONTEXT_TOKENS");
         else
             qputenv("CHUI_AI_CONTEXT_TOKENS", contextTokens);
+        // Сеть: таймаут вызова и бюджет вызовов на ход — тоже из окружения.
+        if (fetchTimeoutSeconds.isNull())
+            qunsetenv("CHUI_AI_FETCH_TIMEOUT");
+        else
+            qputenv("CHUI_AI_FETCH_TIMEOUT", fetchTimeoutSeconds);
+        if (webCalls.isNull())
+            qunsetenv("CHUI_AI_WEB_CALLS");
+        else
+            qputenv("CHUI_AI_WEB_CALLS", webCalls);
 
         chat = std::make_unique<ChatController>();
         chat->setTransport(&network);
@@ -4256,23 +4301,31 @@ private slots:
     void renameSymbolWritesFiles();
     void renameSymbolRefusesWhenServerSaysNo();
     void codeActionListsThenApplies();
+    void callHierarchyFindsCallers();
     void editFileFormatsThroughServer();
     void diagnosticsReachModel();
     void diagnosticsPullsFromServer();
     void webAnswerReachesModel();
     void webFetchReturnsPageText();
+    void webFetchEncodesPathWithSpace();
     void webFetchKeepsHttpError();
     void webFetchFollowsRedirectByHand();
     void webFetchFollowsEncodedRedirect();
     void webFetchRefusesPrivateRedirect();
     void webFetchCapsBody();
     void webFetchReportsNetworkError();
+    void webFetchTimesOut();
+    void webFetchStopsAtTurnBudget();
     void webAnswerReportsBrokenJson();
     void webNeedsFullAccess();
     void autoCompactsOverBudget();
     void compactNowSummarizesHistory();
     void toolRulesTravelInSystem();
     void effortSelectsReasoningModel();
+    void reasoningRemembersPreviousModel();
+    void effortBudgetClampsToWindow();
+    void clampedBudgetNoteRepeatsEachTurn();
+    void levelResetSpeaksWords();
 };
 
 // Вопрос — пауза шага: busy = false, второй запрос не уходит, карточка ждёт.
@@ -4923,6 +4976,63 @@ void TestChatController::codeActionListsThenApplies()
     qunsetenv("CHUI_LSP_INI");
 }
 
+// call_hierarchy — «кто это зовёт»: обратный ход к find_references. Заглушка
+// отдаёт один вызывающий символ с двумя местами вызова; в карточке должны быть
+// имя символа, имя вызывающего и строка ВЫЗОВА (из fromRanges), а не строка
+// объявления вызывающего.
+void TestChatController::callHierarchyFindsCallers()
+{
+    ChatFixture f;
+    const QString a = f.project.filePath(QStringLiteral("call.qml"));
+    QVERIFY(writeFile(f.project, QStringLiteral("call.qml"),
+                      QByteArrayLiteral("function foo() {}\nfunction caller() {\n"))
+            == a);
+
+    QTemporaryDir lspDir;
+    QVERIFY(lspDir.isValid());
+    qputenv("CHUI_LSP_INI", QFile::encodeName(lspDir.filePath(QStringLiteral("lsp.ini"))));
+    qputenv("CHUI_LSP_STUB", QByteArrayLiteral("1"));
+    qputenv("CHUI_LSP_QML", QCoreApplication::applicationFilePath().toUtf8());
+
+    LspManager manager;
+    manager.setProjectRoot(f.project.path());
+    f.chat->setLsp(&manager);
+    QVERIFY(manager.prepareDocument(a));
+    QTRY_VERIFY_WITH_TIMEOUT(manager.supportsCallHierarchy(a), 10000);
+
+    f.network.replies = {
+        chatReply(QString(),
+                  {toolCall(QStringLiteral("call_hier"), QStringLiteral("call_hierarchy"),
+                            QJsonObject{{QStringLiteral("path"), QStringLiteral("call.qml")},
+                                        {QStringLiteral("line"), 1},
+                                        {QStringLiteral("character"), 10}})}),
+        chatReply(QStringLiteral("готово"))};
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("кто зовёт foo")}});
+    QTRY_VERIFY_WITH_TIMEOUT(!f.chat->busy(), 30000);
+
+    const QJsonObject message =
+        findMessage(f.lastMessages(), QStringLiteral("tool"), QStringLiteral("call_hier"));
+    const QString text = message.value(QStringLiteral("content")).toString();
+    QVERIFY2(text.contains(QStringLiteral("символ: foo (function)")), qPrintable(text));
+    QVERIFY2(text.contains(QStringLiteral("вызовов: 1")), qPrintable(text));
+    QVERIFY2(text.contains(QStringLiteral("bar")), qPrintable(text));
+    // Строка 6 (с 1) — место вызова из fromRanges; строка 2 было бы объявление.
+    QVERIFY2(text.contains(QStringLiteral("call.qml:6")), qPrintable(text));
+    QVERIFY2(text.contains(QStringLiteral("зовёт 2 раз")), qPrintable(text));
+
+    const int row = lastToolRow(*f.chat);
+    QVERIFY(row >= 0);
+    QCOMPARE(f.role(row, ChatController::ToolNameRole).toString(),
+             QStringLiteral("call_hierarchy"));
+    QCOMPARE(f.role(row, ChatController::ToolOkRole).toBool(), true);
+
+    manager.stopAll();
+    f.chat->setLsp(nullptr);
+    qunsetenv("CHUI_LSP_STUB");
+    qunsetenv("CHUI_LSP_QML");
+    qunsetenv("CHUI_LSP_INI");
+}
+
 // diagnostics — срез модели в UI-потоке: запроса к серверу нет, ошибки уже
 // пришли push-ом. Проверяется, что до модели дошли строки, а не голая «нет»,
 // и что отбор по файлу работает.
@@ -5134,6 +5244,32 @@ void TestChatController::webFetchReturnsPageText()
     // запрос шага, третий — продолжение шага после инструмента).
     QCOMPARE(f.network.urls.size(), 3);
     QCOMPARE(f.network.urls.at(1).toString(), QStringLiteral("https://example.com/a"));
+}
+
+// Ссылка с пробелом в пути («…/Qt (framework)») доходит до сервера: раньше
+// строгий разбор адреса отвергал её до запроса. В сеть уходит канонический
+// адрес с %20 — тот же, который проверили (checkUrl отдаёт его наружу).
+void TestChatController::webFetchEncodesPathWithSpace()
+{
+    ChatFixture f;
+    FakeReplySpec page{QStringLiteral("<html><body><p>страница</p></body></html>")};
+    page.contentType = QStringLiteral("text/html");
+    f.network.replies = {
+        chatReply(QString(), {toolCall(QStringLiteral("call_fetch"), QStringLiteral("web_fetch"),
+                                       QJsonObject{{QStringLiteral("url"),
+                                                    QStringLiteral("https://example.com/Qt (framework)")}})}),
+        page, chatReply(QStringLiteral("готово"))};
+
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("открой страницу")}});
+    QTRY_VERIFY_WITH_TIMEOUT(!f.chat->busy(), 15000);
+
+    const int row = lastToolRow(*f.chat);
+    QVERIFY(row >= 0);
+    QCOMPARE(f.role(row, ChatController::ToolOkRole).toBool(), true);
+    QCOMPARE(f.network.urls.size(), 3);
+    // Сравниваем кодированный вид: QUrl::toString() пробел раскодирует.
+    QCOMPARE(QString::fromUtf8(f.network.urls.at(1).toEncoded()),
+             QStringLiteral("https://example.com/Qt%20(framework)"));
 }
 
 // Страница с 404 — всё ещё текст для модели, но зелёной карточка быть не должна.
@@ -5367,6 +5503,80 @@ void TestChatController::webNeedsFullAccess()
     QCOMPARE(f.network.urls.size(), 2);
 }
 
+// Таймаут закрывает вызов, а не шаг: ответа нет вовсе, а ход доходит до ответа
+// модели. Секунда вместо двадцати — через CHUI_AI_FETCH_TIMEOUT (ChatFixture).
+void TestChatController::webFetchTimesOut()
+{
+    ChatFixture f(QByteArray(), QByteArray(), QByteArrayLiteral("1"));
+    FakeReplySpec stuck;
+    stuck.hang = true; // finished не придёт вовсе
+    f.network.replies = {
+        chatReply(QString(), {toolCall(QStringLiteral("call_fetch"), QStringLiteral("web_fetch"),
+                                       QJsonObject{{QStringLiteral("url"),
+                                                    QStringLiteral("https://example.com/slow")}})}),
+        stuck, chatReply(QStringLiteral("готово"))};
+
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("открой страницу")}});
+    QTRY_VERIFY_WITH_TIMEOUT(!f.chat->busy(), 15000);
+
+    const int row = lastToolRow(*f.chat);
+    QVERIFY(row >= 0);
+    QCOMPARE(f.role(row, ChatController::ToolOkRole).toBool(), false);
+    const QString card = f.role(row, ChatController::TextRole).toString();
+    QVERIFY2(card.contains(QStringLiteral("таймаут 1 с")), qPrintable(card));
+
+    // Шаг продолжился: GET ушёл, а после таймаута модель получила вывод вызова.
+    QCOMPARE(f.network.urls.size(), 3);
+    QCOMPARE(f.network.urls.at(1).toString(), QStringLiteral("https://example.com/slow"));
+    QVERIFY(findMessage(f.lastMessages(), QStringLiteral("tool"), QStringLiteral("call_fetch"))
+                .value(QStringLiteral("content"))
+                .toString()
+                .contains(QStringLiteral("таймаут")));
+}
+
+// Бюджет сети на ход: вызов сверх него получает отказ, а шаг идёт дальше — у
+// модели уже есть первая страница, и замирать шагу незачем.
+void TestChatController::webFetchStopsAtTurnBudget()
+{
+    ChatFixture f(QByteArray(), QByteArray(), QByteArray(), QByteArrayLiteral("1"));
+    FakeReplySpec page{QStringLiteral("<p>Первая страница</p>")};
+    page.contentType = QStringLiteral("text/html");
+    f.network.replies = {
+        chatReply(QString(),
+                  {toolCall(QStringLiteral("call_one"), QStringLiteral("web_fetch"),
+                            QJsonObject{{QStringLiteral("url"),
+                                         QStringLiteral("https://example.com/one")}}),
+                   toolCall(QStringLiteral("call_two"), QStringLiteral("web_fetch"),
+                            QJsonObject{{QStringLiteral("url"),
+                                         QStringLiteral("https://example.com/two")}})}),
+        page, chatReply(QStringLiteral("готово"))};
+
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("открой две")}});
+    QTRY_VERIFY_WITH_TIMEOUT(!f.chat->busy(), 15000);
+
+    QVector<int> cards;
+    for (int row = 0; row < f.chat->rowCount(); ++row) {
+        if (f.role(row, ChatController::KindRole).toString() == QLatin1String("tool"))
+            cards.append(row);
+    }
+    QCOMPARE(cards.size(), 2);
+
+    // Первый вызов дошёл до страницы, второй — нет: отказ по бюджету.
+    QCOMPARE(f.role(cards.at(0), ChatController::ToolOkRole).toBool(), true);
+    QVERIFY2(f.role(cards.at(0), ChatController::TextRole)
+                 .toString()
+                 .contains(QStringLiteral("Первая страница")),
+             qPrintable(f.role(cards.at(0), ChatController::TextRole).toString()));
+    QCOMPARE(f.role(cards.at(1), ChatController::ToolOkRole).toBool(), false);
+    const QString refused = f.role(cards.at(1), ChatController::TextRole).toString();
+    QVERIFY2(refused.contains(QStringLiteral("бюджет сети на ход исчерпан")), qPrintable(refused));
+    QVERIFY2(refused.contains(QStringLiteral("1 вызовов из 1")), qPrintable(refused));
+
+    // Второго GET не было: шаг, первая страница, продолжение шага.
+    QCOMPARE(f.network.urls.size(), 3);
+    QCOMPARE(f.network.urls.at(1).toString(), QStringLiteral("https://example.com/one"));
+}
+
 // Автосжатие: ход ушёл за порог окна — перед следующим шагом старые сообщения
 // заменяются сводкой модели. Сводка заказывается тем же /chat/completions,
 // поэтому в очереди ответов выглядит как обычный ответ.
@@ -5586,6 +5796,174 @@ void TestChatController::effortSelectsReasoningModel()
     f.chat->setModelName(QStringLiteral("deepseek-flash"));
     QCOMPARE(f.chat->modelName(), QStringLiteral("deepseek-flash"));
     QCOMPARE(f.chat->effort(), QStringLiteral("auto"));
+}
+
+// «Снял размышления» ведёт туда, откуда пришёл: прежняя модель живёт в ai.ini
+// (prevModel), а не берётся первым не-reasoning id из списка — так с
+// qwen2.5-coder:32b человек оказывался на deepseek-flash.
+void TestChatController::reasoningRemembersPreviousModel()
+{
+    QTemporaryDir config;
+    const QByteArray savedIni = qgetenv("CHUI_AI_INI");
+    qputenv("CHUI_AI_INI", QFile::encodeName(config.filePath(QStringLiteral("ai.ini"))));
+
+    const QStringList known{QStringLiteral("deepseek-flash"),
+                            QStringLiteral("qwen2.5-coder:32b"),
+                            QStringLiteral("deepseek-v4-pro")};
+    AiSettings settings;
+    settings.model = QStringLiteral("qwen2.5-coder:32b");
+    QVERIFY(settings.setReasoning(true, known));
+    QCOMPARE(settings.model, QStringLiteral("deepseek-v4-pro"));
+    QCOMPARE(settings.prevModel, QStringLiteral("qwen2.5-coder:32b"));
+
+    // Выключили — вернулись на свою модель, а не на первый не-reasoning id
+    // списка (им был бы deepseek-flash).
+    QVERIFY(settings.setReasoning(false, known));
+    QCOMPARE(settings.model, QStringLiteral("qwen2.5-coder:32b"));
+
+    // prevModel переживает перезапуск: он в ai.ini, а не только в памяти.
+    QVERIFY(settings.setReasoning(true, known));
+    settings.save();
+    AiSettings reloaded = AiSettings::load();
+    QCOMPARE(reloaded.prevModel, QStringLiteral("qwen2.5-coder:32b"));
+    QVERIFY(reloaded.reasoning());
+    QVERIFY(reloaded.setReasoning(false, known));
+    QCOMPARE(reloaded.model, QStringLiteral("qwen2.5-coder:32b"));
+
+    // Модели, которой у провайдера больше нет, в кандидаты не берём: иначе
+    // получили бы 400 от сервера вместо ответа.
+    AiSettings gone;
+    gone.model = QStringLiteral("deepseek-v4-pro");
+    gone.prevModel = QStringLiteral("qwen2.5-coder:32b");
+    QVERIFY(gone.setReasoning(false, {QStringLiteral("deepseek-flash")}));
+    QCOMPARE(gone.model, QStringLiteral("deepseek-flash"));
+
+    if (savedIni.isEmpty())
+        qunsetenv("CHUI_AI_INI");
+    else
+        qputenv("CHUI_AI_INI", savedIni);
+}
+
+// Бюджет уровня не спорит с окном модели: «Высокая» на модели с окном в 4К
+// раньше слала max_tokens=8192 и получала отказ сервера — шаг падал молча.
+// Цифры подсказки пилюли считаются той же функцией, что и запрос.
+void TestChatController::effortBudgetClampsToWindow()
+{
+    // «Авто» — не навязывать ничего, окно неизвестно — не урезать, а остаток
+    // окна — это и есть потолок ответа.
+    QCOMPARE(ContextBudget::fitAnswerTokens(0, 4096, 1000), 0);
+    QCOMPARE(ContextBudget::fitAnswerTokens(8192, 0, 0), 8192);
+    QCOMPARE(ContextBudget::fitAnswerTokens(1024, 8192, 1000), 1024);
+    QCOMPARE(ContextBudget::fitAnswerTokens(8192, 8192, 1000), 7192);
+    QCOMPARE(ContextBudget::fitAnswerTokens(8192, 4096, 1000), 3096);
+    // Вопрос уже не влезает — минимум, а не отрицательный потолок.
+    QCOMPARE(ContextBudget::fitAnswerTokens(8192, 4096, 5000), ContextBudget::kMinAnswer);
+
+    // Большое окно — цифры подсказки те же, что в таблице уровней.
+    ChatFixture wide;
+    QCOMPARE(wide.chat->effortBudgetText(), QStringLiteral("1024 / 4096 / 8192 ток."));
+
+    // Окно в 4К: те же уровни, но потолок урезан окном — и в подсказке, и в запросе.
+    ChatFixture narrow(QByteArray(), QByteArrayLiteral("4096"));
+    const QString hint = narrow.chat->effortBudgetText();
+    QVERIFY2(!hint.contains(QStringLiteral("8192")), qPrintable(hint));
+    QVERIFY2(hint.endsWith(QStringLiteral(" ток.")), qPrintable(hint));
+
+    narrow.chat->setModelName(QStringLiteral("deepseek-flash"));
+    narrow.chat->setEffort(QStringLiteral("high"));
+    QCOMPARE(narrow.chat->modelName(), QStringLiteral("deepseek-v4-pro"));
+    narrow.network.replies = {chatReply(QStringLiteral("готово"))};
+    narrow.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("привет")}});
+    QTRY_VERIFY_WITH_TIMEOUT(!narrow.chat->busy(), 15000);
+
+    const int sent = narrow.lastRequest().value(QStringLiteral("max_tokens")).toInt();
+    QVERIFY2(sent < 8192, qPrintable(QString::number(sent)));
+    QVERIFY2(sent >= ContextBudget::kMinAnswer, qPrintable(QString::number(sent)));
+    // Об урезании сказано человеку: молча «Высокая» отвечала бы бюджетом 256.
+    QVERIFY2(narrow.chat->settingsNote().contains(QStringLiteral("бюджет ответа урезан")),
+             qPrintable(narrow.chat->settingsNote()));
+}
+
+// Заметка об урезанном окном бюджете — один раз за ход, но в новом ходу снова:
+// иначе после первого же вопроса «Высокая» навсегда теряла бы объяснение
+// (флаг m_budgetNoteShown сбрасывается в beginTurn, а не живёт у сессии).
+void TestChatController::clampedBudgetNoteRepeatsEachTurn()
+{
+    ChatFixture narrow(QByteArray(), QByteArrayLiteral("4096"));
+    narrow.chat->setModelName(QStringLiteral("deepseek-flash"));
+    narrow.chat->setEffort(QStringLiteral("high"));
+
+    narrow.network.replies = {chatReply(QStringLiteral("готово"))};
+    narrow.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("привет")}});
+    QTRY_VERIFY_WITH_TIMEOUT(!narrow.chat->busy(), 15000);
+    const QString first = narrow.chat->settingsNote();
+    QVERIFY2(first.contains(QStringLiteral("бюджет ответа урезан")), qPrintable(first));
+    // В заметке — цифры: сколько попросили и сколько осталось.
+    QVERIFY2(first.contains(QStringLiteral("вместо 8192 ток.")), qPrintable(first));
+
+    // Второй ход: заметку убираем руками — новый ход обязан сказать снова.
+    narrow.chat->setSettingsNote(QString());
+    narrow.network.replies = {chatReply(QStringLiteral("и снова готово"))};
+    narrow.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("ещё раз")}});
+    QTRY_VERIFY_WITH_TIMEOUT(!narrow.chat->busy(), 15000);
+    QVERIFY2(narrow.chat->settingsNote().contains(QStringLiteral("бюджет ответа урезан")),
+             qPrintable(narrow.chat->settingsNote()));
+
+    // Широкое окно и бюджет в пределах него: заметки нет вовсе.
+    ChatFixture wide;
+    wide.chat->setModelName(QStringLiteral("deepseek-flash"));
+    wide.chat->setEffort(QStringLiteral("high"));
+    wide.network.replies = {chatReply(QStringLiteral("готово"))};
+    wide.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("привет")}});
+    QTRY_VERIFY_WITH_TIMEOUT(!wide.chat->busy(), 15000);
+    QVERIFY2(!wide.chat->settingsNote().contains(QStringLiteral("бюджет ответа урезан")),
+             qPrintable(wide.chat->settingsNote()));
+}
+
+// Сброс уровня не молчит: при загрузке (CHUI_AI_EFFORT=high и быстрая модель)
+// и при сохранении настроек с быстрой моделью человек видит причину в
+// settingsNote — иначе он ищет настройку, которой уже нет.
+void TestChatController::levelResetSpeaksWords()
+{
+    QTemporaryDir config;
+    const QByteArray savedIni = qgetenv("CHUI_AI_INI");
+    const QByteArray savedModel = qgetenv("CHUI_AI_MODEL");
+    const QByteArray savedEffort = qgetenv("CHUI_AI_EFFORT");
+    qputenv("CHUI_AI_INI", QFile::encodeName(config.filePath(QStringLiteral("ai.ini"))));
+    qputenv("CHUI_AI_MODEL", QByteArrayLiteral("deepseek-flash"));
+    qputenv("CHUI_AI_EFFORT", QByteArrayLiteral("high"));
+    {
+        ChatController chat;
+        QCOMPARE(chat.effort(), QStringLiteral("auto"));
+        QVERIFY2(chat.settingsNote().contains(QStringLiteral("уровень размышлений сброшен")),
+                 qPrintable(chat.settingsNote()));
+    }
+
+    // Тот же сброс при сохранении настроек: шторка выбрала быструю модель —
+    // уровень гаснет, и об этом сказано.
+    {
+        ChatFixture f;
+        f.chat->setEffort(QStringLiteral("high"));
+        QCOMPARE(f.chat->effort(), QStringLiteral("high"));
+        f.chat->applySettings(QStringLiteral("test-key"), QStringLiteral("http://127.0.0.1:9"),
+                              QStringLiteral("deepseek-flash"), 0, -1);
+        QCOMPARE(f.chat->effort(), QStringLiteral("auto"));
+        QVERIFY2(f.chat->settingsNote().contains(QStringLiteral("уровень размышлений сброшен")),
+                 qPrintable(f.chat->settingsNote()));
+    }
+
+    if (savedIni.isEmpty())
+        qunsetenv("CHUI_AI_INI");
+    else
+        qputenv("CHUI_AI_INI", savedIni);
+    if (savedModel.isEmpty())
+        qunsetenv("CHUI_AI_MODEL");
+    else
+        qputenv("CHUI_AI_MODEL", savedModel);
+    if (savedEffort.isEmpty())
+        qunsetenv("CHUI_AI_EFFORT");
+    else
+        qputenv("CHUI_AI_EFFORT", savedEffort);
 }
 
 // ── ask_user: вёрстка карточки вопроса ───────────────────────────────────────
@@ -6776,6 +7154,10 @@ int runStubLspServer()
             capabilities.insert(QStringLiteral("documentRangeFormattingProvider"), true);
             // Без codeActionProvider агент даже не спросил бы быстрых правок.
             capabilities.insert(QStringLiteral("codeActionProvider"), true);
+            // Иерархия вызовов — объектом, как у clangd: клиент обязан понять
+            // и такую форму, а incomingCalls без него не спросит.
+            capabilities.insert(QStringLiteral("callHierarchyProvider"),
+                                QJsonObject{{QStringLiteral("incomingCalls"), true}});
             QJsonObject result;
             result.insert(QStringLiteral("capabilities"), capabilities);
             QJsonObject response;
@@ -7034,6 +7416,78 @@ int runStubLspServer()
             response.insert(QStringLiteral("jsonrpc"), QStringLiteral("2.0"));
             response.insert(QStringLiteral("id"), id);
             response.insert(QStringLiteral("result"), QJsonArray{typeHint, parameterHint});
+            send(response);
+        } else if (method == QLatin1String("textDocument/prepareCallHierarchy")) {
+            // Символ в позиции — функция foo. range и selectionRange разные, как
+            // у настоящих серверов: агент должен взять позицию ИМЕНИ.
+            auto rangeAt = [](int line, int from, int to) {
+                QJsonObject start;
+                start.insert(QStringLiteral("line"), line);
+                start.insert(QStringLiteral("character"), from);
+                QJsonObject end;
+                end.insert(QStringLiteral("line"), line);
+                end.insert(QStringLiteral("character"), to);
+                QJsonObject range;
+                range.insert(QStringLiteral("start"), start);
+                range.insert(QStringLiteral("end"), end);
+                return range;
+            };
+            const QJsonObject position = message.value(QStringLiteral("params"))
+                                             .toObject()
+                                             .value(QStringLiteral("position"))
+                                             .toObject();
+            QJsonObject item;
+            item.insert(QStringLiteral("name"), QStringLiteral("foo"));
+            item.insert(QStringLiteral("kind"), 12); // function
+            item.insert(QStringLiteral("uri"), pendingUri);
+            item.insert(QStringLiteral("range"), rangeAt(0, 0, 40));
+            item.insert(QStringLiteral("selectionRange"),
+                        rangeAt(position.value(QStringLiteral("line")).toInt(),
+                                position.value(QStringLiteral("character")).toInt(),
+                                position.value(QStringLiteral("character")).toInt() + 3));
+            QJsonObject response;
+            response.insert(QStringLiteral("jsonrpc"), QStringLiteral("2.0"));
+            response.insert(QStringLiteral("id"), id);
+            response.insert(QStringLiteral("result"), QJsonArray{item});
+            send(response);
+        } else if (method == QLatin1String("callHierarchy/incomingCalls")) {
+            // Символ обязан вернуться тем же: иначе сервер его не узнает.
+            const QJsonObject item = message.value(QStringLiteral("params"))
+                                         .toObject()
+                                         .value(QStringLiteral("item"))
+                                         .toObject();
+            QJsonArray calls;
+            if (item.value(QStringLiteral("name")).toString() == QLatin1String("foo")) {
+                auto rangeAt = [](int line, int from, int to) {
+                    QJsonObject start;
+                    start.insert(QStringLiteral("line"), line);
+                    start.insert(QStringLiteral("character"), from);
+                    QJsonObject end;
+                    end.insert(QStringLiteral("line"), line);
+                    end.insert(QStringLiteral("character"), to);
+                    QJsonObject range;
+                    range.insert(QStringLiteral("start"), start);
+                    range.insert(QStringLiteral("end"), end);
+                    return range;
+                };
+                // Вызывающий символ объявлен на строке 2, а зовёт foo дважды:
+                // строки вызова — из fromRanges, а не из позиции символа.
+                QJsonObject from;
+                from.insert(QStringLiteral("name"), QStringLiteral("bar"));
+                from.insert(QStringLiteral("kind"), 12);
+                from.insert(QStringLiteral("uri"), pendingUri);
+                from.insert(QStringLiteral("range"), rangeAt(1, 0, 30));
+                from.insert(QStringLiteral("selectionRange"), rangeAt(1, 4, 7));
+                QJsonObject call;
+                call.insert(QStringLiteral("from"), from);
+                call.insert(QStringLiteral("fromRanges"),
+                            QJsonArray{rangeAt(5, 4, 7), rangeAt(9, 2, 5)});
+                calls.append(call);
+            }
+            QJsonObject response;
+            response.insert(QStringLiteral("jsonrpc"), QStringLiteral("2.0"));
+            response.insert(QStringLiteral("id"), id);
+            response.insert(QStringLiteral("result"), calls);
             send(response);
         } else if (method == QLatin1String("textDocument/prepareRename")) {
             // Колонка 99 — «здесь переименовать нельзя»: ровно так (result:
@@ -9542,6 +9996,140 @@ void TestNodeRunner::runsFile()
     QVERIFY(!runner.running());
 }
 
+// ── Окно настроек: разделы ───────────────────────────────────────────────────
+// Проверяется на тех же qml-файлах, что в приложении, и на настоящем окне
+// (offscreen): Popup без окна не открывается, а сброс раздела живёт в onOpened,
+// поэтому без открытия его не увидеть. Что смотрим: openSection (его зовут
+// хуки отладочных снимков) открывает нужный раздел, обычное открытие — всегда
+// первый, а стрелки и Tab листают список (раньше по нему ходили только мышью).
+namespace {
+struct SettingsWindow
+{
+    QQmlEngine engine;
+    QQuickWindow window;
+    QObject *dialog = nullptr;
+    QVariantList sections;
+
+    bool open()
+    {
+        // В приложении `controller` — контекстное свойство движка (главный
+        // контроллер приложения, см. main.cpp). Здесь контроллера нет, но имя
+        // должно существовать: страницы разделов зовут его через тернарник,
+        // и без имени QML пишет ReferenceError вместо пустого раздела.
+        engine.rootContext()->setContextProperty(QStringLiteral("controller"), QVariant());
+        QQmlComponent component(&engine);
+        component.setData(QByteArrayLiteral("import QtQuick\n"
+                                           "import ChuiIde\n"
+                                           "Item {\n"
+                                           "    width: 900; height: 700\n"
+                                           "    SettingsDialog { objectName: \"settingsDialog\" }\n"
+                                           "}\n"),
+                          QUrl());
+        QQuickItem *root = qobject_cast<QQuickItem *>(component.create());
+        if (!root) {
+            qWarning("SettingsDialog: %s", qUtf8Printable(component.errorString()));
+            return false;
+        }
+        root->setParentItem(window.contentItem());
+        dialog = root->findChild<QObject *>(QStringLiteral("settingsDialog"));
+        if (!dialog) {
+            qWarning("SettingsDialog: окно не создалось");
+            return false;
+        }
+        sections = dialog->property("sections").toList();
+        window.resize(900, 700);
+        window.show();
+        QCoreApplication::processEvents();
+        return true;
+    }
+
+    int currentSection() const { return dialog->property("currentSection").toInt(); }
+
+    // Ключ выбранного раздела: именно его видят снаружи (снимки, отладка).
+    QString currentKey() const
+    {
+        const int index = currentSection();
+        if (index < 0 || index >= sections.size())
+            return QString();
+        return sections.at(index).toMap().value(QStringLiteral("key")).toString();
+    }
+
+    bool openSection(const QString &key)
+    {
+        const bool ok = QMetaObject::invokeMethod(dialog, "openSection",
+                                                 Q_ARG(QVariant, key));
+        QCoreApplication::processEvents();
+        return ok;
+    }
+};
+} // namespace
+
+class TestSettingsDialog : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void opensOnRequestedSection();
+    void plainOpenStartsAtFirstSection();
+    void keyboardWalksSections();
+};
+
+void TestSettingsDialog::opensOnRequestedSection()
+{
+    SettingsWindow window;
+    QVERIFY(window.open());
+    QCOMPARE(window.sections.size(), 3);
+    QCOMPARE(window.currentKey(), QStringLiteral("lsp"));
+
+    // Хуки снимков зовут именно так: openSection(key) — и нужный раздел виден
+    // сразу, без кликов. Неизвестный ключ — не ошибка, а первый раздел.
+    QVERIFY(window.openSection(QStringLiteral("ai")));
+    QCOMPARE(window.currentKey(), QStringLiteral("ai"));
+    QVERIFY(window.openSection(QStringLiteral("python")));
+    QCOMPARE(window.currentKey(), QStringLiteral("python"));
+    QVERIFY(window.openSection(QStringLiteral("нет-такого")));
+    QCOMPARE(window.currentKey(), QStringLiteral("lsp"));
+}
+
+void TestSettingsDialog::plainOpenStartsAtFirstSection()
+{
+    SettingsWindow window;
+    QVERIFY(window.open());
+    QVERIFY(window.openSection(QStringLiteral("ai")));
+    QCOMPARE(window.currentKey(), QStringLiteral("ai"));
+
+    // Закрыли на AI и открыли заново через «Настройки…»/Ctrl+, (просто open):
+    // окно показывает первый раздел, а не тот, на котором его закрыли.
+    QVERIFY(QMetaObject::invokeMethod(window.dialog, "close"));
+    QCoreApplication::processEvents();
+    QVERIFY(QMetaObject::invokeMethod(window.dialog, "open"));
+    QCoreApplication::processEvents();
+    QCOMPARE(window.currentKey(), QStringLiteral("lsp"));
+}
+
+void TestSettingsDialog::keyboardWalksSections()
+{
+    SettingsWindow window;
+    QVERIFY(window.open());
+    QVERIFY(QMetaObject::invokeMethod(window.dialog, "open"));
+    QCoreApplication::processEvents();
+    QCOMPARE(window.currentKey(), QStringLiteral("lsp"));
+
+    // Стрелки и Tab листают разделы, за края список не выходит.
+    QTest::keyClick(&window.window, Qt::Key_Down);
+    QCOMPARE(window.currentKey(), QStringLiteral("python"));
+    QTest::keyClick(&window.window, Qt::Key_Down);
+    QCOMPARE(window.currentKey(), QStringLiteral("ai"));
+    QTest::keyClick(&window.window, Qt::Key_Down);
+    QCOMPARE(window.currentKey(), QStringLiteral("ai"));
+    QTest::keyClick(&window.window, Qt::Key_Up);
+    QCOMPARE(window.currentKey(), QStringLiteral("python"));
+    QTest::keyClick(&window.window, Qt::Key_Tab);
+    QCOMPARE(window.currentKey(), QStringLiteral("ai"));
+    QTest::keyClick(&window.window, Qt::Key_Backtab);
+    QCOMPARE(window.currentKey(), QStringLiteral("python"));
+}
+
 int main(int argc, char **argv)
 {
     // Заглушка языкового сервера: тест сам себя перезапускает в этом режиме,
@@ -9674,6 +10262,10 @@ int main(int argc, char **argv)
     {
         TestPill pill;
         failed += QTest::qExec(&pill, argc, argv);
+    }
+    {
+        TestSettingsDialog settingsDialog;
+        failed += QTest::qExec(&settingsDialog, argc, argv);
     }
     {
         TestProjectPath paths;

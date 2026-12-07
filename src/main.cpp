@@ -16,6 +16,7 @@
 #include "ai/AiSettings.h"
 #include "ai/ChatController.h"
 #include "app/ApplicationController.h"
+#include "app/SystemIcons.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -79,6 +80,9 @@ int main(int argc, char *argv[])
 
     QQmlApplicationEngine engine;
     engine.rootContext()->setContextProperty(QStringLiteral("controller"), &controller);
+
+    // Значки кнопок окна — из темы иконок системы (image://themeicon/…).
+    SystemIcons::install(&engine);
 
     // Окно frameless задаётся здесь, а не только в QML: на Wayland (KWin)
     // Qt.FramelessWindowHint из QML теряется — композитор рисует серверные

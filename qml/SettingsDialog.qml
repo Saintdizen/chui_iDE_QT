@@ -26,6 +26,10 @@ AppDialog {
         { key: "ai", title: qsTr("AI") }
     ]
     property int currentSection: 0
+    // Раздел задан снаружи (openSection)? Обычное открытие («Настройки…»,
+    // Ctrl+,) показывает первый раздел, а не тот, на котором окно закрыли
+    // в прошлый раз: Ctrl+, из гамбургера раньше приземлялся куда попало.
+    property bool sectionPicked: false
 
     // Битый JSON в initializationOptions не даёт сохранить окно целиком:
     // сервер ответил бы отказом initialize, и разбираться пришлось бы по stderr.
@@ -33,18 +37,33 @@ AppDialog {
 
     // Открыть окно на разделе key; неизвестный ключ — на первом.
     function openSection(key) {
+        sectionPicked = true
+        selectSection(0)
         for (let i = 0; i < sections.length; ++i) {
             if (sections[i].key === key) {
-                currentSection = i
+                selectSection(i)
                 break
             }
         }
         open()
     }
 
+    // Смена раздела по индексу с зажимом по краям: стрелками и Tab листать
+    // удобнее, чем мышью, и за пределы списка они не выходят.
+    function selectSection(index) {
+        currentSection = Math.max(0, Math.min(sections.length - 1, index))
+    }
+
     // Черновики перечитываются при каждом открытии: настройки могли поменять
     // руками (env, соседний экземпляр) или прошлой сессией.
     onOpened: {
+        // Без openSection(key) — всегда первый раздел (см. sectionPicked).
+        if (!sectionPicked)
+            selectSection(0)
+        sectionPicked = false
+        // Клавиатура должна работать сразу: список разделов — единственное,
+        // что в окне листается стрелками и Tab (см. Keys ниже).
+        contentItem.forceActiveFocus()
         lspPage.reload()
         pythonPage.reload()
         aiPage.reload()
@@ -59,7 +78,15 @@ AppDialog {
     }
 
     contentItem: RowLayout {
+        focus: true
         spacing: 12
+
+        // Стрелки и Tab листают разделы: раньше по ним ходили только мышью
+        // (у строки был TapHandler), а Tab уходил в никуда.
+        Keys.onUpPressed: dialog.selectSection(dialog.currentSection - 1)
+        Keys.onDownPressed: dialog.selectSection(dialog.currentSection + 1)
+        Keys.onTabPressed: dialog.selectSection(dialog.currentSection + 1)
+        Keys.onBacktabPressed: dialog.selectSection(dialog.currentSection - 1)
 
         // —— Список разделов ——
         Rectangle {

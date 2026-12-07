@@ -110,6 +110,12 @@ constexpr int kReferenceLineLimit = 200;
 // Повторные места на одной строке схлопываются, лишние — честной подписью.
 QString formatReferences(const QString &root, const QVariantList &locations);
 
+// Вывод call_hierarchy («кто это зовёт»): шапка символа и по строке на
+// вызывающего — «имя — путь:строка», где строка взята из fromRanges сервера
+// (у самого вызывающего символа позиция — его объявление, а не место вызова).
+// Список режется тем же kReferenceLimit: дальше модель не читает, а шаг дорожает.
+QString formatCallHierarchy(const QString &root, const QVariantMap &hierarchy);
+
 // Сколько строк диагностики отдаёт инструмент `diagnostics` и сколько символов
 // сообщения. Потолки те же по смыслу, что у references: после двадцатой
 // ошибки шаг дорожает, а текст ошибок компилятора бывает на полэкрана.

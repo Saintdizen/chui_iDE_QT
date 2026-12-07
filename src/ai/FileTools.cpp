@@ -537,6 +537,67 @@ QString formatReferences(const QString &root, const QVariantList &locations)
     return out.join(QLatin1Char('\n'));
 }
 
+QString formatCallHierarchy(const QString &root, const QVariantMap &hierarchy)
+{
+    if (!hierarchy.value(QStringLiteral("available")).toBool()) {
+        const QString message = hierarchy.value(QStringLiteral("message")).toString();
+        return message.isEmpty() ? QStringLiteral("иерархии вызовов нет") : message;
+    }
+    // Путь — от корня проекта, как у references; вне корня (системный
+    // заголовок) — полный, иначе «../../usr/include/...» ничего не говорит.
+    const auto place = [&root](const QString &path, int line) {
+        QString name = QDir(root).relativeFilePath(path);
+        if (name.startsWith(QLatin1String("../")) || QDir::isAbsolutePath(name))
+            name = path;
+        return QStringLiteral("%1:%2").arg(name).arg(line + 1); // строки LSP — с нуля
+    };
+
+    const QVariantMap item = hierarchy.value(QStringLiteral("item")).toMap();
+    const QString name = item.value(QStringLiteral("name")).toString();
+    const QString kind = item.value(QStringLiteral("kindName")).toString();
+    QString head = kind.isEmpty() ? name : QStringLiteral("%1 (%2)").arg(name, kind);
+    if (!item.value(QStringLiteral("path")).toString().isEmpty()) {
+        head += QStringLiteral(" — ")
+                + place(item.value(QStringLiteral("path")).toString(),
+                        item.value(QStringLiteral("line")).toInt());
+    }
+    QStringList out{QStringLiteral("символ: ") + head};
+
+    const QVariantList calls = hierarchy.value(QStringLiteral("calls")).toList();
+    if (calls.isEmpty()) {
+        out.append(QStringLiteral("вызовов нет: символ нигде не зовут"));
+        return out.join(QLatin1Char('\n'));
+    }
+    out.append(QStringLiteral("вызовов: %1").arg(calls.size()));
+    int shown = 0;
+    for (const QVariant &value : calls) {
+        if (shown >= kReferenceLimit)
+            break;
+        const QVariantMap call = value.toMap();
+        const QVariantList ranges = call.value(QStringLiteral("fromRanges")).toList();
+        // Место вызова берём из fromRanges: position самого вызывающего символа
+        // указывает на его объявление, а модели нужна строка, где зовут.
+        int line = call.value(QStringLiteral("line")).toInt();
+        if (!ranges.isEmpty())
+            line = ranges.first().toMap().value(QStringLiteral("line")).toInt();
+        QString entry = call.value(QStringLiteral("name")).toString();
+        if (!call.value(QStringLiteral("path")).toString().isEmpty())
+            entry += QStringLiteral(" — ") + place(call.value(QStringLiteral("path")).toString(), line);
+        else if (ranges.isEmpty())
+            entry += QStringLiteral(" — место вызова сервер не назвал");
+        if (ranges.size() > 1)
+            entry += QStringLiteral(" (зовёт %1 раз)").arg(ranges.size());
+        out.append(QStringLiteral("- ") + entry);
+        ++shown;
+    }
+    if (calls.size() > shown) {
+        out.append(QStringLiteral("… ещё %1: показаны первые %2")
+                       .arg(calls.size() - shown)
+                       .arg(kReferenceLimit));
+    }
+    return out.join(QLatin1Char('\n'));
+}
+
 QString formatDiagnostics(const QString &root, const QString &filterPath,
                           const QVariantList &items)
 {

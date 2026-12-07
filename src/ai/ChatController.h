@@ -60,6 +60,10 @@ class ChatController : public QAbstractListModel
     Q_PROPERTY(QString mode READ mode WRITE setMode NOTIFY settingsChanged)
     Q_PROPERTY(QString access READ access WRITE setAccess NOTIFY settingsChanged)
     Q_PROPERTY(QString effort READ effort WRITE setEffort NOTIFY settingsChanged)
+    // Цифры бюджета уровней для подсказки пилюли («1024 / 4096 / 8192 ток.») —
+    // считаются в C++ по той же таблице AiSettings::effortTokens, что и запрос,
+    // и с учётом окна модели: зашитые в QML цифры при правке таблицы соврут.
+    Q_PROPERTY(QString effortBudgetText READ effortBudgetText NOTIFY settingsChanged)
     // Плотность ленты чата: compact | balanced | detailed. Живёт в модели,
     // а не в QML: от неё зависят и делегаты, и то, как раскрываются карточки.
     Q_PROPERTY(QString density READ density WRITE setDensity NOTIFY settingsChanged)
@@ -201,6 +205,9 @@ public:
     bool reasoningAvailable() const;
     // Первая reasoning-модель провайдера (пусто — такой нет).
     QString reasoningModel() const;
+    // «1024 / 4096 / 8192 ток.» — бюджеты уровней после клампа по окну модели
+    // (см. ContextBudget::fitAnswerTokens).
+    QString effortBudgetText() const;
     // Правило «модель думает» для QML: шторка настроек и значки композера
     // спрашивают его, а не держат свои регулярки (расходились на o3-mini).
     Q_INVOKABLE bool isReasoningModel(const QString &id) const;
@@ -356,7 +363,9 @@ private:
     // Уровень размышлений существует только у думающей модели: при смене на
     // быструю он возвращается в «Авто» — иначе пилюля обещала бы глубину,
     // которой у выбранной модели нет.
-    void normalizeEffortForModel();
+    // Сброс уровня при быстрой модели; true — сброс случился (о нём говорим
+    // в settingsNote, иначе человек не понимает, почему уровня нет).
+    bool normalizeEffortForModel();
     // Контекст хода одним блоком: активный файл, вложения, упоминания.
     // Собирается здесь, а не в QML: существование и размер файла проверяет C++.
     QString contextBlock(const QVariantMap &payload) const;
@@ -462,6 +471,11 @@ private:
     void timeoutPullDiagnostics();
     void finishReferences(const QString &path, int line, int character,
                           const QVariantList &locations);
+    // call_hierarchy — «кто это зовёт»: два ответа сервера (prepareCallHierarchy,
+    // incomingCalls), своим путём по той же причине, что у find_references.
+    void startCallHierarchy(const QJsonObject &call, const QJsonObject &arguments);
+    void finishCallHierarchy(const QString &path, int line, int character,
+                             const QVariantMap &hierarchy);
     // rename_symbol: три шага — prepareRename (можно ли и какое слово имя),
     // rename (правки по проекту) и запись этих правок в пуле агента.
     void startRename(const QJsonObject &call, const QJsonObject &arguments);
@@ -535,6 +549,13 @@ private:
     // Учитывает вывод инструмента для замера по usage (лог BUDGET):
     // сколько байт и токенов реально ушло модели за текущий шаг.
     void noteToolOutput(const QString &name, const QString &content);
+    // Потолок ответа для запроса: уровень размышлений или maxTokens, урезанные
+    // по окну модели (ContextBudget::fitAnswerTokens). Нужен buildBody и
+    // подсказке пилюли: они обязаны считать одинаково.
+    int responseBudget() const;
+    // Сказать в settingsNote, что окно модели урезало бюджет ответа (один раз
+    // за ход): молча урезанная «Высокая» — это обман пилюли.
+    void noteClampedBudget();
     // Пустая строка — команду запускать можно, иначе причина отказа.
     // trusted — команда собрана инструментом (`git_diff`), а не моделью:
     // политика доступа её не касается, проверка на sudo остаётся.
@@ -644,6 +665,16 @@ private:
     // идут строго по очереди.
     QNetworkReply *m_webReply = nullptr;
     QTimer *m_webTimeout = nullptr;
+    // Таймаут одного сетевого вызова: WebTools::kFetchTimeoutMs, окружение
+    // CHUI_AI_FETCH_TIMEOUT (секунды) перекрывает; 0 — не взводить таймер.
+    int m_webTimeoutMs = 0;
+    // Бюджет сети на ход: сколько вызовов отпущено (kFetchCallsPerTurn,
+    // CHUI_AI_WEB_CALLS перекрывает) и сколько уже потрачено. Кончился —
+    // вызов получает отказ, а шаг идёт дальше по уже прочитанному.
+    int m_webCallBudget = 0;
+    int m_webCalls = 0;
+    // Об урезанном бюджете ответа уже сказали в этом ходу (сброс в beginTurn).
+    bool m_budgetNoteShown = false;
     QJsonObject m_webCall;
     QByteArray m_webBody;
     QUrl m_webUrl; // адрес текущего запроса (уже после редиректов)
@@ -671,6 +702,12 @@ private:
     int m_refLine = 0;
     int m_refCharacter = 0;
     quint64 m_refSeq = 0; // поколение вызова: «стоп» и новый ход его сдвигают
+    // call_hierarchy: ожидание двух ответов сервера; поля те же, что у ссылок.
+    QJsonObject m_callCall;
+    QString m_callPath;
+    int m_callLine = 0;
+    int m_callCharacter = 0;
+    quint64 m_callSeq = 0;
     // rename_symbol: вызов ждёт два ответа сервера подряд, поэтому состояние
     // живёт между ними. m_renamePrepared отличает ответ rename от prepareRename.
     // Форматирование после правки: вызов ждёт ответа сервера не дольше
