@@ -144,7 +144,7 @@ Island {
 
         Rectangle {
             anchors.fill: parent
-            radius: 4
+            radius: Theme.radius
             color: headerHover.hovered ? Theme.control : "transparent"
         }
         Text {
@@ -200,7 +200,7 @@ Island {
                         anchors.fill: parent
                         anchors.topMargin: 3
                         anchors.bottomMargin: 3
-                        radius: 6
+                        radius: Theme.radiusLarge
                         color: current || tabMouse.containsMouse ? Theme.control
                                                                 : "transparent"
                     }

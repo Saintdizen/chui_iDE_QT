@@ -65,7 +65,7 @@ Island {
 
         Rectangle {
             anchors.fill: parent
-            radius: 4
+            radius: Theme.radius
             color: headerHover.hovered ? Theme.control : "transparent"
         }
         Text {
@@ -175,7 +175,7 @@ Island {
                 Rectangle {
                     Layout.preferredWidth: 6
                     Layout.preferredHeight: 6
-                    radius: 3
+                    radius: width / 2
                     color: rowItem.severityColor
                 }
 

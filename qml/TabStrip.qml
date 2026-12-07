@@ -43,7 +43,7 @@ Rectangle {
                 anchors.fill: parent
                 anchors.topMargin: 3
                 anchors.bottomMargin: 3
-                radius: 6
+                radius: Theme.radiusLarge
                 color: current || tabMouse.containsMouse ? Theme.control
                                                        : "transparent"
             }
@@ -122,7 +122,7 @@ Rectangle {
 
         background: Rectangle {
             color: Theme.surface
-            radius: 10
+            radius: Theme.popupRadius
             border.color: Theme.border
         }
 

@@ -1162,7 +1162,7 @@ CodeEditorItem {
             y: place.y - fl.contentY
             width: inlayLabel.implicitWidth + 6
             height: inlayLabel.implicitHeight + 2
-            radius: 3
+            radius: Theme.radiusSmall
             // Тип и параметр разными цветами: типы — постоянный шум, имена
             // параметров — подсказка при чтении вызова.
             color: modelData.kindName === "parameter" ? Theme.hover : Theme.control
@@ -1263,7 +1263,7 @@ CodeEditorItem {
         // Две строки: поиск и замена. Высота следует за содержимым, а не
         // константа — иначе вторая строка вылезала бы за рамку.
         height: 40 + (replaceRow.visible ? 36 : 0)
-        radius: 6
+        radius: Theme.radiusLarge
         color: Theme.surfacePopup
         border.color: Theme.border
         border.width: 1

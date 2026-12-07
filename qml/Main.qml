@@ -196,7 +196,7 @@ ApplicationWindow {
 
                 Rectangle {
                     anchors.fill: parent
-                    radius: 4
+                    radius: Theme.radius
                     color: menuButton.active ? Theme.background : "transparent"
                 }
 
@@ -209,7 +209,7 @@ ApplicationWindow {
                         Rectangle {
                             width: 14
                             height: 2
-                            radius: 1
+                            radius: height / 2
                             color: menuButton.active ? Theme.text : Theme.textDim
                         }
                     }
@@ -590,7 +590,7 @@ ApplicationWindow {
         background: Rectangle {
             color: Theme.surfacePopup
             border.color: Theme.border
-            radius: 8
+            radius: Theme.popupRadius
         }
 
         contentItem: Column {
@@ -807,7 +807,7 @@ ApplicationWindow {
                 anchors.centerIn: parent
                 width: parent.width * 0.25
                 height: 2
-                radius: 1
+                radius: height / 2
                 color: Theme.accent
                 opacity: SplitHandle.hovered || SplitHandle.pressed ? 0.9 : 0
                 Behavior on opacity { NumberAnimation { duration: 120 } }
@@ -841,7 +841,7 @@ ApplicationWindow {
                         anchors.centerIn: parent
                         width: 2
                         height: parent.height * 0.25
-                        radius: 1
+                        radius: width / 2
                         color: Theme.accent
                         opacity: SplitHandle.hovered || SplitHandle.pressed ? 0.9 : 0
                         Behavior on opacity { NumberAnimation { duration: 120 } }

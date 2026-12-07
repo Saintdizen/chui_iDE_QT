@@ -85,7 +85,7 @@ Rectangle {
                         verticalAlignment: Text.AlignVCenter
                     }
                     background: Rectangle {
-                        radius: Theme.radius - 1
+                        radius: Theme.radiusSmall
                         color: clearButton.hovered ? Theme.control : "transparent"
                     }
                 }

@@ -47,7 +47,7 @@ Island {
 
         Rectangle {
             anchors.fill: parent
-            radius: 4
+            radius: Theme.radius
             color: headerButton.accent && headerButton.enabledButton ? Theme.accent
                                                                     : (headerHover.hovered ? Theme.control : "transparent")
             opacity: headerButton.enabledButton ? 1 : 0.4
@@ -170,7 +170,7 @@ Island {
                 anchors.fill: parent
                 anchors.leftMargin: 6
                 anchors.rightMargin: 6
-                radius: 4
+                radius: Theme.radius
                 color: failureHover.hovered ? Theme.control : "transparent"
             }
             Text {

@@ -375,7 +375,7 @@ Island {
 
         implicitWidth: chip.image ? 64 : chipRow.implicitWidth + 16
         implicitHeight: chip.image ? 64 : 22
-        radius: 6
+        radius: Theme.radiusLarge
         color: Theme.control
         border.width: chip.image ? 1 : 0
         border.color: Theme.border
@@ -407,7 +407,7 @@ Island {
             visible: chip.image
             width: 14
             height: 14
-            radius: 7
+            radius: width / 2
             anchors.top: parent.top
             anchors.right: parent.right
             anchors.margins: 2
@@ -1219,7 +1219,7 @@ Island {
                                             y: 1
                                             width: 2
                                             height: Math.max(0, blockColumn.implicitHeight - 2)
-                                            radius: 1
+                                            radius: width / 2
                                             color: Theme.accent
                                             opacity: 0.55
                                         }
@@ -1336,7 +1336,7 @@ Island {
                                                                            clipped ? clippedHeight
                                                                                    : codeInner.implicitHeight)
                                                                   + 2 * Theme.chatCardPadding : 0
-                                                radius: 4
+                                                radius: Theme.radius
                                                 color: Theme.codeBlockBackground
                                                 border.width: 1
                                                 border.color: Theme.border
@@ -1484,7 +1484,8 @@ Island {
                 anchors.bottomMargin: 6
                 width: jumpRow.implicitWidth + 20
                 height: 28
-                radius: 14
+                // Пилюля: то же правило, что у Pill — радиус от высоты.
+                radius: height / 2
                 visible: !log.autoScroll && log.count > 0
                 color: jumpMouse.containsMouse ? Theme.accentFill : Theme.surfacePopup
                 border.width: 1
@@ -1549,14 +1550,21 @@ Island {
 
         // ── Композер ──────────────────────────────────────────────────
         // Плавающая карточка: строка состояния, вложения, поле, пилюли и
-        // отправка. Глубину даёт мягкая тень; рамки нет вовсе — ни постоянной,
-        // ни по фокусу: кольцо акцента превращало карточку в поле формы.
+        // отправка. Глубину даёт мягкая тень, а обводка — та же тонкая
+        // ступень Theme.border, что и у островков: карточка читается той же
+        // деталью, что и панели. Кольца акцента по фокусу нет — оно
+        // превращало карточку в поле формы.
         Rectangle {
             id: composerCard
             Layout.fillWidth: true
             Layout.preferredHeight: composerColumn.implicitHeight + 16
-            radius: 14
-            color: Theme.surfacePopup
+            radius: Theme.popupRadius
+            // Фон — как у окна, а не попап-ступень: карточка не «выступает»
+            // светлым пятном на панели чата.
+            color: Theme.background
+            // Обводка как у Island: 1 px по Theme.border.
+            border.width: 1
+            border.color: Theme.border
 
             // Тень: тёмный ореол на 2 px шире карточки. Отдельный слой, а не
             // MultiEffect: тот держит сцену в FBO на каждый кадр.
@@ -1837,7 +1845,7 @@ Island {
                         Layout.alignment: Qt.AlignVCenter
                         implicitWidth: 22
                         implicitHeight: 22
-                        radius: 6
+                        radius: Theme.radiusLarge
                         color: attachHover.hovered ? Theme.controlHover : "transparent"
                         border.width: 1
                         border.color: Theme.border
@@ -1870,7 +1878,7 @@ Island {
                         // высоты читается как одна полоса управления.
                         implicitWidth: 22
                         implicitHeight: 22
-                        radius: 6
+                        radius: Theme.radiusLarge
                         color: !ChatController.busy
                                ? (sendMouse.containsMouse ? Qt.lighter(Theme.accent, 1.15)
                                                           : Theme.accent)
@@ -1995,7 +2003,7 @@ Island {
                 y: -height - 6
                 width: composerCard.width - 16
                 height: Math.min(panel.suggestItems.length, 6) * 26 + 8
-                radius: 8
+                radius: Theme.popupRadius
                 color: Theme.surfacePopup
                 border.width: 1
                 border.color: Theme.border
@@ -2017,7 +2025,7 @@ Island {
 
                         width: suggestList.width
                         height: 26
-                        radius: 4
+                        radius: Theme.radius
                         color: index === panel.suggestIndex ? Theme.control
                                : (rowHover.hovered ? Theme.hover : "transparent")
 
