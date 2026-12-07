@@ -6,7 +6,7 @@ Rectangle {
     id: strip
     // Табы живут в шапке островка, но по цвету сливаются с телом редактора.
     color: Theme.islandBg
-    implicitHeight: 28
+    implicitHeight: Theme.headerHeight
     // Полоса табов — это шапка островка: её верхние углы повторяют дугу
     // островка, иначе фон табов закрашивает скругление.
     topLeftRadius: Theme.islandRadius - 1
@@ -19,6 +19,9 @@ Rectangle {
     ListView {
         id: tabList
         anchors.fill: parent
+        // Отступ полосы от левого края островка — как у чипа сверху (3 px):
+        // первая вкладка не липнет к скруглению шапки.
+        anchors.leftMargin: 3
         orientation: ListView.Horizontal
         clip: true
         spacing: 4
@@ -28,31 +31,34 @@ Rectangle {
         delegate: Item {
             readonly property bool current: strip.controller ? strip.controller.activeIndex === index : false
 
-            // Ширина по тексту: зазор до крестика постоянный и маленький.
-            width: Math.max(58, label.implicitWidth + 32)
+            // Ширина по тексту, как у чипа композера: подпись не шире 150,
+            // поля по 8 px и зазор 6 px до крестика.
+            width: Math.max(58, Math.min(label.implicitWidth, 150) + 32)
             height: strip.height
 
-            // Вкладка — пилюля: скругление по всей высоте, без обводки.
+            // Вкладка — чип композера: скругление 6, заливка Theme.control
+            // у активной и под курсором, без обводки.
             Rectangle {
                 id: pill
                 anchors.fill: parent
                 anchors.topMargin: 3
                 anchors.bottomMargin: 3
-                radius: height / 2
-                color: current ? Theme.surface
-                               : (tabMouse.containsMouse ? Theme.surface : "transparent")
+                radius: 6
+                color: current || tabMouse.containsMouse ? Theme.control
+                                                       : "transparent"
             }
 
             Text {
                 id: label
                 anchors.left: parent.left
-                anchors.leftMargin: 10
+                anchors.leftMargin: 8
                 anchors.verticalCenter: parent.verticalCenter
-                width: parent.width - 28
+                width: parent.width - 32
                 elide: Text.ElideMiddle
                 text: model.fileName ? (model.modified ? "\u2022 " + model.fileName : model.fileName) : ""
-                color: current ? Theme.text : Theme.textDim
-                font.pixelSize: Theme.fontSize
+                color: current ? Theme.text : Theme.textSecondary
+                font.family: Theme.uiFont
+                font.pixelSize: 11
             }
 
             MouseArea {
@@ -65,16 +71,20 @@ Rectangle {
                 }
             }
 
+            // Крестик как у чипа: 12 px, гаснет до textTertiary и светлеет
+            // до Theme.text под своим курсором.
             Text {
                 anchors.right: parent.right
                 anchors.rightMargin: 8
                 anchors.verticalCenter: parent.verticalCenter
                 text: "\u00d7"
-                color: Theme.textDim
-                font.pixelSize: Theme.fontSize + 2
+                color: crossMouse.containsMouse ? Theme.text : Theme.textTertiary
+                font.pixelSize: 12
 
                 MouseArea {
+                    id: crossMouse
                     anchors.fill: parent
+                    hoverEnabled: true
                     anchors.margins: -4
                     onClicked: {
                         if (!strip.controller)

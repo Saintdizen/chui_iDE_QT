@@ -22,6 +22,8 @@ Island {
     signal closeRequested()
 
     backgroundColor: Theme.islandBg
+    // Шапка сливается с телом островка, как полоса табов у редактора.
+    headerColor: Theme.islandBg
     headerVisible: true
     headerSeparator: false
 
@@ -162,9 +164,11 @@ Island {
     titleBar: Component {
         RowLayout {
             anchors.fill: parent
-            anchors.leftMargin: 6
+            // Отступы и зазор — как у полосы табов редактора: первая вкладка
+            // не липнет к скруглению шапки.
+            anchors.leftMargin: 3
             anchors.rightMargin: 4
-            spacing: 2
+            spacing: 4
 
             // Вкладки сессий: заголовок из терминала (OSC), иначе имя оболочки
             // с номером. Полоса прокручивается, когда вкладок много.
@@ -172,41 +176,45 @@ Island {
                 id: tabList
                 Layout.fillWidth: true
                 Layout.minimumWidth: 0
-                Layout.preferredHeight: 22
-                Layout.alignment: Qt.AlignVCenter
+                Layout.fillHeight: true
+                Layout.preferredHeight: Theme.headerHeight
                 orientation: ListView.Horizontal
                 clip: true
-                spacing: 2
+                spacing: 4
                 model: tabs.titles
                 currentIndex: tabs.currentIndex
 
                 delegate: Item {
                     readonly property bool current: tabList.currentIndex === index
 
-                    // Потолок ширины: заголовок оболочки бывает длинным
-                    // («user@host: ~/длинный/путь»), и одна вкладка не должна
-                    // занимать всю полосу.
-                    width: Math.min(200, Math.max(64, label.implicitWidth + 32))
+                    // Ширина по тексту, как у чипа композера и вкладки
+                    // редактора; потолок — 150: заголовок оболочки бывает
+                    // длинным («user@host: ~/длинный/путь»).
+                    width: Math.max(58, Math.min(label.implicitWidth, 150) + 32)
                     height: tabList.height
 
+                    // Вкладка — тот же чип, что в полосе табов редактора:
+                    // скругление 6, заливка Theme.control у активной и под
+                    // курсором, без обводки.
                     Rectangle {
                         anchors.fill: parent
-                        anchors.topMargin: 2
-                        anchors.bottomMargin: 2
-                        radius: height / 2
-                        color: current ? Theme.surface
-                                       : (tabMouse.containsMouse ? Theme.control : "transparent")
+                        anchors.topMargin: 3
+                        anchors.bottomMargin: 3
+                        radius: 6
+                        color: current || tabMouse.containsMouse ? Theme.control
+                                                                : "transparent"
                     }
 
                     Text {
                         id: label
                         anchors.left: parent.left
-                        anchors.leftMargin: 9
+                        anchors.leftMargin: 8
                         anchors.verticalCenter: parent.verticalCenter
-                        width: parent.width - 30
+                        width: parent.width - 32
                         text: modelData
                         elide: Text.ElideMiddle
-                        color: current ? Theme.text : Theme.textDim
+                        color: current ? Theme.text : Theme.textSecondary
+                        font.family: Theme.uiFont
                         font.pixelSize: 11
                     }
 
@@ -219,22 +227,20 @@ Island {
                         onClicked: tabs.currentIndex = index
                     }
 
-                    Item {
+                    // Крестик как у чипа: 12 px, гаснет до textTertiary и
+                    // светлеет до Theme.text под своим курсором.
+                    Text {
                         anchors.right: parent.right
-                        anchors.rightMargin: 2
+                        anchors.rightMargin: 8
                         anchors.verticalCenter: parent.verticalCenter
-                        width: 18
-                        height: 18
+                        text: "\u00d7"
+                        color: closeMouse.containsMouse ? Theme.text : Theme.textTertiary
+                        font.pixelSize: 12
 
-                        Text {
-                            anchors.centerIn: parent
-                            text: "\u00d7"
-                            color: closeMouse.containsMouse ? Theme.text : Theme.textDim
-                            font.pixelSize: 12
-                        }
                         MouseArea {
                             id: closeMouse
                             anchors.fill: parent
+                            anchors.margins: -4
                             hoverEnabled: true
                             onClicked: panel.closeTab(index)
                         }

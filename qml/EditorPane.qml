@@ -46,7 +46,14 @@ Rectangle {
         id: editor
         objectName: "codeEditor"
         anchors.fill: parent
-        anchors.margins: 4
+        // Поля вокруг текста: слева 8, остальные 4. Слева больше, потому что
+        // шапка островка (полоса табов) сама отступает от края на 8, и при
+        // общем поле 4 первая строка кода выглядела прижатой к рамке — слева
+        // зазор был вдвое меньше, чем сверху.
+        anchors.leftMargin: 8
+        anchors.topMargin: 4
+        anchors.rightMargin: 4
+        anchors.bottomMargin: 4
         document: pane.controller ? pane.controller.activeDocument : null
         // Наведение и переход к определению спрашивают у языкового сервера
         // через контроллер (он знает пути и активную вкладку).

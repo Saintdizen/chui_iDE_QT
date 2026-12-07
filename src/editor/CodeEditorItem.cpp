@@ -568,6 +568,14 @@ void CodeEditorItem::applyDocument()
         return;
     }
 
+    // У QTextDocument по умолчанию documentMargin = 4 px: Qt добавляет его
+    // вокруг текста внутри TextEdit. Своего отступа у панели уже хватает
+    // (EditorPane: anchors.margins 4), поэтому рамку документа обнуляем —
+    // иначе код стоит на 4 px правее и ниже, чем остальной текст в панели,
+    // и левое поле выглядит заметно больше верхнего.
+    if (document->documentMargin() != 0)
+        document->setDocumentMargin(0);
+
     // Повторный setTextDocument() тем же указателем ОЧИЩАЕТ документ: Qt
     // отвязывает его и оставляет внутри TextEdit пустой. attachTextDocument
     // вызывается дважды (onCompleted и onDocumentChanged), поэтому уже

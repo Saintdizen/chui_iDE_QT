@@ -19,6 +19,9 @@ Rectangle {
     property bool headerVisible: true
     // Фон островка: по умолчанию панельный, но можно переопределить.
     property color backgroundColor: Theme.panel
+    // Фон шапки: по умолчанию попап-ступень, но шапка может сливаться
+    // с телом — так живёт полоса табов терминала, как у редактора.
+    property color headerColor: Theme.panelAlt
 
     color: backgroundColor
     radius: Theme.islandRadius
@@ -37,9 +40,9 @@ Rectangle {
         Rectangle {
             id: header
             Layout.fillWidth: true
-            implicitHeight: 28
+            implicitHeight: Theme.headerHeight
             visible: island.headerVisible
-            color: Theme.panelAlt
+            color: island.headerColor
             // clip режет по прямоугольнику: верхние углы шапки скругляем сами,
             // иначе она закрашивает дугу островка квадратом.
             topLeftRadius: Theme.islandRadius - 1

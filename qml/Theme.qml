@@ -115,6 +115,9 @@ QtObject {
     readonly property int fontSize: 13
     // Высота строки дерева проекта — настройка проводника.
     readonly property int treeRowHeight: 24
+    // Высота шапки островка: она же высота полосы табов. Одно значение на
+    // редактор и терминал — их шапки не должны расходиться по высоте.
+    readonly property int headerHeight: 28
     readonly property real lineHeight: 1.45
 
     // Семейства embedded-шрифтов (см. qml/assets/fonts.qrc,
