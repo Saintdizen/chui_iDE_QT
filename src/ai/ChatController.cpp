@@ -292,6 +292,9 @@ ChatController::ChatController(QObject *parent)
     // Источник правды — ini в каталоге конфига (AiSettings), окружение —
     // запасной путь для тех, кто не хочет трогать настройки в окне.
     m_settings = AiSettings::load();
+    // Противоречивый конфиг (CHUI_AI_EFFORT=high, а модель в нём — быстрая):
+    // уровень размышлений без думающей модели ничего не значит.
+    normalizeEffortForModel();
     // Окно контекста — из таблицы провайдеров (ContextBudget): по нему считается
     // и процент в окне «Информация о сессии», и порог автосжатия.
     m_contextWindow = resolveContextWindow(m_settings.model);
@@ -433,6 +436,7 @@ void ChatController::setModelName(const QString &model)
     if (trimmed.isEmpty() || trimmed == m_settings.model)
         return;
     m_settings.model = trimmed;
+    normalizeEffortForModel();
     m_settings.save();
     // У другой модели другое окно — порог сжатия считается от него.
     m_contextWindow = resolveContextWindow(m_settings.model);
@@ -445,24 +449,52 @@ void ChatController::setModelName(const QString &model)
     setStatus(defaultStatus());
 }
 
+QStringList ChatController::modelIds() const
+{
+    // /models — источник правды; запасной список из AiSettings — только пока
+    // проверка связи не ответила (пустой конфиг, офлайн).
+    return m_availableModels.isEmpty() ? AiSettings::knownModels() : m_availableModels;
+}
+
+bool ChatController::reasoningAvailable() const
+{
+    return AiSettings::supportsReasoning(modelIds());
+}
+
+QString ChatController::reasoningModel() const
+{
+    for (const QString &id : modelIds()) {
+        if (AiSettings::isReasoningModel(id))
+            return id;
+    }
+    return QString();
+}
+
 void ChatController::setReasoning(bool on)
 {
     if (on == m_settings.reasoning())
         return;
 
     // Переключение — это смена id модели, поэтому список берём реальный.
-    const QStringList known = m_availableModels.isEmpty() ? AiSettings::knownModels()
-                                                         : m_availableModels;
-    if (!m_settings.setReasoning(on, known)) {
+    if (!m_settings.setReasoning(on, modelIds())) {
         setSettingsNote(on ? QStringLiteral("в списке нет модели с «reason»/«think» в имени — впишите её руками")
                            : QStringLiteral("нет обычной модели для отключения размышлений — выберите её в списке"));
         return;
     }
 
+    normalizeEffortForModel();
     m_settings.save();
     emit modelChanged();
     emit settingsChanged();
     setStatus(defaultStatus());
+}
+
+// Выбранная быстрая модель не умеет думать: уровень размышлений при ней
+// ничего не значит, поэтому бюджет возвращается в «Авто» (maxTokens из настроек).
+void ChatController::normalizeEffortForModel()
+{
+    if (!m_settings.reasoning())
+        m_settings.effort = QStringLiteral("auto");
 }
 
 void ChatController::setMode(const QString &mode)
@@ -495,6 +527,19 @@ void ChatController::setEffort(const QString &effort)
     if (value == m_settings.effort)
         return;
     m_settings.effort = value;
+    // Глубина — это бюджет размышляющей модели: у быстрой max_tokens режет
+    // только ответ, а «думать больше» она не станет. Поэтому выбранный
+    // уровень сам переключает модель на reasoning-вариант провайдера (у
+    // DeepSeek это …-pro); без такого id уровень остаётся обещанием и пилюля
+    // в композере гаснет (см. reasoningAvailable).
+    if (value != QLatin1String("auto") && !m_settings.reasoning()
+        && m_settings.setReasoning(true, modelIds())) {
+        m_contextWindow = resolveContextWindow(m_settings.model);
+        applyServerVision();
+        emit modelChanged();
+        emit contextChanged();
+        setStatus(defaultStatus());
+    }
     m_settings.save();
     emit settingsChanged();
 }
@@ -600,6 +645,9 @@ void ChatController::applySettings(const QString &apiKey, const QString &baseUrl
     m_settings.model = model.trimmed();
     m_settings.maxTokens = maxTokens;
     m_settings.temperature = temperature;
+    // Настройки приходят из шторки одной кучей: если там выбрана быстрая
+    // модель, уровень размышлений от прежней не переносится.
+    normalizeEffortForModel();
     m_settings.save();
     m_contextWindow = resolveContextWindow(m_settings.model);
 

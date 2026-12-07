@@ -10,7 +10,8 @@
 // У размышляющей модели ответ приходит в двух частях: reasoning_content
 // (цепочка размышлений, показываем серый блок) и content (сам ответ).
 // Отдельного параметра «силы размышлений» в API DeepSeek нет: режим включается
-// выбором модели, а глубина ограничивается max_tokens (пресеты в настройках).
+// выбором модели, поэтому уровень в композере сам переключает её на
+// reasoning-вариант и задаёт бюджет ответа (см. setEffort и effortTokens).
 // Без ключа и без своей базы панель не молчит: на вопрос приходит подсказка,
 // как её подключить.
 #include "ai/AiBalance.h"
@@ -74,6 +75,11 @@ class ChatController : public QAbstractListModel
     Q_PROPERTY(QString projectRoot READ projectRoot WRITE setProjectRoot NOTIFY projectRootChanged)
     // Id моделей, которые реально ответил {base}/models — заполняется проверкой связи.
     Q_PROPERTY(QStringList availableModels READ availableModels NOTIFY availableModelsChanged)
+    // Есть ли у провайдера модель с размышлениями (reason*/think*/*-pro) и какая
+    // именно. Пилюля композера не гадает по имени: без такой модели ей нечего
+    // включать, и она гаснет (см. reasoningAvailable).
+    Q_PROPERTY(bool reasoningAvailable READ reasoningAvailable NOTIFY availableModelsChanged)
+    Q_PROPERTY(QString reasoningModel READ reasoningModel NOTIFY availableModelsChanged)
     Q_PROPERTY(QString statusText READ statusText NOTIFY statusTextChanged)
     // Стадия агентского хода для статусбара (qml/StatusBar.qml): idle |
     // thinking | tool | answer. statusText — свободный текст («edit_file ·
@@ -174,6 +180,12 @@ public:
     double temperature() const { return m_settings.temperature; }
     QString settingsNote() const { return m_settingsNote; }
     QStringList availableModels() const { return m_availableModels; }
+    // Список id для решений о размышлениях: ответ /models, а пока его не
+    // спрашивали — запасной список AiSettings::knownModels.
+    QStringList modelIds() const;
+    bool reasoningAvailable() const;
+    // Первая reasoning-модель провайдера (пусто — такой нет).
+    QString reasoningModel() const;
     bool promptPending() const { return m_promptRow >= 0; }
     int turnTokens() const;
     QString turnUsageText() const;
@@ -323,6 +335,10 @@ private:
 
     // Общий хвост send/sendRequest: запись вопроса, проверка настроек, старт шага.
     void beginTurn(const QString &prompt);
+    // Уровень размышлений существует только у думающей модели: при смене на
+    // быструю он возвращается в «Авто» — иначе пилюля обещала бы глубину,
+    // которой у выбранной модели нет.
+    void normalizeEffortForModel();
     // Контекст хода одним блоком: активный файл, вложения, упоминания.
     // Собирается здесь, а не в QML: существование и размер файла проверяет C++.
     QString contextBlock(const QVariantMap &payload) const;

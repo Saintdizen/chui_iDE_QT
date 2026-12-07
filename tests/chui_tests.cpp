@@ -3995,6 +3995,7 @@ private slots:
     void autoCompactsOverBudget();
     void compactNowSummarizesHistory();
     void toolRulesTravelInSystem();
+    void effortSelectsReasoningModel();
 };
 
 // Вопрос — пауза шага: busy = false, второй запрос не уходит, карточка ждёт.
@@ -4802,6 +4803,73 @@ void TestChatController::toolRulesTravelInSystem()
                                         .value(QStringLiteral("description")).toString();
         QVERIFY2(!description.contains(QStringLiteral("base_sha1")), qPrintable(description));
     }
+}
+
+// Уровень размышлений — не отдельный параметр API: он включает думающую
+// модель и задаёт бюджет ответа (max_tokens). Поэтому проверяется не только
+// нормализация значений, но и то, что выбор уровня действительно переключает
+// модель: иначе пилюля композера обещала бы глубину, которой нет.
+void TestChatController::effortSelectsReasoningModel()
+{
+    // Всё неизвестное — auto: пилюля не должна показывать несуществующий уровень.
+    QCOMPARE(AiSettings::normalizeEffort(QStringLiteral("HIGH")), QStringLiteral("high"));
+    QCOMPARE(AiSettings::normalizeEffort(QStringLiteral("  medium ")), QStringLiteral("medium"));
+    QCOMPARE(AiSettings::normalizeEffort(QStringLiteral("max")), QStringLiteral("auto"));
+    QCOMPARE(AiSettings::normalizeEffort(QString()), QStringLiteral("auto"));
+
+    // Бюджеты уровней: auto — ничего не навязывать (0 — maxTokens из конфига).
+    AiSettings settings;
+    settings.effort = QStringLiteral("auto");
+    QCOMPARE(settings.effortTokens(), 0);
+    settings.effort = QStringLiteral("low");
+    QCOMPARE(settings.effortTokens(), 1024);
+    settings.effort = QStringLiteral("medium");
+    QCOMPARE(settings.effortTokens(), 4096);
+    settings.effort = QStringLiteral("high");
+    QCOMPARE(settings.effortTokens(), 8192);
+
+    // Режим размышлений кодируется именем модели: flash — быстрая, …-pro — думает.
+    QVERIFY(!AiSettings::isReasoningModel(QStringLiteral("deepseek-flash")));
+    QVERIFY(AiSettings::isReasoningModel(QStringLiteral("deepseek-v4-pro")));
+    QVERIFY(AiSettings::isReasoningModel(QStringLiteral("o3-reasoner")));
+    QVERIFY(AiSettings::supportsReasoning(
+        {QStringLiteral("llama3"), QStringLiteral("qwen-reason")}));
+    QVERIFY(!AiSettings::supportsReasoning({QStringLiteral("llama3")}));
+
+    ChatFixture f;
+    f.chat->setModelName(QStringLiteral("deepseek-flash"));
+    QVERIFY(!f.chat->reasoning());
+    // Запасной список (пока /models не спросили) знает pro — значит переключать есть на что.
+    QVERIFY(f.chat->reasoningAvailable());
+    QCOMPARE(f.chat->reasoningModel(), QStringLiteral("deepseek-v4-pro"));
+
+    // «Высокая» на быстрой модели включает думающую: бюджет без размышлений — обман.
+    f.chat->setEffort(QStringLiteral("high"));
+    QCOMPARE(f.chat->effort(), QStringLiteral("high"));
+    QCOMPARE(f.chat->modelName(), QStringLiteral("deepseek-v4-pro"));
+    QVERIFY(f.chat->reasoning());
+
+    // Бюджет доезжает до запроса: высокий уровень — это max_tokens 8192.
+    f.network.replies = {chatReply(QStringLiteral("готово"))};
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("привет")}});
+    QTRY_VERIFY(!f.chat->busy());
+    QCOMPARE(f.lastRequest().value(QStringLiteral("max_tokens")).toInt(), 8192);
+    // У размышляющей модели temperature не шлётся: API её игнорирует.
+    QVERIFY(!f.lastRequest().contains(QStringLiteral("temperature")));
+
+    // «Авто» — «не навязывать»: модель не откатывается, решает человек.
+    f.chat->setEffort(QStringLiteral("auto"));
+    QCOMPARE(f.chat->effort(), QStringLiteral("auto"));
+    QCOMPARE(f.chat->modelName(), QStringLiteral("deepseek-v4-pro"));
+
+    // Вернули быструю модель руками — уровень гаснет вместе с моделью:
+    // бюджет без размышлений обещал бы глубину, которой нет.
+    f.chat->setEffort(QStringLiteral("medium"));
+    QCOMPARE(f.chat->effort(), QStringLiteral("medium"));
+    QCOMPARE(f.chat->modelName(), QStringLiteral("deepseek-v4-pro"));
+    f.chat->setModelName(QStringLiteral("deepseek-flash"));
+    QCOMPARE(f.chat->modelName(), QStringLiteral("deepseek-flash"));
+    QCOMPARE(f.chat->effort(), QStringLiteral("auto"));
 }
 
 // ── ask_user: вёрстка карточки вопроса ───────────────────────────────────────

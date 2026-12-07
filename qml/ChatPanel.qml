@@ -562,12 +562,19 @@ Island {
             out.push({ key: ChatController.modelName, title: ChatController.modelName })
         return out
     }
-    readonly property var effortOptions: [
+    // Думающая модель у провайдера есть? Без неё уровни размышлений
+    // нечего включать: пилюля остаётся подписью (см. Pill.selectable).
+    readonly property bool reasoningAvailable: ChatController.reasoningAvailable
+                                              || ChatController.reasoning
+    // Уровень — это не отдельный параметр API: он включает reasoning-модель
+    // и задаёт бюджет её ответа (1024/4096/8192 ток. — AiSettings::effortTokens).
+    // Пока такой модели нет, список пуст: выбирать нечего.
+    readonly property var effortOptions: panel.reasoningAvailable ? [
         { key: "auto", title: "Авто" },
         { key: "low", title: "Низкая" },
         { key: "medium", title: "Средняя" },
         { key: "high", title: "Высокая" }
-    ]
+    ] : []
     // Плотность ленты. Выбор живёт в ChatController (переживает перезапуск)
     // и настраивается в шторке AI: здесь — только правила показа, что
     // свёрнуто, а что раскрыто.
@@ -1715,6 +1722,11 @@ Island {
                             caption: "Размышления"
                             options: panel.effortOptions
                             currentKey: ChatController.effort
+                            selectable: panel.reasoningAvailable
+                            placeholder: "нет модели"
+                            hint: panel.reasoningAvailable
+                                  ? "уровень включает модель с размышлениями и задаёт бюджет ответа: 1024 / 4096 / 8192 ток."
+                                  : "у провайдера нет модели с размышлениями (reason*/think*/*-pro) — включать нечего"
                             onPicked: function (key) { ChatController.effort = key; }
                         }
                     }

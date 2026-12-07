@@ -35,7 +35,8 @@ struct AiSettings
     static QString normalizeEffort(const QString &value);
     static QString normalizeDensity(const QString &value);
     // Бюджет ответа под выбранную глубину; 0 — брать maxTokens из конфига.
-    // Отдельного параметра «силы размышлений» у провайдеров нет.
+    // Отдельного параметра «силы размышлений» у провайдеров нет: уровень
+    // включает думающую модель (isReasoningModel) и задаёт ей бюджет.
     int effortTokens() const;
 
     // Режим «размышлений» у провайдеров кодируется именем модели: у DeepSeek
