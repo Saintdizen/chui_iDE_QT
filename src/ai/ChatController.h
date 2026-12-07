@@ -25,6 +25,7 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QQmlEngine>
+#include <QSet>
 #include <QString>
 #include <QStringList>
 #include <QUrl>
@@ -445,9 +446,17 @@ private:
     // find_references — единственный файловый инструмент с ответом не сразу:
     // сначала запрос к серверу, потом чтение строк-контекста в finishReferences.
     void startReferences(const QJsonObject &call, const QJsonObject &arguments);
-    // diagnostics — срез модели в UI-потоке (она там и живёт): путь или весь
-    // проект, своего запроса к серверу нет — ошибки приходят push-ом.
+    // diagnostics — срез модели панели. Перед срезом файлы (или всё, что
+    // открыто у сервера) спрашиваются у сервера запросом textDocument/diagnostic:
+    // агент пишет файлы мимо редактора, а clangd 3.17 push после такой правки
+    // не шлёт — без запроса шаг видел бы устаревшее «чисто».
     void startDiagnostics(const QJsonObject &call, const QJsonObject &arguments);
+    // Ответ сервера по одному файлу: ждём все запрошенные, потом отдаём срез.
+    void finishPullDiagnostics(const QString &path, const QVariantList &items);
+    // Хвост вызова: срез модели и карточка (сразу или после ответов сервера).
+    void completeDiagnostics();
+    // Сервер не ответил за kDiagnosticsTimeoutMs — отдаём то, что уже есть.
+    void timeoutPullDiagnostics();
     void finishReferences(const QString &path, int line, int character,
                           const QVariantList &locations);
     // rename_symbol: три шага — prepareRename (можно ли и какое слово имя),
@@ -660,6 +669,14 @@ private:
     int m_formatElapsedMs = 0;
     quint64 m_formatSeq = 0;
     QTimer *m_formatTimer = nullptr;
+    // Диагностика по запросу: вызов ждёт ответов по m_diagPending (пути, по
+    // которым спросили) не дольше kDiagnosticsTimeoutMs. m_diagFilter — путь
+    // из аргументов (пусто — весь проект): по нему же фильтруется срез.
+    QJsonObject m_diagCall;
+    QString m_diagFilter;
+    QSet<QString> m_diagPending;
+    quint64 m_diagSeq = 0;
+    QTimer *m_diagTimer = nullptr;
     QJsonObject m_renameCall;
     QString m_renamePath;
     int m_renameLine = 0;

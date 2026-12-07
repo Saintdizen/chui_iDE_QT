@@ -79,8 +79,9 @@ QJsonArray definitions(const QString &access)
                     {QStringLiteral("line"), intProperty(QStringLiteral("строка с 1"))},
                     {QStringLiteral("character"), intProperty(QStringLiteral("колонка с 1"))}},
         QJsonArray{QStringLiteral("path"), QStringLiteral("line")}));
-    // Диагностика — тоже чтение: она уже лежит в модели от серверов, и
-    // инструмент ничего не запускает. Пустой path — весь проект.
+    // Диагностика — тоже чтение: инструмент ничего не запускает, а срез модели
+    // берётся после запроса к серверу (textDocument/diagnostic) — push после
+    // правки агента приходит не всегда. Пустой path — весь проект.
     tools.append(makeTool(
         QStringLiteral("diagnostics"),
         QStringLiteral("Ошибки и предупреждения языковых серверов: путь или пусто — весь проект."),

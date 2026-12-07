@@ -703,9 +703,18 @@ void LspClient::sendInitialize()
     completion.insert(QStringLiteral("dynamicRegistration"), false);
     completion.insert(QStringLiteral("completionItem"), completionItem);
 
+    // Диагностика по запросу: клиент умеет textDocument/diagnostic и
+    // разбирает DocumentDiagnosticReport. relatedDocumentSupport — про
+    // связанные документы, их не запрашиваем. Push при этом не выключается:
+    // сервер вправе присылать publishDiagnostics и без объявления.
+    QJsonObject diagnostic;
+    diagnostic.insert(QStringLiteral("dynamicRegistration"), false);
+    diagnostic.insert(QStringLiteral("relatedDocumentSupport"), false);
+
     QJsonObject textDocument;
     textDocument.insert(QStringLiteral("synchronization"), synchronization);
     textDocument.insert(QStringLiteral("publishDiagnostics"), publish);
+    textDocument.insert(QStringLiteral("diagnostic"), diagnostic);
     textDocument.insert(QStringLiteral("semanticTokens"), semantic);
     textDocument.insert(QStringLiteral("completion"), completion);
 
@@ -848,6 +857,11 @@ void LspClient::closeDocument(const QString &path)
     m_tokenResultIds.remove(path);
     m_tokenRequests.remove(path);
     m_tokenRefetch.remove(path);
+    // resultId диагностики — тоже про этот документ: после повторного didOpen
+    // сервер начнёт счёт заново.
+    m_diagResultIds.remove(path);
+    m_diagRequests.remove(path);
+    m_diagRefetch.remove(path);
     QJsonObject textDocument;
     textDocument.insert(QStringLiteral("uri"), QUrl::fromLocalFile(path).toString());
     QJsonObject params;
@@ -1005,6 +1019,33 @@ void LspClient::requestRangeFormatting(const QString &path, int startLine, int s
     sendRequest(method, params, id);
 }
 
+void LspClient::requestDiagnostics(const QString &path)
+{
+    if (!m_ready || !m_pullDiagnostics || path.isEmpty() || !m_versions.contains(path))
+        return;
+    // Пока ответ не пришёл, второй запрос ушёл бы с тем же previousResultId:
+    // сервер ответил бы «unchanged», и свежая диагностика потерялась бы.
+    if (m_diagRequests.contains(path)) {
+        m_diagRefetch.insert(path);
+        return;
+    }
+
+    QJsonObject textDocument;
+    textDocument.insert(QStringLiteral("uri"), QUrl::fromLocalFile(path).toString());
+    QJsonObject params;
+    params.insert(QStringLiteral("textDocument"), textDocument);
+    const QString previous = m_diagResultIds.value(path);
+    if (!previous.isEmpty())
+        params.insert(QStringLiteral("previousResultId"), previous);
+
+    const int id = m_nextId++;
+    const QString method = QStringLiteral("textDocument/diagnostic");
+    m_requests.insert(id, method);
+    m_requestPaths.insert(id, path);
+    m_diagRequests.insert(path, id);
+    sendRequest(method, params, id);
+}
+
 void LspClient::requestInlayHints(const QString &path, int startLine, int endLine)
 {
     if (!m_ready || path.isEmpty() || !m_versions.contains(path))
@@ -1048,6 +1089,11 @@ void LspClient::clearPendingRequests()
     m_requestPaths.clear();
     m_requestVersions.clear();
     m_requestContexts.clear();
+    // Ответов на эти запросы уже не будет (сервер остановлен): пометки
+    // «в полёте» иначе запретили бы следующий запрос навсегда.
+    m_diagRequests.clear();
+    m_diagRefetch.clear();
+    m_diagResultIds.clear();
 }
 
 void LspClient::sendMessage(const QJsonObject &message)
@@ -1166,6 +1212,12 @@ void LspClient::handleResponse(const QJsonObject &response)
         }
         // Неудачный запрос токенов не должен оставить файл «в полёте» навсегда:
         // иначе следующие правки уже не запросят токены вообще.
+        // Отказ диагностики: previousResultId сервер не признал (документ
+        // переоткрывали, он перезапускался) — следующий запрос будет без него.
+        if (method == QLatin1String("textDocument/diagnostic")) {
+            finishDiagnosticsRequest(id, true);
+            return;
+        }
         if (method.startsWith(QLatin1String("textDocument/semanticTokens"))) {
             const QString path = m_requestPaths.take(id);
             m_requestVersions.remove(id);
@@ -1213,6 +1265,8 @@ void LspClient::handleResponse(const QJsonObject &response)
         handleRenameResponse(id, resultValue);
     } else if (method == QLatin1String("textDocument/rangeFormatting")) {
         handleRangeFormattingResponse(id, resultValue);
+    } else if (method == QLatin1String("textDocument/diagnostic")) {
+        handleDiagnosticsResponse(id, resultValue);
     }
 }
 
@@ -1343,8 +1397,62 @@ void LspClient::handleDiagnostics(const QJsonObject &params)
     if (path.isEmpty())
         return;
 
+    const QVariantList items =
+        diagnosticItems(params.value(QStringLiteral("diagnostics")).toArray());
+    qInfo("[INFO] LSP %s diagnostics=%d file=%s", qUtf8Printable(m_config.languageId),
+          int(items.size()), qUtf8Printable(QFileInfo(path).fileName()));
+    emit diagnostics(path, items);
+}
+
+// Ответ на textDocument/diagnostic. Форма DocumentDiagnosticReport:
+// {kind:"full", resultId, items:[…]} или {kind:"unchanged", resultId}.
+// «unchanged» — не пустота: это «с прошлого раза ничего не поменялось»,
+// и прежние строки в модели остаются как есть.
+void LspClient::handleDiagnosticsResponse(int id, const QJsonValue &result)
+{
+    const QString path = m_requestPaths.value(id);
+    const QJsonObject report = result.toObject();
+    const QString kind = report.value(QStringLiteral("kind")).toString();
+    const QString resultId = report.value(QStringLiteral("resultId")).toString();
+    if (!path.isEmpty() && !resultId.isEmpty())
+        m_diagResultIds.insert(path, resultId);
+
+    if (kind == QLatin1String("full")) {
+        const QVariantList items = diagnosticItems(report.value(QStringLiteral("items")).toArray());
+        qInfo("[INFO] LSP %s diagnostics=%d (pull) file=%s",
+              qUtf8Printable(m_config.languageId), int(items.size()),
+              qUtf8Printable(QFileInfo(path).fileName()));
+        emit diagnostics(path, items);
+    } else if (!kind.isEmpty() && kind != QLatin1String("unchanged")) {
+        // Другая форма (например, RelatedFullDocumentDiagnosticReport): списка
+        // в ней нет в ожидаемом месте — без строки в логе это выглядело бы как
+        // «сервер промолчал».
+        qWarning("[WARN] LSP %s: diagnostic kind=%s", qUtf8Printable(m_config.languageId),
+                 qUtf8Printable(kind));
+    }
+    finishDiagnosticsRequest(id, false);
+}
+
+void LspClient::finishDiagnosticsRequest(int id, bool dropResultId)
+{
+    const QString path = m_requestPaths.take(id);
+    m_requestVersions.remove(id);
+    if (path.isEmpty())
+        return;
+    if (m_diagRequests.value(path) == id)
+        m_diagRequests.remove(path);
+    // resultId сервер не принял: следующий запрос уйдёт без previousResultId.
+    if (dropResultId)
+        m_diagResultIds.remove(path);
+    // Пока сервер думал, диагностику просили ещё раз: спрашиваем снова —
+    // иначе последняя правка осталась бы без ответа.
+    if (m_diagRefetch.remove(path))
+        requestDiagnostics(path);
+}
+
+QVariantList LspClient::diagnosticItems(const QJsonArray &entries) const
+{
     QVariantList items;
-    const QJsonArray entries = params.value(QStringLiteral("diagnostics")).toArray();
     items.reserve(entries.size());
     for (const QJsonValue &value : entries) {
         const QJsonObject diagnostic = value.toObject();
@@ -1368,9 +1476,7 @@ void LspClient::handleDiagnostics(const QJsonObject &params)
                                                             : QString::number(code.toInt()));
         items.append(item);
     }
-    qInfo("[INFO] LSP %s diagnostics=%d file=%s", qUtf8Printable(m_config.languageId),
-          int(items.size()), qUtf8Printable(QFileInfo(path).fileName()));
-    emit diagnostics(path, items);
+    return items;
 }
 
 void LspClient::handleSemanticTokensResponse(int id, const QJsonObject &result)

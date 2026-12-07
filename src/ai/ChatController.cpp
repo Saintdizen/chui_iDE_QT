@@ -165,6 +165,10 @@ constexpr int kCommandDefaultTimeoutMs = 60000;
 // отвечает за десятки миллисекунд; дольше ждать «красоту» незачем — правка
 // уже на диске.
 constexpr int kFormatTimeoutMs = 3000;
+// Сколько агент ждёт диагностику по запросу после своей правки. Сервер отвечает
+// за десятки миллисекунд; если он молчит (упал или не умеет) — отдаём то, что
+// уже накопилось в модели, а не держим шаг.
+constexpr int kDiagnosticsTimeoutMs = 3000;
 constexpr int kCommandMaxTimeoutMs = 120000;
 
 // Оболочка, которой отдаётся команда инструмента. На Unix — /bin/sh -c
@@ -367,6 +371,13 @@ ChatController::ChatController(QObject *parent)
     m_formatTimer->setInterval(kFormatTimeoutMs);
     connect(m_formatTimer, &QTimer::timeout, this, &ChatController::timeoutFormat);
 
+    // Диагностика по запросу: сервер может не ответить (упал, не умеет pull),
+    // и вызов инструмента не должен ждать его вечно.
+    m_diagTimer = new QTimer(this);
+    m_diagTimer->setSingleShot(true);
+    m_diagTimer->setInterval(kDiagnosticsTimeoutMs);
+    connect(m_diagTimer, &QTimer::timeout, this, &ChatController::timeoutPullDiagnostics);
+
     m_statusText = defaultStatus();
 }
 
@@ -403,6 +414,12 @@ void ChatController::setLsp(LspManager *lsp)
     connect(m_lsp, &LspManager::rangeFormatting, this,
             [this](const QString &path, const QVariantList &edits) {
                 finishFormat(path, edits);
+            });
+    // Диагностика: тем же сигналом ходит и push редактора — вызов агента
+    // завершает только ответ по файлу из m_diagPending (см. finishPullDiagnostics).
+    connect(m_lsp, &LspManager::diagnostics, this,
+            [this](const QString &path, const QVariantList &items) {
+                finishPullDiagnostics(path, items);
             });
 }
 
@@ -991,6 +1008,11 @@ void ChatController::beginTurn(const QString &prompt)
     m_refCall = QJsonObject();
     m_renameCall = QJsonObject();
     m_renamePrepared = false;
+    // Диагностику по запросу тоже больше не ждём: ответ в отменённый шаг не
+    // пойдёт (поколение сдвинуто), а таймер остановим, чтобы не сработал зря.
+    m_diagCall = QJsonObject();
+    m_diagPending.clear();
+    m_diagTimer->stop();
     ++m_toolSeq;
     // Отложенный шаг прошлого хода нового вопроса не касается: если сводка всё
     // ещё в пути, её ответ не должен отправлять второй запрос вместо этого.
@@ -1296,6 +1318,11 @@ void ChatController::cancel()
     m_refCall = QJsonObject();
     m_renameCall = QJsonObject();
     m_renamePrepared = false;
+    // Диагностику по запросу тоже больше не ждём: ответ в отменённый шаг не
+    // пойдёт (поколение сдвинуто), а таймер остановим, чтобы не сработал зря.
+    m_diagCall = QJsonObject();
+    m_diagPending.clear();
+    m_diagTimer->stop();
     m_calls = QJsonArray();
     m_stepMessages = QJsonArray();
     // Картинки хода — это base64 на мегабайты: после отмены держать их незачем.
@@ -2430,9 +2457,11 @@ void ChatController::finishReferences(const QString &path, int line, int charact
                       true);
 }
 
-// diagnostics — не запрос к серверу: языковые серверы присылают ошибки сами
-// (publishDiagnostics), и модель держит последнее, что пришло. Поэтому срез
-// берётся в UI-потоке и сразу, а карточка — общим путём через completeCallAsync.
+// diagnostics — срез модели панели «Проблемы». Push-диагностика приходит когда
+// захочет сервер, а агент пишет файлы мимо редактора: у clangd 3.17 после такой
+// правки шаг видел бы прежнее «чисто». Поэтому сначала спрашиваем сервер сами
+// (textDocument/diagnostic), и только потом берём срез — ждём не дольше
+// kDiagnosticsTimeoutMs, без сервера ответ тот же, что раньше.
 void ChatController::startDiagnostics(const QJsonObject &call, const QJsonObject &arguments)
 {
     const QString path = arguments.value(QStringLiteral("path")).toString().trimmed();
@@ -2452,12 +2481,85 @@ void ChatController::startDiagnostics(const QJsonObject &call, const QJsonObject
         return;
     }
 
+    // Кого спрашивать: конкретный файл или всё, что сервер держит открытым.
+    // Закрытые файлы спросить нельзя — их у сервера нет, и это честно.
+    QStringList targets;
+    if (m_lsp)
+        targets = filter.isEmpty() ? m_lsp->openDocuments() : QStringList{filter};
+
+    QSet<QString> pending;
+    for (const QString &target : std::as_const(targets)) {
+        // prepareDocument открывает файл у сервера (или говорит, что языка
+        // без сервера нет) — без этого запрос ушёл бы в пустоту.
+        if (!m_lsp->prepareDocument(target))
+            continue;
+        if (!m_lsp->supportsPullDiagnostics(target))
+            continue;
+        pending.insert(target);
+    }
+
+    m_diagCall = call;
+    m_diagFilter = filter;
+    m_diagPending.clear();
+    if (pending.isEmpty()) {
+        // Спрашивать некого: сервера нет, он ещё поднимается или не умеет pull.
+        completeDiagnostics();
+        return;
+    }
+    for (const QString &target : std::as_const(pending))
+        m_lsp->requestDiagnostics(target);
+    m_diagPending = pending;
+    m_diagSeq = ++m_toolSeq;
+    m_diagTimer->start();
+}
+
+void ChatController::finishPullDiagnostics(const QString &path, const QVariantList &items)
+{
+    Q_UNUSED(items)
+    if (m_diagCall.isEmpty() || m_diagSeq != m_toolSeq)
+        return;
+    // Ответ мог прийти на запрос редактора (он спрашивает тем же сигналом) —
+    // чужой файл вызов агента не завершает.
+    if (!m_diagPending.remove(path))
+        return;
+    if (!m_diagPending.isEmpty())
+        return;
+    // Модель панели обновляется тем же сигналом (ApplicationController подключён
+    // раньше), но полагаться на порядок подключений не будем: срез берём
+    // следующим витком цикла, когда обработчики сигнала уже отработали.
+    const quint64 seq = m_diagSeq;
+    QTimer::singleShot(0, this, [this, seq]() {
+        if (m_diagSeq == seq && m_toolSeq == seq)
+            completeDiagnostics();
+    });
+}
+
+void ChatController::completeDiagnostics()
+{
+    m_diagTimer->stop();
+    m_diagPending.clear();
+    const QJsonObject call = m_diagCall;
+    m_diagCall = QJsonObject();
+    if (call.isEmpty() || !m_diagnostics)
+        return;
     const QVariantList all = m_diagnostics->allDiagnostics();
     const int elapsedMs = int(m_toolClock.elapsed());
     qInfo("[INFO] TOOL diagnostics ok=1 %dms items=%d file=%s", elapsedMs, int(all.size()),
-          filter.isEmpty() ? "project" : qUtf8Printable(QFileInfo(filter).fileName()));
-    completeCallAsync(call, FileTools::formatDiagnostics(m_projectRoot, filter, all), elapsedMs,
-                      true);
+          m_diagFilter.isEmpty() ? "project"
+                                 : qUtf8Printable(QFileInfo(m_diagFilter).fileName()));
+    completeCallAsync(call, FileTools::formatDiagnostics(m_projectRoot, m_diagFilter, all),
+                      elapsedMs, true);
+}
+
+void ChatController::timeoutPullDiagnostics()
+{
+    if (m_diagCall.isEmpty() || m_diagSeq != m_toolSeq)
+        return;
+    // Сервер молчит: отдаём то, что уже есть в модели. «Пусто» лучше висящего
+    // шага — агент хотя бы увидит, что сервер не ответил вовремя (в логе).
+    qInfo("[INFO] TOOL diagnostics pull timeout %dms pending=%d", kDiagnosticsTimeoutMs,
+          int(m_diagPending.size()));
+    completeDiagnostics();
 }
 
 // Журнал чтения после вызова: обзор по маске приносит отпечатки сразу по

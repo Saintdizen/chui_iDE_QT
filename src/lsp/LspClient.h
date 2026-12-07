@@ -144,6 +144,12 @@ public:
     // своей правки — выровнять только тронутое, а не весь файл.
     void requestRangeFormatting(const QString &path, int startLine, int startCharacter,
                                 int endLine, int endCharacter);
+    // Диагностика по запросу (3.17): push приходит когда захочет сервер, а этот
+    // запрос отвечает сразу после правки. Уходит previousResultId прошлого
+    // ответа — на него сервер может ответить «unchanged» и не слать список.
+    // Ответ приходит тем же сигналом diagnostics(), что и push: потребителю
+    // (модель панели, редактор) разницы нет, откуда он взялся.
+    void requestDiagnostics(const QString &path);
 
     // Для тестов и лога.
     int receivedCount() const { return m_received; }
@@ -231,6 +237,14 @@ private:
     void handleRenameResponse(int id, const QJsonValue &result);
     void handleRangeFormattingResponse(int id, const QJsonValue &result);
     void handleDiagnostics(const QJsonObject &params);
+    // Ответ на textDocument/diagnostic: kind «full» — список, «unchanged» —
+    // ничего не изменилось с прошлого resultId (сигнала не будет).
+    void handleDiagnosticsResponse(int id, const QJsonValue &result);
+    // Разбор items диагностики: общий для push и pull — поля одни и те же.
+    QVariantList diagnosticItems(const QJsonArray &entries) const;
+    // Хвост запроса диагностики: снять пометку «в полёте» и, если просили
+    // обновление, пока сервер думал, спросить снова.
+    void finishDiagnosticsRequest(int id, bool dropResultId);
     // Общий путь запросов с позицией: textDocument/{hover,definition,references,
     // completion,signatureHelp}. extra — дополнительные поля params (у references
     // это context).
@@ -281,6 +295,12 @@ private:
     QHash<QString, int> m_tokenRequests;
     // Просили обновить токены, пока запрос был в полёте: повторим после ответа.
     QSet<QString> m_tokenRefetch;
+    // Диагностика по запросу: resultId прошлого ответа (path → id) и запрос
+    // в полёте. Второй запрос до ответа отправлять нельзя: сервер ответил бы
+    // «unchanged» на устаревший resultId, и свежая диагностика потерялась бы.
+    QHash<QString, QString> m_diagResultIds;
+    QHash<QString, int> m_diagRequests;
+    QSet<QString> m_diagRefetch;
 
     // Версии открытых документов (didOpen=1, дальше +1 на didChange).
     QHash<QString, int> m_versions;

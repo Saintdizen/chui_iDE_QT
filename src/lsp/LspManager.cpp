@@ -341,6 +341,10 @@ void LspManager::openDocument(const QString &path, const QString &text)
     }
     client->openDocument(path, text);
     client->requestSemanticTokens(path);
+    // Диагностика по запросу: clangd 3.17 push не шлёт, и без этого файл
+    // оставался бы «чистым» до первой правки. Клиент сам решит, умеет ли
+    // сервер: без diagnosticProvider запрос — no-op.
+    client->requestDiagnostics(path);
 }
 
 void LspManager::updateDocument(const QString &path, const QString &text)
@@ -550,6 +554,21 @@ bool LspManager::supportsRangeFormatting(const QString &path)
     return client && client->supportsRangeFormatting();
 }
 
+void LspManager::requestDiagnostics(const QString &path)
+{
+    // Документ должен быть открыт у сервера: иначе он считал бы диагностику по
+    // своему тексту, а его у него нет.
+    if (!m_openText.contains(path))
+        return;
+    if (LspClient *client = sessionForPath(path))
+        client->requestDiagnostics(path);
+}
+
+QStringList LspManager::openDocuments() const
+{
+    return m_openText.keys();
+}
+
 bool LspManager::supportsSignatureHelp(const QString &path)
 {
     LspClient *client = sessionForPath(path);
@@ -596,6 +615,9 @@ void LspManager::scheduleUpdate(const QString &path)
             // после didChange, а клиент забирает результат — дельтой, если
             // сервер её умеет (тогда пересчитаны только изменившиеся строки).
             client->requestSemanticTokens(path);
+            // Диагностика — тем же порядком: правка ушла, теперь можно спросить,
+            // что с ней не так, не надеясь на push.
+            client->requestDiagnostics(path);
         });
         m_updateTimers.insert(path, timer);
     }
@@ -617,6 +639,7 @@ void LspManager::flushPendingDocuments(LspClient *client, const QString &languag
         m_pendingChanges.remove(it.key());
         m_fullUpdates.remove(it.key());
         client->requestSemanticTokens(it.key());
+        client->requestDiagnostics(it.key());
     }
 }
 

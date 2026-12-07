@@ -4235,6 +4235,7 @@ private slots:
     void renameSymbolRefusesWhenServerSaysNo();
     void editFileFormatsThroughServer();
     void diagnosticsReachModel();
+    void diagnosticsPullsFromServer();
     void webAnswerReachesModel();
     void webFetchReturnsPageText();
     void webFetchKeepsHttpError();
@@ -4895,6 +4896,72 @@ void TestChatController::diagnosticsReachModel()
              qPrintable(f.role(cleanRow, ChatController::TextRole).toString()));
 
     f.chat->setDiagnostics(nullptr);
+}
+
+// Диагностика по запросу: агент пишет файлы мимо редактора, а clangd 3.17 push
+// после такой правки не шлёт — поэтому ветка `diagnostics` сначала спрашивает
+// сервер сама и ждёт ответа (не дольше kDiagnosticsTimeoutMs), и только потом
+// отдаёт срез модели.
+void TestChatController::diagnosticsPullsFromServer()
+{
+    ChatFixture f;
+    DiagnosticsModel model;
+    model.setRootPath(f.project.path());
+    const QString a = f.project.filePath(QStringLiteral("pull.qml"));
+    QVERIFY(writeFile(f.project, QStringLiteral("pull.qml"),
+                      QByteArrayLiteral("int foo = 1;\nint bar = 2;\n"))
+            == a);
+
+    QTemporaryDir lspDir;
+    QVERIFY(lspDir.isValid());
+    qputenv("CHUI_LSP_INI", QFile::encodeName(lspDir.filePath(QStringLiteral("lsp.ini"))));
+    qputenv("CHUI_LSP_STUB", QByteArrayLiteral("1"));
+    qputenv("CHUI_LSP_PULL", QByteArrayLiteral("1"));
+    qputenv("CHUI_LSP_QML", QCoreApplication::applicationFilePath().toUtf8());
+
+    LspManager manager;
+    manager.setProjectRoot(f.project.path());
+    // Модель панели в приложении обновляет ApplicationController; в тесте его
+    // нет, поэтому сигнал менеджера ведём в модель сами — так же, как это
+    // делает агент в бою.
+    QObject::connect(&manager, &LspManager::diagnostics, &model,
+                     [&model](const QString &path, const QVariantList &items) {
+                         model.setFileDiagnostics(path, items);
+                     });
+    f.chat->setLsp(&manager);
+    f.chat->setDiagnostics(&model);
+
+    // Холодный старт: без открытого документа спросить некого.
+    QVERIFY(manager.prepareDocument(a));
+    QTRY_VERIFY_WITH_TIMEOUT(manager.supportsPullDiagnostics(a), 10000);
+
+    f.network.replies = {
+        chatReply(QString(), {toolCall(QStringLiteral("call_pull"),
+                                       QStringLiteral("diagnostics"),
+                                       QJsonObject{{QStringLiteral("path"),
+                                                    QStringLiteral("pull.qml")}})}),
+        chatReply(QStringLiteral("готово"))};
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("что с ошибками?")}});
+    QTRY_VERIFY_WITH_TIMEOUT(!f.chat->busy(), 20000);
+
+    // Ошибка пришла из ответа на запрос, а не из модели до вызова: в заглушке
+    // push по didOpen не бывает вовсе.
+    QCOMPARE(model.count(), 1);
+    const int row = lastToolRow(*f.chat);
+    QVERIFY(row >= 0);
+    QCOMPARE(f.role(row, ChatController::ToolNameRole).toString(), QStringLiteral("diagnostics"));
+    QCOMPARE(f.role(row, ChatController::ToolOkRole).toBool(), true);
+    const QString card = f.role(row, ChatController::TextRole).toString();
+    QVERIFY2(card.contains(QStringLiteral("pull.qml:2: ошибка")), qPrintable(card));
+    QVERIFY2(card.contains(QStringLiteral("ошибок 1")), qPrintable(card));
+
+    manager.stopAll();
+    f.chat->setLsp(nullptr);
+    f.chat->setDiagnostics(nullptr);
+    qunsetenv("CHUI_LSP_STUB");
+    qunsetenv("CHUI_LSP_PULL");
+    qunsetenv("CHUI_LSP_QML");
+    qunsetenv("CHUI_LSP_INI");
 }
 
 // web_answer — свой асинхронный путь: не QProcess, а QNetworkReply, и шаг
@@ -6566,6 +6633,12 @@ int runStubLspServer()
         send(notification);
     };
 
+    // Диагностика по запросу: клиент спрашивает её сам после didOpen/didChange,
+    // и полный отчёт перебил бы push-эхо, которое проверяют тесты правок.
+    // Поэтому без CHUI_LSP_PULL заглушка честно отвечает «unchanged».
+    const bool pullEnabled = qEnvironmentVariableIsSet("CHUI_LSP_PULL");
+    int pullCount = 0;
+
     QString pendingUri;
     while (true) {
         QByteArray header;
@@ -6972,6 +7045,43 @@ int runStubLspServer()
             response.insert(QStringLiteral("id"), id);
             response.insert(QStringLiteral("result"), QJsonArray{edit});
             send(response);
+        } else if (method == QLatin1String("textDocument/diagnostic")) {
+            // Текст ошибки — свой на каждый ответ: «pull:<previousResultId>».
+            // По нему видно, что клиент прислал previousResultId прошлого ответа.
+            const QString previous = message.value(QStringLiteral("params"))
+                                         .toObject()
+                                         .value(QStringLiteral("previousResultId"))
+                                         .toString();
+            QJsonObject result;
+            if (!pullEnabled) {
+                result.insert(QStringLiteral("kind"), QStringLiteral("unchanged"));
+                result.insert(QStringLiteral("resultId"), QStringLiteral("pull-none"));
+            } else {
+                QJsonObject start;
+                start.insert(QStringLiteral("line"), 1);
+                start.insert(QStringLiteral("character"), 2);
+                QJsonObject end;
+                end.insert(QStringLiteral("line"), 1);
+                end.insert(QStringLiteral("character"), 5);
+                QJsonObject range;
+                range.insert(QStringLiteral("start"), start);
+                range.insert(QStringLiteral("end"), end);
+                QJsonObject diagnostic;
+                diagnostic.insert(QStringLiteral("range"), range);
+                diagnostic.insert(QStringLiteral("severity"), 1);
+                diagnostic.insert(QStringLiteral("message"),
+                                  QStringLiteral("pull:%1").arg(previous));
+                diagnostic.insert(QStringLiteral("source"), QStringLiteral("stub-pull"));
+                result.insert(QStringLiteral("kind"), QStringLiteral("full"));
+                result.insert(QStringLiteral("resultId"),
+                              QStringLiteral("pull-%1").arg(++pullCount));
+                result.insert(QStringLiteral("items"), QJsonArray{diagnostic});
+            }
+            QJsonObject response;
+            response.insert(QStringLiteral("jsonrpc"), QStringLiteral("2.0"));
+            response.insert(QStringLiteral("id"), id);
+            response.insert(QStringLiteral("result"), result);
+            send(response);
         } else if (method == QLatin1String("shutdown")) {
             QJsonObject response;
             response.insert(QStringLiteral("jsonrpc"), QStringLiteral("2.0"));
@@ -7027,6 +7137,7 @@ private slots:
     void inlayHintsRoundTrip();
     void renameRoundTrip();
     void rangeFormattingRoundTrip();
+    void pullDiagnosticsRoundTrip();
     void completionParsedFromList();
     void incrementalChangeSentAsRanges();
     void semanticTokensDeltaApplied();
@@ -7354,6 +7465,68 @@ void TestLsp::renameRoundTrip()
 
     client.stop();
     qunsetenv("CHUI_LSP_STUB");
+}
+
+// Диагностика по запросу: полный отчёт приходит тем же сигналом, что и push,
+// а повторный запрос несёт previousResultId — иначе сервер не смог бы ответить
+// «unchanged» и каждый запрос стоил бы полного разбора файла.
+void TestLsp::pullDiagnosticsRoundTrip()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = writeFile(dir, QStringLiteral("d.qml"),
+                                   QByteArrayLiteral("int a;\nint b;\n"));
+    QVERIFY(!path.isEmpty());
+
+    qputenv("CHUI_LSP_STUB", QByteArrayLiteral("1"));
+    qputenv("CHUI_LSP_PULL", QByteArrayLiteral("1"));
+    LspClient client;
+    LspClient::ServerConfig config;
+    config.program = QCoreApplication::applicationFilePath();
+    config.languageId = QStringLiteral("test");
+
+    QSignalSpy readySpy(&client, &LspClient::ready);
+    QSignalSpy diagSpy(&client, &LspClient::diagnostics);
+    QVERIFY(client.start(config, dir.path()));
+    QTRY_COMPARE_WITH_TIMEOUT(readySpy.count(), 1, 10000);
+    // Заглушка объявляет diagnosticProvider объектом — для клиента это «умеет».
+    QVERIFY(client.supportsPullDiagnostics());
+    client.openDocument(path, QStringLiteral("int a;\nint b;\n"));
+
+    // Кроме ответа на запрос тем же сигналом идёт push от заглушки (она
+    // публикует ошибку сразу после didOpen) — ищем именно свой ответ.
+    auto pullItem = [&diagSpy](const QString &message) {
+        for (int i = 0; i < diagSpy.count(); ++i) {
+            const QVariantList got = diagSpy.at(i).at(1).toList();
+            for (const QVariant &value : got) {
+                const QVariantMap candidate = value.toMap();
+                if (candidate.value(QStringLiteral("source")).toString()
+                        == QLatin1String("stub-pull")
+                    && candidate.value(QStringLiteral("message")).toString() == message)
+                    return candidate;
+            }
+        }
+        return QVariantMap();
+    };
+
+    client.requestDiagnostics(path);
+    QTRY_VERIFY_WITH_TIMEOUT(!pullItem(QStringLiteral("pull:")).isEmpty(), 10000);
+    const QVariantMap item = pullItem(QStringLiteral("pull:"));
+    QCOMPARE(item.value(QStringLiteral("line")).toInt(), 1);
+    QCOMPARE(item.value(QStringLiteral("character")).toInt(), 2);
+    QCOMPARE(item.value(QStringLiteral("endLine")).toInt(), 1);
+    QCOMPARE(item.value(QStringLiteral("endCharacter")).toInt(), 5);
+    QCOMPARE(item.value(QStringLiteral("severity")).toInt(), 1);
+    QCOMPARE(item.value(QStringLiteral("source")).toString(), QStringLiteral("stub-pull"));
+    // Текст ошибки — эхо previousResultId: первый запрос ушёл без него.
+    QCOMPARE(item.value(QStringLiteral("message")).toString(), QStringLiteral("pull:"));
+
+    client.requestDiagnostics(path);
+    QTRY_VERIFY_WITH_TIMEOUT(!pullItem(QStringLiteral("pull:pull-1")).isEmpty(), 10000);
+
+    client.stop();
+    qunsetenv("CHUI_LSP_STUB");
+    qunsetenv("CHUI_LSP_PULL");
 }
 
 // Форматирование диапазона: клиент обязан передать options (tabSize), а ответ
