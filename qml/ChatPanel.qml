@@ -564,15 +564,17 @@ Island {
         { key: "ask", title: "Спрашивать", icon: "lock", tint: Theme.textSecondary },
         { key: "full", title: "Полный доступ", icon: "lockOpen", tint: Theme.conflicted }
     ]
-    // Значок модели — по имени: молния у быстрых (flash/mini/fast), звёздочка
-    // у думающих (reason/think/*-pro), кристалл у остальных.
+    // Значок модели — по имени: звёздочка у думающих (признак — тот же C++,
+    // что включает пилюлю: reason/think/o-серия/*-pro/*-r1), молния у быстрых
+    // (flash/mini/fast), кристалл у остальных. Проверка режима идёт первой:
+    // у o3-mini в имени есть «mini», но модель думает — значок должен совпадать
+    // с подписью пилюли, а не спорить с ней.
     function modelIcon(name) {
         var n = String(name).toLowerCase();
+        if (ChatController.isReasoningModel(n))
+            return "sparkle";
         if (n.indexOf("flash") >= 0 || n.indexOf("mini") >= 0 || n.indexOf("fast") >= 0)
             return "bolt";
-        if (n.indexOf("reason") >= 0 || n.indexOf("think") >= 0
-                || n.indexOf("pro") >= 0 || n.indexOf("r1") >= 0)
-            return "sparkle";
         return "chip";
     }
     function modelTint(name) {

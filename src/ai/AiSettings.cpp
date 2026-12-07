@@ -139,10 +139,20 @@ QStringList AiSettings::knownModels()
 
 bool AiSettings::isReasoningModel(const QString &name)
 {
-    // reasoning-модели опознаются по токену в id: reason*/think*/pro
-    // (у DeepSeek это deepseek-v4-pro; deepseek-flash — быстрая, без размышлений).
-    const QString lower = name.toLower();
+    // Единственное правило «модель думает» на проект: по нему решают шторка
+    // настроек (QML спрашивает ChatController::isReasoningModel), пилюля
+    // размышлений и смена id в setReasoning. Своих регулярок в QML быть не
+    // должно: расходились на o3-mini — галочка включала, пилюля гасла.
+    // Токены в id: reason*/think*, o-серия (o1, o3-mini), конец на -pro//pro
+    // (deepseek-v4-pro) и -r1 (deepseek-r1); deepseek-flash — быстрая.
+    const QString lower = name.trimmed().toLower();
+    if (lower.isEmpty())
+        return false;
     if (lower.contains(QLatin1String("reason")) || lower.contains(QLatin1String("think")))
+        return true;
+    if (lower.size() > 1 && lower.at(0) == QLatin1Char('o') && lower.at(1).isDigit())
+        return true;
+    if (lower.contains(QLatin1String("-r1")))
         return true;
     return lower.endsWith(QLatin1String("-pro")) || lower.endsWith(QLatin1String("/pro"))
         || lower == QLatin1String("pro");

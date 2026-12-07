@@ -201,6 +201,9 @@ public:
     bool reasoningAvailable() const;
     // Первая reasoning-модель провайдера (пусто — такой нет).
     QString reasoningModel() const;
+    // Правило «модель думает» для QML: шторка настроек и значки композера
+    // спрашивают его, а не держат свои регулярки (расходились на o3-mini).
+    Q_INVOKABLE bool isReasoningModel(const QString &id) const;
     bool promptPending() const { return m_promptRow >= 0; }
     int turnTokens() const;
     QString turnUsageText() const;

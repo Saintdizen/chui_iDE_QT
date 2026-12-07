@@ -591,6 +591,14 @@ QString ChatController::reasoningModel() const
     return QString();
 }
 
+// Правило «модель думает» отдаётся в QML: шторка и значки композера раньше
+// держали свои регулярки и расходились с C++ (o3-mini: галочка включала,
+// пилюля гасла). Теперь источник один — AiSettings::isReasoningModel.
+bool ChatController::isReasoningModel(const QString &id) const
+{
+    return AiSettings::isReasoningModel(id);
+}
+
 void ChatController::setReasoning(bool on)
 {
     if (on == m_settings.reasoning())

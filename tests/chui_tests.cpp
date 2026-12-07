@@ -5536,6 +5536,14 @@ void TestChatController::effortSelectsReasoningModel()
     QVERIFY(!AiSettings::isReasoningModel(QStringLiteral("deepseek-flash")));
     QVERIFY(AiSettings::isReasoningModel(QStringLiteral("deepseek-v4-pro")));
     QVERIFY(AiSettings::isReasoningModel(QStringLiteral("o3-reasoner")));
+    // o-серия думает без pro в имени — это то самое место, где шторка и пилюля
+    // расходились: регулярка шторки знала ^o\d, композер — нет.
+    QVERIFY(AiSettings::isReasoningModel(QStringLiteral("o1")));
+    QVERIFY(AiSettings::isReasoningModel(QStringLiteral("o3-mini")));
+    QVERIFY(AiSettings::isReasoningModel(QStringLiteral("deepseek-r1")));
+    QVERIFY(AiSettings::isReasoningModel(QStringLiteral("DeepSeek-V4-Pro")));
+    QVERIFY(!AiSettings::isReasoningModel(QString()));
+    QVERIFY(!AiSettings::isReasoningModel(QStringLiteral("qwen2.5-coder:32b")));
     QVERIFY(
         AiSettings::supportsReasoning({QStringLiteral("llama3"), QStringLiteral("qwen-reason")}));
     QVERIFY(!AiSettings::supportsReasoning({QStringLiteral("llama3")}));
@@ -5546,6 +5554,10 @@ void TestChatController::effortSelectsReasoningModel()
     // Запасной список (пока /models не спросили) знает pro — значит переключать есть на что.
     QVERIFY(f.chat->reasoningAvailable());
     QCOMPARE(f.chat->reasoningModel(), QStringLiteral("deepseek-v4-pro"));
+    // QML (шторка и значки композера) спрашивает признак у ChatController,
+    // поэтому прокси обязан отвечать тем же, что правило в AiSettings.
+    QVERIFY(f.chat->isReasoningModel(QStringLiteral("o3-mini")));
+    QVERIFY(!f.chat->isReasoningModel(QStringLiteral("deepseek-flash")));
 
     // «Высокая» на быстрой модели включает думающую: бюджет без размышлений — обман.
     f.chat->setEffort(QStringLiteral("high"));

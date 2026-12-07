@@ -31,17 +31,18 @@ AppDialog {
     readonly property var modelPresets: ["deepseek-flash", "deepseek-v4-pro"]
 
     readonly property bool deepSeek: draftBase.indexOf("deepseek.com") >= 0
-    // Режим размышлений = отдельный id модели; смотрим на токены имени,
-    // а не на точное совпадение (reason/think/ro1/o1…/pro).
-    readonly property bool reasoner: draftModel.toLowerCase().match(/reason|think|^o\d|(^|-)pro$/) !== null
+    // Режим размышлений = отдельный id модели. Признак спрашиваем у C++
+    // (AiSettings::isReasoningModel через ChatController): своя регулярка
+    // расходилась с пилюлей композера на o3-mini — галочка включала, пилюля гасла.
+    readonly property bool reasoner: ChatController.isReasoningModel(draftModel)
 
     // Кандидат на reasoning-модель среди известных имён: серверные важнее пресетов.
-    // Признак режима тот же, что в AiSettings::isReasoningModel: reason*/think*/…pro.
+    // Признак режима тот же, что у reasoner, — проверка из C++.
     function reasoningCandidate() {
         const all = ChatController.availableModels.length > 0
                     ? ChatController.availableModels : modelPresets;
         for (let i = 0; i < all.length; ++i) {
-            if (String(all[i]).toLowerCase().match(/reason|think|(^|-)pro$/) !== null)
+            if (ChatController.isReasoningModel(String(all[i])))
                 return all[i];
         }
         return "";
