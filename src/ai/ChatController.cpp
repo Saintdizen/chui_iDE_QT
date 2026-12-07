@@ -387,6 +387,10 @@ ChatController::ChatController(QObject *parent)
     m_webCallBudget = qEnvironmentVariableIsEmpty("CHUI_AI_WEB_CALLS")
                           ? WebTools::kFetchCallsPerTurn
                           : qMax(1, webCalls);
+    const int webSeconds = qEnvironmentVariableIntValue("CHUI_AI_WEB_SECONDS");
+    m_webBudgetMs = qEnvironmentVariableIsEmpty("CHUI_AI_WEB_SECONDS")
+                        ? WebTools::kWebSecondsPerTurn * 1000
+                        : qMax(0, webSeconds) * 1000;
 
     // Тик остатка времени на карточке вопроса: раз в секунду, пока вопрос
     // висит. Отдельный таймер, а не QML: карточка живёт в делегате с
@@ -1136,6 +1140,7 @@ void ChatController::beginTurn(const QString &prompt)
     m_stepUsage = ChatUsage::Usage();
     // Сеть — тоже по ходу: бюджет вызовов прошлого хода к новому не относится.
     m_webCalls = 0;
+    m_webSpentMs = 0;
     // Про урезанный бюджет ответа в новом ходу говорим заново.
     m_budgetNoteShown = false;
     m_prevPrompt = 0;
@@ -2575,15 +2580,31 @@ void ChatController::finishReferences(const QString &path, int line, int charact
                       true);
 }
 
-// call_hierarchy — «кто это зовёт»: обратный ход к find_references, который
-// уводит вниз по символу. Путь тот же: запрос серверу, два его ответа
-// (prepareCallHierarchy, затем incomingCalls) и completeCallAsync с готовым
-// списком вызывающих — без чтения файлов моделью.
+// call_hierarchy — «кто это зовёт» и обратный ход «кого зовёт»: уводит вверх
+// или вниз по символу. Путь тот же: запрос серверу, два его ответа
+// (prepareCallHierarchy, затем incomingCalls/outgoingCalls) и completeCallAsync
+// с готовым списком — без чтения файлов моделью.
 void ChatController::startCallHierarchy(const QJsonObject &call, const QJsonObject &arguments)
 {
     const QString path = arguments.value(QStringLiteral("path")).toString().trimmed();
     const int line = arguments.value(QStringLiteral("line")).toInt(0);
     const int character = qMax(1, arguments.value(QStringLiteral("character")).toInt(1));
+    // Направление — одна строка в аргументах, а не второй инструмент: протокол
+    // тот же, и второй инструмент стоил бы ~100 токенов схемы на каждом шаге.
+    // Пусто — привычное «кто зовёт»: так велит себя call_hierarchy в правиле.
+    const QString direction =
+        arguments.value(QStringLiteral("direction")).toString().trimmed().toLower();
+    const bool outgoing = direction == QLatin1String("outgoing")
+                          || direction == QLatin1String("out");
+    if (!direction.isEmpty() && !outgoing && direction != QLatin1String("incoming")
+        && direction != QLatin1String("in")) {
+        completeCallAsync(call,
+                          QStringLiteral("direction: incoming (кто зовёт) или outgoing "
+                                         "(кого зовёт), а не «%1»")
+                              .arg(direction),
+                          0, false);
+        return;
+    }
 
     bool inside = false;
     const QString absolute = FileTools::resolveInProject(m_projectRoot, path, &inside);
@@ -2599,8 +2620,10 @@ void ChatController::startCallHierarchy(const QJsonObject &call, const QJsonObje
     }
     if (!m_lsp) {
         completeCallAsync(call,
-                          QStringLiteral("языкового сервера нет: кто это зовёт — ищи "
-                                         "search_text"),
+                          outgoing ? QStringLiteral("языкового сервера нет: кого зовёт символ — "
+                                                    "ищи search_text")
+                                   : QStringLiteral("языкового сервера нет: кто это зовёт — ищи "
+                                                    "search_text"),
                           0, false);
         return;
     }
@@ -2618,11 +2641,20 @@ void ChatController::startCallHierarchy(const QJsonObject &call, const QJsonObje
             false);
         return;
     }
-    if (!m_lsp->supportsCallHierarchy(absolute)) {
-        completeCallAsync(call,
-                          QStringLiteral("сервер не умеет callHierarchy: кто это зовёт — ищи "
-                                         "search_text"),
-                          0, false);
+    // Направления проверяются отдельно: сервер вправе объявить один ход и не
+    // объявить другой, и молчание вернулось бы как «вызовов нет».
+    const bool supported = outgoing ? m_lsp->supportsOutgoingCalls(absolute)
+                                    : m_lsp->supportsIncomingCalls(absolute);
+    if (!supported) {
+        completeCallAsync(
+            call,
+            outgoing ? QStringLiteral("сервер не умеет искать исходящие вызовы "
+                                      "(callHierarchy/outgoingCalls): кого зовёт символ — ищи "
+                                      "search_text")
+                     : QStringLiteral("сервер не умеет искать вызовы "
+                                      "(callHierarchy/incomingCalls): кто это зовёт — ищи "
+                                      "search_text"),
+            0, false);
         return;
     }
 
@@ -2630,8 +2662,9 @@ void ChatController::startCallHierarchy(const QJsonObject &call, const QJsonObje
     m_callPath = absolute;
     m_callLine = line - 1;
     m_callCharacter = character - 1;
+    m_callOutgoing = outgoing;
     m_callSeq = ++m_toolSeq;
-    m_lsp->requestCallHierarchy(absolute, m_callLine, m_callCharacter);
+    m_lsp->requestCallHierarchy(absolute, m_callLine, m_callCharacter, m_callOutgoing);
 }
 
 void ChatController::finishCallHierarchy(const QString &path, int line, int character,
@@ -2648,7 +2681,8 @@ void ChatController::finishCallHierarchy(const QString &path, int line, int char
     const int elapsedMs = int(m_toolClock.elapsed());
     const bool available = hierarchy.value(QStringLiteral("available")).toBool();
     const int count = hierarchy.value(QStringLiteral("calls")).toList().size();
-    qInfo("[INFO] TOOL call_hierarchy ok=%d %dms calls=%d", int(available), elapsedMs, count);
+    qInfo("[INFO] TOOL call_hierarchy ok=%d %dms calls=%d direction=%s", int(available),
+          elapsedMs, count, m_callOutgoing ? "outgoing" : "incoming");
     // available=false — вызов закрывается ошибкой с причиной в тексте: модель
     // должна знать, что ответа нет, а не считать пустой список «никто не зовёт».
     completeCallAsync(call, FileTools::formatCallHierarchy(m_projectRoot, hierarchy), elapsedMs,
@@ -3557,6 +3591,19 @@ void ChatController::startWeb(const QJsonObject &call, const QString &name,
                           0, false);
         return;
     }
+    // Бюджет времени на ход: вызовов может остаться много, а секунд — нет.
+    // Три медленных сайта по 19 с иначе держали бы шаг около минуты, и видно
+    // это было бы только по выросшему счёту.
+    if (m_webBudgetMs > 0 && m_webSpentMs >= m_webBudgetMs) {
+        completeCallAsync(call,
+                          QStringLiteral("бюджет времени сети на ход исчерпан: %1 с из %2. "
+                                         "Дальше — отвечай по уже прочитанному или спроси "
+                                         "человека, что открыть.")
+                              .arg(m_webSpentMs / 1000)
+                              .arg(m_webBudgetMs / 1000),
+                          0, false);
+        return;
+    }
     ++m_webCalls;
 
     QUrl url;
@@ -3594,6 +3641,10 @@ void ChatController::startWeb(const QJsonObject &call, const QString &name,
     }
 
     m_webCall = call;
+    m_webTimedOut = false;
+    // Часы вызова идут весь вызов, включая редиректы: бюджет хода — про время
+    // в сети, а не про число хопов.
+    m_webClock.start();
     m_webBody.clear();
     m_webTruncated = false;
     m_webHop = 0;
@@ -3632,17 +3683,24 @@ void ChatController::requestWeb(const QUrl &url, int hop)
             if (m_webCall.isEmpty())
                 return;
             qInfo("[INFO] WEB timeout %s", qUtf8Printable(m_webUrl.toString()));
+            m_webTimedOut = true;
             abortWeb();
             finishWeb(QStringLiteral("таймаут %1 с: %2")
-                          .arg(m_webTimeoutMs / 1000)
+                          .arg(m_webTimerMs / 1000)
                           .arg(m_webUrl.toString()),
                       false);
         });
     }
     // Таймаут — на весь вызов, а не на каждый хоп: иначе пять редиректов
-    // растянули бы шаг на пять раз по двадцать секунд.
-    if (m_webTimeoutMs > 0 && !m_webTimeout->isActive())
-        m_webTimeout->start(m_webTimeoutMs);
+    // растянули бы шаг на пять раз по двадцать секунд. Остаток бюджета времени
+    // хода режет его: вызов, начатый на последней секунде, не тянет свои 20 с.
+    m_webTimerMs = m_webTimeoutMs;
+    if (m_webBudgetMs > 0 && m_webTimerMs > 0) {
+        const qint64 leftMs = m_webBudgetMs - m_webSpentMs;
+        m_webTimerMs = int(qMin<qint64>(m_webTimerMs, qMax<qint64>(1, leftMs)));
+    }
+    if (m_webTimerMs > 0 && !m_webTimeout->isActive())
+        m_webTimeout->start(m_webTimerMs);
 
     m_webReply = m_network->get(request);
     QNetworkReply *reply = m_webReply;
@@ -3759,10 +3817,26 @@ void ChatController::finishWeb(const QString &output, bool ok)
         reply->deleteLater();
     }
 
+    // Время вызова уходит в бюджет хода: вызов закрывается и вовремя, и по
+    // таймауту, и редиректом на запрещённый адрес — всё это секунды в сети.
+    if (m_webClock.isValid()) {
+        qint64 spent = m_webClock.elapsed();
+        // Таймаут, равный остатку бюджета, — это выбор остатка до конца (он же
+        // и был урезан): таймер срабатывает на миллисекунду раньше, а бюджет
+        // должен закрыться, иначе следующий вызов всё равно пойдёт в сеть и
+        // снова утрётся в тот же остаток.
+        const qint64 leftMs = qint64(m_webBudgetMs) - m_webSpentMs;
+        if (m_webTimedOut && leftMs > 0 && m_webTimerMs >= leftMs)
+            spent = qMax(spent, leftMs);
+        m_webSpentMs += spent;
+        m_webClock.invalidate();
+    }
     const QJsonObject call = m_webCall;
     m_webCall = QJsonObject();
     const int elapsedMs = int(m_toolClock.elapsed());
-    qInfo("[INFO] WEB ok=%d %dms %s", int(ok), elapsedMs, qUtf8Printable(m_webUrl.toString()));
+    qInfo("[INFO] WEB ok=%d %dms spent=%lldms/%dms %s", int(ok), elapsedMs,
+          static_cast<long long>(m_webSpentMs), m_webBudgetMs,
+          qUtf8Printable(m_webUrl.toString()));
     m_webBody.clear();
     completeCallAsync(call, output, elapsedMs, ok);
 }

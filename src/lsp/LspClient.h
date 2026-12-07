@@ -92,11 +92,12 @@ public:
     // Быстрые правки к диагностике. Без объявленного codeActionProvider запрос
     // ушёл бы в пустоту, а агент принял бы молчание за «правок нет».
     bool supportsCodeActions() const { return m_codeActionProvider; }
-    // Иерархия вызовов: «кто это зовёт». Одного prepareCallHierarchy мало —
-    // сервер должен уметь и callHierarchy/incomingCalls, иначе второй запрос
-    // уйдёт в пустоту.
+    // Иерархия вызовов: «кто это зовёт» и обратный ход «кого зовёт». Одного
+    // prepareCallHierarchy мало — сервер должен уметь и callHierarchy/incomingCalls
+    // (или outgoingCalls), иначе второй запрос уйдёт в пустоту.
     bool supportsCallHierarchy() const { return m_callHierarchyProvider; }
     bool supportsIncomingCalls() const { return m_callHierarchyProvider && m_incomingCallsProvider; }
+    bool supportsOutgoingCalls() const { return m_callHierarchyProvider && m_outgoingCallsProvider; }
 
     // Документы. Путь — локальный файл; версия считается внутри клиента.
     void openDocument(const QString &path, const QString &text);
@@ -168,11 +169,13 @@ public:
     // или workspace/executeCommand (что объявил сервер).
     void requestApplyCodeAction(const QString &path, int line, int character,
                                 int index);
-    // «Кто это зовёт»: prepareCallHierarchy по позиции, затем
-    // callHierarchy/incomingCalls по первому найденному символу — два ответа
-    // сервера на один вызов. Ответ — сигналом callHierarchyResult(); у чужих
-    // звонков есть диапазон вызова, по нему видно, где именно зовут.
-    void requestCallHierarchy(const QString &path, int line, int character);
+    // «Кто это зовёт» (outgoing=false) и «кого зовёт» (outgoing=true):
+    // prepareCallHierarchy по позиции, затем callHierarchy/incomingCalls или
+    // outgoingCalls по первому найденному символу — два ответа сервера на один
+    // вызов. Ответ — сигналом callHierarchyResult(); у чужих звонков есть
+    // диапазон вызова (fromRanges), по нему видно, где именно зовут.
+    void requestCallHierarchy(const QString &path, int line, int character,
+                              bool outgoing = false);
     // Диагностика по запросу (3.17): push приходит когда захочет сервер, а этот
     // запрос отвечает сразу после правки. Уходит previousResultId прошлого
     // ответа — на него сервер может ответить «unchanged» и не слать список.
@@ -248,11 +251,12 @@ public:
     // править файлы нечего (executeCommand вернул null).
     void codeActionEditResult(const QString &path, int line, int character,
                               const QVariantMap &edit);
-    // Иерархия вызовов: {available, message, item:{name, kindName, path,
-    // line, character}, calls:[{name, kindName, path, line, character,
-    // fromRanges:[{line, character, endLine, endCharacter}]}]}. available=false
-    // — сервер не умеет или символа в позиции нет, причина в message. Пустой
-    // calls — символ есть, но его никто не зовёт.
+    // Иерархия вызовов: {available, message, direction:"incoming"/"outgoing",
+    // item:{name, kindName, path, line, character}, calls:[{name, kindName, path,
+    // line, character, fromRanges:[{line, character, endLine, endCharacter}]}]}.
+    // available=false — сервер не умеет или символа в позиции нет, причина в
+    // message. Пустой calls — символ есть, но его никто не зовёт (incoming) или
+    // он сам никого не зовёт (outgoing).
     void callHierarchyResult(const QString &path, int line, int character,
                              const QVariantMap &hierarchy);
     void message(const QString &text);
@@ -292,7 +296,9 @@ public:
     void handleRangeFormattingResponse(int id, const QJsonValue &result);
     void handleCodeActionsResponse(int id, const QJsonValue &result);
     void handleCallHierarchyPrepareResponse(int id, const QJsonValue &result);
-    void handleIncomingCallsResponse(int id, const QJsonValue &result);
+    // Разбор incomingCalls и outgoingCalls: поля ответа одни и те же, разница
+    // только в ключе item — from у входящих, to у исходящих.
+    void handleCallsResponse(int id, const QJsonValue &result, bool outgoing);
     // Общий хвост применения действия: у resolved-действия и у ответа
     // workspace/executeCommand приходит один и тот же WorkspaceEdit.
     void handleCodeActionEditResponse(int id, const QString &method,
@@ -314,10 +320,12 @@ public:
     void finishDiagnosticsRequest(int id, bool dropResultId);
     // Общий путь запросов с позицией:
     // textDocument/{hover,definition,references, completion,signatureHelp}.
-    // extra — дополнительные поля params (у references это context).
+    // extra — дополнительные поля params (у references это context),
+    // contextExtra — что запомнить про запрос сверх позиции (у иерархии
+    // вызовов — направление).
     void requestAtPosition(const QString &method, const QString &path, int line,
-                           int character,
-                           const QJsonObject &extra = QJsonObject());
+                           int character, const QJsonObject &extra = QJsonObject(),
+                           const QVariantMap &contextExtra = QVariantMap());
     // Версия документа та же, что была при запросе: иначе ответ устарел.
     bool responseIsFresh(int id, const QString &path) const;
     // Забыть всё, что в полёте: сервер остановлен или упал.
@@ -362,6 +370,7 @@ public:
     bool m_executeCommandProvider = false;
     bool m_callHierarchyProvider = false;
     bool m_incomingCallsProvider = false;
+    bool m_outgoingCallsProvider = false;
     // Символ, про который спросили incomingCalls (по id запроса): сервер ждёт
     // его обратно целиком в поле item, а взять его можно только из ответа на
     // prepareCallHierarchy.

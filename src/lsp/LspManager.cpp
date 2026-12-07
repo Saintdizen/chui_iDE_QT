@@ -476,6 +476,12 @@ bool LspManager::supportsIncomingCalls(const QString &path)
     return client && client->supportsIncomingCalls();
 }
 
+bool LspManager::supportsOutgoingCalls(const QString &path)
+{
+    LspClient *client = sessionForPath(path);
+    return client && client->supportsOutgoingCalls();
+}
+
 QString LspManager::serverState(const QString &path) const
 {
     const QString language = languageForPath(path);
@@ -533,14 +539,15 @@ void LspManager::requestReferences(const QString &path, int line, int character)
         client->requestReferences(path, line, character);
 }
 
-void LspManager::requestCallHierarchy(const QString &path, int line, int character)
+void LspManager::requestCallHierarchy(const QString &path, int line, int character,
+                                      bool outgoing)
 {
     // Требование то же, что у references: неоткрытый документ — запрос в
     // пустоту, а «никто не зовёт» было бы ложью.
     if (!m_openText.contains(path))
         return;
     if (LspClient *client = sessionForPath(path))
-        client->requestCallHierarchy(path, line, character);
+        client->requestCallHierarchy(path, line, character, outgoing);
 }
 
 void LspManager::requestCompletion(const QString &path, int line, int character)

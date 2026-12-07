@@ -52,7 +52,7 @@ QJsonArray definitions(const QString &access)
         QJsonObject{{QStringLiteral("path"), pathProperty}}, QJsonArray{}));
     tools.append(makeTool(
         QStringLiteral("read_file"),
-        QStringLiteral("Прочитать диапазон строк файла (до 400 строк и 12 КБ за ответ)."),
+        QStringLiteral("Диапазон строк файла (до 400 строк и 12 КБ за ответ)."),
         QJsonObject{{QStringLiteral("path"), pathProperty},
                     {QStringLiteral("start_line"),
                      intProperty(QStringLiteral("с какой строки (с 1)"))},
@@ -80,20 +80,25 @@ QJsonArray definitions(const QString &access)
                     {QStringLiteral("character"), intProperty(QStringLiteral("колонка с 1"))}},
         QJsonArray{QStringLiteral("path"), QStringLiteral("line")}));
     // Обратный ход к find_references: «кто это зовёт» — дешевле search_text и
-    // точнее (языковой сервер знает вызовы, а не упоминания).
+    // точнее (языковой сервер знает вызовы, а не упоминания). Второе
+    // направление — тем же инструментом: протокол один, а свой инструмент
+    // стоил бы ~100 токенов схемы на каждом шаге.
     tools.append(makeTool(
         QStringLiteral("call_hierarchy"),
-        QStringLiteral("Кто вызывает символ в позиции: имя вызывающего, путь и строка вызова."),
+        QStringLiteral("Вызовы символа в позиции: имя, путь и строка вызова."),
         QJsonObject{{QStringLiteral("path"), pathProperty},
                     {QStringLiteral("line"), intProperty(QStringLiteral("строка с 1"))},
-                    {QStringLiteral("character"), intProperty(QStringLiteral("колонка с 1"))}},
+                    {QStringLiteral("character"), intProperty(QStringLiteral("колонка с 1"))},
+                    {QStringLiteral("direction"),
+                     stringProperty(QStringLiteral("incoming (кто зовёт) или outgoing "
+                                                   "(кого зовёт)"))}},
         QJsonArray{QStringLiteral("path"), QStringLiteral("line")}));
     // Диагностика — тоже чтение: инструмент ничего не запускает, а срез модели
     // берётся после запроса к серверу (textDocument/diagnostic) — push после
     // правки агента приходит не всегда. Пустой path — весь проект.
     tools.append(makeTool(
         QStringLiteral("diagnostics"),
-        QStringLiteral("Ошибки и предупреждения языковых серверов: путь или пусто — весь проект."),
+        QStringLiteral("Ошибки и предупреждения серверов: путь или пусто — весь проект."),
         QJsonObject{{QStringLiteral("path"), pathProperty}}, QJsonArray{}));
     tools.append(makeTool(
         QStringLiteral("read_files"),
@@ -114,7 +119,7 @@ QJsonArray definitions(const QString &access)
     // режиме «Спрашивать», как чтение файлов.
     tools.append(makeTool(
         QStringLiteral("git_diff"),
-        QStringLiteral("git diff рабочего дерева: staged (--cached), stat (--stat), path."),
+        QStringLiteral("git diff: staged (--cached), stat (--stat), path."),
         QJsonObject{{QStringLiteral("path"), pathProperty},
                     {QStringLiteral("staged"),
                      boolProperty(QStringLiteral("только подготовленное (--cached)"))},

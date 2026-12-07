@@ -1011,7 +1011,8 @@ void LspClient::requestSemanticTokens(const QString &path)
 // Общий путь для запросов с позицией: hover и definition отличаются только
 // методом, параметры у них одинаковые; references добавляет свой context.
 void LspClient::requestAtPosition(const QString &method, const QString &path, int line,
-                                  int character, const QJsonObject &extra)
+                                  int character, const QJsonObject &extra,
+                                  const QVariantMap &contextExtra)
 {
     if (!m_ready || path.isEmpty() || !m_versions.contains(path))
         return;
@@ -1030,10 +1031,11 @@ void LspClient::requestAtPosition(const QString &method, const QString &path, in
     m_requests.insert(id, method);
     m_requestPaths.insert(id, path);
     m_requestVersions.insert(id, m_versions.value(path));
-    m_requestContexts.insert(id, QVariantMap{
-                                        {QStringLiteral("line"), line},
-                                        {QStringLiteral("character"), character},
-                                    });
+    QVariantMap context{{QStringLiteral("line"), line},
+                        {QStringLiteral("character"), character}};
+    for (auto it = contextExtra.constBegin(); it != contextExtra.constEnd(); ++it)
+        context.insert(it.key(), it.value());
+    m_requestContexts.insert(id, context);
     sendRequest(method, params, id);
 }
 
@@ -1263,13 +1265,16 @@ void LspClient::sendCodeActionEdit(const QString &path, int line, int character,
     emit codeActionEditResult(path, line, character, out);
 }
 
-void LspClient::requestCallHierarchy(const QString &path, int line, int character)
+void LspClient::requestCallHierarchy(const QString &path, int line, int character, bool outgoing)
 {
     // Сервер, который не умеет ни того, ни другого, спрашивать нечего: молчание
     // вернулось бы как «никто не зовёт», а это неправда.
     if (!m_ready || !supportsCallHierarchy() || path.isEmpty() || !m_versions.contains(path))
         return;
-    requestAtPosition(QStringLiteral("textDocument/prepareCallHierarchy"), path, line, character);
+    // Направление живёт в контексте запроса: ответ prepareCallHierarchy решает,
+    // куда идти дальше, и второго запроса у него может быть только один.
+    requestAtPosition(QStringLiteral("textDocument/prepareCallHierarchy"), path, line, character,
+                      QJsonObject(), QVariantMap{{QStringLiteral("outgoing"), outgoing}});
 }
 
 void LspClient::requestInlayHints(const QString &path, int startLine, int endLine)
@@ -1481,7 +1486,8 @@ void LspClient::handleResponse(const QJsonObject &response)
         // Отказ иерархии вызовов — тоже ответ: без него агент ждал бы сигнала,
         // которого уже не будет, и шаг стоял бы до таймаута.
         if (method == QLatin1String("textDocument/prepareCallHierarchy") ||
-            method == QLatin1String("callHierarchy/incomingCalls")) {
+            method == QLatin1String("callHierarchy/incomingCalls") ||
+            method == QLatin1String("callHierarchy/outgoingCalls")) {
             const QString path = m_requestPaths.take(id);
             m_requestVersions.remove(id);
             m_callItems.remove(id);
@@ -1491,6 +1497,10 @@ void LspClient::handleResponse(const QJsonObject &response)
             out.insert(QStringLiteral("message"),
                        QStringLiteral("%1: %2").arg(
                            method, error.value(QStringLiteral("message")).toString()));
+            out.insert(QStringLiteral("direction"),
+                       context.value(QStringLiteral("outgoing")).toBool()
+                           ? QStringLiteral("outgoing")
+                           : QStringLiteral("incoming"));
             emit callHierarchyResult(path, context.value(QStringLiteral("line")).toInt(),
                                      context.value(QStringLiteral("character")).toInt(), out);
         }
@@ -1535,7 +1545,9 @@ void LspClient::handleResponse(const QJsonObject &response)
     } else if (method == QLatin1String("textDocument/prepareCallHierarchy")) {
         handleCallHierarchyPrepareResponse(id, resultValue);
     } else if (method == QLatin1String("callHierarchy/incomingCalls")) {
-        handleIncomingCallsResponse(id, resultValue);
+        handleCallsResponse(id, resultValue, false);
+    } else if (method == QLatin1String("callHierarchy/outgoingCalls")) {
+        handleCallsResponse(id, resultValue, true);
     } else if (method == QLatin1String("codeAction/resolve") ||
                method == QLatin1String("workspace/executeCommand")) {
         handleCodeActionEditResponse(id, method, resultValue);
@@ -1616,13 +1628,18 @@ void LspClient::handleInitializeResult(const QJsonObject &result)
     m_callHierarchyProvider = providerEnabled(callHierarchy);
     m_incomingCallsProvider =
         callHierarchy.toObject().value(QStringLiteral("incomingCalls")).toBool(true);
+    // Обратный ход объявляется тем же объектом и по умолчанию тоже разрешён:
+    // сервер, написавший только {"dynamicRegistration":true}, умеет оба.
+    m_outgoingCallsProvider =
+        callHierarchy.toObject().value(QStringLiteral("outgoingCalls")).toBool(true);
 
     qInfo("[INFO] LSP %s sync=%s delta=%s refs=%d pullDiag=%d sig=%d inlay=%d "
-          "codeAction=%d resolve=%d exec=%d callHier=%d",
+          "codeAction=%d resolve=%d exec=%d callHier=%d in=%d out=%d",
           qUtf8Printable(m_config.languageId), m_syncKind == 2 ? "incremental" : "full",
           m_semanticDelta ? "yes" : "no", int(m_referencesProvider), int(m_pullDiagnostics),
           int(m_signatureHelpProvider), int(m_inlayHintProvider), int(m_codeActionProvider),
-          int(m_codeActionResolve), int(m_executeCommandProvider), int(m_callHierarchyProvider));
+          int(m_codeActionResolve), int(m_executeCommandProvider), int(m_callHierarchyProvider),
+          int(m_incomingCallsProvider), int(m_outgoingCallsProvider));
 }
 
 void LspClient::handleNotification(const QJsonObject &notification)
@@ -2020,8 +2037,8 @@ void LspClient::handleCodeActionsResponse(int id, const QJsonValue &result)
 }
 
 // Ответ на prepareCallHierarchy: сервер называет символ в позиции (или
-// несколько — перегрузки). Берём первый и сразу спрашиваем, кто его зовёт:
-// агенту нужен ответ «кто зовёт», а не промежуточный список символов.
+// несколько — перегрузки). Берём первый и сразу спрашиваем про вызовы:
+// агенту нужен ответ «кто зовёт» / «кого зовёт», а не список символов.
 void LspClient::handleCallHierarchyPrepareResponse(int id, const QJsonValue &result)
 {
     const QString path = m_requestPaths.take(id);
@@ -2032,6 +2049,10 @@ void LspClient::handleCallHierarchyPrepareResponse(int id, const QJsonValue &res
     const QVariantMap context = m_requestContexts.take(id);
     const int line = context.value(QStringLiteral("line")).toInt();
     const int character = context.value(QStringLiteral("character")).toInt();
+    const bool outgoing = context.value(QStringLiteral("outgoing")).toBool();
+    const auto directionName = [outgoing] {
+        return outgoing ? QStringLiteral("outgoing") : QStringLiteral("incoming");
+    };
 
     QJsonObject item;
     if (result.isArray()) {
@@ -2046,6 +2067,7 @@ void LspClient::handleCallHierarchyPrepareResponse(int id, const QJsonValue &res
     }
 
     QVariantMap out;
+    out.insert(QStringLiteral("direction"), directionName());
     if (item.value(QStringLiteral("name")).toString().isEmpty()) {
         out.insert(QStringLiteral("available"), false);
         out.insert(QStringLiteral("message"),
@@ -2054,11 +2076,16 @@ void LspClient::handleCallHierarchyPrepareResponse(int id, const QJsonValue &res
         emit callHierarchyResult(path, line, character, out);
         return;
     }
-    if (!supportsIncomingCalls()) {
+    const bool supported = outgoing ? supportsOutgoingCalls() : supportsIncomingCalls();
+    if (!supported) {
         out.insert(QStringLiteral("available"), false);
         out.insert(QStringLiteral("message"),
-                   QStringLiteral("сервер умеет готовить символ, но не умеет искать вызовы "
-                                  "(callHierarchy/incomingCalls не объявлен)"));
+                   outgoing
+                       ? QStringLiteral("сервер умеет готовить символ, но не умеет искать "
+                                        "исходящие вызовы (callHierarchy/outgoingCalls не "
+                                        "объявлен)")
+                       : QStringLiteral("сервер умеет готовить символ, но не умеет искать "
+                                        "вызовы (callHierarchy/incomingCalls не объявлен)"));
         emit callHierarchyResult(path, line, character, out);
         return;
     }
@@ -2066,13 +2093,15 @@ void LspClient::handleCallHierarchyPrepareResponse(int id, const QJsonValue &res
     // Символ уходит серверу обратно целиком: в нём есть поля, которых мы не
     // понимаем (data, tags), а сервер ищет вызовы именно по ним.
     const int nextId = m_nextId++;
-    const QString method = QStringLiteral("callHierarchy/incomingCalls");
+    const QString method = outgoing ? QStringLiteral("callHierarchy/outgoingCalls")
+                                    : QStringLiteral("callHierarchy/incomingCalls");
     m_requests.insert(nextId, method);
     m_requestPaths.insert(nextId, path);
     m_requestVersions.insert(nextId, m_versions.value(path));
     m_requestContexts.insert(nextId, QVariantMap{
                                           {QStringLiteral("line"), line},
                                           {QStringLiteral("character"), character},
+                                          {QStringLiteral("outgoing"), outgoing},
                                       });
     m_callItems.insert(nextId, item);
     QJsonObject params;
@@ -2080,7 +2109,7 @@ void LspClient::handleCallHierarchyPrepareResponse(int id, const QJsonValue &res
     sendRequest(method, params, nextId);
 }
 
-void LspClient::handleIncomingCallsResponse(int id, const QJsonValue &result)
+void LspClient::handleCallsResponse(int id, const QJsonValue &result, bool outgoing)
 {
     const QString path = m_requestPaths.take(id);
     const bool fresh = responseIsFresh(id, path);
@@ -2094,12 +2123,18 @@ void LspClient::handleIncomingCallsResponse(int id, const QJsonValue &result)
 
     QVariantMap out;
     out.insert(QStringLiteral("available"), true);
+    out.insert(QStringLiteral("direction"),
+               outgoing ? QStringLiteral("outgoing") : QStringLiteral("incoming"));
     out.insert(QStringLiteral("item"), callHierarchyItemFrom(item));
+    // У входящих вызовов item лежит в from (кто зовёт), у исходящих — в to
+    // (кого зовёт); fromRanges в обоих случаях — места вызова внутри второго
+    // символа, поэтому разбор дальше общий.
+    const QString itemKey = outgoing ? QStringLiteral("to") : QStringLiteral("from");
     QVariantList calls;
     if (result.isArray()) {
         for (const QJsonValue &entry : result.toArray()) {
             const QJsonObject call = entry.toObject();
-            QVariantMap mapped = callHierarchyItemFrom(call.value(QStringLiteral("from")).toObject());
+            QVariantMap mapped = callHierarchyItemFrom(call.value(itemKey).toObject());
             if (mapped.value(QStringLiteral("name")).toString().isEmpty())
                 continue;
             // fromRanges — места внутри вызывающего файла, где стоит вызов.
@@ -2124,8 +2159,9 @@ void LspClient::handleIncomingCallsResponse(int id, const QJsonValue &result)
         }
     }
     out.insert(QStringLiteral("calls"), calls);
-    qInfo("[INFO] LSP %s incomingCalls=%d file=%s", qUtf8Printable(m_config.languageId),
-          int(calls.size()), qUtf8Printable(QFileInfo(path).fileName()));
+    qInfo("[INFO] LSP %s %sCalls=%d file=%s", qUtf8Printable(m_config.languageId),
+          outgoing ? "outgoing" : "incoming", int(calls.size()),
+          qUtf8Printable(QFileInfo(path).fileName()));
     emit callHierarchyResult(path, line, character, out);
 }
 

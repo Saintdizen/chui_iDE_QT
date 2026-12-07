@@ -110,9 +110,10 @@ constexpr int kReferenceLineLimit = 200;
 // Повторные места на одной строке схлопываются, лишние — честной подписью.
 QString formatReferences(const QString &root, const QVariantList &locations);
 
-// Вывод call_hierarchy («кто это зовёт»): шапка символа и по строке на
-// вызывающего — «имя — путь:строка», где строка взята из fromRanges сервера
-// (у самого вызывающего символа позиция — его объявление, а не место вызова).
+// Вывод call_hierarchy: шапка символа и по строке на второго участника —
+// «имя — путь:строка», где строка взята из fromRanges сервера (у самого
+// символа позиция — его объявление, а не место вызова). Направление берётся из
+// поля direction самого ответа: incoming — кто зовёт, outgoing — кого зовёт.
 // Список режется тем же kReferenceLimit: дальше модель не читает, а шаг дорожает.
 QString formatCallHierarchy(const QString &root, const QVariantMap &hierarchy);
 

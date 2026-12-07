@@ -4189,11 +4189,13 @@ struct ChatFixture
     // окно позволяет проверить автосжатие на нескольких сообщениях.
     // fetchTimeoutSeconds — таймаут сети (CHUI_AI_FETCH_TIMEOUT): без него тест
     // таймаута шёл бы настоящие двадцать секунд. webCalls — бюджет сети на ход
-    // (CHUI_AI_WEB_CALLS).
+    // (CHUI_AI_WEB_CALLS), webSeconds — тот же бюджет в секундах
+    // (CHUI_AI_WEB_SECONDS).
     explicit ChatFixture(const QByteArray &promptTimeoutSeconds = QByteArray(),
                          const QByteArray &contextTokens = QByteArray(),
                          const QByteArray &fetchTimeoutSeconds = QByteArray(),
-                         const QByteArray &webCalls = QByteArray())
+                         const QByteArray &webCalls = QByteArray(),
+                         const QByteArray &webSeconds = QByteArray())
     {
         qputenv("CHUI_AI_INI", QFile::encodeName(config.filePath(QStringLiteral("ai.ini"))));
         // Окружение не должно подсовывать ключ и базу помимо теста.
@@ -4219,6 +4221,10 @@ struct ChatFixture
             qunsetenv("CHUI_AI_WEB_CALLS");
         else
             qputenv("CHUI_AI_WEB_CALLS", webCalls);
+        if (webSeconds.isNull())
+            qunsetenv("CHUI_AI_WEB_SECONDS");
+        else
+            qputenv("CHUI_AI_WEB_SECONDS", webSeconds);
 
         chat = std::make_unique<ChatController>();
         chat->setTransport(&network);
@@ -4302,6 +4308,8 @@ private slots:
     void renameSymbolRefusesWhenServerSaysNo();
     void codeActionListsThenApplies();
     void callHierarchyFindsCallers();
+    void callHierarchyFindsCallees();
+    void callHierarchyRefusesMissingDirection();
     void editFileFormatsThroughServer();
     void diagnosticsReachModel();
     void diagnosticsPullsFromServer();
@@ -4316,6 +4324,7 @@ private slots:
     void webFetchReportsNetworkError();
     void webFetchTimesOut();
     void webFetchStopsAtTurnBudget();
+    void webFetchSpendsTimeBudget();
     void webAnswerReportsBrokenJson();
     void webNeedsFullAccess();
     void autoCompactsOverBudget();
@@ -5033,6 +5042,116 @@ void TestChatController::callHierarchyFindsCallers()
     qunsetenv("CHUI_LSP_INI");
 }
 
+// Второе направление того же инструмента: direction=outgoing возвращает не
+// вызывающих, а тех, кого зовёт сам символ. Разбор ответа другой (to вместо
+// from), поэтому проверяется отдельно: строка — из fromRanges, а не из
+// объявления вызываемого.
+void TestChatController::callHierarchyFindsCallees()
+{
+    ChatFixture f;
+    const QString a = f.project.filePath(QStringLiteral("call.qml"));
+    QVERIFY(writeFile(f.project, QStringLiteral("call.qml"),
+                      QByteArrayLiteral("function foo() { baz() }\nfunction baz() {}\n"))
+            == a);
+
+    QTemporaryDir lspDir;
+    QVERIFY(lspDir.isValid());
+    qputenv("CHUI_LSP_INI", QFile::encodeName(lspDir.filePath(QStringLiteral("lsp.ini"))));
+    qputenv("CHUI_LSP_STUB", QByteArrayLiteral("1"));
+    qputenv("CHUI_LSP_QML", QCoreApplication::applicationFilePath().toUtf8());
+
+    LspManager manager;
+    manager.setProjectRoot(f.project.path());
+    f.chat->setLsp(&manager);
+    QVERIFY(manager.prepareDocument(a));
+    QTRY_VERIFY_WITH_TIMEOUT(manager.supportsCallHierarchy(a), 10000);
+    QVERIFY(manager.supportsOutgoingCalls(a));
+
+    f.network.replies = {
+        chatReply(QString(),
+                  {toolCall(QStringLiteral("call_out"), QStringLiteral("call_hierarchy"),
+                            QJsonObject{{QStringLiteral("path"), QStringLiteral("call.qml")},
+                                        {QStringLiteral("line"), 1},
+                                        {QStringLiteral("character"), 10},
+                                        {QStringLiteral("direction"),
+                                         QStringLiteral("outgoing")}})}),
+        chatReply(QStringLiteral("готово"))};
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("кого зовёт foo")}});
+    QTRY_VERIFY_WITH_TIMEOUT(!f.chat->busy(), 30000);
+
+    const QJsonObject message =
+        findMessage(f.lastMessages(), QStringLiteral("tool"), QStringLiteral("call_out"));
+    const QString text = message.value(QStringLiteral("content")).toString();
+    QVERIFY2(text.contains(QStringLiteral("символ: foo (function)")), qPrintable(text));
+    QVERIFY2(text.contains(QStringLiteral("исходящих вызовов: 1")), qPrintable(text));
+    QVERIFY2(text.contains(QStringLiteral("baz")), qPrintable(text));
+    // Строка 7 (с 1) — место вызова из fromRanges; 4 было бы объявление baz.
+    QVERIFY2(text.contains(QStringLiteral("call.qml:7")), qPrintable(text));
+
+    const int row = lastToolRow(*f.chat);
+    QVERIFY(row >= 0);
+    QCOMPARE(f.role(row, ChatController::ToolOkRole).toBool(), true);
+
+    manager.stopAll();
+    f.chat->setLsp(nullptr);
+    qunsetenv("CHUI_LSP_STUB");
+    qunsetenv("CHUI_LSP_QML");
+    qunsetenv("CHUI_LSP_INI");
+}
+
+// Сервер объявил только incomingCalls: второе направление должно отказать
+// словами, а не вернуть пустой список («никого не зовёт»).
+void TestChatController::callHierarchyRefusesMissingDirection()
+{
+    ChatFixture f;
+    const QString a = f.project.filePath(QStringLiteral("call.qml"));
+    QVERIFY(writeFile(f.project, QStringLiteral("call.qml"),
+                      QByteArrayLiteral("function foo() {}\n"))
+            == a);
+
+    QTemporaryDir lspDir;
+    QVERIFY(lspDir.isValid());
+    qputenv("CHUI_LSP_INI", QFile::encodeName(lspDir.filePath(QStringLiteral("lsp.ini"))));
+    qputenv("CHUI_LSP_STUB", QByteArrayLiteral("1"));
+    qputenv("CHUI_LSP_STUB_NO_OUT", QByteArrayLiteral("1"));
+    qputenv("CHUI_LSP_QML", QCoreApplication::applicationFilePath().toUtf8());
+
+    LspManager manager;
+    manager.setProjectRoot(f.project.path());
+    f.chat->setLsp(&manager);
+    QVERIFY(manager.prepareDocument(a));
+    QTRY_VERIFY_WITH_TIMEOUT(manager.supportsIncomingCalls(a), 10000);
+    QVERIFY(!manager.supportsOutgoingCalls(a));
+
+    f.network.replies = {
+        chatReply(QString(),
+                  {toolCall(QStringLiteral("call_out"), QStringLiteral("call_hierarchy"),
+                            QJsonObject{{QStringLiteral("path"), QStringLiteral("call.qml")},
+                                        {QStringLiteral("line"), 1},
+                                        {QStringLiteral("direction"),
+                                         QStringLiteral("outgoing")}})}),
+        chatReply(QStringLiteral("готово"))};
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("кого зовёт foo")}});
+    QTRY_VERIFY_WITH_TIMEOUT(!f.chat->busy(), 30000);
+
+    const QJsonObject message =
+        findMessage(f.lastMessages(), QStringLiteral("tool"), QStringLiteral("call_out"));
+    const QString text = message.value(QStringLiteral("content")).toString();
+    QVERIFY2(text.contains(QStringLiteral("не умеет искать исходящие вызовы")),
+             qPrintable(text));
+
+    const int row = lastToolRow(*f.chat);
+    QVERIFY(row >= 0);
+    QCOMPARE(f.role(row, ChatController::ToolOkRole).toBool(), false);
+
+    manager.stopAll();
+    f.chat->setLsp(nullptr);
+    qunsetenv("CHUI_LSP_STUB");
+    qunsetenv("CHUI_LSP_STUB_NO_OUT");
+    qunsetenv("CHUI_LSP_QML");
+    qunsetenv("CHUI_LSP_INI");
+}
+
 // diagnostics — срез модели в UI-потоке: запроса к серверу нет, ошибки уже
 // пришли push-ом. Проверяется, что до модели дошли строки, а не голая «нет»,
 // и что отбор по файлу работает.
@@ -5575,6 +5694,51 @@ void TestChatController::webFetchStopsAtTurnBudget()
     // Второго GET не было: шаг, первая страница, продолжение шага.
     QCOMPARE(f.network.urls.size(), 3);
     QCOMPARE(f.network.urls.at(1).toString(), QStringLiteral("https://example.com/one"));
+}
+
+// Второй бюджет сети — по времени, а не по числу вызовов: вызовов отпущено
+// восемь, но один зависший сайт съедает единственную секунду бюджета хода, и
+// второй вызов получает отказ, а шаг идёт дальше. Остаток бюджета режет и
+// таймаут: вызов закрылся по «таймаут 1 с», а не по двадцати.
+void TestChatController::webFetchSpendsTimeBudget()
+{
+    ChatFixture f(QByteArray(), QByteArray(), QByteArrayLiteral("1"), QByteArrayLiteral("8"),
+                  QByteArrayLiteral("1"));
+    FakeReplySpec stuck;
+    stuck.hang = true; // finished не придёт вовсе: время съест таймаут
+    f.network.replies = {
+        chatReply(QString(),
+                  {toolCall(QStringLiteral("call_one"), QStringLiteral("web_fetch"),
+                            QJsonObject{{QStringLiteral("url"),
+                                         QStringLiteral("https://example.com/slow")}}),
+                   toolCall(QStringLiteral("call_two"), QStringLiteral("web_fetch"),
+                            QJsonObject{{QStringLiteral("url"),
+                                         QStringLiteral("https://example.com/two")}})}),
+        stuck, chatReply(QStringLiteral("готово"))};
+
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("открой две")}});
+    QTRY_VERIFY_WITH_TIMEOUT(!f.chat->busy(), 15000);
+
+    QVector<int> cards;
+    for (int row = 0; row < f.chat->rowCount(); ++row) {
+        if (f.role(row, ChatController::KindRole).toString() == QLatin1String("tool"))
+            cards.append(row);
+    }
+    QCOMPARE(cards.size(), 2);
+
+    QCOMPARE(f.role(cards.at(0), ChatController::ToolOkRole).toBool(), false);
+    QVERIFY2(f.role(cards.at(0), ChatController::TextRole).toString().contains(
+                 QStringLiteral("таймаут 1 с")),
+             qPrintable(f.role(cards.at(0), ChatController::TextRole).toString()));
+    QCOMPARE(f.role(cards.at(1), ChatController::ToolOkRole).toBool(), false);
+    const QString refused = f.role(cards.at(1), ChatController::TextRole).toString();
+    QVERIFY2(refused.contains(QStringLiteral("бюджет времени сети на ход исчерпан")),
+             qPrintable(refused));
+    QVERIFY2(refused.contains(QStringLiteral("1 с из 1")), qPrintable(refused));
+
+    // Второго GET не было: шаг, зависший адрес, продолжение шага.
+    QCOMPARE(f.network.urls.size(), 3);
+    QCOMPARE(f.network.urls.at(1).toString(), QStringLiteral("https://example.com/slow"));
 }
 
 // Автосжатие: ход ушёл за порог окна — перед следующим шагом старые сообщения
@@ -7155,9 +7319,13 @@ int runStubLspServer()
             // Без codeActionProvider агент даже не спросил бы быстрых правок.
             capabilities.insert(QStringLiteral("codeActionProvider"), true);
             // Иерархия вызовов — объектом, как у clangd: клиент обязан понять
-            // и такую форму, а incomingCalls без него не спросит.
+            // и такую форму, а без incomingCalls/outgoingCalls направление не
+            // спросит. CHUI_LSP_STUB_NO_OUT — сервер, который умеет только «кто
+            // зовёт»: на этом проверяется честный отказ второго направления.
+            const bool noOutgoing = qEnvironmentVariableIsSet("CHUI_LSP_STUB_NO_OUT");
             capabilities.insert(QStringLiteral("callHierarchyProvider"),
-                                QJsonObject{{QStringLiteral("incomingCalls"), true}});
+                                QJsonObject{{QStringLiteral("incomingCalls"), true},
+                                            {QStringLiteral("outgoingCalls"), !noOutgoing}});
             QJsonObject result;
             result.insert(QStringLiteral("capabilities"), capabilities);
             QJsonObject response;
@@ -7449,6 +7617,43 @@ int runStubLspServer()
             response.insert(QStringLiteral("jsonrpc"), QStringLiteral("2.0"));
             response.insert(QStringLiteral("id"), id);
             response.insert(QStringLiteral("result"), QJsonArray{item});
+            send(response);
+        } else if (method == QLatin1String("callHierarchy/outgoingCalls")) {
+            // Обратный ход: foo зовёт baz, объявленный на строке 4 (с 1), а
+            // места вызова — из fromRanges (строки 7 и 12 — с 1).
+            auto rangeAt = [](int line, int from, int to) {
+                QJsonObject start;
+                start.insert(QStringLiteral("line"), line);
+                start.insert(QStringLiteral("character"), from);
+                QJsonObject end;
+                end.insert(QStringLiteral("line"), line);
+                end.insert(QStringLiteral("character"), to);
+                QJsonObject range;
+                range.insert(QStringLiteral("start"), start);
+                range.insert(QStringLiteral("end"), end);
+                return range;
+            };
+            const QJsonObject item = message.value(QStringLiteral("params"))
+                                         .toObject()
+                                         .value(QStringLiteral("item"))
+                                         .toObject();
+            QJsonArray calls;
+            if (item.value(QStringLiteral("name")).toString() == QLatin1String("foo")) {
+                QJsonObject to;
+                to.insert(QStringLiteral("name"), QStringLiteral("baz"));
+                to.insert(QStringLiteral("kind"), 12);
+                to.insert(QStringLiteral("uri"), pendingUri);
+                to.insert(QStringLiteral("range"), rangeAt(3, 0, 20));
+                to.insert(QStringLiteral("selectionRange"), rangeAt(3, 4, 7));
+                QJsonObject call;
+                call.insert(QStringLiteral("to"), to);
+                call.insert(QStringLiteral("fromRanges"), QJsonArray{rangeAt(6, 2, 5)});
+                calls.append(call);
+            }
+            QJsonObject response;
+            response.insert(QStringLiteral("jsonrpc"), QStringLiteral("2.0"));
+            response.insert(QStringLiteral("id"), id);
+            response.insert(QStringLiteral("result"), calls);
             send(response);
         } else if (method == QLatin1String("callHierarchy/incomingCalls")) {
             // Символ обязан вернуться тем же: иначе сервер его не узнает.

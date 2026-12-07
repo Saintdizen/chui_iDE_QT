@@ -539,6 +539,10 @@ QString formatReferences(const QString &root, const QVariantList &locations)
 
 QString formatCallHierarchy(const QString &root, const QVariantMap &hierarchy)
 {
+    // Направление — в самом ответе сервера: шапка и подписи у «кто зовёт» и
+    // «кого зовёт» разные, а разбор один и тот же.
+    const bool outgoing = hierarchy.value(QStringLiteral("direction")).toString()
+                          == QLatin1String("outgoing");
     if (!hierarchy.value(QStringLiteral("available")).toBool()) {
         const QString message = hierarchy.value(QStringLiteral("message")).toString();
         return message.isEmpty() ? QStringLiteral("иерархии вызовов нет") : message;
@@ -565,10 +569,14 @@ QString formatCallHierarchy(const QString &root, const QVariantMap &hierarchy)
 
     const QVariantList calls = hierarchy.value(QStringLiteral("calls")).toList();
     if (calls.isEmpty()) {
-        out.append(QStringLiteral("вызовов нет: символ нигде не зовут"));
+        out.append(outgoing ? QStringLiteral("исходящих вызовов нет: символ сам никого не зовёт")
+                            : QStringLiteral("вызовов нет: символ нигде не зовут"));
         return out.join(QLatin1Char('\n'));
     }
-    out.append(QStringLiteral("вызовов: %1").arg(calls.size()));
+    out.append(QStringLiteral("%1: %2")
+                   .arg(outgoing ? QStringLiteral("исходящих вызовов")
+                                 : QStringLiteral("вызовов"))
+                   .arg(calls.size()));
     int shown = 0;
     for (const QVariant &value : calls) {
         if (shown >= kReferenceLimit)
@@ -585,8 +593,10 @@ QString formatCallHierarchy(const QString &root, const QVariantMap &hierarchy)
             entry += QStringLiteral(" — ") + place(call.value(QStringLiteral("path")).toString(), line);
         else if (ranges.isEmpty())
             entry += QStringLiteral(" — место вызова сервер не назвал");
-        if (ranges.size() > 1)
-            entry += QStringLiteral(" (зовёт %1 раз)").arg(ranges.size());
+        if (ranges.size() > 1) {
+            entry += outgoing ? QStringLiteral(" (мест вызова: %1)").arg(ranges.size())
+                              : QStringLiteral(" (зовёт %1 раз)").arg(ranges.size());
+        }
         out.append(QStringLiteral("- ") + entry);
         ++shown;
     }
