@@ -565,6 +565,10 @@ private slots:
     void detectsTestCommand();
     void referencesShowContext();
     void diagnosticsListFormat();
+    void serverEditsApplyFromEnd();
+    void serverEditsKeepBomAndCrlf();
+    void serverEditsRejectOverlapAndOutside();
+    void serverEditsNeedFullAccess();
 };
 
 namespace {
@@ -1623,6 +1627,134 @@ void TestFileTools::readKeepsTailHintOnDeepPath()
 
 // find_references: «путь:строка: строка-контекст», путь от корня проекта,
 // повторы на одной строке схлопнуты, лишние места — честной подписью.
+namespace {
+// Правка в форме LSP: строки и колонки с нуля, character — в единицах UTF-16.
+QVariantMap serverEdit(int line, int character, int endLine, int endCharacter,
+                       const QString &newText)
+{
+    return QVariantMap{{QStringLiteral("line"), line},
+                       {QStringLiteral("character"), character},
+                       {QStringLiteral("endLine"), endLine},
+                       {QStringLiteral("endCharacter"), endCharacter},
+                       {QStringLiteral("newText"), newText}};
+}
+
+QString readFileText(const QString &path)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly))
+        return QString();
+    return QString::fromUtf8(file.readAll());
+}
+} // namespace
+
+// Правки сервера приходят без гарантии порядка и с координатами до правки:
+// применяем от конца к началу, иначе вторая замена съехала бы на длину первой.
+void TestFileTools::serverEditsApplyFromEnd()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = writeFile(dir, QStringLiteral("a.cpp"),
+                                   QByteArrayLiteral("int foo = 1;\nfoo++;\n"));
+    QVERIFY(!path.isEmpty());
+
+    // Нарочно в обратном порядке: файл должен получить обе замены.
+    const QVariantList files{QVariantMap{
+        {QStringLiteral("path"), QStringLiteral("a.cpp")},
+        {QStringLiteral("edits"),
+         QVariantList{serverEdit(1, 0, 1, 3, QStringLiteral("bar")),
+                      serverEdit(0, 4, 0, 7, QStringLiteral("bar"))}}}};
+
+    const FileTools::Context context{dir.path(), QStringLiteral("full")};
+    const FileTools::Result result = FileTools::applyServerEdits(context, files);
+    QVERIFY2(result.ok, qPrintable(result.output));
+    QCOMPARE(readFileText(path), QStringLiteral("int bar = 1;\nbar++;\n"));
+    // Запись есть — отпечаток в журнал: следующая правка без base_sha1 не
+    // должна упираться в устаревший sha1.
+    QVERIFY(result.stamps.contains(QStringLiteral("a.cpp")));
+    QVERIFY(result.output.contains(QStringLiteral("a.cpp")));
+}
+
+// BOM и CRLF — свойство файла, а не правки: сервер про них не знает и
+// присылает чистый текст, а файл после переименования должен остаться прежним.
+void TestFileTools::serverEditsKeepBomAndCrlf()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QByteArray original(QByteArray("\xEF\xBB\xBF") + QByteArrayLiteral("int foo = 1;\r\n"));
+    const QString path = writeFile(dir, QStringLiteral("crlf.cpp"), original);
+    QVERIFY(!path.isEmpty());
+
+    // Вся первая строка («int foo = 1;» — 12 символов) на новую.
+    const QVariantList files{QVariantMap{
+        {QStringLiteral("path"), QStringLiteral("crlf.cpp")},
+        {QStringLiteral("edits"),
+         QVariantList{serverEdit(0, 0, 0, 12, QStringLiteral("int baz = 1;"))}}}};
+    const FileTools::Context context{dir.path(), QStringLiteral("full")};
+    const FileTools::Result result = FileTools::applyServerEdits(context, files);
+    QVERIFY2(result.ok, qPrintable(result.output));
+
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    const QByteArray bytes = file.readAll();
+    file.close();
+    QVERIFY(bytes.startsWith("\xEF\xBB\xBF"));
+    QVERIFY(bytes.contains("\r\n"));
+    QVERIFY(bytes.contains("int baz = 1;"));
+}
+
+// Перекрытие и строка за концом файла — отказ целиком: половина правки хуже,
+// чем никакой, а текст на диске мог разойтись с тем, что знает сервер.
+void TestFileTools::serverEditsRejectOverlapAndOutside()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = writeFile(dir, QStringLiteral("b.cpp"),
+                                   QByteArrayLiteral("int foo = 1;\n"));
+    QVERIFY(!path.isEmpty());
+    const FileTools::Context context{dir.path(), QStringLiteral("full")};
+
+    const QVariantList overlapped{QVariantMap{
+        {QStringLiteral("path"), QStringLiteral("b.cpp")},
+        {QStringLiteral("edits"),
+         QVariantList{serverEdit(0, 4, 0, 7, QStringLiteral("bar")),
+                      serverEdit(0, 6, 0, 9, QStringLiteral("baz"))}}}};
+    const FileTools::Result first = FileTools::applyServerEdits(context, overlapped);
+    QVERIFY(!first.ok);
+    QVERIFY(first.output.contains(QStringLiteral("перекрываются")));
+    QCOMPARE(readFileText(path), QStringLiteral("int foo = 1;\n"));
+
+    const QVariantList outside{QVariantMap{
+        {QStringLiteral("path"), QStringLiteral("b.cpp")},
+        {QStringLiteral("edits"),
+         QVariantList{serverEdit(40, 0, 40, 1, QStringLiteral("x"))}}}};
+    const FileTools::Result second = FileTools::applyServerEdits(context, outside);
+    QVERIFY(!second.ok);
+    QVERIFY(second.output.contains(QStringLiteral("вне файла")));
+    QCOMPARE(readFileText(path), QStringLiteral("int foo = 1;\n"));
+}
+
+// В режиме «Спрашивать» агент не пишет ничего — те же правила, что у
+// edit_file/write_file: к серверу можно обратиться и там, но запись запрещена.
+void TestFileTools::serverEditsNeedFullAccess()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = writeFile(dir, QStringLiteral("c.cpp"),
+                                   QByteArrayLiteral("int foo = 1;\n"));
+    QVERIFY(!path.isEmpty());
+
+    const QVariantList files{QVariantMap{
+        {QStringLiteral("path"), QStringLiteral("c.cpp")},
+        {QStringLiteral("edits"),
+         QVariantList{serverEdit(0, 4, 0, 7, QStringLiteral("bar"))}}}};
+    const FileTools::Context context{dir.path(), QStringLiteral("ask")};
+    const FileTools::Result result = FileTools::applyServerEdits(context, files);
+    QVERIFY(!result.ok);
+    QVERIFY(result.output.contains(QStringLiteral("запрещена")));
+    QCOMPARE(readFileText(path), QStringLiteral("int foo = 1;\n"));
+}
+
 void TestFileTools::referencesShowContext()
 {
     QTemporaryDir dir;
@@ -3917,7 +4049,10 @@ void TestToolSchema::everyToolHasNameArgsAndOneLine()
     }
 }
 
-// Потолки из замера: схема 13 инструментов — 1132 токена, правила — 257
+// Потолки из замера: 16 инструментов — схема 1428, правила 329, вместе 1757.
+// Последнее поднятие — rename_symbol (шестнадцатый: переименование силами
+// сервера вместо серии edit_file); до него было 1293 + 303 = 1596.
+// Прежняя история: схема 13 инструментов — 1132 токена, правила — 257
 // (оценка откалибрована по cl100k/o200k — см. ChatUsage.cpp). Правила едут
 // в system на каждом шаге цикла, поэтому их цена и мерится отдельно.
 // Запас у потолков небольшой намеренно: рост описаний — повод пересмотреть
@@ -3936,10 +4071,10 @@ void TestToolSchema::schemaAndRulesFitBudget()
           ruleTokens, tokens + ruleTokens);
     QVERIFY(!rules.isEmpty());
     QVERIFY(tokens > 0);
-    // Цифры — замер по 15 инструментам: 1293 + 303 = 1596, запас небольшой.
-    QVERIFY2(tokens <= 1320, qPrintable(QStringLiteral("схема %1 токенов").arg(tokens)));
-    QVERIFY2(ruleTokens <= 315, qPrintable(QStringLiteral("правила %1 токенов").arg(ruleTokens)));
-    QVERIFY2(tokens + ruleTokens <= 1630,
+    // Цифры — замер по 16 инструментам: 1428 + 329 = 1757, запас небольшой.
+    QVERIFY2(tokens <= 1440, qPrintable(QStringLiteral("схема %1 токенов").arg(tokens)));
+    QVERIFY2(ruleTokens <= 340, qPrintable(QStringLiteral("правила %1 токенов").arg(ruleTokens)));
+    QVERIFY2(tokens + ruleTokens <= 1770,
              qPrintable(QStringLiteral("вместе %1 токенов").arg(tokens + ruleTokens)));
 
     // Доступ без правки — схема короче: описаний записи в ней нет.
@@ -4096,6 +4231,9 @@ private slots:
     void balanceFromServer();
     void gitDiffGoesThroughCommand();
     void findReferencesGoesThroughServer();
+    void renameSymbolWritesFiles();
+    void renameSymbolRefusesWhenServerSaysNo();
+    void editFileFormatsThroughServer();
     void diagnosticsReachModel();
     void webAnswerReachesModel();
     void webFetchReturnsPageText();
@@ -4515,6 +4653,181 @@ void TestChatController::findReferencesGoesThroughServer()
     QVERIFY(tool.value(QStringLiteral("content"))
                 .toString()
                 .contains(QStringLiteral("other.qml:1")));
+
+    manager.stopAll();
+    f.chat->setLsp(nullptr);
+    qunsetenv("CHUI_LSP_STUB");
+    qunsetenv("CHUI_LSP_QML");
+    qunsetenv("CHUI_LSP_INI");
+}
+
+// Форматирование после правки: edit_file пишет файл, а выровнять тронутые
+// строки агент просит у сервера — сразу, своим запросом rangeFormatting.
+// Заглушка вставляет отступ в начало файла, тест проверяет, что правка
+// форматирования легла на диск и что вызов завершился как успешный.
+void TestChatController::editFileFormatsThroughServer()
+{
+    ChatFixture f;
+    const QString a = f.project.filePath(QStringLiteral("c.qml"));
+    QVERIFY(writeFile(f.project, QStringLiteral("c.qml"), QByteArrayLiteral("int foo = 1;\n"))
+            == a);
+
+    QTemporaryDir lspDir;
+    QVERIFY(lspDir.isValid());
+    qputenv("CHUI_LSP_INI", QFile::encodeName(lspDir.filePath(QStringLiteral("lsp.ini"))));
+    qputenv("CHUI_LSP_STUB", QByteArrayLiteral("1"));
+    qputenv("CHUI_LSP_QML", QCoreApplication::applicationFilePath().toUtf8());
+
+    LspManager manager;
+    manager.setProjectRoot(f.project.path());
+    f.chat->setLsp(&manager);
+    // Прогрев: на холодном старте агент честно не ждёт форматирование.
+    QVERIFY(manager.prepareDocument(a));
+    QTRY_VERIFY_WITH_TIMEOUT(manager.supportsRangeFormatting(a), 10000);
+
+    f.network.replies = {
+        chatReply(QString(),
+                  {toolCall(QStringLiteral("call_edit"), QStringLiteral("edit_file"),
+                            QJsonObject{{QStringLiteral("path"), QStringLiteral("c.qml")},
+                                        {QStringLiteral("find"), QStringLiteral("1")},
+                                        {QStringLiteral("replace"), QStringLiteral("2")}})}),
+        chatReply(QStringLiteral("готово"))};
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("поправь единицу")}});
+    QTRY_VERIFY_WITH_TIMEOUT(!f.chat->busy(), 20000);
+
+    const int row = lastToolRow(*f.chat);
+    QVERIFY(row >= 0);
+    QCOMPARE(f.role(row, ChatController::ToolNameRole).toString(), QStringLiteral("edit_file"));
+    QCOMPARE(f.role(row, ChatController::ToolOkRole).toBool(), true);
+    // Правка инструмента + правка форматирования: заглушка вставляет четыре
+    // пробела в начало файла.
+    QFile file(a);
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    QCOMPARE(QString::fromUtf8(file.readAll()), QStringLiteral("    int foo = 2;\n"));
+    file.close();
+
+    const QJsonObject tool = findMessage(f.lastMessages(), QStringLiteral("tool"),
+                                         QStringLiteral("call_edit"));
+    QVERIFY(tool.value(QStringLiteral("content"))
+                .toString()
+                .contains(QStringLiteral("отформатировано")));
+
+    manager.stopAll();
+    f.chat->setLsp(nullptr);
+    qunsetenv("CHUI_LSP_STUB");
+    qunsetenv("CHUI_LSP_QML");
+    qunsetenv("CHUI_LSP_INI");
+}
+
+// rename_symbol — три шага: подготовка, правки у сервера, запись на диск.
+// Проверяется и то, что правки легли именно в файл, а не только в карточку:
+// модель после ответа работает с диском как с источником истины.
+void TestChatController::renameSymbolWritesFiles()
+{
+    ChatFixture f;
+    const QString a = f.project.filePath(QStringLiteral("a.qml"));
+    QVERIFY(writeFile(f.project, QStringLiteral("a.qml"),
+                      QByteArrayLiteral("int foo = 1;\nint bar = foo;\n"))
+            == a);
+
+    QTemporaryDir lspDir;
+    QVERIFY(lspDir.isValid());
+    qputenv("CHUI_LSP_INI", QFile::encodeName(lspDir.filePath(QStringLiteral("lsp.ini"))));
+    qputenv("CHUI_LSP_STUB", QByteArrayLiteral("1"));
+    qputenv("CHUI_LSP_QML", QCoreApplication::applicationFilePath().toUtf8());
+
+    LspManager manager;
+    manager.setProjectRoot(f.project.path());
+    f.chat->setLsp(&manager);
+    QVERIFY(manager.prepareDocument(a));
+    QTRY_VERIFY_WITH_TIMEOUT(manager.supportsRename(a), 10000);
+
+    f.network.replies = {
+        chatReply(QString(),
+                  {toolCall(QStringLiteral("call_rename"), QStringLiteral("rename_symbol"),
+                            QJsonObject{{QStringLiteral("path"), QStringLiteral("a.qml")},
+                                        {QStringLiteral("line"), 1},
+                                        {QStringLiteral("character"), 5},
+                                        {QStringLiteral("new_name"),
+                                         QStringLiteral("qux")}})}),
+        chatReply(QStringLiteral("готово"))};
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"),
+                                     QStringLiteral("переименуй foo в qux")}});
+    QTRY_VERIFY_WITH_TIMEOUT(!f.chat->busy(), 20000);
+
+    const int row = lastToolRow(*f.chat);
+    QVERIFY(row >= 0);
+    QCOMPARE(f.role(row, ChatController::ToolNameRole).toString(),
+             QStringLiteral("rename_symbol"));
+    QCOMPARE(f.role(row, ChatController::ToolOkRole).toBool(), true);
+    const QString card = f.role(row, ChatController::TextRole).toString();
+    QVERIFY2(card.contains(QStringLiteral("qux")), qPrintable(card));
+    QVERIFY2(card.contains(QStringLiteral("a.qml")), qPrintable(card));
+
+    // Правка на диске: заглушка меняет первое имя в строке 0.
+    QFile file(a);
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    const QString text = QString::fromUtf8(file.readAll());
+    file.close();
+    QCOMPARE(text, QStringLiteral("int qux = 1;\nint bar = foo;\n"));
+
+    const QJsonObject tool = findMessage(f.lastMessages(), QStringLiteral("tool"),
+                                         QStringLiteral("call_rename"));
+    QVERIFY(tool.value(QStringLiteral("content")).toString().contains(QStringLiteral("qux")));
+
+    manager.stopAll();
+    f.chat->setLsp(nullptr);
+    qunsetenv("CHUI_LSP_STUB");
+    qunsetenv("CHUI_LSP_QML");
+    qunsetenv("CHUI_LSP_INI");
+}
+
+// prepareRename с null — «переименовать нельзя»: вызов обязан закончиться
+// ошибкой с причиной, а не «правок нет» и не записью вслепую.
+void TestChatController::renameSymbolRefusesWhenServerSaysNo()
+{
+    ChatFixture f;
+    const QString a = f.project.filePath(QStringLiteral("b.qml"));
+    QVERIFY(writeFile(f.project, QStringLiteral("b.qml"), QByteArrayLiteral("int foo = 1;\n"))
+            == a);
+
+    QTemporaryDir lspDir;
+    QVERIFY(lspDir.isValid());
+    qputenv("CHUI_LSP_INI", QFile::encodeName(lspDir.filePath(QStringLiteral("lsp.ini"))));
+    qputenv("CHUI_LSP_STUB", QByteArrayLiteral("1"));
+    qputenv("CHUI_LSP_QML", QCoreApplication::applicationFilePath().toUtf8());
+
+    LspManager manager;
+    manager.setProjectRoot(f.project.path());
+    f.chat->setLsp(&manager);
+    QVERIFY(manager.prepareDocument(a));
+    QTRY_VERIFY_WITH_TIMEOUT(manager.supportsRename(a), 10000);
+
+    f.network.replies = {
+        chatReply(QString(),
+                  {toolCall(QStringLiteral("call_rename"), QStringLiteral("rename_symbol"),
+                            QJsonObject{{QStringLiteral("path"), QStringLiteral("b.qml")},
+                                        {QStringLiteral("line"), 1},
+                                        // Колонка 100 — то самое «нельзя» (0-based 99).
+                                        {QStringLiteral("character"), 100},
+                                        {QStringLiteral("new_name"),
+                                         QStringLiteral("qux")}})}),
+        chatReply(QStringLiteral("не вышло"))};
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("переименуй")}});
+    QTRY_VERIFY_WITH_TIMEOUT(!f.chat->busy(), 20000);
+
+    const int row = lastToolRow(*f.chat);
+    QVERIFY(row >= 0);
+    QCOMPARE(f.role(row, ChatController::ToolNameRole).toString(),
+             QStringLiteral("rename_symbol"));
+    QCOMPARE(f.role(row, ChatController::ToolOkRole).toBool(), false);
+    QVERIFY(f.role(row, ChatController::TextRole).toString().contains(QStringLiteral("нельзя")));
+
+    // Файл не тронут: отказ до правок.
+    QFile file(a);
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    QCOMPARE(QString::fromUtf8(file.readAll()), QStringLiteral("int foo = 1;\n"));
+    file.close();
 
     manager.stopAll();
     f.chat->setLsp(nullptr);

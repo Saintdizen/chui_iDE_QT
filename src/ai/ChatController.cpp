@@ -161,6 +161,10 @@ const QString kNoAnswerText = QStringLiteral("пользователь оста�
 constexpr int kSyncMarkdownLimit = 1024;
 // Команда: дефолтный таймаут и потолок, который просит сама модель.
 constexpr int kCommandDefaultTimeoutMs = 60000;
+// Сколько агент ждёт ответ rangeFormatting после своей правки. Сервер
+// отвечает за десятки миллисекунд; дольше ждать «красоту» незачем — правка
+// уже на диске.
+constexpr int kFormatTimeoutMs = 3000;
 constexpr int kCommandMaxTimeoutMs = 120000;
 
 // Оболочка, которой отдаётся команда инструмента. На Unix — /bin/sh -c
@@ -267,6 +271,9 @@ struct FileToolOutcome
     // Отпечатки целого обзора по маске: read_files называет до 12 файлов
     // в одном ответе, и каждый должен попасть в журнал.
     QHash<QString, QString> stamps;
+    // Какие строки изменила запись (с нуля) — диапазон для rangeFormatting.
+    int changeStartLine = -1;
+    int changeEndLine = -1;
 };
 
 FileToolOutcome runFileTool(const FileTools::Context &context, const QString &name,
@@ -278,7 +285,9 @@ FileToolOutcome runFileTool(const FileTools::Context &context, const QString &na
                            result.ok && !FileTools::looksLikeError(result.output),
                            result.stampPath,
                            result.stamp,
-                           result.stamps};
+                           result.stamps,
+                           result.changeStartLine,
+                           result.changeEndLine};
 }
 
 } // namespace
@@ -350,6 +359,14 @@ ChatController::ChatController(QObject *parent)
     m_promptTick->setInterval(1000);
     connect(m_promptTick, &QTimer::timeout, this, &ChatController::tickPrompt);
 
+    // Форматирование после правки: сервер обычно отвечает за десятки
+    // миллисекунд, но шаг агента не должен ждать его вечно (сервер мог упасть
+    // или не уметь rangeFormatting).
+    m_formatTimer = new QTimer(this);
+    m_formatTimer->setSingleShot(true);
+    m_formatTimer->setInterval(kFormatTimeoutMs);
+    connect(m_formatTimer, &QTimer::timeout, this, &ChatController::timeoutFormat);
+
     m_statusText = defaultStatus();
 }
 
@@ -374,6 +391,18 @@ void ChatController::setLsp(LspManager *lsp)
     connect(m_lsp, &LspManager::references, this,
             [this](const QString &path, int line, int character, const QVariantList &locations) {
                 finishReferences(path, line, character, locations);
+            });
+    connect(m_lsp, &LspManager::prepareRename, this,
+            [this](const QString &path, int line, int character, const QVariantMap &info) {
+                finishPrepareRename(path, line, character, info);
+            });
+    connect(m_lsp, &LspManager::rename, this,
+            [this](const QString &path, int line, int character, const QVariantMap &edit) {
+                finishRename(path, line, character, edit);
+            });
+    connect(m_lsp, &LspManager::rangeFormatting, this,
+            [this](const QString &path, const QVariantList &edits) {
+                finishFormat(path, edits);
             });
 }
 
@@ -960,6 +989,8 @@ void ChatController::beginTurn(const QString &prompt)
     // Ожидание ссылок прошлого хода нового вопроса не касается: ответ старого
     // запроса в чужой шаг не пишется, поколение вызова сдвигается.
     m_refCall = QJsonObject();
+    m_renameCall = QJsonObject();
+    m_renamePrepared = false;
     ++m_toolSeq;
     // Отложенный шаг прошлого хода нового вопроса не касается: если сводка всё
     // ещё в пути, её ответ не должен отправлять второй запрос вместо этого.
@@ -1263,6 +1294,8 @@ void ChatController::cancel()
     ++m_toolSeq;
     // Запрос ссылок, если он в полёте, уже не наш: его ответ в ленту не нужен.
     m_refCall = QJsonObject();
+    m_renameCall = QJsonObject();
+    m_renamePrepared = false;
     m_calls = QJsonArray();
     m_stepMessages = QJsonArray();
     // Картинки хода — это base64 на мегабайты: после отмены держать их незачем.
@@ -2427,6 +2460,280 @@ void ChatController::startDiagnostics(const QJsonObject &call, const QJsonObject
                       true);
 }
 
+// Журнал чтения после вызова: обзор по маске приносит отпечатки сразу по
+// многим файлам, остальные вызовы — один (stampPath/stamp). Запись на диск ещё
+// и сбрасывает индекс проекта: search_text должен видеть файлы как есть.
+void ChatController::mergeReadStamps(const QHash<QString, QString> &stamps, bool wrote)
+{
+    if (stamps.isEmpty())
+        return;
+    for (auto it = stamps.constBegin(); it != stamps.constEnd(); ++it) {
+        // Журнал не растёт бесконечно: длинный ход читает десятки файлов, а
+        // старые записи уже не спасают ни от чего — история чтения
+        // восстанавливается по требованию.
+        if (m_readStamps.size() >= kReadStampsMax && !m_readStamps.contains(it.key()))
+            m_readStamps.clear();
+        m_readStamps.insert(it.key(), it.value());
+    }
+    if (wrote)
+        ProjectIndex::invalidate(m_projectRoot);
+}
+
+// Форматирование сразу после своей правки. Диапазон приходит из FileTools
+// (общий префикс/суффикс двух версий текста), а применяет его сервер: своё
+// форматирование уже есть у clang-format, которое агент и так зовёт через
+// run_command, а серверное знает стиль проекта.
+//
+// Сначала документ переоткрывается: агент пишет файл мимо редактора, и сервер
+// иначе считал бы диапазоны по старому тексту (и выровнял бы не то).
+bool ChatController::startFormatAfterEdit(const QJsonObject &call, const QString &output,
+                                          const QString &stampPath, int startLine, int endLine)
+{
+    if (!m_lsp || stampPath.isEmpty() || startLine < 0)
+        return false;
+    const QString absolute = QDir(m_projectRoot).absoluteFilePath(stampPath);
+    // Сервер ещё поднимается: запрос ушёл бы в пустоту, и шаг агента ждал бы
+    // таймаут. Правка уже на диске — завершаем без форматирования.
+    if (m_lsp->serverState(absolute) == QLatin1String("starting"))
+        return false;
+    m_lsp->closeDocument(absolute);
+    // prepareDocument читает файл с диска: это уже новый текст (правка только
+    // что легла). false — языка без сервера нет, форматировать некому.
+    if (!m_lsp->prepareDocument(absolute))
+        return false;
+    if (!m_lsp->supportsRangeFormatting(absolute))
+        return false;
+
+    m_formatCall = call;
+    m_formatPath = absolute;
+    m_formatOutput = output;
+    m_formatOk = true;
+    m_formatElapsedMs = int(m_toolClock.elapsed());
+    m_formatSeq = ++m_toolSeq;
+    m_formatTimer->start();
+    // Конец диапазона — начало строки после изменённой: так сервер видит
+    // последнюю строку целиком, а не до её начала. Если такая строка уже за
+    // концом файла, сервер ответит null — тогда форматирования не будет.
+    m_lsp->requestRangeFormatting(absolute, startLine, 0, endLine + 1, 0);
+    return true;
+}
+
+void ChatController::finishFormat(const QString &path, const QVariantList &edits)
+{
+    if (m_formatCall.isEmpty() || path != m_formatPath)
+        return;
+    m_formatTimer->stop();
+    const QJsonObject call = m_formatCall;
+    m_formatCall = QJsonObject();
+    const QString output = m_formatOutput;
+    const int elapsedMs = m_formatElapsedMs;
+    const bool ok = m_formatOk;
+
+    // Сервер промолчал (null): выравнивать нечего, вызов завершается как обычно.
+    if (edits.isEmpty()) {
+        completeCallAsync(call, output, elapsedMs, ok);
+        return;
+    }
+
+    // Правки форматирования пишутся тем же путём, что переименование:
+    // проверка диапазонов, QSaveFile, отпечатки в журнал чтения. Неудача
+    // форматирования не делает вызов ошибочным: правка уже на диске.
+    FileTools::Context context{m_projectRoot, m_settings.access};
+    context.readStamps = m_readStamps;
+    const QVariantList files{QVariantMap{
+        {QStringLiteral("path"), QDir(m_projectRoot).relativeFilePath(m_formatPath)},
+        {QStringLiteral("edits"), edits}}};
+
+    auto *watcher = new QFutureWatcher<FileTools::Result>(this);
+    connect(watcher, &QFutureWatcher<FileTools::Result>::finished, this,
+            [this, watcher, call, output, elapsedMs, ok, count = int(edits.size())] {
+                const FileTools::Result formatted = watcher->result();
+                watcher->deleteLater();
+                mergeReadStamps(formatted.stamps, !formatted.stamps.isEmpty());
+                const QString text =
+                    formatted.ok
+                        ? output + QStringLiteral("\nотформатировано сервером")
+                        : output
+                              + QStringLiteral("\nформатирование пропущено: %1")
+                                    .arg(formatted.output);
+                qInfo("[INFO] TOOL format ok=%d edits=%d", int(formatted.ok), count);
+                if (!m_busy)
+                    return;
+                completeCallAsync(call, text, int(m_toolClock.elapsed()), ok);
+            });
+    watcher->setFuture(QtConcurrent::run(m_agentPool, [context, files]() {
+        return FileTools::applyServerEdits(context, files);
+    }));
+}
+
+// Сервер не ответил за kFormatTimeoutMs: вызов завершается без выравнивания,
+// с пометкой в выводе — иначе шаг агента висел бы на упавшем сервере.
+void ChatController::timeoutFormat()
+{
+    if (m_formatCall.isEmpty())
+        return;
+    const QJsonObject call = m_formatCall;
+    m_formatCall = QJsonObject();
+    completeCallAsync(call, m_formatOutput + QStringLiteral("\nформатирование: сервер не ответил"),
+                     m_formatElapsedMs, m_formatOk);
+}
+
+// rename_symbol — переименование символа по всему проекту средствами сервера.
+// Своими силами это была бы серия edit_file, и одноимённые чужие символы
+// переименовались бы заодно; сервер знает, где именно тот же символ.
+// Шагов три: подготовка (можно ли и какое слово имя), правки, запись.
+void ChatController::startRename(const QJsonObject &call, const QJsonObject &arguments)
+{
+    const QString path = arguments.value(QStringLiteral("path")).toString().trimmed();
+    // Строка и колонка — с 1, как у read_file и find_references: колонка
+    // здесь нужнее, чем там — по ней сервер отличает одноимённые символы.
+    const int line = arguments.value(QStringLiteral("line")).toInt(0);
+    const int character = qMax(1, arguments.value(QStringLiteral("character")).toInt(1));
+    const QString newName = arguments.value(QStringLiteral("new_name")).toString().trimmed();
+
+    bool inside = false;
+    const QString absolute = FileTools::resolveInProject(m_projectRoot, path, &inside);
+    if (!inside) {
+        completeCallAsync(call, QStringLiteral("путь вне проекта: %1").arg(path), 0, false);
+        return;
+    }
+    if (line < 1) {
+        completeCallAsync(call,
+                          QStringLiteral("нужна строка с 1: переименование ищет символ в позиции"),
+                          0, false);
+        return;
+    }
+    if (newName.isEmpty()) {
+        completeCallAsync(call, QStringLiteral("пустое new_name: нужно новое имя символа"), 0,
+                          false);
+        return;
+    }
+    if (!m_lsp) {
+        completeCallAsync(call,
+                          QStringLiteral("языкового сервера нет: переименование — через "
+                                         "edit_file с точными вхождениями"),
+                          0, false);
+        return;
+    }
+    const QString relative = QDir(m_projectRoot).relativeFilePath(absolute);
+    if (!m_lsp->prepareDocument(absolute)) {
+        completeCallAsync(call,
+                          QStringLiteral("%1: языкового сервера для файла нет — переименование "
+                                         "через edit_file")
+                              .arg(relative),
+                          0, false);
+        return;
+    }
+    if (m_lsp->serverState(absolute) == QLatin1String("starting")) {
+        completeCallAsync(call,
+                          QStringLiteral("сервер ещё запускается: повтори вызов через пару секунд"),
+                          0, false);
+        return;
+    }
+    if (!m_lsp->supportsRename(absolute)) {
+        completeCallAsync(call,
+                          QStringLiteral("%1: сервер не умеет переименование — правь через "
+                                         "edit_file")
+                              .arg(relative),
+                          0, false);
+        return;
+    }
+
+    m_renameCall = call;
+    m_renamePath = absolute;
+    m_renameLine = line - 1;
+    m_renameCharacter = character - 1;
+    m_renameNewName = newName;
+    m_renamePrepared = false;
+    m_renameSeq = ++m_toolSeq;
+    m_lsp->requestPrepareRename(absolute, m_renameLine, m_renameCharacter);
+}
+
+void ChatController::finishPrepareRename(const QString &path, int line, int character,
+                                         const QVariantMap &info)
+{
+    if (m_renameCall.isEmpty() || !m_busy || m_renamePrepared || m_renameSeq != m_toolSeq)
+        return;
+    // Чужой ответ (этим сигналом может пользоваться и редактор) вызов не завершает.
+    if (path != m_renamePath || line != m_renameLine || character != m_renameCharacter)
+        return;
+
+    if (!info.value(QStringLiteral("available")).toBool()) {
+        const QJsonObject call = m_renameCall;
+        m_renameCall = QJsonObject();
+        QString message = info.value(QStringLiteral("message")).toString();
+        if (message.isEmpty())
+            message = QStringLiteral("в этой позиции переименовать нельзя");
+        const QString relative = QDir(m_projectRoot).relativeFilePath(path);
+        completeCallAsync(call, QStringLiteral("%1: %2").arg(relative, message),
+                         int(m_toolClock.elapsed()), false);
+        return;
+    }
+
+    // Позиция годная — просим сами правки. m_renamePrepared отличает ответ
+    // rename от ответа подготовки: сигналом приходят оба и подряд.
+    m_renamePrepared = true;
+    m_lsp->requestRename(m_renamePath, m_renameLine, m_renameCharacter, m_renameNewName);
+}
+
+void ChatController::finishRename(const QString &path, int line, int character,
+                                  const QVariantMap &edit)
+{
+    if (m_renameCall.isEmpty() || !m_busy || !m_renamePrepared || m_renameSeq != m_toolSeq)
+        return;
+    if (path != m_renamePath || line != m_renameLine || character != m_renameCharacter)
+        return;
+
+    const QJsonObject call = m_renameCall;
+    m_renameCall = QJsonObject();
+    m_renamePrepared = false;
+
+    if (!edit.value(QStringLiteral("available")).toBool()) {
+        QString message = edit.value(QStringLiteral("message")).toString();
+        if (message.isEmpty())
+            message = QStringLiteral("сервер не вернул правок");
+        const QString relative = QDir(m_projectRoot).relativeFilePath(path);
+        completeCallAsync(call, QStringLiteral("%1: %2").arg(relative, message),
+                         int(m_toolClock.elapsed()), false);
+        return;
+    }
+
+    // Правки по десяткам файлов: чтение, проверка диапазонов и запись — в пуле
+    // агента, как у edit_file. Пути приходят абсолютные — их проверит
+    // applyServerEdits (границы проекта и размеры файлов).
+    const QVariantList files = edit.value(QStringLiteral("files")).toList();
+    const QString newName = m_renameNewName;
+    FileTools::Context context{m_projectRoot, m_settings.access};
+    context.readStamps = m_readStamps;
+
+    auto *watcher = new QFutureWatcher<FileTools::Result>(this);
+    connect(watcher, &QFutureWatcher<FileTools::Result>::finished, this,
+            [this, watcher, call, newName] {
+                const FileTools::Result result = watcher->result();
+                watcher->deleteLater();
+                // Запись могла состояться и у отменённого вызова: журнал чтения
+                // обновляем до проверки состояния.
+                mergeReadStamps(result.stamps, !result.stamps.isEmpty());
+                const int elapsedMs = int(m_toolClock.elapsed());
+                qInfo("[INFO] TOOL rename_symbol ok=%d %dms name=%s", int(result.ok), elapsedMs,
+                      qUtf8Printable(newName));
+                if (!m_busy) {
+                    ToolFeed stopped;
+                    stopped.text = QStringLiteral("```\n[остановлено]\n```");
+                    stopped.blocks = Markdown::blocks(stopped.text);
+                    appendToolCard(QStringLiteral("rename_symbol"), stopped, elapsedMs, false);
+                    return;
+                }
+                completeCallAsync(call, result.output, elapsedMs, result.ok);
+            });
+    watcher->setFuture(QtConcurrent::run(m_agentPool, [context, files, newName]() {
+        FileTools::Result result = FileTools::applyServerEdits(context, files);
+        if (result.ok)
+            result.output = QStringLiteral("переименовано в %1: %2").arg(newName, result.output);
+        return result;
+    }));
+}
+
 // Файловые инструменты считаются в пуле потоков, а не в UI-потоке: search_text
 // обходит тысячи файлов, read_file читает мегабайты — синхронный вызов замирал
 // бы на всё это время. Шаговый цикл продолжается из finished, как и у run_command.
@@ -2446,28 +2753,12 @@ void ChatController::startFileTool(const QJsonObject &call, const QString &name,
         watcher->deleteLater();
 
         // Журнал чтения обновляем до проверки номера: запись на диск могла
-        // состоятся даже у вызова, чей результат уже не нужен, и следующая
+        // состояться даже у вызова, чей результат уже не нужен, и следующая
         // правка обязана это знать.
-        // Обзор по маске приносит отпечатки сразу по многим файлам
-        // (FileTools::Result::stamps), остальные вызовы — один.
         QHash<QString, QString> stamps = outcome.stamps;
         if (!outcome.stampPath.isEmpty())
             stamps.insert(outcome.stampPath, outcome.stamp);
-        if (!stamps.isEmpty()) {
-            for (auto it = stamps.constBegin(); it != stamps.constEnd(); ++it) {
-                // Журнал не растёт бесконечно: длинный ход читает десятки файлов,
-                // и старые записи уже не спасают ни от чего — история чтения
-                // восстанавливается по требованию, а не хранением всего сеанса.
-                if (m_readStamps.size() >= kReadStampsMax
-                    && !m_readStamps.contains(it.key())) {
-                    m_readStamps.clear();
-                }
-                m_readStamps.insert(it.key(), it.value());
-            }
-            // Файл записан: список файлов в индексе мог устареть (новый файл,
-            // переименование), а search_text должен видеть проект как есть.
-            ProjectIndex::invalidate(m_projectRoot);
-        }
+        mergeReadStamps(stamps, !stamps.isEmpty());
 
         // Пока задача считалась, мог наступить «стоп» или новый ход: результат
         // устаревшего запуска в чужой шаг не пишем. Сравнение по номеру, а не по
@@ -2491,6 +2782,17 @@ void ChatController::startFileTool(const QJsonObject &call, const QString &name,
             stopped.blocks = Markdown::blocks(stopped.text);
             appendToolCard(toolName.isEmpty() ? QStringLiteral("tool") : toolName, stopped,
                            elapsedMs, false);
+            return;
+        }
+        // Успешная правка — повод выровнять тронутые строки сервером (если он
+        // это умеет): после чужого форматтера дословный find в следующем
+        // edit_file перестал бы совпадать. Вызов тогда завершается из
+        // finishFormat, а не здесь.
+        if ((toolName == QLatin1String("edit_file")
+             || toolName == QLatin1String("write_file"))
+            && outcome.ok
+            && startFormatAfterEdit(call, outcome.output, outcome.stampPath,
+                                    outcome.changeStartLine, outcome.changeEndLine)) {
             return;
         }
         completeCall(call, outcome.output, outcome.feed, elapsedMs, outcome.ok);
@@ -3032,6 +3334,12 @@ void ChatController::runNextCall()
         // Срез модели считается здесь, в UI-потоке: ошибки уже пришли
         // push-ом, ждать сервер нечего.
         startDiagnostics(call, arguments);
+        return;
+    }
+    if (name == QLatin1String("rename_symbol")) {
+        // Три шага с двумя ответами сервера — как у find_references, но вызов
+        // живёт между двумя сигналами (см. startRename).
+        startRename(call, arguments);
         return;
     }
     if (name == QLatin1String("find_references")) {

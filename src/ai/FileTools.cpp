@@ -263,6 +263,30 @@ QString applyEdit(QString *text, const QString &find, const QString &replace, bo
     return QString();
 }
 
+// Строки, которые изменились между двумя версиями текста: общий префикс и
+// общий суффикс дают границы без сравнения «каждая строка с каждой». Замены
+// в разных местах дают широкий диапазон — это честно: сервер отформатирует
+// всё тронутое целиком.
+QPair<int, int> changedLineRange(const QString &before, const QString &after)
+{
+    const int limit = qMin(before.size(), after.size());
+    int prefix = 0;
+    while (prefix < limit && before.at(prefix) == after.at(prefix))
+        ++prefix;
+    int suffix = 0;
+    // Суффикс не должен залезть в префикс: иначе одна вставка посреди текста
+    // растянет «изменение» на весь файл.
+    while (suffix < limit - prefix
+           && before.at(before.size() - 1 - suffix) == after.at(after.size() - 1 - suffix)) {
+        ++suffix;
+    }
+    const int startOffset = prefix;
+    const int endOffset = qMax(prefix, after.size() - suffix);
+    const int startLine = int(after.left(startOffset).count(QLatin1Char('\n')));
+    const int endLine = int(after.left(endOffset).count(QLatin1Char('\n')));
+    return qMakePair(startLine, endLine);
+}
+
 QString lineCount(const QString &text)
 {
     return QString::number(text.count(QLatin1Char('\n')) + 1);
@@ -311,6 +335,27 @@ QString ctestDir(const QString &root)
             return name;
     }
     return QString();
+}
+
+// Смещение LSP-позиции (строка и колонка с нуля) в индекс QString. character
+// в LSP считается в единицах UTF-16 — как и QString, поэтому это просто счёт
+// до конца строки. -1 — позиция за пределами текста.
+int offsetAtLspPosition(const QString &text, int line, int character)
+{
+    int offset = 0;
+    for (int current = 0; current < line; ++current) {
+        const int next = text.indexOf(QLatin1Char('\n'), offset);
+        if (next < 0)
+            return -1;
+        offset = next + 1;
+    }
+    int remaining = qMax(0, character);
+    while (remaining > 0 && offset < text.size() && text.at(offset) != QLatin1Char('\n')) {
+        ++offset;
+        --remaining;
+    }
+    // Колонка за концом строки — не позиция, а ошибка в ответе сервера.
+    return remaining > 0 ? -1 : offset;
 }
 
 } // namespace
@@ -806,6 +851,128 @@ QString testCommand(const QString &root)
     return QString();
 }
 
+Result applyServerEdits(const Context &context, const QVariantList &files)
+{
+    // Те же правила, что у edit_file/write_file: в режиме «Спрашивать» агент
+    // ничего не пишет.
+    if (context.access != QLatin1String("full"))
+        return failure(
+            QStringLiteral("запись запрещена: доступ «Спрашивать». Покажи правку текстом."));
+    if (files.isEmpty())
+        return failure(QStringLiteral("сервер не вернул правок"));
+
+    // Сначала проверяем и собираем все файлы в памяти: ошибка на середине не
+    // должна оставить половину проекта переименованной.
+    struct Planned
+    {
+        QString filePath;
+        QString key;
+        FileText source;
+        QString text;
+        QVector<QPair<QPair<int, int>, QString>> edits; // ((начало, конец), текст)
+    };
+    QVector<Planned> plans;
+
+    for (const QVariant &entry : files) {
+        const QVariantMap file = entry.toMap();
+        const QString listed = file.value(QStringLiteral("path")).toString();
+        bool inside = false;
+        const QString filePath = resolveInProject(context.root, listed, &inside);
+        if (!inside)
+            return failure(QStringLiteral("путь вне проекта: %1").arg(listed));
+
+        QFile input(filePath);
+        if (!input.open(QIODevice::ReadOnly)) {
+            return failure(
+                QStringLiteral("не прочитался %1: %2").arg(listed, input.errorString()));
+        }
+        const QByteArray raw = input.readAll();
+        input.close();
+
+        Planned plan;
+        plan.filePath = filePath;
+        plan.key = journalKey(context.root, filePath);
+        plan.source = decode(raw);
+        plan.text = plan.source.text;
+
+        const QVariantList rawEdits = file.value(QStringLiteral("edits")).toList();
+        for (const QVariant &rawEdit : rawEdits) {
+            const QVariantMap edit = rawEdit.toMap();
+            const int start = offsetAtLspPosition(plan.text, edit.value(QStringLiteral("line")).toInt(),
+                                                  edit.value(QStringLiteral("character")).toInt());
+            const int end = offsetAtLspPosition(plan.text, edit.value(QStringLiteral("endLine")).toInt(),
+                                                edit.value(QStringLiteral("endCharacter")).toInt());
+            if (start < 0 || end < 0 || end < start) {
+                return failure(QStringLiteral("%1: правка сервера вне файла (строка %2) — "
+                                              "текст на диске не совпал с тем, что знает сервер")
+                                   .arg(plan.key)
+                                   .arg(edit.value(QStringLiteral("line")).toInt() + 1));
+            }
+            plan.edits.append(qMakePair(qMakePair(start, end),
+                                        edit.value(QStringLiteral("newText")).toString()));
+        }
+        if (plan.edits.isEmpty())
+            continue;
+
+        // По возрастанию начала — так видно перекрытие, а применяем в обратном
+        // порядке: правка не меняет координаты тех, что левее.
+        std::sort(plan.edits.begin(), plan.edits.end(),
+                  [](const auto &left, const auto &right) {
+                      return left.first.first < right.first.first;
+                  });
+        for (int i = 1; i < plan.edits.size(); ++i) {
+            if (plan.edits.at(i).first.first < plan.edits.at(i - 1).first.second) {
+                return failure(QStringLiteral("%1: правки сервера перекрываются — "
+                                              "применить их одной записью нельзя")
+                                   .arg(plan.key));
+            }
+        }
+        for (int i = plan.edits.size() - 1; i >= 0; --i) {
+            const auto &edit = plan.edits.at(i);
+            plan.text.replace(edit.first.first, edit.first.second - edit.first.first,
+                              edit.second);
+        }
+        plans.append(plan);
+    }
+
+    if (plans.isEmpty())
+        return failure(QStringLiteral("правки сервера ничего не меняют"));
+
+    Result result;
+    int totalEdits = 0;
+    QStringList written;
+    for (const Planned &plan : plans) {
+        const QByteArray bytes = encode(plan.text, plan.source.bom, plan.source.crlf);
+        if (bytes == encode(plan.source.text, plan.source.bom, plan.source.crlf))
+            continue; // правка не изменила текст — писать незачем
+        // Тот же QSaveFile, что у edit_file: при сбое на диске остаётся старый
+        // файл, права существующего сохраняет сам.
+        QSaveFile out(plan.filePath);
+        if (!out.open(QIODevice::WriteOnly)) {
+            return failure(
+                QStringLiteral("не записался %1: %2").arg(plan.key, out.errorString()));
+        }
+        if (out.write(bytes) != bytes.size())
+            return failure(QStringLiteral("запись %1 прервалась").arg(plan.key));
+        if (!out.commit())
+            return failure(
+                QStringLiteral("не записался %1: %2").arg(plan.key, out.errorString()));
+        totalEdits += int(plan.edits.size());
+        written.append(QStringLiteral("%1 (%2)").arg(plan.key).arg(plan.edits.size()));
+        // Своя запись — свежее чтение: отпечаток кладём в журнал, иначе
+        // следующая правка без base_sha1 упёрлась бы в устаревший sha1.
+        result.stamps.insert(plan.key, fingerprint(bytes));
+    }
+
+    if (written.isEmpty())
+        return failure(QStringLiteral("правки сервера ничего не меняют"));
+    result.output = QStringLiteral("правок %1 в файлах %2: %3")
+                        .arg(totalEdits)
+                        .arg(written.size())
+                        .arg(written.join(QStringLiteral(", ")));
+    return result;
+}
+
 Result run(const Context &context, const QString &name, const QJsonObject &arguments)
 {
     const QString path = arguments.value(QStringLiteral("path")).toString();
@@ -1101,6 +1268,10 @@ Result run(const Context &context, const QString &name, const QJsonObject &argum
         // должна упираться в устаревший журнал.
         result.stampPath = key;
         result.stamp = fingerprint(bytes);
+        // Диапазон для rangeFormatting: сервер выровняет только тронутое.
+        const QPair<int, int> changed = changedLineRange(original.text, updated);
+        result.changeStartLine = changed.first;
+        result.changeEndLine = changed.second;
         return result;
     }
 
@@ -1186,6 +1357,10 @@ Result run(const Context &context, const QString &name, const QJsonObject &argum
                             .arg(exists ? QStringLiteral("перезапись") : QStringLiteral("новый файл"));
         result.stampPath = key;
         result.stamp = fingerprint(content);
+        // Весь файл — это тоже диапазон; при новой записи он и есть правка.
+        const QPair<int, int> changed = changedLineRange(exists ? original.text : QString(), text);
+        result.changeStartLine = changed.first;
+        result.changeEndLine = changed.second;
         return result;
     }
 

@@ -37,6 +37,12 @@ struct Result
     // write_file — что записано. Пустой path — обновлять нечего.
     QString stampPath;
     QString stamp;
+    // Какие строки изменила запись — с нуля, по новому тексту. -1 — вызов
+    // ничего не записывал или границы не считались. Нужно агенту: после
+    // успешной правки он просит у сервера rangeFormatting именно по этому
+    // диапазону, а не по всему файлу.
+    int changeStartLine = -1;
+    int changeEndLine = -1;
     // Все отпечатки вызова сразу: read_files отдаёт обзор по маске, то есть
     // до kGlobFileLimit файлов в одном ответе, а stampPath называет только
     // один. Ключ — путь относительно корня, значение — sha1 файла. Без этого
@@ -134,6 +140,14 @@ QString testCommand(const QString &root);
 // Python, JS, Markdown). Для языков с грамматикой — AST tree-sitter
 // (Skeleton), Markdown и сборка без CHUI_WITH_TREE_SITTER — эвристика ниже.
 QString skeleton(const QString &path, const QString &text);
+
+// Правки языкового сервера — общий путь для переименования и форматирования.
+// files — [{path, edits:[{line, character, endLine, endCharacter, newText}]}],
+// координаты LSP: строки и колонки с нуля, character — в единицах UTF-16.
+// Правки каждого файла применяются от конца к началу (сдвиги не съезжают),
+// BOM и переводы строк сохраняются. Перекрывающиеся диапазоны и диапазоны вне
+// файла — отказ целиком: половина правки хуже, чем никакой.
+Result applyServerEdits(const Context &context, const QVariantList &files);
 
 // Один файловый вызов. Неизвестный инструмент — ошибка с текстом, а не пустой
 // результат: модель должна увидеть, что имя не то.

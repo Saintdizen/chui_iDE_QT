@@ -165,6 +165,23 @@ QJsonArray definitions(const QString &access)
                          boolProperty(
                              QStringLiteral("писать поверх без base_sha1 — только осознанно"))}},
             QJsonArray{QStringLiteral("path"), QStringLiteral("content")}));
+        // Переименование — правка текста сразу в нескольких файлах, поэтому
+        // тоже только при полном доступе. Позиция ищется языковым сервером:
+        // без него search_text дал бы одноимённые чужие символы.
+        tools.append(makeTool(
+            QStringLiteral("rename_symbol"),
+            QStringLiteral("Переименовать символ по проекту через языковой сервер "
+                           "(пишет сразу, как edit_file)."),
+            QJsonObject{
+                {QStringLiteral("path"), pathProperty},
+                {QStringLiteral("line"),
+                 intProperty(QStringLiteral("строка объявления или использования, с 1"))},
+                {QStringLiteral("character"),
+                 intProperty(QStringLiteral("колонка имени, с 1"))},
+                {QStringLiteral("new_name"),
+                 stringProperty(QStringLiteral("новое имя символа"))}},
+            QJsonArray{QStringLiteral("path"), QStringLiteral("line"),
+                       QStringLiteral("new_name")}));
         // Запуск команд — только при полном доступе: это выполнение произвольного
         // кода на машине пользователя, к тому же класс прав не меньше, чем у записи.
         tools.append(makeTool(
@@ -214,7 +231,8 @@ QString rules(const QString &access)
             "сначала перечитай. Несколько правок одного файла — одним вызовом через edits; "
             "write_file — для нового файла или перезаписи целиком. web_fetch — только по "
             "известному адресу (поиска нет), web_answer — факт, не ссылки; страница — "
-            "текстом, до 12 КБ. После правки .cpp/.qml — сначала diagnostics, потом «готово».");
+            "текстом, до 12 КБ. После правки .cpp/.qml — сначала diagnostics, потом «готово». "
+            "Переименование — rename_symbol (строка и колонка с 1), не серия edit_file.");
     }
     return text;
 }

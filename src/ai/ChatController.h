@@ -450,6 +450,25 @@ private:
     void startDiagnostics(const QJsonObject &call, const QJsonObject &arguments);
     void finishReferences(const QString &path, int line, int character,
                           const QVariantList &locations);
+    // rename_symbol: три шага — prepareRename (можно ли и какое слово имя),
+    // rename (правки по проекту) и запись этих правок в пуле агента.
+    void startRename(const QJsonObject &call, const QJsonObject &arguments);
+    void finishPrepareRename(const QString &path, int line, int character,
+                             const QVariantMap &info);
+    void finishRename(const QString &path, int line, int character, const QVariantMap &edit);
+    // Журнал чтения после вызова: обзор по маске приносит отпечатки сразу по
+    // многим файлам, остальные — один (stampPath/stamp). Запись на диск ещё и
+    // сбрасывает индекс проекта: search_text должен видеть файлы как есть.
+    void mergeReadStamps(const QHash<QString, QString> &stamps, bool wrote);
+    // Форматирование сразу после своей правки: диапазон знает FileTools
+    // (changeStartLine/EndLine), а выровнять его просим у сервера. true —
+    // вызов отложен и завершится из finishFormat (или по таймауту).
+    bool startFormatAfterEdit(const QJsonObject &call, const QString &output,
+                              const QString &stampPath, int startLine, int endLine);
+    void finishFormat(const QString &path, const QVariantList &edits);
+    // Свой хвост вызова: сервер не ответил — завершаем без форматирования,
+    // а не держим шаг агента.
+    void timeoutFormat();
     // Вывод инструмента — отдельной записью в ленте (kind "tool"), чтобы шаг
     // агента было видно, а не только в подсказке статуса. Вставка идёт только
     // из готового ToolFeed: разбор markdown живёт в потоке агента.
@@ -629,6 +648,25 @@ private:
     int m_refLine = 0;
     int m_refCharacter = 0;
     quint64 m_refSeq = 0; // поколение вызова: «стоп» и новый ход его сдвигают
+    // rename_symbol: вызов ждёт два ответа сервера подряд, поэтому состояние
+    // живёт между ними. m_renamePrepared отличает ответ rename от prepareRename.
+    // Форматирование после правки: вызов ждёт ответа сервера не дольше
+    // kFormatTimeoutMs. m_formatPath — абсолютный путь, по нему же сверяется
+    // ответ: сигналом ходит и редактор.
+    QJsonObject m_formatCall;
+    QString m_formatPath;
+    QString m_formatOutput;
+    bool m_formatOk = true;
+    int m_formatElapsedMs = 0;
+    quint64 m_formatSeq = 0;
+    QTimer *m_formatTimer = nullptr;
+    QJsonObject m_renameCall;
+    QString m_renamePath;
+    int m_renameLine = 0;
+    int m_renameCharacter = 0;
+    QString m_renameNewName;
+    quint64 m_renameSeq = 0;
+    bool m_renamePrepared = false;
     // Отпечатки последнего чтения: путь от корня -> sha1, который модель видела
     // (см. FileTools::Context::readStamps). Нужны, чтобы правка без base_sha1
     // не легла поверх файла, изменённого после чтения командой run_command.
