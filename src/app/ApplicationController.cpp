@@ -338,6 +338,10 @@ QVariantList ApplicationController::lspServers() const
         row.insert(QStringLiteral("found"), found);
         // Команда установки — для языков, которых нет в дистрибутиве.
         row.insert(QStringLiteral("installHint"), lspInstallHint(server.language));
+        // Готовая строка initializationOptions для серверов, которым без неё
+        // не включить нужное (у TS — подсказки в коде). Лист предлагает её
+        // кнопкой: набрать JSON по пустому полю человек не догадается.
+        row.insert(QStringLiteral("initHint"), lspInitializationHint(server.language));
         // Что было бы без настроек: по этой паре кнопка «Сбросить» возвращает
         // сервер к реестру.
         row.insert(QStringLiteral("defaultProgram"), defaultProgram);

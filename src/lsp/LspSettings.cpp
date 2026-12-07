@@ -183,6 +183,20 @@ QString lspInstallHint(const QString &language)
     return QString();
 }
 
+QString lspInitializationHint(const QString &language)
+{
+    // Только то, что проверено живьём: typescript-language-server 6.1 отдаёт
+    // inlayHint пустым списком, пока в initializationOptions нет preferences
+    // (TASKS.md, «Живая проверка JS/TS-сервера»). clangd и pylsp настраиваются
+    // своими файлами (.clangd, setup.cfg), и выдумывать им JSON не за что.
+    if (language == QLatin1String("javascript") || language == QLatin1String("javascriptreact") ||
+        language == QLatin1String("typescript") || language == QLatin1String("typescriptreact")) {
+        return QStringLiteral("{\"preferences\":{\"includeInlayParameterNameHints\":\"all\","
+                              "\"includeInlayVariableTypeHints\":true}}");
+    }
+    return QString();
+}
+
 QStringList lspProgramCandidates(const LspServerSettings &server)
 {
     for (const LspLanguageDefaults &defaults : lspDefaultLanguages()) {

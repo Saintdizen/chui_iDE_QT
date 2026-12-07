@@ -31,9 +31,22 @@
         на позиции внутри аргументов), `inlayHint` — только с
         `initializationOptions.preferences` (`includeInlayParameterNameHints`),
         без них пусто.
-  - [ ] Осталось: подсказки про эти `preferences` в листе настроек LSP нет —
-        поле `initializationOptions` пустое, и без ручного JSON подсказки
-        в редакторе не появляются.
+  - [x] Подсказки про эти `preferences` в листе настроек LSP.
+  - Сделано: `LspSettings::lspInitializationHint` — готовая строка JSON для
+        серверов, которым без неё не включить нужное (четыре JS/TS-диалекта:
+        `{"preferences":{"includeInlayParameterNameHints":"all",
+        "includeInlayVariableTypeHints":true}}`; у clangd, qmlls и pylsp —
+        пусто: они настраиваются своими файлами, и JSON им не выдумываем).
+        Строка едет в лист настроек полем `initHint`
+        (`ApplicationController::lspServers`), а `SettingsLspPage.qml` держит
+        её под полем `initializationOptions` с кнопкой «Вставить» — поле
+        правится через тот же `page.update`, что и ручной ввод. Тест —
+        `TestLspSettings::initializationHints` (строка разбирается как объект,
+        диалекты дают одно и то же, у cpp/qml/python пусто).
+  - [ ] Осталось: живого взгляда на лист нет — кнопка проверена чтением QML
+        и тестом на строке, окно настроек не запускалось; и что после
+        «Вставить» + перезапуск сервера подсказки в коде правда появляются —
+        тоже живьём не проверено.
   - Наблюдение: `npm i -D typescript` сегодня ставит TypeScript 7.0.2, где нет
         `lib/tsserver.js`, и сервер падает на `initialize` («provides no
         tsserver.js»). Поэтому подсказка установки и README говорят

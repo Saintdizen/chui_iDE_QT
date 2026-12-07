@@ -8851,6 +8851,7 @@ private slots:
     void localNodeProgramFound();
     void typeScriptPackageCheck();
     void installHints();
+    void initializationHints();
 };
 
 void TestLspSettings::registryCoversLanguages()
@@ -9027,6 +9028,33 @@ void TestLspSettings::installHints()
     QVERIFY(lspInstallHint(QStringLiteral("cpp")).isEmpty());
     QVERIFY(lspInstallHint(QStringLiteral("qml")).isEmpty());
     QVERIFY(lspInstallHint(QString()).isEmpty());
+}
+
+void TestLspSettings::initializationHints()
+{
+    // Подсказка initializationOptions — там, где без неё сервер молчит:
+    // у typescript-language-server 6.1 inlayHint без preferences отдаёт
+    // пустой список (проверено живьём, TASKS.md). Строка обязана быть
+    // объектом JSON, иначе лист настроек закрыл бы сохранение.
+    const QString prefs = lspInitializationHint(QStringLiteral("typescript"));
+    QVERIFY(!prefs.isEmpty());
+    QJsonParseError parseError{};
+    const QJsonDocument doc = QJsonDocument::fromJson(prefs.toUtf8(), &parseError);
+    QCOMPARE(parseError.error, QJsonParseError::NoError);
+    QVERIFY(doc.isObject());
+    const QJsonObject preferences = doc.object().value(QStringLiteral("preferences")).toObject();
+    QCOMPARE(preferences.value(QStringLiteral("includeInlayParameterNameHints")).toString(),
+             QStringLiteral("all"));
+    QVERIFY(preferences.value(QStringLiteral("includeInlayVariableTypeHints")).toBool());
+    // У всех четырёх JS/TS-диалектов сервер один, значит и строка одна.
+    for (const QString &language : {QStringLiteral("javascript"), QStringLiteral("javascriptreact"),
+                                    QStringLiteral("typescriptreact")})
+        QCOMPARE(lspInitializationHint(language), prefs);
+    // clangd и pylsp настраиваются своими файлами — JSON им не выдумываем.
+    QVERIFY(lspInitializationHint(QStringLiteral("cpp")).isEmpty());
+    QVERIFY(lspInitializationHint(QStringLiteral("qml")).isEmpty());
+    QVERIFY(lspInitializationHint(QStringLiteral("python")).isEmpty());
+    QVERIFY(lspInitializationHint(QString()).isEmpty());
 }
 
 namespace {

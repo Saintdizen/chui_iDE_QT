@@ -215,6 +215,33 @@ Item {
                         onTextEdited: page.update(card.index, "initializationOptions", text)
                     }
 
+                    // Готовый JSON для серверов, которым без него не включить
+                    // нужное (у typescript-language-server — подсказки в коде:
+                    // без preferences inlayHint отвечает пустым списком).
+                    // Набирать его по памяти человек не станет.
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 6
+                        visible: !!card.modelData.initHint
+
+                        Label {
+                            Layout.fillWidth: true
+                            text: "известная строка для этого сервера: "
+                                  + card.modelData.initHint
+                            color: Theme.textTertiary
+                            font.pixelSize: 10
+                            font.family: Theme.monoFont
+                            elide: Text.ElideMiddle
+                        }
+
+                        AppButton {
+                            text: "Вставить"
+                            implicitHeight: 22
+                            onClicked: page.update(card.index, "initializationOptions",
+                                                   card.modelData.initHint)
+                        }
+                    }
+
                     // —— Корень ——
                     RowLayout {
                         Layout.fillWidth: true

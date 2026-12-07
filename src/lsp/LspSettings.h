@@ -47,6 +47,12 @@ bool lspTypeScriptInstalled(const QString &root);
 // языков установка неочевидна, и лист настроек показывает команду.
 QString lspInstallHint(const QString &language);
 
+// Готовая строка initialize.initializationOptions для серверов, которым без
+// неё не включить нужное ("" — подсказки нет). Сейчас это preferences у
+// typescript-language-server: пока их нет, inlayHint отвечает пустым списком,
+// и подсказки в коде не появляются (проверено живьём, см. TASKS.md).
+QString lspInitializationHint(const QString &language);
+
 // Настройки одного языка. Пустая программа — «искать кандидатов из реестра»,
 // пустой корень — «корень проекта».
 struct LspServerSettings
