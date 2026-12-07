@@ -53,6 +53,10 @@ class ApplicationController : public QObject
     // прячутся. Отдельное свойство, а не сравнение указателей в QML: так
     // панель не зависит от того, как QML сравнивает свойства разных типов.
     Q_PROPERTY(bool nodeRunnerActive READ nodeRunnerActive NOTIFY activeRunnerChanged)
+    // Быстрые правки к строке панели «Проблемы»: список от сервера и причина,
+    // по которой его нет (пусто — ответа ещё не было).
+    Q_PROPERTY(QVariantList codeActions READ codeActions NOTIFY codeActionsChanged)
+    Q_PROPERTY(QString codeActionsNote READ codeActionsNote NOTIFY codeActionsChanged)
 
 public:
     explicit ApplicationController(QObject *parent = nullptr);
@@ -139,6 +143,14 @@ public:
     // запуск, перезапускаются на ходу. false — файл не записался (причина
     // уходит в статусбар) или initializationOptions — не JSON.
     Q_INVOKABLE bool saveLspServers(const QVariantList &rows);
+    // Быстрые правки к строке row модели диагностики: список приходит
+    // сигналом codeActionsChanged (QML читает codeActions), применяется
+    // applyCodeAction по номеру из списка. Правка сервера пишется в файлы
+    // сразу: подтверждения у панели нет, как и у edit_file у агента.
+    Q_INVOKABLE void requestCodeActionsAt(int row);
+    Q_INVOKABLE void applyCodeAction(int index);
+    QVariantList codeActions() const { return m_codeActions; }
+    QString codeActionsNote() const { return m_codeActionsNote; }
     Q_INVOKABLE QString lspSettingsPath() const;
     // Менеджер серверов для агента (find_references): в QML он не нужен, но
     // ChatController обязан спрашивать тот же процесс, что и редактор, — второй
@@ -197,6 +209,8 @@ signals:
     void canUndoReplaceChanged();
     // В панели «Вывод» сменился раннер: сменился и текст/итог прогона.
     void activeRunnerChanged();
+    // Пришёл список быстрых правок (или причина, по которой его нет).
+    void codeActionsChanged();
 
 private:
     int indexOf(CodeDocument *doc) const;
@@ -236,6 +250,17 @@ private:
     // Диагностика в подсветку документа: волнистые подчёркивания в редакторе.
     // Пустой список — файл чист, волны снимаются.
     void applyDiagnostics(CodeDocument *document, const QVariantList &items);
+    // Ответы сервера на быстрые правки: список действий для панели и правки,
+    // которые надо записать в файлы.
+    void finishCodeActions(const QString &path, int line, int character,
+                           const QVariantList &actions);
+    void finishCodeActionEdit(const QString &path, int line, int character,
+                              const QVariantMap &edit);
+    // Перечитать открытые вкладки после правки сервера: буфер, индекс проекта
+    // и версия документа у сервера иначе разошлись бы с файлом.
+    void reloadAfterServerEdit(const QStringList &paths);
+    // Путь от корня проекта — так его видно в панели и в статусбаре.
+    QString relativeToProject(const QString &path) const;
 
     FileTreeModel *m_fileTree = nullptr;
     // Python-инструменты: один процесс за раз, вывод — в нижнюю панель.
@@ -265,4 +290,12 @@ private:
     // только последняя пачка — undo-стека глубже у приложения нет, а память
     // растёт на размер файлов (потолок одного файла — kMaxFileSize).
     QVector<ProjectReplace::Snapshot> m_replaceUndo;
+    // Быстрые правки панели «Проблемы»: место, о котором спросили, и ответ на
+    // него. Позиция нужна, чтобы чужой ответ (тем же сигналом пользуется агент)
+    // не подменил список в открытом меню.
+    QVariantList m_codeActions;
+    QString m_codeActionsNote;
+    QString m_codeActionPath;
+    int m_codeActionLine = 0;
+    int m_codeActionCharacter = 0;
 };

@@ -979,11 +979,23 @@ ApplicationWindow {
             SplitView.preferredHeight: 160
             SplitView.minimumHeight: 80
             model: root.ctrl ? root.ctrl.diagnostics : null
+            // Быстрые правки: панель просит, контроллер спрашивает сервер и
+            // пишет правку в файл — тем же путём, что инструмент агента.
+            codeActions: root.ctrl ? root.ctrl.codeActions : []
+            codeActionsNote: root.ctrl ? root.ctrl.codeActionsNote : ""
             onCloseRequested: root.problemsVisible = false
             onActivated: (path, line) => {
                 if (root.ctrl)
                     root.ctrl.openPath(path)
                 editorPane.gotoLine(line)
+            }
+            onCodeActionsRequested: (row) => {
+                if (root.ctrl)
+                    root.ctrl.requestCodeActionsAt(row)
+            }
+            onCodeActionChosen: (index) => {
+                if (root.ctrl)
+                    root.ctrl.applyCodeAction(index)
             }
         }
     }

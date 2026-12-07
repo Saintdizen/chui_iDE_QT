@@ -12,8 +12,16 @@ Island {
     // Модель диагностики приходит из контроллера (controller.diagnostics).
     property var model: null
 
+    // Быстрые правки к строке: панель только просит и показывает, а
+    // спрашивает и применяет контроллер (сигналы ниже). Так панель не знает
+    // про LSP: правки приходят тем же путём, что у агента.
+    property var codeActions: []
+    property string codeActionsNote: ""
+
     signal closeRequested()
     signal activated(string path, int line)
+    signal codeActionsRequested(int row)
+    signal codeActionChosen(int index)
 
     backgroundColor: Theme.islandBg
     headerVisible: true
@@ -24,6 +32,25 @@ Island {
             return
         const info = model.rowInfo(row)
         panel.activated(info.path, info.line)
+    }
+
+    // Меню правок открывается у своей строки: у курсора мыши его не видно,
+    // если позже список пришёл на строку, выбранную стрелками.
+    function rowAnchorY(row) {
+        const item = list.itemAtIndex(row)
+        return item ? item.mapToItem(panel, 0, item.height).y : 4
+    }
+
+    function requestFixes(row) {
+        if (!model || row < 0 || row >= model.count)
+            return
+        list.currentIndex = row
+        codeActionsRequested(row)
+        // Меню открывается сразу и дописывается ответом: ждать сервер молча
+        // (правки приходят сигналом) значит повесить панель без объяснения.
+        fixesMenu.x = 12
+        fixesMenu.y = Math.max(4, Math.min(panel.height - 60, rowAnchorY(row)))
+        fixesMenu.open()
     }
 
     component HeaderButton: Item {
@@ -181,8 +208,14 @@ Island {
 
             MouseArea {
                 anchors.fill: parent
-                acceptedButtons: Qt.LeftButton
-                onClicked: {
+                acceptedButtons: Qt.LeftButton | Qt.RightButton
+                onClicked: (mouse) => {
+                    // Правая кнопка — быстрые правки к этой строке: ошибка без
+                    // готовой правки видна в панели, а чинят её в редакторе.
+                    if (mouse.button === Qt.RightButton) {
+                        panel.requestFixes(rowItem.index)
+                        return
+                    }
                     list.currentIndex = rowItem.index
                     panel.activateRow(rowItem.index)
                 }
@@ -201,7 +234,8 @@ Island {
             wrapMode: Text.WordWrap
         }
 
-        // Клавиатура: стрелки водят по списку, Enter открывает строку.
+        // Клавиатура: стрелки водят по списку, Enter открывает строку,
+        // Ctrl+. спрашивает быстрые правки к текущей.
         Keys.onPressed: (event) => {
             if (event.key === Qt.Key_Escape) {
                 panel.closeRequested()
@@ -214,9 +248,83 @@ Island {
                 if (list.count > 0)
                     list.currentIndex = Math.max(list.currentIndex - 1, 0)
                 event.accepted = true
+            } else if (event.key === Qt.Key_Period && (event.modifiers & Qt.ControlModifier)) {
+                // Ctrl+. — как быстрая правка в IDE: то же меню без мыши.
+                panel.requestFixes(list.currentIndex)
+                event.accepted = true
             } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
                 panel.activateRow(list.currentIndex)
                 event.accepted = true
+            }
+        }
+    }
+
+    // Меню быстрых правок. Открывается сразу и дописывается ответом сервера:
+    // список приходит сигналом, поэтому пустое меню говорит «спрашиваем»,
+    // а не «правок нет» — это разные вещи.
+    Popup {
+        id: fixesMenu
+        parent: panel
+        width: 280
+        padding: 4
+
+        background: Rectangle {
+            color: Theme.popup
+            radius: Theme.radius
+            border.width: 1
+            border.color: Theme.border
+        }
+
+        contentItem: Column {
+            spacing: 1
+
+            Repeater {
+                model: panel.codeActions
+
+                delegate: Rectangle {
+                    id: fixItem
+                    required property var modelData
+
+                    width: fixesMenu.width - 8
+                    height: 24
+                    radius: Theme.radius
+                    // Недоступное действие сервер пометил сам: причина уже
+                    // в списке, и цвет отличает его от рабочего.
+                    readonly property bool usable: !modelData.disabled
+                    color: (fixHover.hovered && fixItem.usable) ? Theme.control : "transparent"
+
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        x: 8
+                        width: parent.width - 16
+                        text: String(modelData.title)
+                        elide: Text.ElideRight
+                        color: fixItem.usable ? Theme.textSecondary : Theme.textDisabled
+                        font.pixelSize: 11
+                    }
+
+                    HoverHandler { id: fixHover }
+
+                    TapHandler {
+                        enabled: fixItem.usable
+                        onTapped: {
+                            panel.codeActionChosen(fixItem.modelData.index)
+                            fixesMenu.close()
+                        }
+                    }
+                }
+            }
+
+            Text {
+                visible: panel.codeActions.length === 0
+                x: 8
+                width: fixesMenu.width - 16
+                text: panel.codeActionsNote.length > 0
+                      ? panel.codeActionsNote
+                      : qsTr("спрашиваем сервер…")
+                color: Theme.textDim
+                font.pixelSize: 10
+                wrapMode: Text.WordWrap
             }
         }
     }

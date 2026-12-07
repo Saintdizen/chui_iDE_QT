@@ -3128,33 +3128,10 @@ void ChatController::startCodeAction(const QJsonObject &call, const QJsonObject 
 
     // Диагностика этой строки: по ней сервер выбирает действия (без неё многие
     // отвечают пустым списком). Модель хранит строки панели, а сервер ждёт
-    // LSP-диагностику — переводим диапазон в его форму.
-    QVariantList diagnostics;
-    if (m_diagnostics) {
-        const QVariantList local = m_diagnostics->diagnosticsFor(absolute);
-        for (const QVariant &entry : local) {
-            const QVariantMap map = entry.toMap();
-            if (map.value(QStringLiteral("line")).toInt() != line - 1)
-                continue;
-            QVariantMap item;
-            item.insert(
-                QStringLiteral("range"),
-                QVariantMap{
-                    {QStringLiteral("start"),
-                     QVariantMap{
-                         {QStringLiteral("line"), map.value(QStringLiteral("line"))},
-                         {QStringLiteral("character"), map.value(QStringLiteral("character"))}}},
-                    {QStringLiteral("end"),
-                     QVariantMap{{QStringLiteral("line"), map.value(QStringLiteral("endLine"))},
-                                 {QStringLiteral("character"),
-                                  map.value(QStringLiteral("endCharacter"))}}}});
-            item.insert(QStringLiteral("severity"), map.value(QStringLiteral("severity")));
-            item.insert(QStringLiteral("message"), map.value(QStringLiteral("message")));
-            if (!map.value(QStringLiteral("source")).toString().isEmpty())
-                item.insert(QStringLiteral("source"), map.value(QStringLiteral("source")));
-            diagnostics.append(item);
-        }
-    }
+    // LSP-диагностику — перевод в его форму живёт в модели, чтобы им
+    // пользовалась и панель «Проблемы».
+    const QVariantList diagnostics =
+        m_diagnostics ? m_diagnostics->codeActionContext(absolute, line - 1) : QVariantList();
 
     m_actionCall = call;
     m_actionPath = absolute;

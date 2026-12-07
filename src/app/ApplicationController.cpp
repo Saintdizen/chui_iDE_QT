@@ -1,4 +1,5 @@
 #include "app/ApplicationController.h"
+#include "ai/FileTools.h"
 #include "ai/ProjectIndex.h"
 #include "document/CodeDocument.h"
 #include "editor/CppHighlighter.h"
@@ -151,6 +152,10 @@ ApplicationController::ApplicationController(QObject *parent)
     // не отличить от «всё чисто».
     connect(m_lsp, &LspManager::statusChanged, this,
             [this](const QString &text) { postStatus(text); });
+    // Быстрые правки из панели «Проблемы»: тем же сигналом пользуется агент,
+    // поэтому ответ фильтруется по месту в finish*.
+    connect(m_lsp, &LspManager::codeActions, this, &ApplicationController::finishCodeActions);
+    connect(m_lsp, &LspManager::codeActionEdit, this, &ApplicationController::finishCodeActionEdit);
 
     loadStartingProject();
 }
@@ -399,6 +404,167 @@ bool ApplicationController::saveLspServers(const QVariantList &rows)
 QString ApplicationController::lspSettingsPath() const
 {
     return LspSettings::filePath();
+}
+
+// Путь от корня проекта — так его видно и в панели, и в статусбаре.
+QString ApplicationController::relativeToProject(const QString &path) const
+{
+    if (m_projectPath.isEmpty())
+        return path;
+    return QDir(m_projectPath).relativeFilePath(path);
+}
+
+void ApplicationController::requestCodeActionsAt(int row)
+{
+    // Прежний ответ к новой строке не относится: меню могло остаться открытым,
+    // а список — от прошлого клика.
+    m_codeActions.clear();
+    m_codeActionsNote.clear();
+    m_codeActionPath.clear();
+    m_codeActionLine = 0;
+    m_codeActionCharacter = 0;
+
+    const QVariantMap info = m_diagnostics ? m_diagnostics->rowInfo(row) : QVariantMap();
+    const QString path = info.value(QStringLiteral("path")).toString();
+    if (path.isEmpty()) {
+        m_codeActionsNote = QStringLiteral("строка проблем пропала: список обновился");
+        emit codeActionsChanged();
+        return;
+    }
+    const QString relative = relativeToProject(path);
+    if (!m_lsp->prepareDocument(path)) {
+        m_codeActionsNote =
+            QStringLiteral("%1: языкового сервера для файла нет — править вручную").arg(relative);
+        emit codeActionsChanged();
+        return;
+    }
+    if (m_lsp->serverState(path) == QLatin1String("starting")) {
+        m_codeActionsNote =
+            QStringLiteral("%1: сервер ещё запускается — повторите через пару секунд")
+                .arg(relative);
+        emit codeActionsChanged();
+        return;
+    }
+    if (!m_lsp->supportsCodeActions(path)) {
+        m_codeActionsNote = QStringLiteral("%1: сервер не умеет быстрые правки").arg(relative);
+        emit codeActionsChanged();
+        return;
+    }
+
+    const int line = info.value(QStringLiteral("line")).toInt();
+    const int character = info.value(QStringLiteral("column")).toInt();
+    m_codeActionPath = path;
+    m_codeActionLine = line;
+    m_codeActionCharacter = character;
+    // Пока ответа нет, заметка пустая: панель подписывает такое меню сама
+    // («спрашиваем сервер…») и не выдаёт молчание за «правок нет».
+    m_lsp->requestCodeActions(path, line, character, m_diagnostics->codeActionContext(path, line));
+    emit codeActionsChanged();
+}
+
+void ApplicationController::applyCodeAction(int index)
+{
+    if (m_codeActionPath.isEmpty() || index <= 0) {
+        m_codeActionsNote = QStringLiteral("список быстрых правок устарел: откройте его заново");
+        emit codeActionsChanged();
+        return;
+    }
+    m_codeActionsNote = QStringLiteral("применяем правку…");
+    emit codeActionsChanged();
+    m_lsp->requestApplyCodeAction(m_codeActionPath, m_codeActionLine, m_codeActionCharacter, index);
+}
+
+void ApplicationController::finishCodeActions(const QString &path, int line, int character,
+                                              const QVariantList &actions)
+{
+    // Этим же сигналом пользуется агент (`code_action`): чужой ответ меню не
+    // наполняет — иначе в панели оказался бы список от другого места.
+    if (path != m_codeActionPath || line != m_codeActionLine || character != m_codeActionCharacter)
+        return;
+    m_codeActions = actions;
+    if (actions.isEmpty()) {
+        m_codeActionsNote = QStringLiteral("%1:%2 — сервер не предложил быстрых правок")
+                                .arg(relativeToProject(path))
+                                .arg(line + 1);
+    } else {
+        m_codeActionsNote.clear();
+    }
+    emit codeActionsChanged();
+}
+
+void ApplicationController::finishCodeActionEdit(const QString &path, int line, int character,
+                                                 const QVariantMap &edit)
+{
+    if (path != m_codeActionPath || line != m_codeActionLine || character != m_codeActionCharacter)
+        return;
+
+    const QString relative = relativeToProject(path);
+    if (!edit.value(QStringLiteral("available")).toBool()) {
+        QString message = edit.value(QStringLiteral("message")).toString();
+        if (message.isEmpty())
+            message = QStringLiteral("сервер не вернул правок");
+        m_codeActionsNote = QStringLiteral("%1: %2").arg(relative, message);
+        postStatus(m_codeActionsNote);
+        emit codeActionsChanged();
+        return;
+    }
+
+    const QVariantList files = edit.value(QStringLiteral("files")).toList();
+    if (files.isEmpty()) {
+        // Сервер выполнил команду сам (executeCommand): править файлы нечего,
+        // но действие состоялось.
+        QString message = edit.value(QStringLiteral("message")).toString();
+        if (message.isEmpty())
+            message = QStringLiteral("сервер выполнил действие сам");
+        m_codeActionsNote = QStringLiteral("%1: %2").arg(relative, message);
+        postStatus(m_codeActionsNote);
+        emit codeActionsChanged();
+        return;
+    }
+
+    // Правка сервера пишется сразу: подтверждения у панели нет — так же, как
+    // у edit_file у агента. applyServerEdits применяет диапазоны от конца
+    // к началу и отказывается целиком, если они пересекаются.
+    FileTools::Context context{m_projectPath, QStringLiteral("full"), {}};
+    const FileTools::Result result = FileTools::applyServerEdits(context, files);
+
+    QStringList written;
+    for (const QVariant &entry : files)
+        written.append(entry.toMap().value(QStringLiteral("path")).toString());
+    if (result.ok)
+        reloadAfterServerEdit(written);
+
+    // Список закрывается в любом случае: действие одноразовое, а второй клик
+    // по тому же пункту применял бы его к уже сдвинутому тексту.
+    m_codeActions.clear();
+    m_codeActionsNote = QStringLiteral("%1: %2").arg(relative, result.output);
+    postStatus(m_codeActionsNote);
+    emit codeActionsChanged();
+}
+
+void ApplicationController::reloadAfterServerEdit(const QStringList &paths)
+{
+    // Индекс держит текст файлов в памяти целиком, а не по файлу: сбрасываем
+    // его один раз на всю пачку правок.
+    if (!paths.isEmpty())
+        ProjectIndex::invalidate(m_projectPath);
+    for (const QString &path : paths) {
+        if (path.isEmpty())
+            continue;
+        CodeDocument *document = documentByPath(path);
+        if (!document)
+            continue;
+        if (!document->isModified()) {
+            QString error;
+            if (!document->reloadIfChanged(&error) && !error.isEmpty())
+                postStatus(error);
+        }
+        // У сервера своя версия документа: правка пришла от него, но текст он
+        // помнит прежний, и следующая пауза набора вернула бы старый.
+        m_lsp->updateDocument(path, document->contents());
+        // Перезапись через QSaveFile (новый inode) выбивает путь из наблюдения.
+        m_fileWatcher->addPath(path);
+    }
 }
 
 QStringList ApplicationController::dirtyPaths() const

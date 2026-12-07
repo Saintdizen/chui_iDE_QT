@@ -9696,6 +9696,8 @@ class TestDiagnostics : public QObject
 private slots:
     void groupsByFileAndCounts();
     void keepsRangeForEditor();
+    void codeActionContextIsLspShaped();
+    void panelAsksForFixesByRow();
 };
 
 void TestDiagnostics::groupsByFileAndCounts()
@@ -9761,6 +9763,96 @@ void TestDiagnostics::keepsRangeForEditor()
     QCOMPARE(stored.first().toMap().value(QStringLiteral("endCharacter")).toInt(), 9);
     QCOMPARE(stored.first().toMap().value(QStringLiteral("severity")).toInt(), 2);
     QVERIFY(model.diagnosticsFor(QStringLiteral("/tmp/chui-range/b.cpp")).isEmpty());
+}
+
+void TestDiagnostics::codeActionContextIsLspShaped()
+{
+    const QString path = QStringLiteral("/tmp/chui-actions/a.cpp");
+    DiagnosticsModel model;
+
+    QVariantMap first;
+    first.insert(QStringLiteral("line"), 4);
+    first.insert(QStringLiteral("character"), 2);
+    first.insert(QStringLiteral("endLine"), 4);
+    first.insert(QStringLiteral("endCharacter"), 9);
+    first.insert(QStringLiteral("severity"), 1);
+    first.insert(QStringLiteral("message"), QStringLiteral("нет ;"));
+    first.insert(QStringLiteral("source"), QStringLiteral("clangd"));
+    // Соседняя строка и чужой файл в контекст не попадают: сервер выбирает
+    // действия по диагностике именно этой строки.
+    QVariantMap other = first;
+    other.insert(QStringLiteral("line"), 5);
+    model.setFileDiagnostics(path, {first, other});
+    model.setFileDiagnostics(QStringLiteral("/tmp/chui-actions/b.cpp"), {first});
+
+    const QVariantList context = model.codeActionContext(path, 4);
+    QCOMPARE(context.size(), 1);
+    const QVariantMap item = context.first().toMap();
+    // Форма — та же, что ждёт context.diagnostics: range из двух позиций.
+    const QVariantMap range = item.value(QStringLiteral("range")).toMap();
+    const QVariantMap start = range.value(QStringLiteral("start")).toMap();
+    const QVariantMap end = range.value(QStringLiteral("end")).toMap();
+    QCOMPARE(start.value(QStringLiteral("line")).toInt(), 4);
+    QCOMPARE(start.value(QStringLiteral("character")).toInt(), 2);
+    QCOMPARE(end.value(QStringLiteral("line")).toInt(), 4);
+    QCOMPARE(end.value(QStringLiteral("character")).toInt(), 9);
+    QCOMPARE(item.value(QStringLiteral("severity")).toInt(), 1);
+    QCOMPARE(item.value(QStringLiteral("message")).toString(), QStringLiteral("нет ;"));
+    QCOMPARE(item.value(QStringLiteral("source")).toString(), QStringLiteral("clangd"));
+
+    // Строка без диагностики и пустой файл — пустой контекст, а не чужие строки.
+    QVERIFY(model.codeActionContext(path, 0).isEmpty());
+    QVERIFY(model.codeActionContext(QStringLiteral("/tmp/chui-actions/c.cpp"), 4).isEmpty());
+}
+
+// Панель «Проблемы» сама в LSP не ходит: она спрашивает строку сигналом
+// (контроллер знает сервер), а номер выбранного действия отдаёт наружу.
+void TestDiagnostics::panelAsksForFixesByRow()
+{
+    QQmlEngine engine;
+    QQmlComponent component(&engine);
+    component.setData(QByteArrayLiteral("import QtQuick\n"
+                                        "import ChuiIde\n"
+                                        "DiagnosticsPanel {\n"
+                                        "    width: 400; height: 200\n"
+                                        "    property int askedRow: -2\n"
+                                        "    codeActions: [{index: 1, title: \"Добавить ;\","
+                                        "                   disabled: \"\"}]\n"
+                                        "    onCodeActionsRequested: (row) => askedRow = row\n"
+                                        "}\n"),
+                      QUrl());
+    QScopedPointer<QObject> panel(component.create());
+    QVERIFY2(panel, qPrintable(component.errorString()));
+
+    // Модель — настоящая (роли строк читает делегат панели): одна ошибка в
+    // файле, по ней и спрашиваем правки.
+    const QString path = QStringLiteral("/tmp/chui-panel/a.cpp");
+    DiagnosticsModel model;
+    model.setFileDiagnostics(path,
+                             {QVariantMap{{QStringLiteral("line"), 3},
+                                          {QStringLiteral("character"), 1},
+                                          {QStringLiteral("severity"), 1},
+                                          {QStringLiteral("message"), QStringLiteral("нет ;")}}});
+    panel->setProperty("model", QVariant::fromValue(static_cast<QObject *>(&model)));
+
+    // Popup без окна не открывается — даём панели настоящее (offscreen) окно.
+    QQuickWindow window;
+    window.resize(400, 200);
+    if (auto *item = qobject_cast<QQuickItem *>(panel.data()))
+        item->setParentItem(window.contentItem());
+    window.show();
+
+    QVERIFY(QMetaObject::invokeMethod(panel.data(), "requestFixes", Q_ARG(QVariant, QVariant(0))));
+    QCOMPARE(panel->property("askedRow").toInt(), 0);
+
+    // Список уже обновился и такой строки нет — не спрашиваем вовсе: иначе
+    // меню открылось бы над чужой ошибкой.
+    QVERIFY(QMetaObject::invokeMethod(panel.data(), "requestFixes", Q_ARG(QVariant, QVariant(5))));
+    QCOMPARE(panel->property("askedRow").toInt(), 0);
+
+    // Обратный путь — тоже сигналом: номер действия панель не применяет сама.
+    QVERIFY(panel->metaObject()->indexOfSignal("codeActionChosen(int)") >= 0);
+    QVERIFY(panel->metaObject()->indexOfSignal("codeActionsRequested(int)") >= 0);
 }
 
 // Вёрстка ответа модели: блоки разбираются здесь, поэтому таблицы, списки

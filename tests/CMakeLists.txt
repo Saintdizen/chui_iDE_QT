@@ -126,6 +126,10 @@ set(CHUI_TEST_QML_FILES
     ${CMAKE_SOURCE_DIR}/qml/SettingsLspPage.qml
     ${CMAKE_SOURCE_DIR}/qml/SettingsPythonPage.qml
     ${CMAKE_SOURCE_DIR}/qml/SettingsAiPage.qml
+    # Панель «Проблемы»: быстрые правки к строке (TestDiagnostics). Корень
+    # панели — Island, без него модуль в тесте не соберётся.
+    ${CMAKE_SOURCE_DIR}/qml/Island.qml
+    ${CMAKE_SOURCE_DIR}/qml/DiagnosticsPanel.qml
 )
 foreach(_chui_qml IN LISTS CHUI_TEST_QML_FILES)
     get_filename_component(_chui_qml_name ${_chui_qml} NAME)

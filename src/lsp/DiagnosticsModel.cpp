@@ -159,6 +159,29 @@ QVariantList DiagnosticsModel::diagnosticsFor(const QString &path) const
     return items;
 }
 
+QVariantList DiagnosticsModel::codeActionContext(const QString &path, int line) const
+{
+    QVariantList items;
+    for (const Entry &entry : m_entries) {
+        if (entry.path != path || entry.line != line)
+            continue;
+        QVariantMap item;
+        item.insert(QStringLiteral("range"),
+                    QVariantMap{{QStringLiteral("start"),
+                                 QVariantMap{{QStringLiteral("line"), entry.line},
+                                             {QStringLiteral("character"), entry.column}}},
+                                {QStringLiteral("end"),
+                                 QVariantMap{{QStringLiteral("line"), entry.endLine},
+                                             {QStringLiteral("character"), entry.endCharacter}}}});
+        item.insert(QStringLiteral("severity"), entry.severity);
+        item.insert(QStringLiteral("message"), entry.message);
+        if (!entry.source.isEmpty())
+            item.insert(QStringLiteral("source"), entry.source);
+        items.append(item);
+    }
+    return items;
+}
+
 QVariantList DiagnosticsModel::allDiagnostics() const
 {
     // Срез для агента: тот же rowInfo, что видит человек в панели, но списком.

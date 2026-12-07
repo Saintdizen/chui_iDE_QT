@@ -75,6 +75,12 @@ public:
     // что у rowInfo (path — абсолютный, file — от корня).
     QVariantList allDiagnostics() const;
 
+    // Диагностика строки (LSP-координата, с нуля) в той форме, в какой её ждёт
+    // context.diagnostics запроса codeAction: {range, severity, message, source}.
+    // Без контекста многие серверы отвечают пустым списком быстрых правок, а
+    // форма одна на всех спрашивающих: агент (`code_action`) и панель «Проблемы».
+    QVariantList codeActionContext(const QString &path, int line) const;
+
 signals:
     void rootPathChanged();
     void countChanged();

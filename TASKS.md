@@ -279,9 +279,24 @@ clangd/qmlls — без них «сделано» остаётся словом.
     и `rename_symbol`. Запрос идёт с `context.diagnostics` (перевод из модели
     панели «Проблемы»): без диагностики многие серверы отвечают пустым списком.
     Тест — `codeActionListsThenApplies` на заглушке сервера.
-  - Осталось: живая проверка на clangd (в среде только `qmlls`) и кнопка
-    в панели «Проблемы» — у агента свой путь, панель эти действия пока не
-    предлагает.
+  - Сделано (панель): быстрые правки к строке «Проблем» — правая кнопка по
+    строке или `Ctrl+.` на текущей. Панель сама в LSP не ходит: она отдаёт
+    строку сигналом `codeActionsRequested`, а номер действия — сигналом
+    `codeActionChosen` (`DiagnosticsPanel.qml`), спрашивает и применяет
+    контроллер (`ApplicationController::requestCodeActionsAt`/`applyCodeAction`).
+    Меню открывается сразу и дописывается ответом: пустое меню говорит
+    «спрашиваем сервер…», а «сервер не умеет быстрые правки» и «не предложил
+    правок» — разными словами. Перевод диагностики строки в LSP-форму ушёл из
+    `ChatController` в `DiagnosticsModel::codeActionContext` — им пользуются и
+    агент, и панель. Правка пишется тем же `FileTools::applyServerEdits`;
+    открытая вкладка перечитывается (`reloadAfterServerEdit`: буфер, индекс,
+    версия документа у сервера), иначе следующее Ctrl+S вернуло бы старое.
+    Тесты — `TestDiagnostics::codeActionContextIsLspShaped` (форма контекста,
+    чужая строка и чужой файл не попадают) и `panelAsksForFixesByRow`
+    (панель спрашивает строку из модели и не спрашивает несуществующую).
+  - Осталось: живая проверка на clangd (в среде только `qmlls`), в том числе
+    что `qmlls` 6.12 вообще отвечает списком на `textDocument/codeAction`;
+    и живого взгляда на меню нет — проверено тестом и чтением QML.
 - [ ] `callHierarchy` — «кто это зовёт».
   - Сделано: инструмент `call_hierarchy` (`ChatController::startCallHierarchy`
     поверх `LspClient::requestCallHierarchy`): `textDocument/prepareCallHierarchy`,
