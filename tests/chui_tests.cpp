@@ -524,6 +524,7 @@ private slots:
     void readRefusesHugeWithoutRange();
     void readRangeIsNumberedAndClipped();
     void readOutsideProject();
+    void readOutsideViaSymlink();
     void editRejectsAmbiguousFind();
     void editKeepsCrlfAndBom();
     void editAcceptsLfFindInCrlfFile();
@@ -535,6 +536,7 @@ private slots:
     void skeletonPythonDecoratorAndMultiline();
     void skeletonJsExportArrow();
     void skeletonKeepsBomOutOfSignature();
+    void skeletonRefusesHugeFile();
     void searchFindsLine();
     void readStampsSha1();
     void editRejectsStaleRead();
@@ -545,6 +547,7 @@ private slots:
     void writeCreatesNewWithoutBase();
     void writeKeepsCrlfOnOverwrite();
     void readBudgetCutsRangeHonestly();
+    void readBudgetCountsBytes();
     void readRefusesDenseFileWithoutRange();
     void readCutsSingleHugeLine();
     void readReportsJournalStamp();
@@ -554,6 +557,10 @@ private slots:
     void writeOverwriteRejectsCommandChange();
     void globFilesByMask();
     void readFilesByMask();
+    void globSelectsAlphabetically();
+    void readFilesRegistersStamps();
+    void clipKeepsBudget();
+    void readKeepsTailHintOnDeepPath();
     void detectsTestCommand();
 };
 
@@ -633,6 +640,48 @@ void TestFileTools::readBudgetCutsRangeHonestly()
     QVERIFY(result.output.contains(QStringLiteral("продолжай с start_line=")));
 }
 
+// Бюджет вывода — в байтах UTF-8, а не в символах: кириллица занимает два
+// байта на символ, и по QString::size() в те же 12 КБ влезало вдвое больше
+// обещанного (24 КБ), после чего вывод молча срезал clip() — под шапкой
+// «строки 1-400», из которых модель видела половину и не знала каких.
+void TestFileTools::readBudgetCountsBytes()
+{
+    // Линейка бюджета: 500 «я» — это килобайт, а не 500 байт.
+    QCOMPARE(FileTools::utf8Bytes(QString(500, QChar(0x044F))), 1000);
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QStringList lines;
+    for (int i = 1; i <= 400; ++i) {
+        lines.append(QStringLiteral("%1:%2")
+                         .arg(i, 4, 10, QLatin1Char('0'))
+                         .arg(QString(45, QChar(0x044F)))); // 45 символов = 90 байт
+    }
+    QVERIFY(!writeFile(dir, QStringLiteral("cyr.cpp"), lines.join('\n').toUtf8()).isEmpty());
+
+    const FileTools::Context context{dir.path(), QStringLiteral("full")};
+    QJsonObject arguments = toolArgs(QStringLiteral("cyr.cpp"));
+    arguments.insert(QStringLiteral("start_line"), 1);
+    arguments.insert(QStringLiteral("end_line"), 400);
+    const FileTools::Result result =
+        FileTools::run(context, QStringLiteral("read_file"), arguments);
+    QVERIFY(result.ok);
+    // Бюджет в байтах соблюдён, и режет его счёт строк, а не clip() в конце.
+    QVERIFY(FileTools::utf8Bytes(result.output) <= FileTools::kToolClipLimit);
+    QVERIFY(!result.output.contains(QStringLiteral("… ответ обрезан")));
+    QVERIFY(result.output.contains(QStringLiteral("дальше не прочитано")));
+
+    // 12 КБ — это ≈120 таких строк, а не 240, как вышло бы по числу символов.
+    const QString marker = QStringLiteral("(строки 1-");
+    const int at = result.output.indexOf(marker);
+    QVERIFY(at >= 0);
+    int digitsEnd = at + marker.size();
+    while (digitsEnd < result.output.size() && result.output.at(digitsEnd).isDigit())
+        ++digitsEnd;
+    const int shown = result.output.mid(at + marker.size(), digitsEnd - at - marker.size()).toInt();
+    QVERIFY2(shown > 0 && shown < 200, qPrintable(QString::number(shown)));
+}
+
 // Число строк само по себе не защищает: 50 строк по 500 символов — это 25 КБ,
 // больше всего бюджета. Без диапазона такой файл не читается, иначе модель
 // получила бы обрезанный огрызок без понятной причины.
@@ -683,6 +732,31 @@ void TestFileTools::readOutsideProject()
         context, QStringLiteral("read_file"), toolArgs(QStringLiteral("../../etc/passwd")));
     QVERIFY(!result.ok);
     QVERIFY(result.output.startsWith(QStringLiteral("путь вне проекта")));
+}
+
+// Ссылка внутри дерева — не часть проекта: после разворота путь оказывается
+// вне корня, и читать через неё нельзя ни по имени, ни маской.
+void TestFileTools::readOutsideViaSymlink()
+{
+    QTemporaryDir dir;
+    QTemporaryDir outside;
+    QVERIFY(dir.isValid() && outside.isValid());
+    QVERIFY(!writeFile(outside, QStringLiteral("secret.txt"), QByteArrayLiteral("x\n")).isEmpty());
+    if (!QFile::link(outside.path(), dir.path() + QStringLiteral("/link")))
+        QSKIP("символические ссылки не поддерживаются");
+
+    const FileTools::Context context{dir.path(), QStringLiteral("full")};
+    const FileTools::Result direct = FileTools::run(
+        context, QStringLiteral("read_file"), toolArgs(QStringLiteral("link/secret.txt")));
+    QVERIFY(!direct.ok);
+    QVERIFY(direct.output.startsWith(QStringLiteral("путь вне проекта")));
+
+    // read_files идёт через globFiles: пути оттуда раньше читались как есть.
+    QJsonObject glob = toolArgs(QString());
+    glob.insert(QStringLiteral("pattern"), QStringLiteral("link/*"));
+    const FileTools::Result listed = FileTools::run(context, QStringLiteral("read_files"), glob);
+    QVERIFY(!listed.output.contains(QStringLiteral("sha1=")));
+    QVERIFY(listed.output.contains(QStringLiteral("путь вне проекта")));
 }
 
 void TestFileTools::editRejectsAmbiguousFind()
@@ -947,6 +1021,26 @@ void TestFileTools::skeletonKeepsBomOutOfSignature()
     QVERIFY(result.ok);
     QVERIFY(result.output.contains(QStringLiteral("1|void first() {")));
     QVERIFY(!result.output.contains(QChar(0xFEFF)));
+}
+
+// Скелет читает файл целиком — и потолок у него тот же, что у обзора по маске
+// (kGlobHashLimit): минифицированная сборка в 40 МБ иначе тянулась бы в память
+// ради 150 сигнатур. Выше потолка — честный отказ с советом читать диапазоном:
+// скелет по первым килобайтам выглядел бы полной картой файла.
+void TestFileTools::skeletonRefusesHugeFile()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path =
+        writeSparseFile(dir, QStringLiteral("huge.cpp"), FileTools::kGlobHashLimit + 1024);
+    QVERIFY(!path.isEmpty());
+
+    const FileTools::Context context{dir.path(), QStringLiteral("full")};
+    const FileTools::Result result = FileTools::run(
+        context, QStringLiteral("file_skeleton"), toolArgs(QStringLiteral("huge.cpp")));
+    QVERIFY(!result.ok);
+    QVERIFY(result.output.contains(QStringLiteral("read_file")));
+    QVERIFY(result.output.contains(QStringLiteral("КБ")));
 }
 
 void TestFileTools::searchFindsLine()
@@ -1417,6 +1511,111 @@ void TestFileTools::readFilesByMask()
     // Ничего не нашлось — ошибка с маской, а не пустой ответ.
     const QJsonObject empty{{QStringLiteral("pattern"), QStringLiteral("src/*.h")}};
     QVERIFY(!FileTools::run(context, QStringLiteral("read_files"), empty).ok);
+}
+
+// Отбор по маске детерминирован: при потолке в ответ идут первые по алфавиту,
+// а не те, что QDirIterator выдал первыми. Прежний срез по limit до sort()
+// зависел от порядка обхода каталогов — на одном и том же дереве обзор
+// показывал разные файлы.
+void TestFileTools::globSelectsAlphabetically()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    // Каталог «zebra» создан первым: обход до него и доходит первым.
+    QVERIFY(putFile(dir.path() + QStringLiteral("/zebra/x.cpp"), QByteArrayLiteral("// z")));
+    QVERIFY(putFile(dir.path() + QStringLiteral("/aaa/y.cpp"), QByteArrayLiteral("// a")));
+
+    QCOMPARE(FileTools::globFiles(dir.path(), QStringLiteral("**/*.cpp"), 1),
+             QStringList{dir.path() + QStringLiteral("/aaa/y.cpp")});
+}
+
+// Обзор по маске — тоже чтение: отпечатки его файлов идут в журнал, и правка
+// без base_sha1 после обзора сверяется с ними. Заодно потолок говорит, что
+// файлов больше, а не молчит: раньше «12 файлов» и «12 из 300» для модели
+// выглядели одинаково.
+void TestFileTools::readFilesRegistersStamps()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(putFile(dir.path() + QStringLiteral("/src/a.cpp"), QByteArrayLiteral("int a() {}\n")));
+    QVERIFY(putFile(dir.path() + QStringLiteral("/src/b.cpp"), QByteArrayLiteral("int b() {}\n")));
+
+    const FileTools::Context context{dir.path(), QStringLiteral("full")};
+    const QJsonObject mask{{QStringLiteral("pattern"), QStringLiteral("src/*.cpp")},
+                           {QStringLiteral("limit"), 1}};
+    const FileTools::Result review = FileTools::run(context, QStringLiteral("read_files"), mask);
+    QVERIFY(review.ok);
+    QVERIFY(review.output.contains(QStringLiteral("файлов по маске больше 1")));
+
+    // Отпечаток в журнале — тот же, что в шапке read_file этого файла.
+    const FileTools::Result full =
+        FileTools::run(context, QStringLiteral("read_file"),
+                       QJsonObject{{QStringLiteral("path"), QStringLiteral("src/a.cpp")}});
+    QVERIFY(!full.stamp.isEmpty());
+    QCOMPARE(review.stamps.value(QStringLiteral("src/a.cpp")), full.stamp);
+
+    // Файл изменён в обход инструментов после обзора: правка без base_sha1
+    // упирается в журнал…
+    QVERIFY(putFile(dir.path() + QStringLiteral("/src/a.cpp"),
+                    QByteArrayLiteral("int a() { return 1; }\n")));
+    const QJsonObject edit{{QStringLiteral("path"), QStringLiteral("src/a.cpp")},
+                           {QStringLiteral("find"), QStringLiteral("return 1")},
+                           {QStringLiteral("replace"), QStringLiteral("return 2")}};
+    FileTools::Context reviewed = context;
+    reviewed.readStamps = review.stamps;
+    const FileTools::Result refused =
+        FileTools::run(reviewed, QStringLiteral("edit_file"), edit);
+    QVERIFY(!refused.ok);
+    QVERIFY(refused.output.contains(QStringLiteral("изменился после чтения")));
+    // …а с пустым журналом (до этой правки) та же правка проходила бы молча.
+    QVERIFY(FileTools::run(context, QStringLiteral("edit_file"), edit).ok);
+}
+
+// Пометка об обрезке — часть бюджета: раньше она добавлялась поверх лимита,
+// и обещанные килобайты вывода превращались в килобайты плюс пометку.
+void TestFileTools::clipKeepsBudget()
+{
+    constexpr int limit = 200;
+    const QString clipped = FileTools::clipToBytes(QString(1000, QChar(0x044F)), limit);
+    QVERIFY(clipped.endsWith(QStringLiteral("… ответ обрезан")));
+    QVERIFY2(FileTools::utf8Bytes(clipped) <= limit,
+             qPrintable(QStringLiteral("%1 байт при бюджете %2")
+                            .arg(FileTools::utf8Bytes(clipped))
+                            .arg(limit)));
+    // Текст, который влезает, не трогаем и пометкой не пугаем.
+    const QString fits = QStringLiteral("короткий ответ");
+    QCOMPARE(FileTools::clipToBytes(fits, limit), fits);
+}
+
+// Подсказка «продолжай с start_line» не вытесняется длинной шапкой: путь в
+// глубоком дереве сам стоит сотни байт, и фиксированный резерв в 200 байт
+// уступал ему место в бюджете — модель получала меньше строк, чем обещано,
+// и не знала, откуда продолжать.
+void TestFileTools::readKeepsTailHintOnDeepPath()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QString deep = dir.path();
+    for (int i = 0; i < 14; ++i)
+        deep += QStringLiteral("/каталог-с-длинным-именем-%1").arg(i);
+    QStringList lines;
+    for (int i = 1; i <= 400; ++i)
+        lines.append(QStringLiteral("%1:%2")
+                         .arg(i, 4, 10, QLatin1Char('0'))
+                         .arg(QString(90, QLatin1Char('x'))));
+    const QString name = deep + QStringLiteral("/dense.cpp");
+    QVERIFY(putFile(name, lines.join('\n').toUtf8()));
+
+    const FileTools::Context context{dir.path(), QStringLiteral("full")};
+    const QJsonObject arguments{
+        {QStringLiteral("path"), QDir(dir.path()).relativeFilePath(name)},
+        {QStringLiteral("start_line"), 1},
+        {QStringLiteral("end_line"), 400}};
+    const FileTools::Result result =
+        FileTools::run(context, QStringLiteral("read_file"), arguments);
+    QVERIFY(result.ok);
+    QVERIFY(FileTools::utf8Bytes(result.output) <= FileTools::kToolClipLimit);
+    QVERIFY(result.output.contains(QStringLiteral("продолжай с start_line=")));
 }
 
 // test_command: способ запуска тестов по маркерам в проекте. Не опознан —

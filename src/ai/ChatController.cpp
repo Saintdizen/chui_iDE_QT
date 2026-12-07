@@ -133,11 +133,11 @@ constexpr int kReadStampsMax = 128;
 
 // Сколько вывода инструмента уходит модели. В карточке он может быть короче
 // (её режет prepareToolFeed), но модель получает дословный ответ с этим
-// потолком — иначе шаг агента стоит как мегабайтный лог.
+// потолком — иначе шаг агента стоит как мегабайтный лог. Счёт в байтах UTF-8,
+// как и у файловых инструментов: вывод команды тоже бывает кириллицей.
 QString clipForModel(const QString &text)
 {
-    return text.size() > kToolClipLimit ? text.left(kToolClipLimit) + QStringLiteral("\n… ответ обрезан")
-                                        : text;
+    return FileTools::clipToBytes(text, kToolClipLimit);
 }
 // Карточка ask_user: какой длины может быть ответ. Варианты и их потолки —
 // в PromptOptions (проверяются тестами), здесь только ответ пользователя.
@@ -232,6 +232,9 @@ struct FileToolOutcome
     // относительно корня, отпечаток — то, что модель теперь видит.
     QString stampPath;
     QString stamp;
+    // Отпечатки целого обзора по маске: read_files называет до 12 файлов
+    // в одном ответе, и каждый должен попасть в журнал.
+    QHash<QString, QString> stamps;
 };
 
 FileToolOutcome runFileTool(const FileTools::Context &context, const QString &name,
@@ -242,7 +245,8 @@ FileToolOutcome runFileTool(const FileTools::Context &context, const QString &na
                            ChatController::prepareToolFeed(result.output),
                            result.ok && !FileTools::looksLikeError(result.output),
                            result.stampPath,
-                           result.stamp};
+                           result.stamp,
+                           result.stamps};
 }
 
 } // namespace
@@ -2213,15 +2217,22 @@ void ChatController::startFileTool(const QJsonObject &call, const QString &name,
         // Журнал чтения обновляем до проверки номера: запись на диск могла
         // состоятся даже у вызова, чей результат уже не нужен, и следующая
         // правка обязана это знать.
-        if (!outcome.stampPath.isEmpty()) {
-            // Журнал не растёт бесконечно: длинный ход читает десятки файлов,
-            // и старые записи уже не спасают ни от чего — история чтения
-            // восстанавливается по требованию, а не хранением всего сеанса.
-            if (m_readStamps.size() >= kReadStampsMax
-                && !m_readStamps.contains(outcome.stampPath)) {
-                m_readStamps.clear();
+        // Обзор по маске приносит отпечатки сразу по многим файлам
+        // (FileTools::Result::stamps), остальные вызовы — один.
+        QHash<QString, QString> stamps = outcome.stamps;
+        if (!outcome.stampPath.isEmpty())
+            stamps.insert(outcome.stampPath, outcome.stamp);
+        if (!stamps.isEmpty()) {
+            for (auto it = stamps.constBegin(); it != stamps.constEnd(); ++it) {
+                // Журнал не растёт бесконечно: длинный ход читает десятки файлов,
+                // и старые записи уже не спасают ни от чего — история чтения
+                // восстанавливается по требованию, а не хранением всего сеанса.
+                if (m_readStamps.size() >= kReadStampsMax
+                    && !m_readStamps.contains(it.key())) {
+                    m_readStamps.clear();
+                }
+                m_readStamps.insert(it.key(), it.value());
             }
-            m_readStamps.insert(outcome.stampPath, outcome.stamp);
             // Файл записан: список файлов в индексе мог устареть (новый файл,
             // переименование), а search_text должен видеть проект как есть.
             ProjectIndex::invalidate(m_projectRoot);

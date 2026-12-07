@@ -2,6 +2,7 @@
 
 #include "ai/ProjectIndex.h"
 #include "ai/Skeleton.h"
+#include "project/ProjectPath.h"
 
 #include <QCryptographicHash>
 #include <QDir>
@@ -10,6 +11,7 @@
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonValue>
+#include <QSaveFile>
 #include <QStringList>
 
 namespace FileTools {
@@ -19,12 +21,11 @@ namespace {
 // а контекст шага дорожает с каждой строкой.
 constexpr int kSearchHits = 60;
 
-// Сколько текста уходит модели, а не в карточку: мегабайтный лог не должен
-// превратить шаг агента в дорогой запрос.
-QString clip(const QString &text, int limit)
-{
-    return text.size() > limit ? text.left(limit) + QStringLiteral("\n… ответ обрезан") : text;
-}
+// Сколько файлов просматривает globFiles, прежде чем отсортировать и срезать
+// по limit. Потолок есть потому, что отбор «первые по алфавиту» иначе стоил бы
+// полного обхода дерева, а маска «**/*.h» на большом проекте — это сотни тысяч
+// имён ради двенадцати в ответе.
+constexpr int kGlobScanLimit = 2000;
 
 // Отпечаток содержимого файла ровно в том виде, в каком он лежит на диске.
 // read_file отдаёт его модели, edit_file сверяет: правка поверх устаревшего
@@ -46,9 +47,12 @@ QString toLf(const QString &text)
 
 // Ключ журнала чтения: путь так, как его видит модель, — относительно корня.
 // Модель может передать и абсолютный путь, и «./src/a.cpp»: ключ один.
+// Корень канонизируется вместе с путём: resolveInProject отдаёт уже
+// развёрнутый путь, и ключ ссылки обязан совпасть с ключом того же файла,
+// открытого напрямую.
 QString journalKey(const QString &root, const QString &filePath)
 {
-    return QDir(QDir(root).absolutePath()).relativeFilePath(filePath);
+    return QDir(ProjectPath::canonical(QDir(root).absolutePath())).relativeFilePath(filePath);
 }
 
 // Отпечаток защищает только от гонки с инструментами: файл могла изменить
@@ -306,13 +310,90 @@ QString ctestDir(const QString &root)
 
 } // namespace
 
+namespace {
+
+// Сколько символов влезает в байтовый бюджет: возвращает границу среза.
+// Суррогатную пару не разрываем — половина символа на конце вывода это
+// испорченный UTF-8, который модель прочитает как «?».
+int cutByBytes(const QString &text, int limit)
+{
+    int used = 0;
+    int cut = 0;
+    const QChar *data = text.constData();
+    const int size = text.size();
+    while (cut < size) {
+        const ushort unit = data[cut].unicode();
+        int step = 3;
+        int chars = 1;
+        if (unit < 0x80) {
+            step = 1;
+        } else if (unit < 0x800) {
+            step = 2;
+        } else if (QChar::isHighSurrogate(unit) && cut + 1 < size
+                   && data[cut + 1].isLowSurrogate()) {
+            step = 4;
+            chars = 2;
+        }
+        if (used + step > limit)
+            break;
+        used += step;
+        cut += chars;
+    }
+    return cut;
+}
+
+} // namespace
+
+int utf8Bytes(const QString &text)
+{
+    // toUtf8() здесь не годится: он копирует весь вывод на каждый замер, а
+    // считать надо по ходу — шапка, строки, срез по бюджету.
+    int bytes = 0;
+    const QChar *data = text.constData();
+    const int size = text.size();
+    for (int i = 0; i < size; ++i) {
+        const ushort unit = data[i].unicode();
+        if (unit < 0x80) {
+            bytes += 1;
+        } else if (unit < 0x800) {
+            bytes += 2;
+        } else if (QChar::isHighSurrogate(unit) && i + 1 < size
+                   && data[i + 1].isLowSurrogate()) {
+            bytes += 4;
+            ++i; // суррогатная пара — одно четырёхбайтовое значение
+        } else {
+            bytes += 3;
+        }
+    }
+    return bytes;
+}
+
+// Сколько текста уходит модели, а не в карточку: мегабайтный лог не должен
+// превратить шаг агента в дорогой запрос. Граница — в байтах UTF-8: бюджет
+// обещан в килобайтах, а QString::size() считает единицы UTF-16, поэтому
+// 12 000 символов кириллицы (24 КБ) проходили как «влезает».
+QString clipToBytes(const QString &text, int limit)
+{
+    if (utf8Bytes(text) <= limit)
+        return text;
+    // Пометка об обрезке — тоже вывод: при срезе ровно по бюджету она
+    // добавлялась поверх него, и обещанные 12 КБ превращались в 12 КБ плюс
+    // длина пометки. Поэтому срезаем по бюджете минус сама пометка.
+    const QString mark = QStringLiteral("\n… ответ обрезан");
+    return text.left(cutByBytes(text, qMax(0, limit - utf8Bytes(mark)))) + mark;
+}
+
 QString resolveInProject(const QString &root, const QString &path, bool *ok)
 {
-    const QString cleanRoot = QDir(root).absolutePath();
+    // Сверка идёт каноническими путями: ссылка `link -> /etc` внутри дерева
+    // иначе выглядела бы обычным подкаталогом, и read_file link/passwd читался
+    // бы, хотя это путь вне проекта.
+    const QString cleanRoot = ProjectPath::canonical(QDir(root).absolutePath());
     QString relative = path.trimmed();
     if (relative.startsWith(QLatin1Char('/')))
         relative = QDir(cleanRoot).relativeFilePath(relative);
-    const QString absolute = QDir::cleanPath(QDir(cleanRoot).absoluteFilePath(relative));
+    const QString absolute =
+        ProjectPath::canonical(QDir::cleanPath(QDir(cleanRoot).absoluteFilePath(relative)));
     const bool inside = absolute == cleanRoot || absolute.startsWith(cleanRoot + QLatin1Char('/'));
     if (ok)
         *ok = inside;
@@ -438,16 +519,53 @@ QStringList globFiles(const QString &root, const QString &pattern, int limit)
 
     QDirIterator it(dir, {mask}, QDir::Files | QDir::NoDotAndDotDot,
                     recursive ? QDirIterator::Subdirectories : QDirIterator::NoIteratorFlags);
+    // Отбор — «первые по алфавиту», а не «первые попавшиеся»: QDirIterator
+    // отдаёт файлы в порядке обхода каталогов, поэтому прежний срез по limit
+    // ДО сортировки выбирал набор, зависящий от порядка обхода: на одном и том
+    // же дереве обзор показывал разные файлы. Обход ограничен kGlobScanLimit.
     while (it.hasNext()) {
         const QString path = it.next();
         if (inSkippedDir(path.mid(root.size())))
             continue;
         files.append(path);
-        if (files.size() >= limit)
+        if (files.size() >= kGlobScanLimit)
             break;
     }
     files.sort();
+    if (files.size() > limit)
+        files = files.mid(0, limit);
     return files;
+}
+
+// Путь внутри команды: с пробелом в имени («build dir», «Program Files»)
+// он иначе распадается на два аргумента, и шаг теряется на ровном месте.
+QString shellQuote(const QString &text)
+{
+    // Простой путь в кавычки не берём: команду читает человек, и лишние
+    // кавычки в карточке только мешают.
+#ifdef Q_OS_WIN
+    static const QString special = QStringLiteral(" \t\"&|<>^()%");
+#else
+    static const QString special = QStringLiteral(" \t'\"$`\\&|;<>()*?[]#~");
+#endif
+    bool needsQuotes = text.isEmpty();
+    for (const QChar ch : text) {
+        if (special.contains(ch)) {
+            needsQuotes = true;
+            break;
+        }
+    }
+    if (!needsQuotes)
+        return text;
+#ifdef Q_OS_WIN
+    QString quoted = text;
+    quoted.replace(QLatin1Char('"'), QLatin1String("\"\""));
+    return QLatin1Char('"') + quoted + QLatin1Char('"');
+#else
+    QString quoted = text;
+    quoted.replace(QLatin1String("'"), QLatin1String("'\\''"));
+    return QLatin1Char('\'') + quoted + QLatin1Char('\'');
+#endif
 }
 
 QString testCommand(const QString &root)
@@ -459,7 +577,8 @@ QString testCommand(const QString &root)
     // ни package.json, ни Cargo.toml, а промах по каталогу сборки стоит шага.
     const QString buildDir = ctestDir(root);
     if (!buildDir.isEmpty()) {
-        return QStringLiteral("ctest --test-dir %1 --output-on-failure").arg(buildDir);
+        return QStringLiteral("ctest --test-dir %1 --output-on-failure")
+            .arg(shellQuote(buildDir));
     }
     // pytest: маркеры конфигурации или сам каталог tests/.
     if (hasFile(root, QStringLiteral("pytest.ini")) || hasFile(root, QStringLiteral("tox.ini"))
@@ -568,7 +687,14 @@ Result run(const Context &context, const QString &name, const QJsonObject &argum
         // резался clip() уже после шапки: модель видела «строки 1-400», а получала
         // ≈240 и не знала, где остановилась. Теперь шапка правдива, а хвост
         // говорит, с какой строки продолжать.
-        const int reserve = 200; // шапка и подсказка в хвосте
+        // Резерв под шапку и подсказку в хвосте считается по факту: путь в
+        // глубоком дереве сам стоит сотни байт, и прежние фиксированные 200
+        // давали шапке вытеснить хвост — модель получала меньше строк, чем ей
+        // обещали, и не знала, откуда продолжать.
+        const int reserve = 200 + utf8Bytes(path);
+        // Бюджет считается в байтах UTF-8 (utf8Bytes): кириллица занимает два
+        // байта на символ, и по QString::size() в те же 12 КБ влезало вдвое
+        // больше, чем обещано.
         const int budget = kToolClipLimit - reserve;
         QStringList numbered;
         int used = 0;
@@ -578,15 +704,16 @@ Result run(const Context &context, const QString &name, const QJsonObject &argum
             QString line = all.at(i - 1);
             // Строка минифицированного файла бывает длиннее всего бюджета:
             // режем её сами и честно помечаем, а не отдаём клипу весь вывод.
-            if (line.size() > budget) {
-                line = line.left(budget) + QStringLiteral(" …");
+            if (utf8Bytes(line) > budget) {
+                line = line.left(cutByBytes(line, budget)) + QStringLiteral(" …");
                 lineCut = true;
             }
             const QString numberedLine = QStringLiteral("%1|%2").arg(i, 5).arg(line);
-            if (shownLast >= first && used + numberedLine.size() + 1 > budget)
+            const int lineBytes = utf8Bytes(numberedLine) + 1; // +1 — перевод строки
+            if (shownLast >= first && used + lineBytes > budget)
                 break;
             numbered.append(numberedLine);
-            used += numberedLine.size() + 1;
+            used += lineBytes;
             shownLast = i;
         }
 
@@ -608,8 +735,8 @@ Result run(const Context &context, const QString &name, const QJsonObject &argum
         if (lineCut)
             tail += QStringLiteral("\n… длинные строки обрезаны");
         Result result;
-        result.output = clip(head + QLatin1Char('\n') + numbered.join(QLatin1Char('\n')) + tail,
-                             kToolClipLimit);
+        result.output = clipToBytes(head + QLatin1Char('\n') + numbered.join(QLatin1Char('\n')) + tail,
+                                    kToolClipLimit);
         // Журнал чтения ведёт контроллер: по нему правка без base_sha1 узнаёт,
         // что файл менялся после того, как модель его видела.
         result.stampPath = journalKey(context.root, filePath);
@@ -624,12 +751,25 @@ Result run(const Context &context, const QString &name, const QJsonObject &argum
         QFile file(filePath);
         if (!file.open(QIODevice::ReadOnly))
             return failure(QStringLiteral("не открылся %1: %2").arg(path, file.errorString()));
+        // Скелет — чтение файла целиком, и потолок у него тот же, что у чтения
+        // по маске (kGlobHashLimit): минифицированная сборка в 40 МБ иначе
+        // тянулась бы в память ради 150 сигнатур. Выше потолка — честный отказ
+        // с советом читать диапазоном, а не скелет по первым килобайтам:
+        // обрезанный скелет выглядел бы полной картой файла.
+        const qint64 fileSize = file.size();
+        if (fileSize > kGlobHashLimit) {
+            return failure(QStringLiteral("файл %1 — %2 КБ: скелет не строится для файла больше "
+                                          "%3 КБ, читай read_file по диапазону")
+                               .arg(path)
+                               .arg(fileSize / 1024)
+                               .arg(kGlobHashLimit / 1024));
+        }
         Result result;
         // decode снимает BOM и приводит переводы строк до разбора: иначе BOM
         // попадает в первую сигнатуру, а «\r» — в текст узла.
         // Скелет — тоже вывод инструмента: в крайнем случае 150 сигнатур по
         // kSkeletonLineLimit дали бы 24 КБ, поэтому бюджет общий, как у остальных.
-        result.output = clip(skeleton(path, decode(file.readAll()).text), kToolClipLimit);
+        result.output = clipToBytes(skeleton(path, decode(file.readAll()).text), kToolClipLimit);
         return result;
     }
 
@@ -673,7 +813,7 @@ Result run(const Context &context, const QString &name, const QJsonObject &argum
         if (found.listTruncated)
             hits.append(QStringLiteral("… индекс обрезан (%1 файлов): см. TASKS.md")
                             .arg(ProjectIndex::kMaxFiles));
-        result.output = clip(hits.join(QLatin1Char('\n')), kToolClipLimit);
+        result.output = clipToBytes(hits.join(QLatin1Char('\n')), kToolClipLimit);
         return result;
     }
 
@@ -748,10 +888,16 @@ Result run(const Context &context, const QString &name, const QJsonObject &argum
         }
 
         const QByteArray bytes = encode(updated, original.bom, original.crlf);
-        if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate))
-            return failure(QStringLiteral("не записался %1: %2").arg(path, file.errorString()));
-        if (file.write(bytes) != bytes.size())
+        // Атомарная запись (QSaveFile), как в ProjectReplace и CodeDocument:
+        // при сбое на диске остаётся старый файл, а не половина нового. Права
+        // существующего файла QSaveFile сохраняет сам.
+        QSaveFile out(filePath);
+        if (!out.open(QIODevice::WriteOnly))
+            return failure(QStringLiteral("не записался %1: %2").arg(path, out.errorString()));
+        if (out.write(bytes) != bytes.size())
             return failure(QStringLiteral("запись %1 прервалась").arg(path));
+        if (!out.commit())
+            return failure(QStringLiteral("не записался %1: %2").arg(path, out.errorString()));
         Result result;
         result.output = QStringLiteral("правка %1: правок %2, строк %3 → %4")
                             .arg(path)
@@ -830,11 +976,15 @@ Result run(const Context &context, const QString &name, const QJsonObject &argum
         normalizeEol(&text);
         const QByteArray content =
             exists ? encode(text, original.bom, original.crlf) : text.toUtf8();
-        QFile file(filePath);
-        if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate))
-            return failure(QStringLiteral("не записался %1: %2").arg(path, file.errorString()));
-        if (file.write(content) != content.size())
+        // Тот же QSaveFile, что у edit_file: новый файл появляется сразу
+        // целым, а старый переживает сбой записи.
+        QSaveFile out(filePath);
+        if (!out.open(QIODevice::WriteOnly))
+            return failure(QStringLiteral("не записался %1: %2").arg(path, out.errorString()));
+        if (out.write(content) != content.size())
             return failure(QStringLiteral("запись %1 прервалась").arg(path));
+        if (!out.commit())
+            return failure(QStringLiteral("не записался %1: %2").arg(path, out.errorString()));
         Result result;
         result.output = QStringLiteral("записано: %1 (%2 байт, %3)")
                             .arg(path)
@@ -852,15 +1002,30 @@ Result run(const Context &context, const QString &name, const QJsonObject &argum
         const QString pattern = arguments.value(QStringLiteral("pattern")).toString();
         const int limit = qBound(1, arguments.value(QStringLiteral("limit"))
                                        .toInt(kGlobFileLimit), 20);
-        const QStringList found = globFiles(context.root, pattern, limit);
-        if (found.isEmpty())
+        // Просим на один файл больше потолка: иначе «12 файлов» и «12 из 300»
+        // выглядят для модели одинаково (у search_text для этого есть more).
+        const QStringList matched = globFiles(context.root, pattern, limit + 1);
+        if (matched.isEmpty())
             return failure(QStringLiteral("по маске %1 ничего не нашлось").arg(pattern));
+        const bool more = matched.size() > limit;
+        const QStringList found = more ? matched.mid(0, limit) : matched;
 
         int perFile = arguments.value(QStringLiteral("lines")).toInt(kGlobLinesPerFile);
         perFile = qBound(5, perFile, kReadWholeFileLimit);
 
         QStringList chunks;
-        for (const QString &filePath : found) {
+        // Отпечатки файлов обзора идут в журнал чтения: sha1 в шапке модели
+        // видно, и edit_file обязан сверить с ним диск (см. Result::stamps).
+        QHash<QString, QString> stamps;
+        for (const QString &listed : found) {
+            // Файл из маски тоже проходит сверку границы проекта: файл-ссылка
+            // внутри дерева, ведущая наружу, иначе читался бы как обычный.
+            bool inside = false;
+            const QString filePath = resolveInProject(context.root, listed, &inside);
+            if (!inside) {
+                chunks.append(QStringLiteral("== %1: путь вне проекта").arg(listed));
+                continue;
+            }
             QFile file(filePath);
             if (!file.open(QIODevice::ReadOnly)) {
                 chunks.append(QStringLiteral("== %1: не открылся").arg(filePath));
@@ -878,11 +1043,15 @@ Result run(const Context &context, const QString &name, const QJsonObject &argum
             // у двустрочного файла, и модель ищет несуществующую строку.
             if (!lines.isEmpty() && lines.last().isEmpty())
                 lines.removeLast();
+            // Отпечаток считается один раз: он и в шапке, и в журнале чтения.
+            const QString stamp = hashed ? fingerprint(raw) : QString();
+            if (hashed)
+                stamps.insert(journalKey(context.root, filePath), stamp);
             QString chunk =
                 hashed ? QStringLiteral("== %1 (%2 строк, sha1=%3)")
                              .arg(filePath)
                              .arg(lines.size())
-                             .arg(fingerprint(raw))
+                             .arg(stamp)
                        : QStringLiteral("== %1 (%2 строк, sha1 нет: файл больше %3 КБ)")
                              .arg(filePath)
                              .arg(lines.size())
@@ -892,8 +1061,9 @@ Result run(const Context &context, const QString &name, const QJsonObject &argum
                 QString line = lines.at(i);
                 // Строка минифицированного файла бывает длиннее всего бюджета:
                 // режем её сами, иначе один файл вытеснил бы остальные из обзора.
-                if (line.size() > kToolClipLimit)
-                    line = line.left(kToolClipLimit) + QStringLiteral(" …");
+                // Граница — в байтах: у кириллицы символ дороже байта вдвое.
+                if (utf8Bytes(line) > kToolClipLimit)
+                    line = line.left(cutByBytes(line, kToolClipLimit)) + QStringLiteral(" …");
                 chunk += QStringLiteral("\n%1|%2").arg(i + 1, 4).arg(line);
             }
             if (lines.size() > take)
@@ -905,12 +1075,20 @@ Result run(const Context &context, const QString &name, const QJsonObject &argum
         // правка сверит его с диском. Но текст обзора неполный (первые lines
         // строк), поэтому искать по нему «что заменить» нельзя — про это и
         // говорит хвост, а не про мнимый отпечаток, как раньше.
-        result.output = clip(chunks.join(QStringLiteral("\n\n"))
-                                 + QStringLiteral("\n\n(sha1 в шапке годится для "
-                                                  "edit_file.base_sha1, но текст обзора "
-                                                  "неполный: для точечной правки — read_file "
-                                                  "с start_line)"),
-                             kToolClipLimit);
+        QString tail = QStringLiteral("\n\n(sha1 в шапке годится для edit_file.base_sha1, "
+                                      "но текст обзора неполный: для точечной правки — read_file "
+                                      "с start_line)");
+        // Об усечении по потолку модель должна знать: иначе «нет больше файлов»
+        // и «обрезано по limit» для неё одно и то же.
+        if (more) {
+            tail.prepend(QStringLiteral("\n\n… файлов по маске больше %1: сузь маску или path")
+                             .arg(limit));
+        }
+        result.output = clipToBytes(chunks.join(QStringLiteral("\n\n")) + tail, kToolClipLimit);
+        // Журнал чтения: обзор показывает настоящие отпечатки, поэтому правка
+        // без base_sha1 после обзора сверяется с ними, а не с пустым журналом
+        // (раньше она молча писала поверх файла, изменённого командой).
+        result.stamps = stamps;
         return result;
     }
 
