@@ -146,15 +146,15 @@ int main(int argc, char *argv[])
     // CHUI_DEBUG_PROBLEMS=1 — открыть нижнюю панель «Проблемы» перед снимком:
     // диагностику языкового сервера в offscreen мышью не увидеть.
     const bool debugProblems = qEnvironmentVariableIsSet("CHUI_DEBUG_PROBLEMS");
-    // CHUI_DEBUG_LSP=1 — открыть лист «Языковые серверы»: строки листа
-    // строятся из lsp.ini, и вёрстку в offscreen мышью не проверить.
+    // CHUI_DEBUG_LSP=1 — открыть окно настроек на разделе «Языковые серверы»:
+    // строки раздела строятся из lsp.ini, и вёрстку в offscreen не проверить.
     const bool debugLsp = qEnvironmentVariableIsSet("CHUI_DEBUG_LSP");
     // CHUI_DEBUG_RUN=1 — открыть нижнюю панель «Вывод» (Python или node); =file
     // или =tests — ещё и запустить активный файл / pytest: без этого путь
     // контроллер → PythonRunner → панель в offscreen не проверить.
     const QString debugRun = qEnvironmentVariable("CHUI_DEBUG_RUN");
-    // CHUI_DEBUG_PYTHON=1 — открыть лист настроек Python: строки списка
-    // интерпретаторов строятся по venv проекта, в offscreen мышью не проверить.
+    // CHUI_DEBUG_PYTHON=1 — открыть окно настроек на разделе Python: строки
+    // списка интерпретаторов строятся по venv проекта, в offscreen не проверить.
     const bool debugPython = qEnvironmentVariableIsSet("CHUI_DEBUG_PYTHON");
     // CHUI_DEBUG_SESSION=1 — открыть окно «Информация о сессии» перед снимком:
     // строки окна собираются из настроек и ответа /user/balance, а в offscreen
@@ -418,7 +418,7 @@ int main(int argc, char *argv[])
         });
     }
 
-    // CHUI_DEBUG_AI_SETTINGS=1 — открыть шторку настроек AI перед снимком.
+    // CHUI_DEBUG_AI_SETTINGS=1 — открыть окно настроек на разделе AI перед снимком.
     // CHUI_DEBUG_AI_APPLY="ключ|база|модель|maxTokens|temperature" — заодно
     // применить значения, как будто их ввели руками (смоук сохранения).
     if (qEnvironmentVariableIsSet("CHUI_DEBUG_AI_SETTINGS")) {
@@ -442,14 +442,16 @@ int main(int argc, char *argv[])
                     qWarning("AI settings: ChatController singleton not found");
                 }
             }
+            // Окно настроек одно (разделы AI/Python/языковые серверы), поэтому
+            // зовём корневой хук: он открывает нужный раздел.
             for (QObject *root : engine.rootObjects()) {
-                if (QObject *sheet = root->findChild<QObject *>(QStringLiteral("aiSettingsSheet"))) {
-                    if (!QMetaObject::invokeMethod(sheet, "open"))
-                        qWarning("AI settings: open() failed");
-                    return;
-                }
+                if (root->metaObject()->indexOfMethod("openAiSettings()") < 0)
+                    continue;
+                if (!QMetaObject::invokeMethod(root, "openAiSettings"))
+                    qWarning("AI settings: openAiSettings() failed");
+                return;
             }
-            qWarning("AI settings sheet not found");
+            qWarning("AI settings: root hook openAiSettings() not found");
         });
     }
 

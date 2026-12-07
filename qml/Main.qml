@@ -175,7 +175,6 @@ ApplicationWindow {
                     { t: qsTr("Поиск по проекту"), k: "Ctrl+Shift+F", a: "projectSearch" },
                     { t: qsTr("Проблемы"), k: "Ctrl+Shift+M", a: "problems" },
                     { t: qsTr("Вывод"), k: "", a: "runPanel" },
-                    { t: qsTr("Языковые серверы…"), k: "", a: "lspSettings" },
                     { t: qsTr("Развернуть"), k: "", a: "maximize" },
                     { sep: true },
                     { header: true, t: qsTr("Python") },
@@ -183,15 +182,16 @@ ApplicationWindow {
                     { t: qsTr("Тесты (pytest)"), k: "Ctrl+Shift+T", a: "runTests" },
                     { t: qsTr("Линт (ruff check)"), k: "", a: "lint" },
                     { t: qsTr("Формат (ruff format)"), k: "", a: "format" },
-                    { t: qsTr("Настройки Python…"), k: "", a: "pythonSettings" },
                     { sep: true },
                     { header: true, t: qsTr("NodeJS") },
                     { t: qsTr("Запустить файл (node)"), k: "", a: "runNodeFile" },
                     { t: qsTr("Остановить"), k: "", a: "stopRun" },
                     { sep: true },
                     { header: true, t: qsTr("AI") },
-                    { t: qsTr("Настройки AI…"), k: "", a: "aiSettings" },
-                    { t: qsTr("Очистить переписку"), k: "", a: "aiClear" }
+                    { t: qsTr("Очистить переписку"), k: "", a: "aiClear" },
+                    { sep: true },
+                    { header: true, t: qsTr("Настройки") },
+                    { t: qsTr("Настройки…"), k: "Ctrl+,", a: "settings" }
                 ]
 
                 Rectangle {
@@ -341,11 +341,9 @@ ApplicationWindow {
                                 case "runTests": root.runTests(); break;
                                 case "lint": root.lintFile(); break;
                                 case "format": root.formatFile(); break;
-                                case "pythonSettings": root.openPythonSettings(); break;
                                 case "runNodeFile": root.runNodeFile(); break;
                                 case "stopRun": root.stopRun(); break;
-                                case "lspSettings": lspSheet.open(); break;
-                                case "aiSettings": chatIsland.openSettings(); break;
+                                case "settings": settingsDialog.open(); break;
                                 case "aiClear":    chatIsland.clearChat(); break;
                                 }
                             }
@@ -371,10 +369,21 @@ ApplicationWindow {
         chatIsland.openInputMenu()
     }
 
-    // Хук для скриншот-тестов (main.cpp, CHUI_DEBUG_LSP): открыть лист
-    // «Языковые серверы» — в offscreen пункт меню не нажать.
+    // Хуки для скриншот-тестов: окно настроек одно, а раздел задаётся ключом.
+    // CHUI_DEBUG_LSP открывает «Языковые серверы» — в offscreen пункт меню
+    // не нажать, поэтому окно зовут прямо отсюда.
     function openLspSettings() {
-        lspSheet.open()
+        settingsDialog.openSection("lsp")
+    }
+
+    // CHUI_DEBUG_PYTHON: то же окно, раздел Python.
+    function openPythonSettings() {
+        settingsDialog.openSection("python")
+    }
+
+    // CHUI_DEBUG_AI_SETTINGS: то же окно, раздел AI.
+    function openAiSettings() {
+        settingsDialog.openSection("ai")
     }
 
     // Окно «Информация о сессии»: та же кнопка, что в статусбаре. Отдельной
@@ -467,11 +476,6 @@ ApplicationWindow {
             root.ctrl.formatActive()
     }
 
-    // Хук для скриншот-тестов и меню: лист настроек Python (python.ini).
-    function openPythonSettings() {
-        pythonSheet.open()
-    }
-
     function saveActive() {
         if (!ctrl || !ctrl.activeDocument)
             return false
@@ -509,14 +513,11 @@ ApplicationWindow {
         }
     }
 
-    // Настройки языковых серверов (lsp.ini): путь, аргументы, корень, включённость.
-    LspSettingsSheet {
-        id: lspSheet
-    }
-
-    // Настройки Python (python.ini): интерпретатор и аргументы pytest.
-    PythonSheet {
-        id: pythonSheet
+    // Окно настроек: разделы «Языковые серверы» (lsp.ini), «Python» (python.ini)
+    // и «AI» (ai.ini). Одна точка входа в меню шапки и Ctrl+, вместо трёх шторок;
+    // страницы разделов — SettingsLspPage/SettingsPythonPage/SettingsAiPage.
+    SettingsDialog {
+        id: settingsDialog
     }
 
     // «Информация о сессии»: модель, сервер, режим, токены хода и остаток
@@ -707,6 +708,8 @@ ApplicationWindow {
     Shortcut { sequences: ["Ctrl+S"]; onActivated: root.saveActive() }
     Shortcut { sequences: ["Ctrl+Shift+S"]; onActivated: saveDialog.open() }
     Shortcut { sequences: ["Ctrl+N"]; onActivated: if (root.ctrl) root.ctrl.newUntitled() }
+    // Настройки — одно окно с разделами (AI, Python, языковые серверы).
+    Shortcut { sequences: ["Ctrl+,"]; onActivated: settingsDialog.open() }
     // Поиск в файле. Само окно — внутри CodeEditorView; здесь только открытие.
     Shortcut { sequences: ["Ctrl+F"]; onActivated: editorPane.openFind() }
     // Поиск по проекту — в отличие от Ctrl+F ищет по всем файлам (ProjectIndex).

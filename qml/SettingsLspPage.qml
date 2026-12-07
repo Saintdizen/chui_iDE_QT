@@ -4,19 +4,15 @@ import QtQuick.Dialogs
 import QtQuick.Layouts
 import ChuiIde
 
-// Языковые серверы: какие LSP-серверы запускать, чем и с какими аргументами.
-// Правки живут в черновике и уходят в lsp.ini только по кнопке «Сохранить»:
-// путь и JSON набираются по буквам, а перезапуск сервера на каждую букву ни к
-// чему. Менеджер сам перезапустит только те языки, у которых изменился запуск.
-AppDialog {
-    id: sheet
+// Раздел «Языковые серверы» окна настроек: какие LSP-серверы запускать, чем
+// и с какими аргументами. Правки живут в черновике и уходят в lsp.ini только
+// по кнопке «Сохранить» окна: путь и JSON набираются по буквам, а перезапуск
+// сервера на каждую букву ни к чему. Менеджер сам перезапустит только те
+// языки, у которых изменился запуск.
+Item {
+    id: page
 
-    title: "Языковые серверы"
-    acceptText: "Сохранить"
-    implicitWidth: 620
-    implicitHeight: 580
-
-    // Строки листа — копия того, что отдал контроллер. Правка одной строки
+    // Строки раздела — копия того, что отдал контроллер. Правка одной строки
     // заменяет её целиком: иначе ListView не заметит изменения в объекте.
     property var draft: []
     property string note: ""
@@ -33,7 +29,8 @@ AppDialog {
         return true
     }
 
-    acceptEnabled: jsonOk
+    // Окно настроек не даёт сохранить, пока хоть один JSON не разбирается.
+    readonly property bool canSave: jsonOk
 
     function jsonValid(text) {
         const trimmed = String(text || "").trim()
@@ -80,7 +77,6 @@ AppDialog {
 
     ColumnLayout {
         anchors.fill: parent
-        anchors.margins: 16
         spacing: 10
 
         Label {
@@ -97,9 +93,10 @@ AppDialog {
             id: list
             Layout.fillWidth: true
             Layout.fillHeight: true
+            Layout.preferredHeight: 0
             clip: true
             spacing: 8
-            model: sheet.draft
+            model: page.draft
             boundsBehavior: Flickable.StopAtBounds
             ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
@@ -129,7 +126,7 @@ AppDialog {
                         CheckBox {
                             text: ""
                             checked: card.modelData.enabled
-                            onToggled: sheet.update(card.index, "enabled", checked)
+                            onToggled: page.update(card.index, "enabled", checked)
                         }
 
                         Label {
@@ -159,8 +156,8 @@ AppDialog {
                             text: "Сбросить"
                             implicitHeight: 22
                             onClicked: {
-                                sheet.update(card.index, "program", card.modelData.defaultProgram)
-                                sheet.update(card.index, "arguments", card.modelData.defaultArguments)
+                                page.update(card.index, "program", card.modelData.defaultProgram)
+                                page.update(card.index, "arguments", card.modelData.defaultArguments)
                             }
                         }
                     }
@@ -177,13 +174,13 @@ AppDialog {
                             placeholderText: card.modelData.defaultProgram
                                              + " — имя в PATH или полный путь"
                             text: card.modelData.program
-                            onTextEdited: sheet.update(card.index, "program", text)
+                            onTextEdited: page.update(card.index, "program", text)
                         }
 
                         AppButton {
                             text: "Выбрать…"
                             onClicked: {
-                                sheet.pickerRow = card.index
+                                page.pickerRow = card.index
                                 programDialog.open()
                             }
                         }
@@ -195,7 +192,7 @@ AppDialog {
                         font.family: Theme.monoFont
                         placeholderText: "аргументы через пробел, кавычки понимаются"
                         text: card.modelData.arguments
-                        onTextEdited: sheet.update(card.index, "arguments", text)
+                        onTextEdited: page.update(card.index, "arguments", text)
                     }
 
                     // —— initializationOptions ——
@@ -204,18 +201,18 @@ AppDialog {
                         Layout.fillWidth: true
                         font.family: Theme.monoFont
                         // Рамка желтеет, как только JSON перестал разбираться:
-                        // кнопка «Сохранить» в этот момент недоступна.
+                        // кнопка «Сохранить» окна в этот момент недоступна.
                         background: Rectangle {
                             radius: Theme.radius
                             color: Theme.surface
                             border.width: 1
                             border.color: initField.activeFocus ? Theme.accent
-                                          : sheet.jsonValid(initField.text) ? Theme.border
-                                                                            : Theme.warning
+                                          : page.jsonValid(initField.text) ? Theme.border
+                                                                           : Theme.warning
                         }
                         placeholderText: "initializationOptions — JSON (необязательно)"
                         text: card.modelData.initializationOptions
-                        onTextEdited: sheet.update(card.index, "initializationOptions", text)
+                        onTextEdited: page.update(card.index, "initializationOptions", text)
                     }
 
                     // —— Корень ——
@@ -228,19 +225,29 @@ AppDialog {
                             font.family: Theme.monoFont
                             placeholderText: "корень для сервера (пусто — корень проекта)"
                             text: card.modelData.root
-                            onTextEdited: sheet.update(card.index, "root", text)
+                            onTextEdited: page.update(card.index, "root", text)
                         }
 
                         AppButton {
                             text: "Выбрать…"
                             onClicked: {
-                                sheet.pickerRow = card.index
+                                page.pickerRow = card.index
                                 rootDialog.open()
                             }
                         }
                     }
                 }
             }
+        }
+
+        Label {
+            Layout.fillWidth: true
+            visible: !page.jsonOk
+            text: "initializationOptions не разбирается как JSON — сохранение закрыто, "
+                  + "пока строка не станет объектом или пустой."
+            color: Theme.warning
+            font.pixelSize: 10
+            wrapMode: Text.Wrap
         }
 
         Label {
@@ -265,17 +272,12 @@ AppDialog {
         id: programDialog
         title: qsTr("Программа языкового сервера")
         fileMode: FileDialog.OpenFile
-        onAccepted: sheet.update(sheet.pickerRow, "program",
-                                 sheet.localPath(selectedFile))
+        onAccepted: page.update(page.pickerRow, "program", page.localPath(selectedFile))
     }
 
     FolderDialog {
         id: rootDialog
         title: qsTr("Корень для сервера")
-        onAccepted: sheet.update(sheet.pickerRow, "root",
-                                 sheet.localPath(selectedFolder))
+        onAccepted: page.update(page.pickerRow, "root", page.localPath(selectedFolder))
     }
-
-    onOpened: reload()
-    onAccepted: commit()
 }

@@ -611,8 +611,8 @@ Island {
         { key: "high", title: "Высокая", icon: "bulb", tint: Theme.purple }
     ] : []
     // Плотность ленты. Выбор живёт в ChatController (переживает перезапуск)
-    // и настраивается в шторке AI: здесь — только правила показа, что
-    // свёрнуто, а что раскрыто.
+    // и настраивается в окне настроек (раздел AI): здесь — только правила
+    // показа, что свёрнуто, а что раскрыто.
     readonly property string density: ChatController.density
 
     title: "AI-чат"
@@ -621,7 +621,8 @@ Island {
     // настройки и очистка переписки живут в меню окна.
     headerVisible: false
 
-    function openSettings() { aiSettings.open() }
+    // Настройки живут в окне «Настройки» (qml/SettingsDialog.qml, раздел AI):
+    // экземпляра шторки в панели больше нет, отсюда только очистка переписки.
     function clearChat() { ChatController.clear() }
 
     ColumnLayout {
@@ -2034,13 +2035,5 @@ Island {
             for (let i = 0; i < selectedFiles.length; ++i)
                 panel.addAttachment(selectedFiles[i]);
         }
-    }
-
-    // Настройки живут в отдельной шторке: ключ, база, модель, размышления,
-    // пределы. Здесь только экземпляр — открывается из шапки (шестерёнка) или
-    // кликом по статусу.
-    AiSettingsSheet {
-        id: aiSettings
-        objectName: "aiSettingsSheet"
     }
 }

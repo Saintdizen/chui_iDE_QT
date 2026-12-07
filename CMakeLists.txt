@@ -312,13 +312,14 @@ qt_add_qml_module(chui_ide
         qml/DiagnosticsPanel.qml
         qml/ChatPanel.qml
         qml/TerminalPanel.qml
-        qml/LspSettingsSheet.qml
-        qml/PythonSheet.qml
+        qml/SettingsDialog.qml
+        qml/SettingsLspPage.qml
+        qml/SettingsPythonPage.qml
+        qml/SettingsAiPage.qml
         qml/RunPanel.qml
         qml/SessionInfoSheet.qml
         qml/PromptCard.qml
         qml/ChatTable.qml
-        qml/AiSettingsSheet.qml
         qml/Island.qml
         qml/TabStrip.qml
         qml/StatusBar.qml

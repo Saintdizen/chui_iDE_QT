@@ -116,7 +116,7 @@
   - Сделано: правило одно — `AiSettings::isReasoningModel` (`reason`/`think`,
     o-серия `o1`/`o3-mini`, конец на `-pro`/`/pro` или равно `pro`, `-r1`).
     В QML оно приходит через `ChatController::isReasoningModel` (`Q_INVOKABLE`):
-    своя регулярка убрана из `AiSettingsSheet.qml` (`reasoner`,
+    своя регулярка убрана из `SettingsAiPage.qml` (`reasoner`,
     `reasoningCandidate`) и из `ChatPanel.qml` (`modelIcon`). Тест —
     `TestChatController::effortSelectsReasoningModel` (`o1`, `o3-mini`,
     `deepseek-r1`, регистр, пустая строка и прокси в ChatController).

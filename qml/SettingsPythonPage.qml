@@ -4,16 +4,11 @@ import QtQuick.Dialogs
 import QtQuick.Layouts
 import ChuiIde
 
-// Настройки Python: каким интерпретатором запускать файлы, тесты и pylsp.
-// Правки — черновиком, в python.ini только по кнопке «Сохранить»: путь
-// набирается по буквам, а перезапуск pylsp на каждую букву ни к чему.
-AppDialog {
-    id: sheet
-
-    title: qsTr("Python")
-    acceptText: qsTr("Сохранить")
-    implicitWidth: 620
-    implicitHeight: 460
+// Раздел «Python» окна настроек: каким интерпретатором запускать файлы, тесты
+// и pylsp. Правки — черновиком, в python.ini только по кнопке «Сохранить»
+// окна: путь набирается по буквам, а перезапуск pylsp на каждую букву ни к чему.
+Item {
+    id: page
 
     // Черновик: interpreter — пусто значит «первый найденный».
     property var draft: ({ interpreter: "", testArguments: "-q" })
@@ -21,6 +16,9 @@ AppDialog {
     property var candidates: []
     // Что реально пойдёт в запуск (после автоопределения).
     property string resolved: ""
+
+    // Проверок, мешающих сохранению, у раздела нет.
+    readonly property bool canSave: true
 
     function reload() {
         const settings = controller ? controller.pythonSettings() : ({})
@@ -45,7 +43,17 @@ AppDialog {
         return text
     }
 
-    contentItem: ColumnLayout {
+    function commit() {
+        if (!controller)
+            return
+        controller.savePythonSettings({
+            interpreter: page.draft.interpreter,
+            testArguments: page.draft.testArguments
+        })
+    }
+
+    ColumnLayout {
+        anchors.fill: parent
         spacing: 10
 
         Label {
@@ -61,12 +69,12 @@ AppDialog {
         ComboBox {
             id: candidateBox
             Layout.fillWidth: true
-            model: sheet.candidates
+            model: page.candidates
             textRole: "label"
 
             onActivated: (index) => {
-                if (index >= 0 && index < sheet.candidates.length)
-                    sheet.update("interpreter", sheet.candidates[index].path)
+                if (index >= 0 && index < page.candidates.length)
+                    page.update("interpreter", page.candidates[index].path)
             }
 
             Component.onCompleted: {
@@ -84,11 +92,11 @@ AppDialog {
                 Layout.fillWidth: true
                 font.family: Theme.monoFont
                 placeholderText: qsTr("путь к python (пусто — автоматически)")
-                text: sheet.draft.interpreter
+                text: page.draft.interpreter
                 onTextEdited: {
                     // Кнопка «Сохранить» пишет то, что видно в поле, даже если
                     // выбрано значение из списка.
-                    sheet.update("interpreter", text)
+                    page.update("interpreter", text)
                 }
             }
 
@@ -100,7 +108,7 @@ AppDialog {
 
         Label {
             Layout.fillWidth: true
-            text: qsTr("Сейчас запускается: %1").arg(sheet.resolved)
+            text: qsTr("Сейчас запускается: %1").arg(page.resolved)
             color: Theme.textTertiary
             font.pixelSize: 10
             elide: Text.ElideMiddle
@@ -133,8 +141,8 @@ AppDialog {
             Layout.fillWidth: true
             font.family: Theme.monoFont
             placeholderText: "-q -x"
-            text: sheet.draft.testArguments
-            onTextEdited: sheet.update("testArguments", text)
+            text: page.draft.testArguments
+            onTextEdited: page.update("testArguments", text)
         }
 
         Label {
@@ -161,15 +169,6 @@ AppDialog {
         id: interpreterDialog
         title: qsTr("Интерпретатор Python")
         fileMode: FileDialog.OpenFile
-        onAccepted: sheet.update("interpreter", sheet.localPath(selectedFile))
-    }
-
-    onOpened: reload()
-    onAccepted: {
-        if (controller)
-            controller.savePythonSettings({
-                interpreter: sheet.draft.interpreter,
-                testArguments: sheet.draft.testArguments
-            })
+        onAccepted: page.update("interpreter", page.localPath(selectedFile))
     }
 }
