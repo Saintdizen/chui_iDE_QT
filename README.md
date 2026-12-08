@@ -1269,7 +1269,13 @@ UI: нижняя панель «Проблемы» (Ctrl+Shift+M или меню
 нашлись живым прогоном на clangd 18.1.3): правки ищутся диапазоном
 диагностики, а не точкой (на пустой диапазон clangd отвечает пустым списком),
 и в ответе допустима не только `CodeAction`, но и простая `Command` —
-`{title, command, arguments}`, так clangd отдаёт свои твики;
+`{title, command, arguments}`, так clangd отдаёт свои твики. Пустой список при
+объявленном `codeActionProvider` — не всегда промах клиента: `qmlls` 6.12
+объявляет провайдера и не даёт ни одной правки ни на `[unqualified]`,
+`[unused-imports]`, `[syntax]`, `[incompatible-type]`, `[missing-property]`,
+ни на `[syntax.duplicate-ids]`, а `pylsp` так же молчит на диагнозах pyflakes;
+оба случая сняты живьём (`TestLsp::liveQmllsDiagnosticsWithoutFixes`,
+`TestLsp::livePylspDiagnostics`);
 семантические токены видны прямо в редакторе и переживают правку — после
 `didChange` токены запрашиваются заново.
 
@@ -1318,8 +1324,29 @@ clang-format, qmlls — qmllintfmt. Молчание сервера обрыва
 `rename` с правками в двух файлах, `rangeFormatting` (правки сервера
 применяются к строке), `signatureHelp` по позиции внутри аргументов,
 `callHierarchy` в обе стороны и `codeAction` по настоящей диагностике; на
-`qmlls` — `formatting` всего файла. Без флага или без нужного сервера
-проверки `QSKIP` — обычный `ctest` от машины не зависит.
+`qmlls` — `formatting` всего файла и пустой `codeAction` при объявленном
+провайдере (диагностику `qmllint` сервер шлёт сам, без `qmllintfmt` в `PATH`).
+Без флага или без нужного сервера проверки `QSKIP` — обычный `ctest` от машины
+не зависит.
+
+Живой `pylsp` требует ещё одного шага: диагностику даёт pyflakes, причём в том
+же интерпретаторе, что запустил сервер, а системный питон без root не
+принимает `pip install` (PEP 668). Поэтому интерпретатор называется явно, а
+`LspManager` берёт его как программу с аргументами:
+
+```bash
+python3 -m venv --system-site-packages build/lsp-venv   # pylsp виден из системы
+build/lsp-venv/bin/python -m pip install pyflakes
+CHUI_LSP_LIVE=1 CHUI_LSP_PYTHON="$PWD/build/lsp-venv/bin/python -m pylsp" \
+  ./build/tests/chui_tests
+```
+
+Сняты два факта, которые без живого сервера выглядели бы догадкой: правка в
+памяти снимает ошибку pyflakes сразу (`didChange` → пустой
+`publishDiagnostics`), а `workspace/didChangeWatchedFiles` — тот самый
+`LspManager::notifyFilesChanged`, которым агент извещает серверы о своих
+правках, — `pylsp` не обрабатывает вовсе: файл без `didOpen` остаётся без
+диагностики (`TestLsp::livePylspDiagnostics`).
 
 Отладочные снимки:
 `CHUI_DEBUG_PROBLEMS=1 CHUI_DEBUG_SHOT=…` — панель «Проблемы»,

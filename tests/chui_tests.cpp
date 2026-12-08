@@ -9150,6 +9150,24 @@ QString liveQmllsSkipReason()
     return QString();
 }
 
+// То же для pylsp: диагностику даёт только pyflakes, причём в том же
+// интерпретаторе, которым запущен сервер. В системном питоне его может не быть
+// (PEP 668 закрывает install без root), поэтому интерпретатор задаётся явно:
+// какой питон проекта выбран — знает человек, а не PATH. Строка — программа
+// с аргументами, LspManager разбирает её как командную (ProgramOverride).
+QString livePylspSkipReason()
+{
+    if (!qEnvironmentVariableIsSet("CHUI_LSP_LIVE"))
+        return QStringLiteral("живой прогон выключен: нужен CHUI_LSP_LIVE=1");
+    if (qEnvironmentVariable("CHUI_LSP_PYTHON").trimmed().isEmpty()) {
+        return QStringLiteral("нет CHUI_LSP_PYTHON: нужен интерпретатор с pylsp и pyflakes "
+                              "(python3 -m venv --system-site-packages build/lsp-venv; "
+                              "build/lsp-venv/bin/python -m pip install pyflakes), затем "
+                              "CHUI_LSP_PYTHON=\"build/lsp-venv/bin/python -m pylsp\"");
+    }
+    return QString();
+}
+
 // Заголовок с объявлениями и исходник с вызовами: кросс-файловый случай — то,
 // ради чего живой прогон и делается (на одном файле references и rename ничего
 // не доказывают). Строки и колонки — как в редакторе, с 1.
@@ -9261,6 +9279,8 @@ private slots:
     void liveClangdCallHierarchy();
     void liveClangdCodeAction();
     void liveQmllsFormatting();
+    void liveQmllsDiagnosticsWithoutFixes();
+    void livePylspDiagnostics();
 };
 
 void TestLsp::handshakeAnswersServerRequests()
@@ -9760,8 +9780,7 @@ void TestLsp::formattingRoundTrip()
 {
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
-    const QString path =
-        writeFile(dir, QStringLiteral("w.qml"), QByteArrayLiteral("One\nTwo\n"));
+    const QString path = writeFile(dir, QStringLiteral("w.qml"), QByteArrayLiteral("One\nTwo\n"));
     QVERIFY(!path.isEmpty());
 
     qputenv("CHUI_LSP_STUB", QByteArrayLiteral("1"));
@@ -9822,11 +9841,9 @@ void TestLsp::codeActionsSendDiagnosticRange()
     const QVariantList diagnostics{QVariantMap{
         {QStringLiteral("range"),
          QVariantMap{{QStringLiteral("start"),
-                      QVariantMap{{QStringLiteral("line"), 0},
-                                  {QStringLiteral("character"), 4}}},
+                      QVariantMap{{QStringLiteral("line"), 0}, {QStringLiteral("character"), 4}}},
                      {QStringLiteral("end"),
-                      QVariantMap{{QStringLiteral("line"), 0},
-                                  {QStringLiteral("character"), 7}}}}},
+                      QVariantMap{{QStringLiteral("line"), 0}, {QStringLiteral("character"), 7}}}}},
         {QStringLiteral("severity"), 1},
         {QStringLiteral("message"), QStringLiteral("заглушка: ошибка")}}};
     client.requestCodeActions(path, 0, 5, diagnostics);
@@ -10484,8 +10501,7 @@ void TestLsp::liveClangdCallHierarchy()
     QVERIFY2(spy.wait(60000), "clangd не ответил на callHierarchy за минуту");
     const QVariantMap incoming = spy.last().at(3).toMap();
     QVERIFY(incoming.value(QStringLiteral("available")).toBool());
-    QCOMPARE(incoming.value(QStringLiteral("direction")).toString(),
-             QStringLiteral("incoming"));
+    QCOMPARE(incoming.value(QStringLiteral("direction")).toString(), QStringLiteral("incoming"));
     QStringList callers;
     for (const QVariant &value : incoming.value(QStringLiteral("calls")).toList())
         callers << value.toMap().value(QStringLiteral("name")).toString();
@@ -10502,8 +10518,7 @@ void TestLsp::liveClangdCallHierarchy()
     f.manager.requestCallHierarchy(f.source, 2, 4, /*outgoing=*/true);
     QVERIFY2(spy.wait(60000), "clangd не ответил на outgoingCalls за минуту");
     const QVariantMap outgoing = spy.last().at(3).toMap();
-    QCOMPARE(outgoing.value(QStringLiteral("direction")).toString(),
-             QStringLiteral("outgoing"));
+    QCOMPARE(outgoing.value(QStringLiteral("direction")).toString(), QStringLiteral("outgoing"));
     if (outgoing.value(QStringLiteral("available")).toBool()) {
         QStringList callees;
         for (const QVariant &value : outgoing.value(QStringLiteral("calls")).toList())
@@ -10547,15 +10562,14 @@ void TestLsp::liveClangdCodeAction()
             continue;
         context.append(QVariantMap{
             {QStringLiteral("range"),
-             QVariantMap{{QStringLiteral("start"),
-                          QVariantMap{{QStringLiteral("line"), 2},
-                                      {QStringLiteral("character"),
-                                       item.value(QStringLiteral("character"))}}},
-                         {QStringLiteral("end"),
-                          QVariantMap{{QStringLiteral("line"),
-                                       item.value(QStringLiteral("endLine"))},
-                                      {QStringLiteral("character"),
-                                       item.value(QStringLiteral("endCharacter"))}}}}},
+             QVariantMap{
+                 {QStringLiteral("start"), QVariantMap{{QStringLiteral("line"), 2},
+                                                       {QStringLiteral("character"),
+                                                        item.value(QStringLiteral("character"))}}},
+                 {QStringLiteral("end"),
+                  QVariantMap{
+                      {QStringLiteral("line"), item.value(QStringLiteral("endLine"))},
+                      {QStringLiteral("character"), item.value(QStringLiteral("endCharacter"))}}}}},
             {QStringLiteral("severity"), item.value(QStringLiteral("severity"))},
             {QStringLiteral("message"), item.value(QStringLiteral("message"))},
         });
@@ -10574,14 +10588,13 @@ void TestLsp::liveClangdCodeAction()
         seen << QStringLiteral("%1 [%2] edit=%3 cmd=%4")
                     .arg(action.value(QStringLiteral("title")).toString(),
                          action.value(QStringLiteral("kind")).toString(),
-                         action.value(QStringLiteral("hasEdit")).toBool()
-                             ? QStringLiteral("да")
-                             : QStringLiteral("нет"),
+                         action.value(QStringLiteral("hasEdit")).toBool() ? QStringLiteral("да")
+                                                                          : QStringLiteral("нет"),
                          action.value(QStringLiteral("command")).toString());
         // Применимо — значит есть что записывать: готовый edit (автодобавление
         // include) или команда сервера (у clangd твики приходят командой).
-        if (action.value(QStringLiteral("hasEdit")).toBool()
-            || !action.value(QStringLiteral("command")).toString().isEmpty()) {
+        if (action.value(QStringLiteral("hasEdit")).toBool() ||
+            !action.value(QStringLiteral("command")).toString().isEmpty()) {
             applicable = true;
         }
     }
@@ -10641,6 +10654,138 @@ void TestLsp::liveQmllsFormatting()
 
     manager.stopAll();
     qunsetenv("CHUI_LSP_QML");
+    qunsetenv("CHUI_LSP_INI");
+}
+
+// qmlls 6.12: диагностику он шлёт сам, без qmllintfmt в PATH (прежняя запись
+// в TASKS.md это опровергала), а быстрых правок не предлагает ни на одну
+// категорию — провайдер codeAction объявлен, ответ пустой. Проверено живьём
+// на [unqualified], [unused-imports], [syntax], [incompatible-type],
+// [missing-property] и [syntax.duplicate-ids]: на всех шести приходит пустой
+// список и по диапазону диагностики, и по точке. Значит пустое меню в панели
+// «Проблемы» на QML — ответ сервера, а не промах клиента, и ждать здесь
+// исправления от qmlls нечего: qmllint --fix правит файл, но правок
+// в протоколе сервер не отдаёт.
+void TestLsp::liveQmllsDiagnosticsWithoutFixes()
+{
+    const QString reason = liveQmllsSkipReason();
+    if (!reason.isEmpty())
+        QSKIP(qPrintable(reason));
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    // Необъявленное имя: категория [unqualified].
+    const QString path =
+        writeFile(dir, QStringLiteral("Bad.qml"),
+                  QByteArrayLiteral("import QtQuick\n\nItem {\n    width: undefinedName\n}\n"));
+    QVERIFY(!path.isEmpty());
+    useTempLspSettings(dir);
+    // Заглушку соседних тестов не тащим: она подменяет программу сервера.
+    qunsetenv("CHUI_LSP_STUB");
+    QString program = QStandardPaths::findExecutable(QStringLiteral("qmlls6"));
+    if (program.isEmpty())
+        program = QStandardPaths::findExecutable(QStringLiteral("qmlls"));
+    qputenv("CHUI_LSP_QML", QFile::encodeName(program));
+
+    LspManager manager;
+    manager.setProjectRoot(dir.path());
+    QVariantList broken;
+    connect(&manager, &LspManager::diagnostics, &manager,
+            [&broken, &path](const QString &changed, const QVariantList &items) {
+                if (changed == path)
+                    broken = items;
+            });
+    QVERIFY(manager.prepareDocument(path));
+    QTRY_VERIFY_WITH_TIMEOUT(!broken.isEmpty(), 60000);
+
+    const QVariantMap item = broken.first().toMap();
+    QCOMPARE(item.value(QStringLiteral("source")).toString(), QStringLiteral("qmllint"));
+    QVERIFY2(
+        item.value(QStringLiteral("message")).toString().contains(QStringLiteral("Unqualified")),
+        qPrintable(item.value(QStringLiteral("message")).toString()));
+    // Провайдер объявлен: иначе панель «Проблемы» не показывала бы пункт меню
+    // «Быстрые правки» вовсе, и пустой ответ ни о чём бы не говорил.
+    QVERIFY(manager.supportsCodeActions(path));
+
+    // Тот же контекст, что строит DiagnosticsModel::codeActionContext.
+    const QVariantList context{QVariantMap{
+        {QStringLiteral("range"),
+         QVariantMap{
+             {QStringLiteral("start"),
+              QVariantMap{{QStringLiteral("line"), item.value(QStringLiteral("line"))},
+                          {QStringLiteral("character"), item.value(QStringLiteral("character"))}}},
+             {QStringLiteral("end"),
+              QVariantMap{
+                  {QStringLiteral("line"), item.value(QStringLiteral("endLine"))},
+                  {QStringLiteral("character"), item.value(QStringLiteral("endCharacter"))}}}}},
+        {QStringLiteral("severity"), item.value(QStringLiteral("severity"))},
+        {QStringLiteral("message"), item.value(QStringLiteral("message"))}}};
+
+    QSignalSpy spy(&manager, &LspManager::codeActions);
+    manager.requestCodeActions(path, item.value(QStringLiteral("line")).toInt(),
+                               item.value(QStringLiteral("character")).toInt(), context);
+    QVERIFY2(spy.wait(60000), "qmlls не ответил на codeAction за минуту");
+    QVERIFY2(spy.last().at(3).toList().isEmpty(),
+             "qmlls начал предлагать правки: пересмотреть пункт в TASKS.md и снять проверку");
+
+    manager.stopAll();
+    qunsetenv("CHUI_LSP_QML");
+    qunsetenv("CHUI_LSP_INI");
+}
+
+// pylsp: диагностику присылает pyflakes, и только для открытого документа.
+// Уведомление workspace/didChangeWatchedFiles (его шлёт
+// LspManager::notifyFilesChanged после правок агента) сервер игнорирует: файл,
+// о котором не было didOpen, остаётся без диагностики. Правка в памяти,
+// наоборот, снимает ошибку сразу — цикла didChange → publishDiagnostics хватает,
+// перечитывать файл с диска не нужно.
+void TestLsp::livePylspDiagnostics()
+{
+    const QString reason = livePylspSkipReason();
+    if (!reason.isEmpty())
+        QSKIP(qPrintable(reason));
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path =
+        writeFile(dir, QStringLiteral("a.py"), QByteArrayLiteral("print(undefined_name)\n"));
+    // Второй файл существует на диске, но серверу о нём скажут только
+    // уведомлением, без didOpen.
+    const QString never =
+        writeFile(dir, QStringLiteral("b.py"), QByteArrayLiteral("print(also_undefined)\n"));
+    QVERIFY(!path.isEmpty() && !never.isEmpty());
+    useTempLspSettings(dir);
+    qunsetenv("CHUI_LSP_STUB");
+    // CHUI_LSP_PYTHON уже задан окружением — LspManager берёт его как программу.
+
+    LspManager manager;
+    manager.setProjectRoot(dir.path());
+    QHash<QString, QVariantList> byPath;
+    connect(&manager, &LspManager::diagnostics, &manager,
+            [&byPath](const QString &changed, const QVariantList &items) {
+                byPath.insert(changed, items);
+            });
+
+    manager.openDocument(path, QStringLiteral("print(undefined_name)\n"));
+    QTRY_VERIFY_WITH_TIMEOUT(!byPath.value(path).isEmpty(), 60000);
+    const QVariantMap item = byPath.value(path).first().toMap();
+    QCOMPARE(item.value(QStringLiteral("source")).toString(), QStringLiteral("pyflakes"));
+    QVERIFY2(
+        item.value(QStringLiteral("message")).toString().contains(QStringLiteral("undefined name")),
+        qPrintable(item.value(QStringLiteral("message")).toString()));
+
+    // Правка в памяти снимает ошибку: пустой список — тоже ответ сервера.
+    manager.updateDocument(path, QStringLiteral("print(1)\n"));
+    QTRY_VERIFY_WITH_TIMEOUT(byPath.value(path).isEmpty(), 60000);
+
+    // Уведомление о файле: диагностики по неоткрытому документу нет. Три
+    // секунды — не ожидание ответа, а окно, в котором он бы уже пришёл.
+    manager.notifyFilesChanged(QStringList{never});
+    QTest::qWait(3000);
+    QVERIFY2(byPath.value(never).isEmpty(),
+             "pylsp начал линтовать неоткрытые файлы: пункт в TASKS.md пора снять");
+
+    manager.stopAll();
     qunsetenv("CHUI_LSP_INI");
 }
 

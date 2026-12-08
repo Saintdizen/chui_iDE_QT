@@ -4,10 +4,13 @@
 зелёный (15 с), в схеме 19 инструментов; живых ключей к провайдерам нет.
 Языковые серверы в среде есть: `clangd` 18.1.3, `pylsp`, `qmlls` 6.12.0
 (`/usr/bin/qmlls6`); нет только `typescript-language-server` (`node_modules`
-в дереве нет, `npm ls` пуст). Живой прогон (`CHUI_LSP_LIVE=1`) теперь
-проходит целиком: clangd и qmlls отвечают, а находки прогона правят код
-(диапазон вместо точки в `codeAction`, форма `Command` в ответе сервера,
-конец файла «строкой за последней» у qmlls).
+в дереве нет, `npm ls` пуст). Живой прогон (`CHUI_LSP_LIVE=1`) проходит
+целиком на всех трёх: находки прогона правят код (диапазон вместо точки
+в `codeAction`, форма `Command` в ответе сервера, конец файла «строкой за
+последней» у qmlls). `pylsp` в живом прогоне — из `build/lsp-venv`: диагностику
+в нём даёт pyflakes, а в системный питон без root его не поставить (PEP 668).
+Интерпретатор называется окружением: `CHUI_LSP_PYTHON="build/lsp-venv/bin/
+python -m pylsp"` (команда целиком — в README, раздел про LSP).
 
 Порядок разделов — приоритет работы, а не важность пункта. P1 пуст: правка
 теперь адресуется и текстом, и символом, и номерами строк (README, раздел про
@@ -78,10 +81,21 @@
 разбор `Location`, `find_references`, `signatureHelp`, `rename`,
 `rangeFormatting`, `formatting`, `codeAction`, `call_hierarchy`, `find_symbol`).
 Проверка приёмов идёт заглушкой сервера (`CHUI_LSP_STUB`, `tests/chui_tests.cpp`)
-и живым прогоном (`CHUI_LSP_LIVE=1`, `TestLsp::liveClangd*` и
-`TestLsp::liveQmllsFormatting`) — без второго «сделано» остаётся словом.
+и живым прогоном (`CHUI_LSP_LIVE=1`, `TestLsp::liveClangd*`,
+`TestLsp::liveQmllsFormatting`, `TestLsp::liveQmllsDiagnosticsWithoutFixes` и
+`TestLsp::livePylspDiagnostics`) — без второго «сделано» остаётся словом.
 Оставшиеся пункты упираются в сервер, который провайдера не объявляет или
 реализует его наполовину, а не в код.
+
+`codeAction` из этого списка закрыт проверкой, а не работой: провайдера
+объявляют все три сервера, а правки отдаёт только clangd. `qmlls` 6.12 при
+этом и диагностику шлёт сам (`[qmllint]` на `didOpen`) — прежнее «без
+`qmllintfmt` диагностик не шлёт» неверно, — но на шесть проверенных категорий
+(`[unqualified]`, `[unused-imports]`, `[syntax]`, `[incompatible-type]`,
+`[missing-property]`, `[syntax.duplicate-ids]`) отвечает пустым списком и по
+диапазону, и по точке; `pylsp` так же молчит на диагнозах pyflakes. Факты
+держат тесты `TestLsp::liveQmllsDiagnosticsWithoutFixes` и
+`TestLsp::livePylspDiagnostics`: начнёт сервер предлагать правки — скажут они.
 
 - [ ] `call_hierarchy` — «кого зовёт».
   - [ ] Осталось: обратный ход (`incomingCalls`) снят живьём
@@ -91,14 +105,6 @@
         говорит «не умеет» с причиной, но ответа-списка в этой среде не
         получить: нужен сервер, который исходящие действительно умеет (у
         `qmlls` провайдера нет, `typescript-language-server` не установлен).
-- [ ] `codeAction` на `qmlls`.
-  - [ ] Осталось: на clangd снято живьём (`TestLsp::liveClangdCodeAction`:
-        диагностика в `context.diagnostics`, диапазон вместо точки, форма
-        `Command` в ответе — всё это пришлось поправить в клиенте). Про
-        `qmlls` 6.12 неизвестно даже, отвечает ли он списком: `qmlls` без
-        `qmllintfmt` диагностик не шлёт, а без диагностики спрашивать не о чем.
-        Меню панели «Проблемы» проверено тестом (`panelAsksForFixesByRow`) и
-        чтением QML, но не глазами.
 - [ ] `inlayHint` (этап 3) — подсказка типов в редакторе.
   - [ ] Осталось: запрос и плашка в `CodeEditorView.qml` есть, подсказка
         параметров снята на clangd живьём, вывод типов — нет: без
@@ -113,12 +119,14 @@
         `qmlls` 6.12. Ветка проверена заглушкой —
         `TestLsp::pullDiagnosticsRoundTrip`,
         `TestChatController::diagnosticsPullsFromServer`.
-- [ ] `didChangeWatchedFiles` на прочих серверах.
-  - [ ] Осталось: реакцию `qmlls6` и `pylsp` на событие не смотрели (`pylsp`
-        стоит, но без pyflakes диагностику всё равно не пришлёт — ставить ли
-        extras, решается по ходу). На clangd проверено живьём: открытый
-        документ получает `didChange` и сразу `didSave`, иначе после правки
-        заголовка ошибка в `.cpp` не снимается.
+- [ ] `didChangeWatchedFiles` на `qmlls`.
+  - [ ] Осталось: `pylsp` проверен живьём (`TestLsp::livePylspDiagnostics`):
+        событие он не обрабатывает вовсе — файл без `didOpen` остаётся без
+        диагностики, а диагноз открытого документа обновляется по `didChange`,
+        то есть правка агента до сервера доходит и так. У `qmlls6` реакция не
+        снята. На clangd проверено живьём: открытый документ получает
+        `didChange` и сразу `didSave`, иначе после правки заголовка ошибка
+        в `.cpp` не снимается.
 
 ## P4: ждёт большого дерева (замеры)
 
