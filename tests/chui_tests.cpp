@@ -4846,6 +4846,7 @@ struct LivePage
     QByteArray encoding;  // Content-Encoding ответа
     qint64 declared = -1; // Content-Length: сколько байт шло по проводу
     int status = 0;
+    qint64 ms = 0; // сколько занял запрос: бюджет хода считается этой цифрой
     QString error;
 };
 
@@ -4857,6 +4858,8 @@ LivePage fetchLive(const QString &address)
     request.setHeader(QNetworkRequest::UserAgentHeader,
                       QStringLiteral("chui_iDE/1.0 (+agent web tools)"));
     request.setRawHeader("Accept", "text/html,application/json;q=0.9,text/plain;q=0.8,*/*;q=0.5");
+    QElapsedTimer clock;
+    clock.start();
     QNetworkReply *reply = network.get(request);
     QEventLoop loop;
     QTimer timeout;
@@ -4865,6 +4868,7 @@ LivePage fetchLive(const QString &address)
     QObject::connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
     timeout.start(WebTools::kFetchTimeoutMs);
     loop.exec();
+    page.ms = clock.elapsed();
     page.status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     page.contentType = reply->header(QNetworkRequest::ContentTypeHeader).toString();
     page.encoding = reply->rawHeader("Content-Encoding");
@@ -4892,8 +4896,9 @@ void TestWebTools::livePages()
     QVERIFY2(plain.error.isEmpty(), qPrintable(plain.error));
     QCOMPARE(plain.status, 200);
     const QString example = WebTools::pageText(plain.body, plain.contentType);
-    qInfo("[INFO] WEB live=example.com encoding=%s declared=%lld body=%d text=%d",
-          plain.encoding.constData(), plain.declared, int(plain.body.size()), int(example.size()));
+    qInfo("[INFO] WEB live=example.com encoding=%s declared=%lld body=%d text=%d ms=%lld",
+          plain.encoding.constData(), plain.declared, int(plain.body.size()), int(example.size()),
+          qint64(plain.ms));
     // Текст, а не вёрстка и не бинарь: содержимое example.com менялось
     // (было «Example Domain», стало «This domain is for use in documentation
     // examples…»), поэтому проверка — про форму, а не про слова.
@@ -4924,9 +4929,13 @@ void TestWebTools::livePages()
         const QString clipped =
             WebTools::formatPage(QUrl(QStringLiteral("https://react.dev/")), heavy.status,
                                  heavy.contentType, heavy.body.size(), false, text);
-        qInfo("[INFO] WEB live=react.dev body=%d text=%d вывод=%d", int(heavy.body.size()),
-              int(text.size()), int(clipped.size()));
+        qInfo("[INFO] WEB live=react.dev body=%d text=%d вывод=%d ms=%lld", int(heavy.body.size()),
+              int(text.size()), int(clipped.size()), qint64(heavy.ms));
         QVERIFY(!text.isEmpty());
+        // Бюджет хода 45 с. Утверждение слабое намеренно: сеть в среде
+        // быстрая, и «успели за 20 с» не значит «успеем на медленном канале»,
+        // зато видно цифру, а не ощущение.
+        QVERIFY(heavy.ms < WebTools::kFetchTimeoutMs);
         // Тегов вёрстки нет, но «</div>» в тексте бывает законно: на react.dev
         // это примеры кода, раскодированные из &lt;/div&gt;. Поэтому утверждение
         // — про шапку и потолок, а не про угловые скобки.
@@ -4936,6 +4945,14 @@ void TestWebTools::livePages()
     } else {
         qInfo("[INFO] WEB live=react.dev недоступен: %s", qPrintable(heavy.error));
     }
+
+    // 4. Большая страница: тело режется на 512 КБ в ChatController, но время
+    // до последнего байта — именно оно решает, хватает ли бюджета хода.
+    const LivePage big = fetchLive(QStringLiteral("https://www.kp.ru/"));
+    qInfo("[INFO] WEB live=kp.ru body=%d ms=%lld ошибка=%s", int(big.body.size()), qint64(big.ms),
+          big.error.isEmpty() ? "нет" : qPrintable(big.error));
+    if (big.error.isEmpty())
+        QVERIFY(big.ms < WebTools::kFetchTimeoutMs);
 }
 
 // Цена схемы инструментов: она едет в каждом запросе шагового цикла, поэтому
