@@ -1,3 +1,5 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
@@ -185,7 +187,11 @@ Island {
                 currentIndex: tabs.currentIndex
 
                 delegate: Item {
-                    readonly property bool current: tabList.currentIndex === index
+                    id: tabItem
+                    required property var modelData
+                    required property int index
+
+                    readonly property bool current: tabList.currentIndex === tabItem.index
 
                     // Ширина по тексту, как у чипа композера и вкладки
                     // редактора; потолок — 150: заголовок оболочки бывает
@@ -201,8 +207,8 @@ Island {
                         anchors.topMargin: 3
                         anchors.bottomMargin: 3
                         radius: Theme.radiusLarge
-                        color: current || tabMouse.containsMouse ? Theme.control
-                                                                : "transparent"
+                        color: tabItem.current || tabMouse.containsMouse ? Theme.control
+                                                                       : "transparent"
                     }
 
                     Text {
@@ -211,9 +217,9 @@ Island {
                         anchors.leftMargin: 8
                         anchors.verticalCenter: parent.verticalCenter
                         width: parent.width - 32
-                        text: modelData
+                        text: tabItem.modelData
                         elide: Text.ElideMiddle
-                        color: current ? Theme.text : Theme.textSecondary
+                        color: tabItem.current ? Theme.text : Theme.textSecondary
                         font.family: Theme.uiFont
                         font.pixelSize: 11
                     }
@@ -224,7 +230,7 @@ Island {
                         id: tabMouse
                         anchors.fill: parent
                         hoverEnabled: true
-                        onClicked: tabs.currentIndex = index
+                        onClicked: tabs.currentIndex = tabItem.index
                     }
 
                     // Крестик как у чипа: 12 px, гаснет до textTertiary и
@@ -242,7 +248,7 @@ Island {
                             anchors.fill: parent
                             anchors.margins: -4
                             hoverEnabled: true
-                            onClicked: panel.closeTab(index)
+                            onClicked: panel.closeTab(tabItem.index)
                         }
                     }
                 }
@@ -385,6 +391,9 @@ Island {
                 model: tabs.history
 
                 delegate: Item {
+                    id: historyRow
+                    required property var modelData
+
                     width: historyList.width
                     height: 24
 
@@ -400,7 +409,7 @@ Island {
                         anchors.right: parent.right
                         anchors.rightMargin: 28
                         anchors.verticalCenter: parent.verticalCenter
-                        text: modelData
+                        text: historyRow.modelData
                         color: Theme.textSecondary
                         elide: Text.ElideRight
                         font.family: Theme.monoFont
@@ -415,7 +424,7 @@ Island {
                         hoverEnabled: true
                         onClicked: {
                             historyPopup.close()
-                            panel.useHistory(modelData)
+                            panel.useHistory(historyRow.modelData)
                         }
                     }
 
@@ -437,7 +446,7 @@ Island {
                             anchors.fill: parent
                             anchors.margins: -2
                             hoverEnabled: true
-                            onClicked: tabs.forgetCommand(modelData)
+                            onClicked: tabs.forgetCommand(historyRow.modelData)
                         }
                     }
                 }

@@ -1,3 +1,5 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Dialogs
@@ -8,6 +10,11 @@ ApplicationWindow {
     id: root
     width: 1280
     height: 800
+
+    // Контроллер приложения — начальным свойством корневого объекта из
+    // main.cpp (не контекстным: тогда qmllint не видел его типа). Дальше он
+    // едет обычными свойствами во вложенные компоненты.
+    property var controller: null
     // Окно frameless с прозрачным буфером: нативную декорацию ставит
     // main.cpp флагами ДО создания сцены, поэтому visible здесь — true.
     visible: true
@@ -177,11 +184,15 @@ ApplicationWindow {
                     { t: qsTr("Вывод"), k: "", a: "runPanel" },
                     { t: qsTr("Развернуть"), k: "", a: "maximize" },
                     { sep: true },
+                    // Форматирование — для любого языка: .py идёт через ruff,
+                    // остальным зовётся форматирование языкового сервера.
+                    { header: true, t: qsTr("Правка") },
+                    { t: qsTr("Форматировать файл"), k: "Shift+Alt+F", a: "format" },
+                    { sep: true },
                     { header: true, t: qsTr("Python") },
                     { t: qsTr("Запустить файл"), k: "F5", a: "runFile" },
                     { t: qsTr("Тесты (pytest)"), k: "Ctrl+Shift+T", a: "runTests" },
                     { t: qsTr("Линт (ruff check)"), k: "", a: "lint" },
-                    { t: qsTr("Формат (ruff format)"), k: "", a: "format" },
                     { sep: true },
                     { header: true, t: qsTr("NodeJS") },
                     { t: qsTr("Запустить файл (node)"), k: "", a: "runNodeFile" },
@@ -275,30 +286,36 @@ ApplicationWindow {
             Repeater {
                 model: menuPopup.items
                 delegate: Item {
+                    // Строка меню-гамбургера: модель — список записей, и
+                    // потомки берут поле через id (qmllint: modelData —
+                    // свойство родителя, а не своё).
+                    id: menuRow
+                    required property var modelData
                     width: parent.width
                     // header — заголовок группы меню, sep — разделитель
-                    height: modelData.sep ? 9 : (modelData.header ? 24 : 28)
+                    height: menuRow.modelData.sep ? 9
+                                                 : (menuRow.modelData.header ? 24 : 28)
                     Rectangle {
-                        visible: !!modelData.sep
+                        visible: !!menuRow.modelData.sep
                         anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter
                                   leftMargin: 2; rightMargin: 2 }
                         height: 1
                         color: Theme.border
                     }
                     Item {
-                        visible: !modelData.sep
+                        visible: !menuRow.modelData.sep
                         anchors.fill: parent
                         // Подсветка пункта — та же «таблетка», что у кнопок шапки
                         Rectangle {
                             anchors.fill: parent
                             radius: Theme.radius
-                            color: !modelData.header && mh.hovered ? Theme.control : "transparent"
+                            color: !menuRow.modelData.header && mh.hovered ? Theme.control : "transparent"
                         }
                         // Заголовок группы: мелкий тусклый текст
                         Text {
-                            visible: !!modelData.header
+                            visible: !!menuRow.modelData.header
                             anchors { left: parent.left; verticalCenter: parent.verticalCenter; leftMargin: 10 }
-                            text: modelData.header ? modelData.t : ""
+                            text: menuRow.modelData.header ? menuRow.modelData.t : ""
                             color: Theme.textDim
                             font.pixelSize: Theme.fontSize - 2
                             font.bold: true
@@ -306,27 +323,27 @@ ApplicationWindow {
                         }
                         // Обычный пункт меню
                         Text {
-                            visible: !modelData.header && !modelData.sep
+                            visible: !menuRow.modelData.header && !menuRow.modelData.sep
                             anchors { left: parent.left; verticalCenter: parent.verticalCenter; leftMargin: 10 }
-                            text: (modelData.header || modelData.sep) ? "" : modelData.t
-                            color: modelData.enabled === false ? Theme.textDisabled : Theme.text
+                            text: (menuRow.modelData.header || menuRow.modelData.sep) ? "" : menuRow.modelData.t
+                            color: menuRow.modelData.enabled === false ? Theme.textDisabled : Theme.text
                             font.pixelSize: Theme.fontSize - 1
                         }
                         // Сочетание клавиш справа — те же, что в Shortcut ниже
                         Text {
-                            visible: !!modelData.k
+                            visible: !!menuRow.modelData.k
                             anchors { right: parent.right; verticalCenter: parent.verticalCenter; rightMargin: 10 }
-                            text: modelData.k ? modelData.k : ""
+                            text: menuRow.modelData.k ? menuRow.modelData.k : ""
                             color: Theme.textDim
                             font.pixelSize: Theme.fontSize - 2
                         }
                         HoverHandler { id: mh }
                         TapHandler {
                             acceptedButtons: Qt.LeftButton
-                            enabled: !modelData.sep && !modelData.header
+                            enabled: !menuRow.modelData.sep && !menuRow.modelData.header
                             onTapped: {
                                 menuPopup.close();
-                                switch (modelData.a) {
+                                switch (menuRow.modelData.a) {
                                 case "new":      if (root.ctrl) root.ctrl.newUntitled(); break;
                                 case "save":     root.saveActive(); break;
                                 case "saveAs":   saveDialog.open(); break;
@@ -470,18 +487,23 @@ ApplicationWindow {
             root.ctrl.lintActive()
     }
 
+    // «Форматировать файл»: .py — через ruff (вывод в панели), остальные —
+    // языковым сервером (textDocument/formatting), там панель не нужна: правки
+    // пишутся в файл, а итог виден в строке состояния.
     function formatFile() {
-        root.runVisible = true
-        if (root.ctrl)
-            root.ctrl.formatActive()
+        if (!root.ctrl)
+            return
+        if (root.ctrl.activeDocument && root.ctrl.activeDocument.filePath.endsWith(".py"))
+            root.runVisible = true
+        root.ctrl.formatActive()
     }
 
     function saveActive() {
-        if (!ctrl || !ctrl.activeDocument)
+        if (!root.ctrl || !root.ctrl.activeDocument)
             return false
-        if (ctrl.activeDocument.filePath === "")
+        if (root.ctrl.activeDocument.filePath === "")
             return saveDialog.open()
-        return ctrl.save()
+        return root.ctrl.save()
     }
 
     // Предупреждение перед выходом: агент ждёт ответа на ask_user, и без
@@ -518,6 +540,7 @@ ApplicationWindow {
     // страницы разделов — SettingsLspPage/SettingsPythonPage/SettingsAiPage.
     SettingsDialog {
         id: settingsDialog
+        controller: root.controller
     }
 
     // «Информация о сессии»: модель, сервер, режим, токены хода и остаток
@@ -531,8 +554,8 @@ ApplicationWindow {
         id: saveDialog
         title: qsTr("Сохранить файл")
         fileMode: FileDialog.SaveFile
-        currentFile: ctrl && ctrl.activeDocument ? ctrl.activeDocument.fileUrl : ""
-        onAccepted: if (ctrl) ctrl.saveAs(selectedFile)
+        currentFile: root.ctrl && root.ctrl.activeDocument ? root.ctrl.activeDocument.fileUrl : ""
+        onAccepted: if (root.ctrl) root.ctrl.saveAs(selectedFile)
     }
 
     // Палитра файлов: плоский список из FileTreeModel::listFiles. Дерево для
@@ -555,7 +578,9 @@ ApplicationWindow {
         function refresh() {
             // Без запроса показываем меньше строк: полный обход проекта для
             // списка, который сейчас всё равно прокрутят, — лишняя работа.
-            rows = (ctrl && ctrl.fileTree) ? ctrl.fileTree.listFiles(needle, needle.trimmed().length > 0 ? 200 : 50) : []
+            // trim(), а не trimmed(): QML-строка — это JS String, и qt-шных
+            // методов QString (trimmed) ни движок, ни qmllint у неё не знают.
+            rows = (root.ctrl && root.ctrl.fileTree) ? root.ctrl.fileTree.listFiles(needle, needle.trim().length > 0 ? 200 : 50) : []
             if (current >= rows.length)
                 current = rows.length > 0 ? rows.length - 1 : 0
         }
@@ -581,8 +606,8 @@ ApplicationWindow {
                 return
             const path = rows[current].path
             visible = false
-            if (ctrl)
-                ctrl.openPath(path)
+            if (root.ctrl)
+                root.ctrl.openPath(path)
         }
 
         onOpened: field.forceActiveFocus()
@@ -646,12 +671,14 @@ ApplicationWindow {
                 currentIndex: filePalette.current
 
                 delegate: Rectangle {
+                    id: fileRow
                     required property int index
                     required property var modelData
 
                     width: list.width
                     height: 40
-                    color: index === filePalette.current ? Theme.accentFill : "transparent"
+                    color: fileRow.index === filePalette.current ? Theme.accentFill
+                                                                 : "transparent"
 
                     Column {
                         anchors.left: parent.left
@@ -662,7 +689,7 @@ ApplicationWindow {
                         spacing: 1
 
                         Text {
-                            text: modelData.name
+                            text: fileRow.modelData.name
                             color: Theme.text
                             font.pixelSize: 14
                             elide: Text.ElideRight
@@ -672,7 +699,7 @@ ApplicationWindow {
                         Text {
                             // Каталог — подписью: имена совпадают по всему
                             // проекту, различает их только путь.
-                            text: modelData.dir
+                            text: fileRow.modelData.dir
                             color: Theme.textSecondary
                             font.pixelSize: 11
                             elide: Text.ElideLeft
@@ -683,7 +710,7 @@ ApplicationWindow {
                     MouseArea {
                         anchors.fill: parent
                         onClicked: {
-                            filePalette.current = index
+                            filePalette.current = fileRow.index
                             filePalette.accept()
                         }
                     }
@@ -721,6 +748,9 @@ ApplicationWindow {
     Shortcut { sequences: ["F5"]; onActivated: root.runFile() }
     Shortcut { sequences: ["Ctrl+Shift+T"]; onActivated: root.runTests() }
     Shortcut { sequences: ["F6"]; onActivated: root.toggleRun() }
+    // Форматирование активного файла: Shift+Alt+F, как в VS Code. Для Python —
+    // ruff, для прочих языков — сервер.
+    Shortcut { sequences: ["Shift+Alt+F"]; onActivated: root.formatFile() }
     // Палитра файлов — быстрый переход к файлу по части имени.
     Shortcut { sequences: ["Ctrl+P"]; onActivated: filePalette.open() }
     // Undo/Redo живут в QTextDocument: TextEdit ловит их только при фокусе
@@ -919,6 +949,7 @@ ApplicationWindow {
                 // место редактору без ручной арифметики.
                 ChatPanel {
                     id: chatIsland
+                    controller: root.controller
                     visible: root.chatVisible
                     SplitView.preferredWidth: 340
                     SplitView.minimumWidth: 260

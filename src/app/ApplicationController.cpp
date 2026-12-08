@@ -18,6 +18,13 @@
 #include <QRegularExpression>
 #include <QTextBlock>
 #include <QTextDocument>
+#include <QTimer>
+
+// Сколько ждём ответ textDocument/formatting. У агента свой, короткий сторож
+// (ChatController::kFormatTimeoutMs): там правка уже на диске и выравнивание —
+// украшение, а здесь форматирование и есть само действие, и clang-format на
+// большом файле думает дольше.
+constexpr int kFormatTimeoutMs = 5000;
 
 ApplicationController::ApplicationController(QObject *parent)
     : QObject(parent), m_fileTree(new FileTreeModel(this)), m_python(new PythonRunner(this)),
@@ -156,6 +163,19 @@ ApplicationController::ApplicationController(QObject *parent)
     // поэтому ответ фильтруется по месту в finish*.
     connect(m_lsp, &LspManager::codeActions, this, &ApplicationController::finishCodeActions);
     connect(m_lsp, &LspManager::codeActionEdit, this, &ApplicationController::finishCodeActionEdit);
+    // Форматирование всего файла: ответ приходит сигналом, а молчание сервера
+    // обрывается сторожем — иначе команда осталась бы «в работе» навсегда.
+    connect(m_lsp, &LspManager::formatting, this, &ApplicationController::finishFormatting);
+    m_formatTimer = new QTimer(this);
+    m_formatTimer->setSingleShot(true);
+    m_formatTimer->setInterval(kFormatTimeoutMs);
+    connect(m_formatTimer, &QTimer::timeout, this, [this]() {
+        if (m_formatPath.isEmpty())
+            return;
+        const QString relative = relativeToProject(m_formatPath);
+        m_formatPath.clear();
+        postStatus(QStringLiteral("%1: сервер не ответил на форматирование").arg(relative));
+    });
 
     loadStartingProject();
 }
@@ -1161,12 +1181,85 @@ void ApplicationController::formatActive()
         postStatus(QStringLiteral("Формат: нет активного файла"));
         return;
     }
-    // ruff правит файл на диске: несохранённый буфер после этого разошёлся бы
-    // с диском и следующим Ctrl+S затёр бы форматирование.
+    const QString path = m_activeDocument->filePath();
+    // И ruff, и сервер форматируют файл на диске: несохранённый буфер после
+    // этого разошёлся бы с диском и следующим Ctrl+S затёр бы форматирование.
     if (m_activeDocument->isModified() && !save())
         return;
-    setActiveRunner(m_python);
-    m_python->format(m_activeDocument->filePath());
+
+    // Python — ruff, как и раньше: он есть везде, где есть интерпретатор, а
+    // кнопка панели «Вывод» обещает именно его.
+    if (path.endsWith(QLatin1String(".py"))) {
+        setActiveRunner(m_python);
+        m_python->format(path);
+        return;
+    }
+
+    // Остальные языки — сервер (textDocument/formatting): своего инструмента
+    // для них у нас нет (clangd зовёт clang-format, qmlls — qmllintfmt).
+    const QString relative = relativeToProject(path);
+    // prepareDocument заодно поднимает сервер и читает файл с диска: правка
+    // только что легла, и сервер иначе считал бы координаты по старому тексту.
+    if (!m_lsp->prepareDocument(path)) {
+        postStatus(QStringLiteral("%1: языкового сервера нет — форматировать нечем").arg(relative));
+        return;
+    }
+    // Сервер ещё не ответил на initialize: признаков его возможностей мы не
+    // знаем, и «не умеет» было бы враньём.
+    if (m_lsp->serverState(path) == QLatin1String("starting")) {
+        postStatus(QStringLiteral("%1: сервер ещё запускается — повторите через пару секунд")
+                       .arg(relative));
+        return;
+    }
+    if (!m_lsp->supportsFormatting(path)) {
+        postStatus(QStringLiteral("%1: сервер форматирование не объявил").arg(relative));
+        return;
+    }
+    // Правки из редактора уходят серверу с паузой; без этой переотправки
+    // сервер посчитал бы файл по старому тексту, и правки легли бы не туда.
+    m_lsp->notifyFilesChanged(QStringList{path});
+
+    m_formatPath = path;
+    m_formatTimer->start();
+    postStatus(QStringLiteral("%1: форматируем сервером…").arg(relative));
+    m_lsp->requestFormatting(path);
+}
+
+void ApplicationController::finishFormatting(const QString &path, const QVariantList &edits)
+{
+    // Этим же сигналом отвечает сервер на любой свой запрос форматирования:
+    // ответ по чужому файлу (или от прошлой команды) не наш.
+    if (m_formatPath.isEmpty() || path != m_formatPath)
+        return;
+    m_formatTimer->stop();
+    m_formatPath.clear();
+    const QString relative = relativeToProject(path);
+
+    // null или пустой список — сервер нечего менять: файл уже выровнен.
+    if (edits.isEmpty()) {
+        postStatus(QStringLiteral("%1: форматировать нечего").arg(relative));
+        return;
+    }
+
+    // Правки сервера пишутся сразу, без подтверждения — тем же путём, что у
+    // быстрых правок и у агента: applyServerEdits проверяет границы проекта и
+    // диапазоны и падает целиком, если они пересекаются.
+    FileTools::Context context{m_projectPath, QStringLiteral("full"), {}};
+    const QVariantList files{QVariantMap{{QStringLiteral("path"), relative},
+                                          {QStringLiteral("edits"), edits}}};
+    const FileTools::Result result = FileTools::applyServerEdits(context, files);
+    if (!result.ok) {
+        postStatus(
+            QStringLiteral("%1: форматирование пропущено — %2").arg(relative, result.output));
+        return;
+    }
+
+    // Вкладка перечитывает файл сама (наблюдатель и didChange — в
+    // reloadAfterServerEdit), иначе буфер и сервер остались бы на старом тексте.
+    reloadAfterServerEdit(QStringList{path});
+    postStatus(QStringLiteral("%1: отформатировано сервером (правок %2)")
+                   .arg(relative)
+                   .arg(edits.size()));
 }
 
 void ApplicationController::stopPython()

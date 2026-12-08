@@ -1,3 +1,5 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls.Basic
 import QtQuick.Shapes
@@ -33,6 +35,10 @@ Row {
         Repeater {
             model: glyphItem.paths
             delegate: Item {
+                id: glyphPart
+                // Путь штриха строкой SVG (см. glyphItem.paths).
+                required property string modelData
+
                 width: 16
                 height: 16
                 Shape {
@@ -43,7 +49,7 @@ Row {
                         fillColor: "transparent"
                         capStyle: ShapePath.RoundCap
                         joinStyle: ShapePath.RoundJoin
-                        PathSvg { path: modelData }
+                        PathSvg { path: glyphPart.modelData }
                     }
                 }
             }

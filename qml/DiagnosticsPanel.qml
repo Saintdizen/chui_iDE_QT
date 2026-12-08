@@ -1,3 +1,5 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
@@ -297,7 +299,7 @@ Island {
                         anchors.verticalCenter: parent.verticalCenter
                         x: 8
                         width: parent.width - 16
-                        text: String(modelData.title)
+                        text: String(fixItem.modelData.title)
                         elide: Text.ElideRight
                         color: fixItem.usable ? Theme.textSecondary : Theme.textDisabled
                         font.pixelSize: 11

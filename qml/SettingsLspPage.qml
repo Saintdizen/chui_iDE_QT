@@ -1,3 +1,5 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Dialogs
@@ -11,6 +13,10 @@ import ChuiIde
 // языки, у которых изменился запуск.
 Item {
     id: page
+
+    // Контроллер приложения приходит от окна настроек обычным свойством:
+    // страница читает из него серверы и пишет их обратно.
+    property var controller: null
 
     // Строки раздела — копия того, что отдал контроллер. Правка одной строки
     // заменяет её целиком: иначе ListView не заметит изменения в объекте.
@@ -45,7 +51,7 @@ Item {
     }
 
     function reload() {
-        draft = controller ? controller.lspServers() : []
+        draft = page.controller ? page.controller.lspServers() : []
         note = ""
         pickerRow = -1
     }
@@ -69,10 +75,10 @@ Item {
     }
 
     function commit() {
-        if (!controller)
+        if (!page.controller)
             return
-        if (!controller.saveLspServers(draft))
-            note = controller.statusText
+        if (!page.controller.saveLspServers(page.draft))
+            page.note = page.controller.statusText
     }
 
     ColumnLayout {
@@ -279,8 +285,8 @@ Item {
 
         Label {
             Layout.fillWidth: true
-            visible: note.length > 0
-            text: note
+            visible: page.note.length > 0
+            text: page.note
             color: Theme.warning
             font.pixelSize: 10
             wrapMode: Text.Wrap
@@ -288,7 +294,8 @@ Item {
 
         Label {
             Layout.fillWidth: true
-            text: "Файл настроек: " + (controller ? controller.lspSettingsPath() : "")
+            text: "Файл настроек: "
+                  + (page.controller ? page.controller.lspSettingsPath() : "")
             color: Theme.textTertiary
             font.pixelSize: 10
             elide: Text.ElideMiddle

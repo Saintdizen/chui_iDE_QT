@@ -1,3 +1,5 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls
 
@@ -139,7 +141,7 @@ Rectangle {
                     width: menu.width - 8
                     height: 24
                     radius: Theme.radius
-                    color: (itemHover.hovered || modelData.key === root.currentKey)
+                    color: (itemHover.hovered || item.modelData.key === root.currentKey)
                            ? Theme.control : "transparent"
 
                     // Значок в меню: видно, что означает каждый вариант, ещё
@@ -149,17 +151,19 @@ Rectangle {
                         x: 8
                         width: 12
                         height: 12
-                        kind: modelData.icon ? String(modelData.icon) : ""
-                        tint: modelData.tint ? modelData.tint : Theme.textSecondary
+                        kind: item.modelData.icon ? String(item.modelData.icon) : ""
+                        tint: item.modelData.tint ? item.modelData.tint
+                                                  : Theme.textSecondary
                     }
 
                     Text {
                         anchors.verticalCenter: parent.verticalCenter
-                        x: modelData.icon ? 26 : 8
-                        width: parent.width - (modelData.icon ? 34 : 16)
-                        text: String(modelData.title)
+                        x: item.modelData.icon ? 26 : 8
+                        width: parent.width - (item.modelData.icon ? 34 : 16)
+                        text: String(item.modelData.title)
                         elide: Text.ElideRight
-                        color: modelData.key === root.currentKey ? Theme.text : Theme.textSecondary
+                        color: item.modelData.key === root.currentKey ? Theme.text
+                                                                      : Theme.textSecondary
                         font.family: Theme.uiFont
                         font.pixelSize: 12
                     }
@@ -172,7 +176,7 @@ Rectangle {
                     TapHandler {
                         onTapped: {
                             menu.close();
-                            root.picked(String(modelData.key));
+                            root.picked(String(item.modelData.key));
                         }
                     }
                 }

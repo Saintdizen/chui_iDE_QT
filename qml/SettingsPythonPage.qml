@@ -1,3 +1,5 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Dialogs
@@ -10,6 +12,11 @@ import ChuiIde
 Item {
     id: page
 
+    // Контроллер приложения: черновик читается из него по reload(), а
+    // сохраняется кнопкой окна (commit). Обычное свойство, а не контекстное:
+    // имя видно линту, а страница не зависит от того, кто её создал.
+    property var controller: null
+
     // Черновик: interpreter — пусто значит «первый найденный».
     property var draft: ({ interpreter: "", testArguments: "-q" })
     // Кандидаты из проекта: venv, потом PATH. Метка уже собрана в C++.
@@ -21,12 +28,12 @@ Item {
     readonly property bool canSave: true
 
     function reload() {
-        const settings = controller ? controller.pythonSettings() : ({})
+        const settings = page.controller ? page.controller.pythonSettings() : ({})
         draft = {
             interpreter: settings.interpreter || "",
             testArguments: settings.testArguments || ""
         }
-        candidates = controller ? controller.pythonInterpreters() : []
+        candidates = page.controller ? page.controller.pythonInterpreters() : []
         resolved = settings.resolved || ""
     }
 
@@ -44,9 +51,9 @@ Item {
     }
 
     function commit() {
-        if (!controller)
+        if (!page.controller)
             return
-        controller.savePythonSettings({
+        page.controller.savePythonSettings({
             interpreter: page.draft.interpreter,
             testArguments: page.draft.testArguments
         })
@@ -158,7 +165,8 @@ Item {
 
         Label {
             Layout.fillWidth: true
-            text: qsTr("Файл настроек: ") + (controller ? controller.pythonSettingsPath() : "")
+            text: qsTr("Файл настроек: ")
+                  + (page.controller ? page.controller.pythonSettingsPath() : "")
             color: Theme.textTertiary
             font.pixelSize: 10
             elide: Text.ElideMiddle

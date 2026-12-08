@@ -1,3 +1,5 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls
 import ChuiIde
@@ -29,7 +31,15 @@ Rectangle {
         currentIndex: strip.controller ? strip.controller.activeIndex : -1
 
         delegate: Item {
-            readonly property bool current: strip.controller ? strip.controller.activeIndex === index : false
+            id: tabItem
+            required property int index
+            // Роли DocumentModel: имя и несохранённые правки.
+            required property string fileName
+            required property bool modified
+
+            readonly property bool current: strip.controller
+                                             ? strip.controller.activeIndex === tabItem.index
+                                             : false
 
             // Ширина по тексту, как у чипа композера: подпись не шире 150,
             // поля по 8 px и зазор 6 px до крестика.
@@ -44,8 +54,8 @@ Rectangle {
                 anchors.topMargin: 3
                 anchors.bottomMargin: 3
                 radius: Theme.radiusLarge
-                color: current || tabMouse.containsMouse ? Theme.control
-                                                       : "transparent"
+                color: tabItem.current || tabMouse.containsMouse ? Theme.control
+                                                               : "transparent"
             }
 
             Text {
@@ -55,8 +65,10 @@ Rectangle {
                 anchors.verticalCenter: parent.verticalCenter
                 width: parent.width - 32
                 elide: Text.ElideMiddle
-                text: model.fileName ? (model.modified ? "\u2022 " + model.fileName : model.fileName) : ""
-                color: current ? Theme.text : Theme.textSecondary
+                text: tabItem.fileName
+                      ? (tabItem.modified ? "\u2022 " + tabItem.fileName : tabItem.fileName)
+                      : ""
+                color: tabItem.current ? Theme.text : Theme.textSecondary
                 font.family: Theme.uiFont
                 font.pixelSize: 11
             }
@@ -67,7 +79,7 @@ Rectangle {
                 hoverEnabled: true
                 onClicked: {
                     if (strip.controller)
-                        strip.controller.setActiveIndex(index)
+                        strip.controller.setActiveIndex(tabItem.index)
                 }
             }
 
@@ -89,7 +101,7 @@ Rectangle {
                     onClicked: {
                         if (!strip.controller)
                             return
-                        strip.requestClose(index)
+                        strip.requestClose(tabItem.index)
                     }
                 }
             }

@@ -51,7 +51,7 @@ QStringList CommandLineTracker::feed(const QByteArray &data)
             if (byte == 0x07)
                 m_skip = SkipNone;
             else if (byte == 0x1b)
-                m_skip = SkipOneByte; // ST: ESC \
+                m_skip = SkipOneByte; // ST — ESC и обратный слэш
             continue;
         case SkipNone:
             break;

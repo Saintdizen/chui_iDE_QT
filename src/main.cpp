@@ -1,6 +1,5 @@
 #include <QApplication>
 #include <QQmlApplicationEngine>
-#include <QQmlContext>
 #include <QQuickItem>
 #include <QDir>
 #include <QQuickWindow>
@@ -79,7 +78,14 @@ int main(int argc, char *argv[])
         qputenv("CHUI_AI_INI", "/tmp/chui_ide_debug/ai.ini");
 
     QQmlApplicationEngine engine;
-    engine.rootContext()->setContextProperty(QStringLiteral("controller"), &controller);
+    // Контроллер уходит в QML начальным свойством корневого объекта, а не
+    // context property: Main.qml объявляет `property var controller` сам, дальше
+    // он едет обычным свойством (Main → SettingsDialog/страницы/ChatPanel).
+    // Так qmllint разрешает тип (контекстное свойство для него — «неквалифици-
+    // рованный доступ» на каждом использовании), а экземпляр остаётся один:
+    // QML-синглтон создал бы второй, со своей моделью дерева и своими вкладками.
+    engine.setInitialProperties(
+        { { QStringLiteral("controller"), QVariant::fromValue(&controller) } });
 
     // Значки кнопок окна — из темы иконок системы (image://themeicon/…).
     SystemIcons::install(&engine);

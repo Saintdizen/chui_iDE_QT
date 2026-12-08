@@ -285,7 +285,9 @@ bool horizontalSpace(char c)
 // переводы строк не добавляются, поэтому номера строк остаются исходными.
 // Трогаем только строки, начинающиеся с МАКРОСА_В_ВЕРХНЕМ_РЕГИСТРЕ: обычный
 // код (и настоящая синтаксическая ошибка) остаётся как есть.
-QByteArray repairMacroStatements(const QByteArray &bytes)
+// insertedAt (если не nullptr) — куда ремонт вставил «;»: по этим смещениям
+// symbols() переводит свои байтовые границы назад к исходному тексту.
+QByteArray repairMacroStatements(const QByteArray &bytes, QVector<int> *insertedAt = nullptr)
 {
     QByteArray out;
     out.reserve(bytes.size() + bytes.size() / 32 + 16);
@@ -348,12 +350,14 @@ QByteArray repairMacroStatements(const QByteArray &bytes)
         int tail = end;
         while (tail < size && horizontalSpace(bytes.at(tail)))
             ++tail;
-        const bool terminated = tail < size
-                                && (bytes.at(tail) == ';' || bytes.at(tail) == '{'
-                                    || bytes.at(tail) == ':');
+        const bool terminated = tail < size && (bytes.at(tail) == ';' || bytes.at(tail) == '{' ||
+                                                bytes.at(tail) == ':');
         out.append(bytes.mid(i, end - i));
-        if (!terminated)
+        if (!terminated) {
+            if (insertedAt != nullptr)
+                insertedAt->append(out.size());
             out.append(';');
+        }
         i = end;
     }
     return out;
@@ -367,10 +371,43 @@ struct Builder
     int lineLimit = 160;
     QStringList lines;
     bool truncated = false;
+    // Символы собираются тем же обходом, что строки скелета: адрес правки и
+    // карта файла не могут разойтись. symbolLimit == 0 — не собирать.
+    QVector<Symbol> symbols;
+    int symbolLimit = 0;
+    // Строки скелета нужны не всегда: symbols() собирает только имена и
+    // границы, а склейка сигнатур для них — лишняя работа.
+    bool collectLines = true;
 };
+
+// Символ для адресации правки: имя с контейнерами и точные границы узла.
+// Вызывается там же, где строка скелета, — из правила, решившего показать узел.
+void addSymbol(Builder &b, TSNode node, const Rule &rule, const QString &shownName,
+               const QString &container)
+{
+    if (b.symbolLimit <= 0 || b.symbols.size() >= b.symbolLimit || shownName.isEmpty())
+        return;
+    Symbol symbol;
+    symbol.name = container.isEmpty() ? shownName : container + QStringLiteral("::") + shownName;
+    symbol.startByte = int(ts_node_start_byte(node));
+    symbol.endByte = int(ts_node_end_byte(node));
+    symbol.startLine = int(ts_node_start_point(node).row);
+    symbol.endLine = int(ts_node_end_point(node).row);
+    if (rule.body != nullptr) {
+        const TSNode body =
+            ts_node_child_by_field_name(node, rule.body, uint32_t(std::strlen(rule.body)));
+        if (!ts_node_is_null(body)) {
+            symbol.bodyStartByte = int(ts_node_start_byte(body));
+            symbol.bodyEndByte = int(ts_node_end_byte(body));
+        }
+    }
+    b.symbols.append(symbol);
+}
 
 void addLine(Builder &b, TSNode node, const QString &prefix, const QString &text)
 {
+    if (!b.collectLines)
+        return;
     // Голый «;» — хвост класса или пустой оператор, а не объявление.
     if (text.isEmpty() || text == QLatin1String(";"))
         return;
@@ -448,6 +485,112 @@ uint32_t errorWeight(TSNode node)
     return sum;
 }
 
+// Разобранный текст: дерево и байты, к которым оно относится. После ремонта
+// макросов источник отличается от исходного текста на вставленные «;», и
+// смещения разбора приходится возвращать назад — иначе правка по ним попала бы
+// не туда.
+struct Parse
+{
+    TSTree *tree = nullptr;
+    QByteArray source;     // то, что разбиралось
+    QVector<int> repairAt; // смещения в source, куда ремонт вставил «;»
+
+    // Смещение разбора → смещение исходного текста.
+    int original(int byte) const
+    {
+        int shift = 0;
+        for (int at : repairAt) {
+            if (at < byte)
+                ++shift;
+        }
+        return byte - shift;
+    }
+};
+
+// Разбор без ремонта — если он чистый; иначе — вариант с приписанными «;», но
+// только если тот понял больше текста. Парсер свой на вызов: FileTools
+// считается вне UI-потока, а TSParser не потокобезопасен.
+Parse parseText(Lang lang, const QByteArray &bytes)
+{
+    Parse parse;
+    // По умолчанию разбирается исходный текст: пустой source обходил бы
+    // проверки границ и читал бы за концом буфера.
+    parse.source = bytes;
+    const TSLanguage *language = languageFor(lang);
+    if (language == nullptr)
+        return parse;
+    TSParser *parser = ts_parser_new();
+    if (parser == nullptr)
+        return parse;
+    if (!ts_parser_set_language(parser, language)) {
+        ts_parser_delete(parser);
+        return parse;
+    }
+    TSTree *tree =
+        ts_parser_parse_string(parser, nullptr, bytes.constData(), uint32_t(bytes.size()));
+    if (tree == nullptr) {
+        ts_parser_delete(parser);
+        return parse;
+    }
+    if (ts_node_has_error(ts_tree_root_node(tree))) {
+        QVector<int> repairAt;
+        QByteArray candidate = repairMacroStatements(bytes, &repairAt);
+        if (candidate != bytes) {
+            TSTree *clean = ts_parser_parse_string(parser, nullptr, candidate.constData(),
+                                                   uint32_t(candidate.size()));
+            if (clean != nullptr &&
+                errorWeight(ts_tree_root_node(clean)) < errorWeight(ts_tree_root_node(tree))) {
+                ts_tree_delete(tree);
+                tree = clean;
+                parse.source = std::move(candidate);
+                parse.repairAt = std::move(repairAt);
+            } else if (clean != nullptr) {
+                ts_tree_delete(clean);
+            }
+        }
+    }
+    ts_parser_delete(parser);
+    parse.tree = tree;
+    return parse;
+}
+
+// Имя объявления: у большинства грамматик это поле name, у QML — type_name,
+// у C/C++ имя лежит в деклараторе и бывает глубже — через указатель, ссылку,
+// массив. Пустое имя — объявление без адреса (безымянный enum, лямбда):
+// у такого символа адресовать нечего, и в список он не попадает.
+QString declaredName(const QByteArray &bytes, TSNode node)
+{
+    for (const char *field : {"name", "type_name"}) {
+        const TSNode named = ts_node_child_by_field_name(node, field, uint32_t(std::strlen(field)));
+        if (!ts_node_is_null(named))
+            return flatten(bytes, ts_node_start_byte(named), ts_node_end_byte(named));
+    }
+    TSNode declarator = ts_node_child_by_field_name(node, "declarator", 10);
+    if (ts_node_is_null(declarator)) {
+        const TSNode declarators = ts_node_child_by_field_name(node, "declarators", 11);
+        if (!ts_node_is_null(declarators) && ts_node_named_child_count(declarators) > 0)
+            declarator = ts_node_named_child(declarators, 0);
+    }
+    for (int depth = 0; depth < 8 && !ts_node_is_null(declarator); ++depth) {
+        const SV type = ts_node_type(declarator);
+        const bool wrapper = is(type, "function_declarator") || is(type, "pointer_declarator") ||
+                             is(type, "reference_declarator") || is(type, "array_declarator") ||
+                             is(type, "init_declarator") || is(type, "parenthesized_declarator");
+        if (!wrapper)
+            return flatten(bytes, ts_node_start_byte(declarator), ts_node_end_byte(declarator));
+        declarator = ts_node_child_by_field_name(declarator, "declarator", 10);
+    }
+    // lexical_declaration / variable_declaration (JS/TS): имя — у
+    // variable_declarator, поля declarator у самого объявления нет.
+    const uint32_t count = ts_node_named_child_count(node);
+    for (uint32_t i = 0; i < count; ++i) {
+        const TSNode child = ts_node_named_child(node, i);
+        if (is(ts_node_type(child), "variable_declarator"))
+            return declaredName(bytes, child);
+    }
+    return QString();
+}
+
 // Сигнатура узла: всё до начала поля-тела, затем нормализация и обрезка
 // хвоста. hasBody говорит, что тело есть и его скобку нужно дописать.
 QString signature(const QByteArray &bytes, TSNode node, const char *bodyField, Lang lang,
@@ -519,8 +662,8 @@ bool containsFunctionValue(TSNode node, int depth)
     for (uint32_t i = 0; i < count; ++i) {
         const TSNode child = ts_node_child(node, i);
         const SV type = ts_node_type(child);
-        if (is(type, "arrow_function") || is(type, "function_expression")
-            || is(type, "generator_function"))
+        if (is(type, "arrow_function") || is(type, "function_expression") ||
+            is(type, "generator_function"))
             return true;
         if (containsFunctionValue(child, depth - 1))
             return true;
@@ -528,9 +671,13 @@ bool containsFunctionValue(TSNode node, int depth)
     return false;
 }
 
-void visit(Builder &b, TSNode node, const char *parentType, const QString &prefix)
+// container — имена объемлющих объявлений через «::»: по ним правка
+// адресуется «ChatController::send», а не одиноким «send».
+void visit(Builder &b, TSNode node, const char *parentType, const QString &prefix,
+           const QString &container)
 {
-    if (b.lines.size() >= b.limit) {
+    QString shownName;
+    if (b.collectLines && b.lines.size() >= b.limit) {
         b.truncated = true;
         return;
     }
@@ -546,13 +693,12 @@ void visit(Builder &b, TSNode node, const char *parentType, const QString &prefi
     // Макрос-объявление, которое грамматика разобрала как локальную переменную
     // (Q_PROPERTY(...), Q_ENUM(State) в теле класса): правило Skip спрятало бы
     // его целиком, а читателю это объявление нужно.
-    if (rule.act == Act::Skip
-        && macroStatementEnd(*b.bytes, ts_node_start_byte(node), ts_node_end_byte(node)) > 0)
+    if (rule.act == Act::Skip &&
+        macroStatementEnd(*b.bytes, ts_node_start_byte(node), ts_node_end_byte(node)) > 0)
         rule = Rule{Act::Show, nullptr};
 
     switch (rule.act) {
-    case Act::Skip:
-        return;
+    case Act::Skip: return;
 
     case Act::Wrap: {
         if (is(type, "template_declaration")) {
@@ -564,17 +710,17 @@ void visit(Builder &b, TSNode node, const char *parentType, const QString &prefi
                 const QString head =
                     flatten(*b.bytes, ts_node_start_byte(node), ts_node_start_byte(declaration));
                 if (!head.isEmpty()) {
-                    visit(b, declaration, ts_node_type(node),
-                          prefix + head + QLatin1Char(' '));
+                    visit(b, declaration, ts_node_type(node), prefix + head + QLatin1Char(' '),
+                          container);
                     return;
                 }
             }
         }
         if (is(type, "export_statement")) {
-            const TSNode declaration =
-                ts_node_child_by_field_name(node, "declaration", 11);
+            const TSNode declaration = ts_node_child_by_field_name(node, "declaration", 11);
             if (!ts_node_is_null(declaration)) {
-                visit(b, declaration, ts_node_type(node), prefix + QLatin1String("export "));
+                visit(b, declaration, ts_node_type(node), prefix + QLatin1String("export "),
+                      container);
                 return;
             }
         } else {
@@ -585,9 +731,8 @@ void visit(Builder &b, TSNode node, const char *parentType, const QString &prefi
                 const uint32_t lastStart = ts_node_start_byte(last);
                 const uint32_t selfStart = ts_node_start_byte(node);
                 if (lastStart > selfStart) {
-                    addLine(b, node, prefix,
-                            flatten(*b.bytes, selfStart, lastStart));
-                    visit(b, last, ts_node_type(node), prefix);
+                    addLine(b, node, prefix, flatten(*b.bytes, selfStart, lastStart));
+                    visit(b, last, ts_node_type(node), prefix, container);
                     return;
                 }
             }
@@ -595,19 +740,22 @@ void visit(Builder &b, TSNode node, const char *parentType, const QString &prefi
         break;
     }
 
-    case Act::Descend:
-        break;
+    case Act::Descend: break;
 
     case Act::Show:
     case Act::ShowHead:
     case Act::ShowDescend: {
-        if (jsLike(b.lang)
-            && (is(type, "lexical_declaration") || is(type, "variable_declaration"))
-            && !containsFunctionValue(node, 5))
+        if (jsLike(b.lang) &&
+            (is(type, "lexical_declaration") || is(type, "variable_declaration")) &&
+            !containsFunctionValue(node, 5))
             return;
         bool hasBody = false;
         const QString text = signature(*b.bytes, node, rule.body, b.lang, &hasBody);
         addLine(b, node, prefix, text);
+        // Имя нужно и символу, и вложенным объявлениям: у класса оно становится
+        // контейнером его методов.
+        shownName = declaredName(*b.bytes, node);
+        addSymbol(b, node, rule, shownName, container);
         if (rule.act != Act::ShowDescend)
             return;
         break;
@@ -617,9 +765,13 @@ void visit(Builder &b, TSNode node, const char *parentType, const QString &prefi
     // Вложенные объявления: тела показанных функций уже отрезаны, поэтому
     // внутрь идём только у контейнеров (класс, namespace, объект QML) и у
     // узлов, которые ничего не показывали.
+    const QString nested =
+        shownName.isEmpty()
+            ? container
+            : (container.isEmpty() ? shownName : container + QStringLiteral("::") + shownName);
     const uint32_t count = ts_node_child_count(node);
     for (uint32_t i = 0; i < count; ++i)
-        visit(b, ts_node_child(node, i), ts_node_type(node), QString());
+        visit(b, ts_node_child(node, i), ts_node_type(node), QString(), nested);
 }
 
 #endif // CHUI_HAVE_TREE_SITTER
@@ -653,61 +805,63 @@ Result signatures(const QString &ext, const QString &text, int maxLines, int lin
     Q_UNUSED(lineLimit);
     return result;
 #else
-    const TSLanguage *language = languageFor(lang);
-    if (language == nullptr)
+    Parse parse = parseText(lang, text.toUtf8());
+    if (parse.tree == nullptr)
         return result;
-
-    // Парсер на вызов: FileTools считается вне UI-потока и может вызываться
-    // параллельно, а TSParser не потокобезопасен. Создание дешевле мьютекса.
-    TSParser *parser = ts_parser_new();
-    if (parser == nullptr)
-        return result;
-    if (!ts_parser_set_language(parser, language)) {
-        ts_parser_delete(parser);
-        return result;
-    }
-
-    const QByteArray bytes = text.toUtf8();
-    TSTree *tree = ts_parser_parse_string(parser, nullptr, bytes.constData(), uint32_t(bytes.size()));
-    if (tree == nullptr) {
-        ts_parser_delete(parser);
-        return result;
-    }
-
-    // Битый разбор (чаще всего — макрос без «;») переразбираем с расставленными
-    // точками с запятой. Берём второй разбор, только если он понял больше
-    // текста: иначе остаётся первый, и сигнатуры сокращает обрезка по ошибке.
-    QByteArray repaired;
-    if (ts_node_has_error(ts_tree_root_node(tree))) {
-        QByteArray candidate = repairMacroStatements(bytes);
-        if (candidate != bytes) {
-            TSTree *clean = ts_parser_parse_string(parser, nullptr, candidate.constData(),
-                                                   uint32_t(candidate.size()));
-            if (clean != nullptr
-                && errorWeight(ts_tree_root_node(clean)) < errorWeight(ts_tree_root_node(tree))) {
-                ts_tree_delete(tree);
-                tree = clean;
-                repaired = std::move(candidate);
-            } else if (clean != nullptr) {
-                ts_tree_delete(clean);
-            }
-        }
-    }
-    const QByteArray &source = repaired.isEmpty() ? bytes : repaired;
 
     Builder builder;
-    builder.bytes = &source;
+    builder.bytes = &parse.source;
     builder.lang = lang;
     builder.limit = qMax(1, maxLines);
     builder.lineLimit = lineLimit;
-    visit(builder, ts_tree_root_node(tree), "", QString());
-
-    ts_tree_delete(tree);
-    ts_parser_delete(parser);
+    visit(builder, ts_tree_root_node(parse.tree), "", QString(), QString());
+    ts_tree_delete(parse.tree);
 
     result.ok = true;
     result.lines = builder.lines;
     result.truncated = builder.truncated;
+    return result;
+#endif
+}
+
+Symbols symbols(const QString &ext, const QString &text, int maxSymbols)
+{
+    Symbols result;
+    const Lang lang = langForExt(ext);
+    if (lang == Lang::None)
+        return result;
+
+#if !defined(CHUI_HAVE_TREE_SITTER)
+    Q_UNUSED(text);
+    Q_UNUSED(maxSymbols);
+    return result;
+#else
+    Parse parse = parseText(lang, text.toUtf8());
+    if (parse.tree == nullptr)
+        return result;
+
+    Builder builder;
+    builder.bytes = &parse.source;
+    builder.lang = lang;
+    // Обход тот же, что у скелета (показ объявления не зависит от того, что
+    // собираем), а строки не нужны: стоп по числу ставит symbolLimit.
+    builder.collectLines = false;
+    builder.symbolLimit = qMax(1, maxSymbols);
+    visit(builder, ts_tree_root_node(parse.tree), "", QString(), QString());
+    ts_tree_delete(parse.tree);
+
+    result.ok = true;
+    result.items.reserve(builder.symbols.size());
+    for (const Symbol &symbol : builder.symbols) {
+        Symbol mapped = symbol;
+        mapped.startByte = parse.original(symbol.startByte);
+        mapped.endByte = parse.original(symbol.endByte);
+        if (symbol.bodyStartByte >= 0) {
+            mapped.bodyStartByte = parse.original(symbol.bodyStartByte);
+            mapped.bodyEndByte = parse.original(symbol.bodyEndByte);
+        }
+        result.items.append(mapped);
+    }
     return result;
 #endif
 }

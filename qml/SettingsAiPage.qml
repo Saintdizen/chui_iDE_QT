@@ -1,3 +1,5 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
@@ -28,9 +30,16 @@ Item {
 
     readonly property bool deepSeek: draftBase.indexOf("deepseek.com") >= 0
     // Режим размышлений = отдельный id модели. Признак спрашиваем у C++
-    // (AiSettings::isReasoningModel через ChatController): своя регулярка
-    // расходилась с пилюлей композера на o3-mini — галочка включала, пилюля гасла.
-    readonly property bool reasoner: ChatController.isReasoningModel(draftModel)
+    // (ChatController::isReasoningModel): главный источник — ответ /models,
+    // имя — запасной путь. Своя регулярка расходилась с пилюлей композера
+    // на o3-mini — галочка включала, пилюля гасла.
+    // availableModels читается ради зависимости: isReasoningModel — вызов C++,
+    // а не свойство, и без этой строки галочка не пересчиталась бы, когда сервер
+    // ответил про возможности модели (признак пришёл из ответа, не из имени).
+    readonly property bool reasoner: {
+        ChatController.availableModels
+        return ChatController.isReasoningModel(draftModel)
+    }
 
     // Проверок, мешающих сохранению, у раздела нет: и «Проверить», и «Сохранить»
     // сами пишут черновик в контроллер и показывают его ответ.
@@ -48,7 +57,10 @@ Item {
         return "";
     }
 
-    readonly property bool reasoningAvailable: reasoningCandidate().length > 0
+    readonly property bool reasoningAvailable: {
+        ChatController.availableModels // та же зависимость, что у reasoner
+        return reasoningCandidate().length > 0
+    }
 
     // Плотность ленты: раньше была пилюлей композера, теперь — редкая
     // настройка вида. Сохраняется сразу: черновик тут ни к чему.
@@ -243,22 +255,26 @@ Item {
                 }
 
                 delegate: ItemDelegate {
+                    id: modelRow
+                    required property var modelData
+                    required property int index
+
                     width: modelBox.width
                     height: 26
                     contentItem: Label {
                         leftPadding: 8
-                        text: modelData
+                        text: modelRow.modelData
                         color: Theme.text
                         font.pixelSize: 12
                         verticalAlignment: Text.AlignVCenter
                         elide: Text.ElideRight
                     }
                     background: Rectangle {
-                        color: highlighted ? Theme.controlHover : "transparent"
+                        color: modelRow.highlighted ? Theme.controlHover : "transparent"
                     }
                     onClicked: {
-                        modelBox.currentIndex = index;
-                        page.draftModel = modelData;
+                        modelBox.currentIndex = modelRow.index;
+                        page.draftModel = modelRow.modelData;
                         modelBox.popup.close();
                     }
                 }
@@ -310,7 +326,7 @@ Item {
                     Label {
                         Layout.fillWidth: true
                         text: !page.reasoningAvailable
-                              ? "В списке моделей нет ни одной с режимом размышлений (…pro) — переключать нечего."
+                              ? "В списке моделей нет ни одной думающей — ни по ответу сервера, ни по имени (…pro, reason, think) — переключать нечего."
                               : page.reasoner
                                 ? page.draftModel + ": думает вслух, отвечает медленнее и дороже."
                                 : page.draftModel + ": отвечает сразу, без цепочки рассуждений."
@@ -536,21 +552,26 @@ Item {
                         }
 
                         delegate: ItemDelegate {
+                            id: tempRow
+                            required property var modelData
+                            required property int index
+
                             width: tempBox.width
                             height: 26
                             contentItem: Label {
                                 leftPadding: 8
-                                text: modelData
+                                text: tempRow.modelData
                                 color: Theme.text
                                 font.pixelSize: 12
                                 verticalAlignment: Text.AlignVCenter
                             }
                             background: Rectangle {
-                                color: highlighted ? Theme.controlHover : "transparent"
+                                color: tempRow.highlighted ? Theme.controlHover
+                                                           : "transparent"
                             }
                             onClicked: {
-                                tempBox.currentIndex = index;
-                                page.draftTemperature = tempBox.values[index];
+                                tempBox.currentIndex = tempRow.index;
+                                page.draftTemperature = tempBox.values[tempRow.index];
                                 tempBox.popup.close();
                             }
                         }

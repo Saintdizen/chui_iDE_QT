@@ -92,15 +92,6 @@ quint32 u32(const DiskSegment &seg, qsizetype offset)
     return value;
 }
 
-quint32 u32(const QByteArray &bytes, qsizetype offset)
-{
-    quint32 value = 0;
-    if (offset < 0 || offset + 4 > bytes.size())
-        return 0;
-    std::memcpy(&value, bytes.constData() + offset, 4);
-    return value;
-}
-
 void putU32(QByteArray &bytes, qsizetype offset, quint32 value)
 {
     if (offset < 0 || offset + 4 > bytes.size())

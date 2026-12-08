@@ -1,3 +1,5 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Dialogs
@@ -10,6 +12,9 @@ import QtQuick.Layouts
 Island {
     id: panel
 
+    // Контроллер приложения — обычным свойством от Main: из него берутся
+    // список файлов проекта и путь проекта для подсказок композера.
+    property var controller: null
     // Документ активной вкладки — источник контекста для вопроса.
     property var activeDocument: null
     property bool useContext: true
@@ -587,14 +592,15 @@ Island {
         { key: "ask", title: "Спрашивать", icon: "lock", tint: Theme.textSecondary },
         { key: "full", title: "Полный доступ", icon: "lockOpen", tint: Theme.conflicted }
     ]
-    // Значок модели — по имени: звёздочка у думающих (признак — тот же C++,
-    // что включает пилюлю: reason/think/o-серия/*-pro/*-r1), молния у быстрых
-    // (flash/mini/fast), кристалл у остальных. Проверка режима идёт первой:
-    // у o3-mini в имени есть «mini», но модель думает — значок должен совпадать
-    // с подписью пилюли, а не спорить с ней.
+    // Значок модели: звёздочка у думающих (признак — тот же C++, что включает
+    // пилюлю: ответ /models, а без него — имя: reason/think/o-серия/*-pro/*-r1),
+    // молния у быстрых (flash/mini/fast), кристалл у остальных. Проверка режима
+    // идёт первой: у o3-mini в имени есть «mini», но модель думает — значок
+    // должен совпадать с подписью пилюли, а не спорить с ней. Id передаётся как
+    // есть: ответ сервера знает модель по точному имени, регистр важен.
     function modelIcon(name) {
         var n = String(name).toLowerCase();
-        if (ChatController.isReasoningModel(n))
+        if (ChatController.isReasoningModel(String(name)))
             return "sparkle";
         if (n.indexOf("flash") >= 0 || n.indexOf("mini") >= 0 || n.indexOf("fast") >= 0)
             return "bolt";

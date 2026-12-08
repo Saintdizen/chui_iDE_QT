@@ -293,6 +293,451 @@ QString lineCount(const QString &text)
     return QString::number(text.count(QLatin1Char('\n')) + 1);
 }
 
+// ── структурная адресация правки ───────────────────────────────────────────
+// Кроме дословного find правка адресуется символом (имя из file_skeleton) и
+// диапазоном строк (номера из read_file). Оба способа сводятся к одному:
+// какой кусок нормализованного текста и на что заменить.
+struct Splice
+{
+    int start = 0; // индексы QString
+    int end = 0;
+    QString text; // чем заменить
+};
+
+// Байтовые смещения UTF-8 → индексы QString: текст в памяти — UTF-16, а разбор
+// считает байты. Один проход по тексту: файл бывает в мегабайты, а fromUtf8 на
+// каждый срез — копия всего префикса.
+QVector<int> charOffsetsForBytes(const QString &text, const QVector<int> &bytes)
+{
+    QVector<int> result(bytes.size(), -1);
+    QVector<int> order;
+    order.reserve(bytes.size());
+    for (int i = 0; i < bytes.size(); ++i)
+        order.append(i);
+    std::sort(order.begin(), order.end(),
+              [&bytes](int left, int right) { return bytes.at(left) < bytes.at(right); });
+    int byteIndex = 0;
+    int next = 0;
+    for (int index = 0; index <= text.size();) {
+        while (next < order.size() && bytes.at(order.at(next)) == byteIndex)
+            result[order.at(next++)] = index;
+        if (index == text.size())
+            break;
+        const QChar ch = text.at(index);
+        int units = 1;
+        int width = ch.unicode() < 0x80 ? 1 : (ch.unicode() < 0x800 ? 2 : 3);
+        // Суррогатная пара — один символ в четырёх байтах и две единицы UTF-16.
+        if (ch.isHighSurrogate() && index + 1 < text.size() &&
+            text.at(index + 1).isLowSurrogate()) {
+            units = 2;
+            width = 4;
+        }
+        index += units;
+        byteIndex += width;
+    }
+    return result;
+}
+
+// Начало строки line (с нуля).
+int lineStartOffset(const QString &text, int line)
+{
+    int offset = 0;
+    for (int i = 0; i < line; ++i) {
+        const int next = text.indexOf(QLatin1Char('\n'), offset);
+        if (next < 0)
+            return text.size();
+        offset = next + 1;
+    }
+    return offset;
+}
+
+// Отступ строки, в которую попадает offset: пробелы и табы до первого символа.
+QString lineIndent(const QString &text, int offset)
+{
+    if (offset <= 0)
+        return QString();
+    int index = text.lastIndexOf(QLatin1Char('\n'), offset - 1) + 1;
+    const int start = index;
+    while (index < text.size() &&
+           (text.at(index) == QLatin1Char(' ') || text.at(index) == QLatin1Char('\t'))) {
+        ++index;
+    }
+    return text.mid(start, index - start);
+}
+
+// Отступ первой непустой строки в диапазоне [from, to) — образец для нового
+// тела: у файла свой шаг (табы, два пробела, четыре), и угадывать его
+// константой — значит переформатировать чужой код.
+QString sampleIndent(const QString &text, int from, int to)
+{
+    from = qMax(0, from);
+    to = qMin(to, text.size());
+    int offset = from > 0 ? text.lastIndexOf(QLatin1Char('\n'), from - 1) + 1 : 0;
+    while (offset < to) {
+        int index = offset;
+        while (index < text.size() &&
+               (text.at(index) == QLatin1Char(' ') || text.at(index) == QLatin1Char('\t'))) {
+            ++index;
+        }
+        if (index < text.size() && text.at(index) != QLatin1Char('\n'))
+            return text.mid(offset, index - offset);
+        const int next = text.indexOf(QLatin1Char('\n'), offset);
+        if (next < 0)
+            break;
+        offset = next + 1;
+    }
+    return QString();
+}
+
+// Фрагмент с общим отступом indent. Свой отступ присланного текста снимается
+// (модель присылает и «как в файле», и без отступа), пустые строки остаются
+// пустыми — иначе в файле появятся хвосты из пробелов.
+QString reindent(const QString &body, const QString &indent)
+{
+    QStringList lines = body.split(QLatin1Char('\n'));
+    while (!lines.isEmpty() && lines.last().trimmed().isEmpty())
+        lines.removeLast();
+    QString own;
+    for (const QString &line : lines) {
+        if (line.trimmed().isEmpty())
+            continue;
+        int index = 0;
+        while (index < line.size() &&
+               (line.at(index) == QLatin1Char(' ') || line.at(index) == QLatin1Char('\t'))) {
+            ++index;
+        }
+        own = line.left(index);
+        break;
+    }
+    QStringList out;
+    out.reserve(lines.size());
+    for (const QString &line : lines) {
+        if (line.trimmed().isEmpty()) {
+            out.append(QString());
+            continue;
+        }
+        // Свой отступ снимается только если строка его правда начинается: у
+        // вложенного блока он больше, и его разница сохраняется.
+        const int cut = (!own.isEmpty() && line.startsWith(own)) ? own.size() : 0;
+        out.append(indent + line.mid(cut));
+    }
+    return out.join(QLatin1Char('\n'));
+}
+
+// Сколько объявлений называем, когда символ не найден или их несколько.
+constexpr int kSymbolHintLimit = 6;
+// Потолок числа символов в файле: дальше адресация всё равно уточняется
+// контейнером, а полный список крупного файла — тысячи имён.
+constexpr int kSymbolLimit = 400;
+// Сколько строк и какой длины показывает диф правки: правка адресована, значит
+// изменено одно место, и полный юникс-диф дублировал бы контекст, за который
+// шаг агента платит токенами.
+constexpr int kDiffLines = 8;
+constexpr int kDiffLineLimit = 160;
+
+// Имя символа из вызова: модель присылает и «send», и «send()».
+QString normalizeSymbolName(const QString &name)
+{
+    QString query = name.trimmed();
+    while (query.endsWith(QLatin1String("()")))
+        query.chop(2);
+    return query.trimmed();
+}
+
+// Символ ищется и по полному имени с контейнером, и по одному последнему
+// звену: «send» в файле с одним контроллером — это он и есть.
+bool symbolMatches(const QString &symbolName, const QString &query)
+{
+    return symbolName == query || symbolName.endsWith(QStringLiteral("::") + query);
+}
+
+// Замена куска текста по байтовым границам символа.
+QString replaceByBytes(const QString &text, int startByte, int endByte, const QString &replacement,
+                       Splice *splice)
+{
+    const QVector<int> chars = charOffsetsForBytes(text, QVector<int>{startByte, endByte});
+    if (chars.contains(-1))
+        return QStringLiteral("границы не совпали с текстом файла — перечитай файл");
+    splice->start = chars.at(0);
+    splice->end = chars.at(1);
+    splice->text = replacement;
+    return QString();
+}
+
+// Символ по имени и замена, которую он адресует: тело (если пришёл body) или
+// объявление целиком (если пришёл replace). Дерево разбора даёт точные
+// границы — поэтому модель может не копировать текст дословно.
+QString symbolSplice(const QString &ext, const QString &text,
+                     const QJsonObject &edit, Splice *splice)
+{
+    const QString query =
+        normalizeSymbolName(edit.value(QStringLiteral("symbol")).toString());
+    if (query.isEmpty())
+        return QStringLiteral(
+            "пустое имя символа: нужно имя из file_skeleton");
+    const bool replaceBody = edit.contains(QStringLiteral("body"));
+    if (!replaceBody && !edit.contains(QStringLiteral("replace")))
+        return QStringLiteral(
+            "с symbol нужен body (новое тело) или replace (весь символ)");
+    const QString replacement =
+        (replaceBody ? edit.value(QStringLiteral("body"))
+                     : edit.value(QStringLiteral("replace")))
+            .toString();
+
+    const Skeleton::Symbols symbols =
+        Skeleton::symbols(ext, text, kSymbolLimit);
+    if (!symbols.ok) {
+        return QStringLiteral(
+            "символы не разбираются (язык без грамматики или сборка без "
+            "tree-sitter): адресуй правку find или start_line/end_line");
+    }
+    QVector<Skeleton::Symbol> matches;
+    for (const Skeleton::Symbol &symbol : symbols.items) {
+        if (symbolMatches(symbol.name, query))
+            matches.append(symbol);
+    }
+    if (matches.isEmpty()) {
+        // Список объявлений — не похвала, а адрес: без него модель гадает, как
+        // называется символ, и тратит на это шаг.
+        QStringList known;
+        for (const Skeleton::Symbol &symbol : symbols.items) {
+            if (known.size() >= kSymbolHintLimit) {
+                known.append(QStringLiteral("…"));
+                break;
+            }
+            known.append(symbol.name);
+        }
+        return QStringLiteral("символ «%1» не найден: в файле %2")
+            .arg(query, known.isEmpty() ? QStringLiteral("объявлений нет")
+                                        : known.join(QStringLiteral(", ")));
+    }
+    // Объявление и определение в одном файле — две строки одного символа
+    // (void f(); и void f() { … }), причём править обычно надо определение:
+    // если оно из совпадений одно, спрос снят.
+    if (matches.size() > 1) {
+        QVector<Skeleton::Symbol> withBody;
+        for (const Skeleton::Symbol &symbol : matches) {
+            if (symbol.bodyStartByte >= 0)
+                withBody.append(symbol);
+        }
+        if (withBody.size() == 1)
+            matches = withBody;
+    }
+    if (matches.size() > 1) {
+        QStringList places;
+        for (const Skeleton::Symbol &symbol : matches) {
+            places.append(
+                QStringLiteral("строки %1-%2").arg(symbol.startLine + 1).arg(symbol.endLine + 1));
+        }
+        return QStringLiteral("символ «%1» есть в %2 местах (%3): уточни "
+                              "имя контейнером "
+                              "или правь start_line/end_line")
+            .arg(query)
+            .arg(matches.size())
+            .arg(places.join(QStringLiteral(", ")));
+    }
+
+    const Skeleton::Symbol &symbol = matches.constFirst();
+    if (!replaceBody)
+        return replaceByBytes(text, symbol.startByte, symbol.endByte, replacement, splice);
+    if (symbol.bodyStartByte < 0) {
+        return QStringLiteral("у символа «%1» нет тела (объявление без реализации): "
+                              "правь весь символ через replace")
+            .arg(symbol.name);
+    }
+
+    const QVector<int> chars =
+        charOffsetsForBytes(text, QVector<int>{symbol.bodyStartByte, symbol.bodyEndByte});
+    if (chars.contains(-1))
+        return QStringLiteral("границы тела не совпали с текстом файла — перечитай файл");
+    const int bodyStart = chars.at(0);
+    const int bodyEnd = chars.at(1);
+    const int symbolStart = charOffsetsForBytes(text, QVector<int>{symbol.startByte}).constFirst();
+    // Отступ объявления — образец для закрывающей скобки; отступ тела берётся
+    // из него самого, если оно не пустое, иначе шаг от объявления: у файла
+    // свой шаг (табы, два пробела, четыре).
+    const QString declIndent = symbolStart >= 0 ? lineIndent(text, symbolStart) : QString();
+    const bool braced = bodyStart < text.size() && text.at(bodyStart) == QLatin1Char('{');
+    if (braced) {
+        QString bodyIndent = sampleIndent(text, bodyStart + 1, bodyEnd);
+        // Скобка стоит на строке объявления — найденный «отступ тела» на самом
+        // деле отступ объявления; запись в одну строку разворачивается в блок.
+        if (bodyIndent == declIndent)
+            bodyIndent.clear();
+        if (bodyIndent.isEmpty()) {
+            bodyIndent =
+                declIndent + (declIndent.contains(QLatin1Char('\t')) ? QStringLiteral("\t")
+                                                                     : QStringLiteral("    "));
+        }
+        // Скобки остаются на месте: меняется только то, что между ними.
+        splice->start = bodyStart + 1;
+        splice->end = bodyEnd - 1;
+        const QString inner = reindent(replacement, bodyIndent);
+        splice->text = inner.isEmpty() ? QLatin1Char('\n') + declIndent
+                                       : QLatin1Char('\n') + inner + QLatin1Char('\n') + declIndent;
+        return QString();
+    }
+    // Python и подобные: тело — блок без скобок, отступ здесь часть синтаксиса.
+    // Если перед началом блока на строке только отступ, заменяется строка
+    // целиком вместе с ним — иначе отступ удвоился бы.
+    const int lineStart =
+        bodyStart > 0 ? text.lastIndexOf(QLatin1Char('\n'), bodyStart - 1) + 1 : 0;
+    const QString linePrefix = text.mid(lineStart, bodyStart - lineStart);
+    const bool atLineStart = linePrefix.trimmed().isEmpty();
+    splice->start = atLineStart ? lineStart : bodyStart;
+    splice->end = bodyEnd;
+    splice->text = reindent(replacement.isEmpty() ? QStringLiteral("pass") : replacement,
+                            atLineStart ? linePrefix : QString());
+    return QString();
+}
+
+// Правка диапазоном строк: номера как в read_file, с 1. Заменяются строки
+// целиком; новый текст встаёт с отступом первой заменённой строки, а перевод
+// строки последней остаётся следующей строке файла.
+QString linesSplice(const QString &text, const QJsonObject &edit,
+                    Splice *splice)
+{
+    const int lines = int(text.count(QLatin1Char('\n'))) + 1;
+    const int first = edit.value(QStringLiteral("start_line")).toInt(0);
+    const int last =
+        qMax(first, edit.value(QStringLiteral("end_line")).toInt(first));
+    if (first < 1 || first > lines)
+        return QStringLiteral("start_line=%1 вне файла: строк %2")
+            .arg(first)
+            .arg(lines);
+    if (last > lines)
+        return QStringLiteral("end_line=%1 вне файла: строк %2")
+            .arg(last)
+            .arg(lines);
+    splice->start = lineStartOffset(text, first - 1);
+    splice->end = last >= lines ? text.size() : lineStartOffset(text, last);
+    QString body = reindent(edit.value(QStringLiteral("replace")).toString(),
+                            lineIndent(text, splice->start));
+    // Заменённые строки забирали с собой перевод строки: без него следующая
+    // строка файла склеилась бы с последней вставленной.
+    if (!body.isEmpty() && splice->end < text.size() &&
+        !body.endsWith(QLatin1Char('\n')))
+        body += QLatin1Char('\n');
+    splice->text = body;
+    return QString();
+}
+
+// Адрес правки: символ из скелета — или номера строк из read_file.
+bool isSymbolEdit(const QJsonObject &edit)
+{
+    return !edit.value(QStringLiteral("symbol"))
+                .toString()
+                .trimmed()
+                .isEmpty();
+}
+
+bool isLinesEdit(const QJsonObject &edit)
+{
+    return edit.contains(QStringLiteral("start_line")) ||
+           edit.contains(QStringLiteral("end_line"));
+}
+
+// Одна структурная правка → Splice. Пустой текст ошибки — правка разрешена.
+QString structuralSplice(const QString &ext, const QString &text,
+                         const QJsonObject &edit, Splice *splice)
+{
+    // Два адреса в одной правке — повод не выбирать за модель: она могла
+    // написать find как контекст, а потом ждать, что правиться будет он.
+    const int addresses = int(isSymbolEdit(edit)) + int(isLinesEdit(edit)) +
+                          int(!edit.value(QStringLiteral("find")).toString().isEmpty());
+    if (addresses > 1)
+        return QStringLiteral("выбери один адрес правки: find, symbol или start_line/end_line");
+    if (isSymbolEdit(edit))
+        return symbolSplice(ext, text, edit, splice);
+    if (isLinesEdit(edit))
+        return linesSplice(text, edit, splice);
+    return QStringLiteral(
+        "правка без адреса: нужен symbol, start_line/end_line или find");
+}
+
+// Применение структурных правок: границы считаются по исходному тексту, а
+// замены идут от конца к началу — сдвиги не съезжают (так же, как правки
+// сервера в applyServerEdits). Перекрытия — отказ целиком: половина правки хуже
+// любой из двух половин.
+QString applySplices(QString *text, QVector<Splice> splices)
+{
+    std::sort(splices.begin(), splices.end(),
+              [](const Splice &left, const Splice &right) {
+                  return left.start > right.start;
+              });
+    int previousStart = text->size();
+    for (const Splice &splice : splices) {
+        if (splice.start < 0 || splice.end < splice.start ||
+            splice.end > text->size())
+            return QStringLiteral("правка вне файла");
+        if (splice.end > previousStart) {
+            return QStringLiteral(
+                "адреса правок перекрываются: правь их по одному");
+        }
+        previousStart = splice.start;
+        text->replace(splice.start, splice.end - splice.start, splice.text);
+    }
+    return QString();
+}
+
+// Диф правки для модели и для карточки: один блок «- было / + стало». Считается
+// по общему префиксу и суффиксу (как changedLineRange): правка адресована,
+// значит изменено одно место, а полный юникс-диф пересказывал бы весь файл.
+QString changedDiff(const QString &before, const QString &after)
+{
+    const int limit = qMin(before.size(), after.size());
+    int prefix = 0;
+    while (prefix < limit && before.at(prefix) == after.at(prefix))
+        ++prefix;
+    int suffix = 0;
+    while (suffix < limit - prefix &&
+           before.at(before.size() - 1 - suffix) ==
+               after.at(after.size() - 1 - suffix)) {
+        ++suffix;
+    }
+    auto lineStartOf = [](const QString &text, int offset) {
+        return offset <= 0
+                   ? 0
+                   : text.lastIndexOf(QLatin1Char('\n'), offset - 1) + 1;
+    };
+    auto region = [&lineStartOf](const QString &text, int start, int end) {
+        const int first = lineStartOf(text, start);
+        int last = text.indexOf(QLatin1Char('\n'), qMin(end, text.size()));
+        if (last < 0)
+            last = text.size();
+        return text.mid(first, last - first);
+    };
+    const QString removed = region(before, prefix, before.size() - suffix);
+    const QString added = region(after, prefix, after.size() - suffix);
+    if (removed.isEmpty() && added.isEmpty())
+        return QString();
+    const int line = int(after.left(lineStartOf(after, prefix))
+                             .count(QLatin1Char('\n'))) +
+                     1;
+
+    QStringList out;
+    out.append(QStringLiteral("@@ строки %1").arg(line));
+    auto appendBlock = [&out](QChar sign, const QString &block) {
+        QStringList lines = block.split(QLatin1Char('\n'));
+        while (!lines.isEmpty() && lines.last().trimmed().isEmpty())
+            lines.removeLast();
+        for (int i = 0; i < lines.size(); ++i) {
+            if (i >= kDiffLines) {
+                out.append(QStringLiteral("… ещё %1")
+                               .arg(lines.size() - kDiffLines));
+                return;
+            }
+            QString text = lines.at(i);
+            if (text.size() > kDiffLineLimit)
+                text = text.left(kDiffLineLimit) + QStringLiteral(" …");
+            out.append(sign + QLatin1Char(' ') + text);
+        }
+    };
+    appendBlock(QLatin1Char('-'), removed);
+    appendBlock(QLatin1Char('+'), added);
+    return out.join(QLatin1Char('\n'));
+}
+
 Result failure(const QString &output)
 {
     Result result;
@@ -306,9 +751,9 @@ Result failure(const QString &output)
 bool inSkippedDir(const QString &path)
 {
     static const QStringList skipped = {
-        QStringLiteral("build"), QStringLiteral(".git"), QStringLiteral("node_modules"),
-        QStringLiteral("__pycache__"), QStringLiteral(".cache"),
-        QStringLiteral("target"), QStringLiteral("dist")};
+        QStringLiteral("build"),       QStringLiteral(".git"),   QStringLiteral("node_modules"),
+        QStringLiteral("__pycache__"), QStringLiteral(".cache"), QStringLiteral("target"),
+        QStringLiteral("dist")};
     const QStringList parts = path.split(QLatin1Char('/'), Qt::SkipEmptyParts);
     for (const QString &part : parts) {
         if (skipped.contains(part))
@@ -380,8 +825,8 @@ int cutByBytes(const QString &text, int limit)
             step = 1;
         } else if (unit < 0x800) {
             step = 2;
-        } else if (QChar::isHighSurrogate(unit) && cut + 1 < size
-                   && data[cut + 1].isLowSurrogate()) {
+        } else if (QChar::isHighSurrogate(unit) && cut + 1 < size &&
+                   data[cut + 1].isLowSurrogate()) {
             step = 4;
             chars = 2;
         }
@@ -408,8 +853,7 @@ int utf8Bytes(const QString &text)
             bytes += 1;
         } else if (unit < 0x800) {
             bytes += 2;
-        } else if (QChar::isHighSurrogate(unit) && i + 1 < size
-                   && data[i + 1].isLowSurrogate()) {
+        } else if (QChar::isHighSurrogate(unit) && i + 1 < size && data[i + 1].isLowSurrogate()) {
             bytes += 4;
             ++i; // суррогатная пара — одно четырёхбайтовое значение
         } else {
@@ -629,8 +1073,8 @@ QString formatDocumentSymbols(const QString &path, const QVariantList &symbols)
     if (found.isEmpty())
         return QStringLiteral("%1 — объявлений не найдено (карта от сервера пуста)").arg(path);
     if (symbols.size() > found.size()) {
-        found.append(QStringLiteral("… карта обрезана: первые %1 объявлений")
-                         .arg(kDocumentSymbolLimit));
+        found.append(
+            QStringLiteral("… карта обрезана: первые %1 объявлений").arg(kDocumentSymbolLimit));
     }
     return QStringLiteral("%1 — карта файла (documentSymbol, объявлений %2):\n%3")
         .arg(path)
@@ -642,8 +1086,8 @@ QString formatCallHierarchy(const QString &root, const QVariantMap &hierarchy)
 {
     // Направление — в самом ответе сервера: шапка и подписи у «кто зовёт» и
     // «кого зовёт» разные, а разбор один и тот же.
-    const bool outgoing = hierarchy.value(QStringLiteral("direction")).toString()
-                          == QLatin1String("outgoing");
+    const bool outgoing =
+        hierarchy.value(QStringLiteral("direction")).toString() == QLatin1String("outgoing");
     if (!hierarchy.value(QStringLiteral("available")).toBool()) {
         const QString message = hierarchy.value(QStringLiteral("message")).toString();
         return message.isEmpty() ? QStringLiteral("иерархии вызовов нет") : message;
@@ -662,9 +1106,8 @@ QString formatCallHierarchy(const QString &root, const QVariantMap &hierarchy)
     const QString kind = item.value(QStringLiteral("kindName")).toString();
     QString head = kind.isEmpty() ? name : QStringLiteral("%1 (%2)").arg(name, kind);
     if (!item.value(QStringLiteral("path")).toString().isEmpty()) {
-        head += QStringLiteral(" — ")
-                + place(item.value(QStringLiteral("path")).toString(),
-                        item.value(QStringLiteral("line")).toInt());
+        head += QStringLiteral(" — ") + place(item.value(QStringLiteral("path")).toString(),
+                                              item.value(QStringLiteral("line")).toInt());
     }
     QStringList out{QStringLiteral("символ: ") + head};
 
@@ -675,8 +1118,7 @@ QString formatCallHierarchy(const QString &root, const QVariantMap &hierarchy)
         return out.join(QLatin1Char('\n'));
     }
     out.append(QStringLiteral("%1: %2")
-                   .arg(outgoing ? QStringLiteral("исходящих вызовов")
-                                 : QStringLiteral("вызовов"))
+                   .arg(outgoing ? QStringLiteral("исходящих вызовов") : QStringLiteral("вызовов"))
                    .arg(calls.size()));
     int shown = 0;
     for (const QVariant &value : calls) {
@@ -691,7 +1133,8 @@ QString formatCallHierarchy(const QString &root, const QVariantMap &hierarchy)
             line = ranges.first().toMap().value(QStringLiteral("line")).toInt();
         QString entry = call.value(QStringLiteral("name")).toString();
         if (!call.value(QStringLiteral("path")).toString().isEmpty())
-            entry += QStringLiteral(" — ") + place(call.value(QStringLiteral("path")).toString(), line);
+            entry +=
+                QStringLiteral(" — ") + place(call.value(QStringLiteral("path")).toString(), line);
         else if (ranges.isEmpty())
             entry += QStringLiteral(" — место вызова сервер не назвал");
         if (ranges.size() > 1) {
@@ -709,21 +1152,16 @@ QString formatCallHierarchy(const QString &root, const QVariantMap &hierarchy)
     return out.join(QLatin1Char('\n'));
 }
 
-QString formatDiagnostics(const QString &root, const QString &filterPath,
-                          const QVariantList &items)
+QString formatDiagnostics(const QString &root, const QString &filterPath, const QVariantList &items)
 {
     // Severity LSP: 1 — ошибка, 2 — предупреждение, 3 — информация, 4 — подсказка.
     // Человеческие слова, а не числа: агенту важно, что чинить, а не код.
     auto severityName = [](int severity) {
         switch (severity) {
-        case 1:
-            return QStringLiteral("ошибка");
-        case 2:
-            return QStringLiteral("предупреждение");
-        case 3:
-            return QStringLiteral("информация");
-        default:
-            return QStringLiteral("подсказка");
+        case 1: return QStringLiteral("ошибка");
+        case 2: return QStringLiteral("предупреждение");
+        case 3: return QStringLiteral("информация");
+        default: return QStringLiteral("подсказка");
         }
     };
 
@@ -783,11 +1221,11 @@ QString formatDiagnostics(const QString &root, const QString &filterPath,
     if (rows.isEmpty()) {
         // Пустой список — не ошибка инструмента, а ответ: сервер проверил и
         // ничего не нашёл. Голое «нет» модель читала бы как «не смотрел».
-        out.append(filterPath.isEmpty()
-                       ? QStringLiteral("проблем нет: языковые серверы ничего не сообщали")
-                       : QStringLiteral("%1: проблем нет").arg(
-                             root.isEmpty() ? filterPath
-                                            : QDir(root).relativeFilePath(filterPath)));
+        out.append(
+            filterPath.isEmpty()
+                ? QStringLiteral("проблем нет: языковые серверы ничего не сообщали")
+                : QStringLiteral("%1: проблем нет")
+                      .arg(root.isEmpty() ? filterPath : QDir(root).relativeFilePath(filterPath)));
         return out.join(QLatin1Char('\n'));
     }
     out.append(QStringLiteral("ошибок %1, предупреждений %2%3")
@@ -813,16 +1251,21 @@ QString formatDiagnostics(const QString &root, const QString &filterPath,
 
 bool looksLikeError(const QString &output)
 {
-    static const QStringList prefixes{
-        QStringLiteral("инструменты недоступны"), QStringLiteral("путь вне проекта"),
-        QStringLiteral("нет такого"),             QStringLiteral("не открылся"),
-        QStringLiteral("не найдено"),             QStringLiteral("неизвестный инструмент"),
-        QStringLiteral("фрагмент встречается"),
-        QStringLiteral("запись запрещена"),       QStringLiteral("не создался каталог"),
-        QStringLiteral("не записался"),           QStringLiteral("запись "),
-        QStringLiteral("пустой "),                QStringLiteral("пустая команда"),
-        QStringLiteral("запуск команд запрещён"),
-        QStringLiteral("команды с повышением прав")};
+    static const QStringList prefixes{QStringLiteral("инструменты недоступны"),
+                                      QStringLiteral("путь вне проекта"),
+                                      QStringLiteral("нет такого"),
+                                      QStringLiteral("не открылся"),
+                                      QStringLiteral("не найдено"),
+                                      QStringLiteral("неизвестный инструмент"),
+                                      QStringLiteral("фрагмент встречается"),
+                                      QStringLiteral("запись запрещена"),
+                                      QStringLiteral("не создался каталог"),
+                                      QStringLiteral("не записался"),
+                                      QStringLiteral("запись "),
+                                      QStringLiteral("пустой "),
+                                      QStringLiteral("пустая команда"),
+                                      QStringLiteral("запуск команд запрещён"),
+                                      QStringLiteral("команды с повышением прав")};
     for (const QString &prefix : prefixes) {
         if (output.startsWith(prefix))
             return true;
@@ -832,14 +1275,13 @@ bool looksLikeError(const QString &output)
 
 QString skeleton(const QString &path, const QString &text)
 {
-    static const QStringList known{QStringLiteral("h"),    QStringLiteral("hpp"),
-                                   QStringLiteral("hxx"),  QStringLiteral("hh"),
-                                   QStringLiteral("c"),    QStringLiteral("cc"),
-                                   QStringLiteral("cpp"),  QStringLiteral("cxx"),
-                                   QStringLiteral("mm"),   QStringLiteral("qml"),
-                                   QStringLiteral("py"),   QStringLiteral("js"),
-                                   QStringLiteral("mjs"),  QStringLiteral("ts"),
-                                   QStringLiteral("md"),   QStringLiteral("markdown")};
+    static const QStringList known{
+        QStringLiteral("h"),       QStringLiteral("hpp"), QStringLiteral("hxx"),
+        QStringLiteral("hh"),      QStringLiteral("c"),   QStringLiteral("cc"),
+        QStringLiteral("cpp"),     QStringLiteral("cxx"), QStringLiteral("mm"),
+        QStringLiteral("qml"),     QStringLiteral("py"),  QStringLiteral("js"),
+        QStringLiteral("mjs"),     QStringLiteral("ts"),  QStringLiteral("md"),
+        QStringLiteral("markdown")};
     const QString ext = QFileInfo(path).suffix().toLower();
     const QStringList lines = text.split(QLatin1Char('\n'));
     if (!known.contains(ext)) {
@@ -863,8 +1305,8 @@ QString skeleton(const QString &path, const QString &text)
         }
         QStringList astFound = ast.lines;
         if (ast.truncated)
-            astFound.append(QStringLiteral("… скелет обрезан: первые %1 сигнатур")
-                                .arg(kSkeletonMaxLines));
+            astFound.append(
+                QStringLiteral("… скелет обрезан: первые %1 сигнатур").arg(kSkeletonMaxLines));
         return QStringLiteral("%1 — %2 строк, скелет:\n%3")
             .arg(path)
             .arg(lines.size())
@@ -877,13 +1319,12 @@ QString skeleton(const QString &path, const QString &text)
         if (!isSkeletonLine(ext, line))
             continue;
         if (found.size() >= kSkeletonMaxLines) {
-            found.append(QStringLiteral("… скелет обрезан: первые %1 сигнатур")
-                             .arg(kSkeletonMaxLines));
+            found.append(
+                QStringLiteral("… скелет обрезан: первые %1 сигнатур").arg(kSkeletonMaxLines));
             break;
         }
-        found.append(QStringLiteral("%1|%2")
-                         .arg(i + 1, 5)
-                         .arg(line.trimmed().left(kSkeletonLineLimit)));
+        found.append(
+            QStringLiteral("%1|%2").arg(i + 1, 5).arg(line.trimmed().left(kSkeletonLineLimit)));
     }
     if (found.isEmpty()) {
         return QStringLiteral("%1 — определений не найдено (%2 строк): "
@@ -988,13 +1429,12 @@ QString testCommand(const QString &root)
     // ни package.json, ни Cargo.toml, а промах по каталогу сборки стоит шага.
     const QString buildDir = ctestDir(root);
     if (!buildDir.isEmpty()) {
-        return QStringLiteral("ctest --test-dir %1 --output-on-failure")
-            .arg(shellQuote(buildDir));
+        return QStringLiteral("ctest --test-dir %1 --output-on-failure").arg(shellQuote(buildDir));
     }
     // pytest: маркеры конфигурации или сам каталог tests/.
-    if (hasFile(root, QStringLiteral("pytest.ini")) || hasFile(root, QStringLiteral("tox.ini"))
-        || hasFile(root, QStringLiteral("conftest.py"))
-        || QFileInfo(root + QStringLiteral("/tests")).isDir()) {
+    if (hasFile(root, QStringLiteral("pytest.ini")) || hasFile(root, QStringLiteral("tox.ini")) ||
+        hasFile(root, QStringLiteral("conftest.py")) ||
+        QFileInfo(root + QStringLiteral("/tests")).isDir()) {
         return QStringLiteral("python3 -m pytest -q");
     }
     if (hasFile(root, QStringLiteral("package.json"))) {
@@ -1055,8 +1495,7 @@ Result applyServerEdits(const Context &context, const QVariantList &files)
 
         QFile input(filePath);
         if (!input.open(QIODevice::ReadOnly)) {
-            return failure(
-                QStringLiteral("не прочитался %1: %2").arg(listed, input.errorString()));
+            return failure(QStringLiteral("не прочитался %1: %2").arg(listed, input.errorString()));
         }
         const QByteArray raw = input.readAll();
         input.close();
@@ -1070,28 +1509,38 @@ Result applyServerEdits(const Context &context, const QVariantList &files)
         const QVariantList rawEdits = file.value(QStringLiteral("edits")).toList();
         for (const QVariant &rawEdit : rawEdits) {
             const QVariantMap edit = rawEdit.toMap();
-            const int start = offsetAtLspPosition(plan.text, edit.value(QStringLiteral("line")).toInt(),
-                                                  edit.value(QStringLiteral("character")).toInt());
-            const int end = offsetAtLspPosition(plan.text, edit.value(QStringLiteral("endLine")).toInt(),
-                                                edit.value(QStringLiteral("endCharacter")).toInt());
+            const int start =
+                offsetAtLspPosition(plan.text, edit.value(QStringLiteral("line")).toInt(),
+                                    edit.value(QStringLiteral("character")).toInt());
+            const int endLine = edit.value(QStringLiteral("endLine")).toInt();
+            const int endCharacter = edit.value(QStringLiteral("endCharacter")).toInt();
+            int end = offsetAtLspPosition(plan.text, endLine, endCharacter);
+            // Конец файла серверы кодируют по-разному: qmlls в
+            // textDocument/formatting ставит конец файла строкой сразу за
+            // последней (её номера в файле уже нет). Читаем такую позицию как
+            // конец файла — иначе форматирование QML не применилось бы вовсе
+            // («строка вне файла»). Выдумкой это не считается: позиция ровно на
+            // одну строку за последней, а не любые числа.
+            if (end < 0 && endCharacter == 0 && endLine == plan.text.count(QLatin1Char('\n')) + 1) {
+                end = plan.text.size();
+            }
             if (start < 0 || end < 0 || end < start) {
                 return failure(QStringLiteral("%1: правка сервера вне файла (строка %2) — "
                                               "текст на диске не совпал с тем, что знает сервер")
                                    .arg(plan.key)
                                    .arg(edit.value(QStringLiteral("line")).toInt() + 1));
             }
-            plan.edits.append(qMakePair(qMakePair(start, end),
-                                        edit.value(QStringLiteral("newText")).toString()));
+            plan.edits.append(
+                qMakePair(qMakePair(start, end), edit.value(QStringLiteral("newText")).toString()));
         }
         if (plan.edits.isEmpty())
             continue;
 
         // По возрастанию начала — так видно перекрытие, а применяем в обратном
         // порядке: правка не меняет координаты тех, что левее.
-        std::sort(plan.edits.begin(), plan.edits.end(),
-                  [](const auto &left, const auto &right) {
-                      return left.first.first < right.first.first;
-                  });
+        std::sort(plan.edits.begin(), plan.edits.end(), [](const auto &left, const auto &right) {
+            return left.first.first < right.first.first;
+        });
         for (int i = 1; i < plan.edits.size(); ++i) {
             if (plan.edits.at(i).first.first < plan.edits.at(i - 1).first.second) {
                 return failure(QStringLiteral("%1: правки сервера перекрываются — "
@@ -1101,8 +1550,7 @@ Result applyServerEdits(const Context &context, const QVariantList &files)
         }
         for (int i = plan.edits.size() - 1; i >= 0; --i) {
             const auto &edit = plan.edits.at(i);
-            plan.text.replace(edit.first.first, edit.first.second - edit.first.first,
-                              edit.second);
+            plan.text.replace(edit.first.first, edit.first.second - edit.first.first, edit.second);
         }
         plans.append(plan);
     }
@@ -1121,14 +1569,12 @@ Result applyServerEdits(const Context &context, const QVariantList &files)
         // файл, права существующего сохраняет сам.
         QSaveFile out(plan.filePath);
         if (!out.open(QIODevice::WriteOnly)) {
-            return failure(
-                QStringLiteral("не записался %1: %2").arg(plan.key, out.errorString()));
+            return failure(QStringLiteral("не записался %1: %2").arg(plan.key, out.errorString()));
         }
         if (out.write(bytes) != bytes.size())
             return failure(QStringLiteral("запись %1 прервалась").arg(plan.key));
         if (!out.commit())
-            return failure(
-                QStringLiteral("не записался %1: %2").arg(plan.key, out.errorString()));
+            return failure(QStringLiteral("не записался %1: %2").arg(plan.key, out.errorString()));
         totalEdits += int(plan.edits.size());
         written.append(QStringLiteral("%1 (%2)").arg(plan.key).arg(plan.edits.size()));
         // Своя запись — свежее чтение: отпечаток кладём в журнал, иначе
@@ -1160,7 +1606,7 @@ Result run(const Context &context, const QString &name, const QJsonObject &argum
             return failure(QStringLiteral("нет такого каталога: %1").arg(path));
         QStringList lines;
         const QFileInfoList entries = dir.entryInfoList(QDir::AllEntries | QDir::NoDotAndDotDot,
-                                                       QDir::DirsFirst | QDir::Name);
+                                                        QDir::DirsFirst | QDir::Name);
         for (const QFileInfo &info : entries) {
             if (lines.size() >= 200) {
                 lines.append(QStringLiteral("… список обрезан"));
@@ -1169,8 +1615,8 @@ Result run(const Context &context, const QString &name, const QJsonObject &argum
             lines.append(info.isDir() ? info.fileName() + QLatin1Char('/') : info.fileName());
         }
         Result result;
-        result.output = lines.isEmpty() ? QStringLiteral("каталог пуст")
-                                        : lines.join(QLatin1Char('\n'));
+        result.output =
+            lines.isEmpty() ? QStringLiteral("каталог пуст") : lines.join(QLatin1Char('\n'));
         return result;
     }
 
@@ -1196,8 +1642,7 @@ Result run(const Context &context, const QString &name, const QJsonObject &argum
         // строк само по себе не спасает — замер по проекту даёт медиану
         // 47 байт на строку и p90 74, а строки минифицированного файла бывают
         // в килобайты. Отказ лучше молчаливого обрезания.
-        if (!hasRange
-            && (all.size() > kReadWholeFileLimit || raw.size() > kToolClipLimit)) {
+        if (!hasRange && (all.size() > kReadWholeFileLimit || raw.size() > kToolClipLimit)) {
             return failure(QStringLiteral("файл %1 — %2 строк (%3 КБ): укажи "
                                           "start_line/end_line (или сначала file_skeleton)")
                                .arg(path)
@@ -1269,8 +1714,8 @@ Result run(const Context &context, const QString &name, const QJsonObject &argum
         if (lineCut)
             tail += QStringLiteral("\n… длинные строки обрезаны");
         Result result;
-        result.output = clipToBytes(head + QLatin1Char('\n') + numbered.join(QLatin1Char('\n')) + tail,
-                                    kToolClipLimit);
+        result.output = clipToBytes(
+            head + QLatin1Char('\n') + numbered.join(QLatin1Char('\n')) + tail, kToolClipLimit);
         // Журнал чтения ведёт контроллер: по нему правка без base_sha1 узнаёт,
         // что файл менялся после того, как модель его видела.
         result.stampPath = journalKey(context.root, filePath);
@@ -1325,15 +1770,13 @@ Result run(const Context &context, const QString &name, const QJsonObject &argum
         // пути, а не вторым обходом.
         const QString relativeDir = rootDir.relativeFilePath(dirPath);
         const ProjectIndex::Search found = ProjectIndex::search(
-            context.root, query,
-            relativeDir == QLatin1String(".") ? QString() : relativeDir, kSearchHits);
+            context.root, query, relativeDir == QLatin1String(".") ? QString() : relativeDir,
+            kSearchHits);
         QStringList hits;
         hits.reserve(found.matches.size() + 2);
         for (const ProjectIndex::Match &match : found.matches) {
-            hits.append(QStringLiteral("%1:%2: %3")
-                            .arg(match.file)
-                            .arg(match.line)
-                            .arg(match.text));
+            hits.append(
+                QStringLiteral("%1:%2: %3").arg(match.file).arg(match.line).arg(match.text));
         }
         Result result;
         if (hits.isEmpty()) {
@@ -1386,13 +1829,69 @@ Result run(const Context &context, const QString &name, const QJsonObject &argum
         file.close();
         QString updated = original.text;
 
-        // Пакет правок: [{find, replace, all}]. Нужен, потому что серия из
-        // десяти замен по одному вызову — десять шагов агента.
+        // Пакет правок: [{find, replace, all}] — серия из десяти замен по одному
+        // вызову — это десять шагов агента. Адрес у пакета один на всех: либо
+        // текст (find), либо структура (symbol, start_line/end_line). Смешать
+        // их значило бы считать вторую правку по координатам, съехавшим от
+        // первой.
         const QJsonArray edits = arguments.value(QStringLiteral("edits")).toArray();
+        const bool batch = !edits.isEmpty();
+        QVector<QJsonObject> items;
+        items.reserve(batch ? edits.size() : 1);
+        if (batch) {
+            for (const QJsonValue &value : edits)
+                items.append(value.toObject());
+        } else {
+            items.append(arguments);
+        }
+        bool anySymbol = false;
+        bool anyLines = false;
+        bool anyFind = false;
+        for (const QJsonObject &item : items) {
+            if (isSymbolEdit(item))
+                anySymbol = true;
+            else if (isLinesEdit(item))
+                anyLines = true;
+            else
+                anyFind = true;
+        }
+        if ((anySymbol || anyLines) && anyFind) {
+            return failure(QStringLiteral("в одном пакете смешаны адреса правок (find и "
+                                          "symbol/start_line): раздели их по вызовам; "
+                                          "файл не изменён"));
+        }
+        // Отказ правки — один текст на оба пути: пакет говорит, которая из них
+        // не прошла, одиночный вызов — что именно не так.
+        auto editFailure = [&](int index, const QString &error) {
+            return batch ? failure(QStringLiteral("правка %1 из %2 не применена: %3; "
+                                                  "файл не изменён")
+                                       .arg(index + 1)
+                                       .arg(items.size())
+                                       .arg(error))
+                         : failure(QStringLiteral("%1: %2").arg(error, path));
+        };
+
         int applied = 0;
-        if (!edits.isEmpty()) {
-            for (int i = 0; i < edits.size(); ++i) {
-                const QJsonObject edit = edits.at(i).toObject();
+        if (anySymbol || anyLines) {
+            // Границы считаются по исходному тексту, а замены идут от конца к
+            // началу: после первой правки и номера строк, и смещения съехали бы.
+            const QString ext = QFileInfo(filePath).suffix().toLower();
+            QVector<Splice> splices;
+            splices.reserve(items.size());
+            for (int i = 0; i < items.size(); ++i) {
+                Splice splice;
+                const QString error = structuralSplice(ext, original.text, items.at(i), &splice);
+                if (!error.isEmpty())
+                    return editFailure(i, error);
+                splices.append(splice);
+            }
+            const QString error = applySplices(&updated, splices);
+            if (!error.isEmpty())
+                return failure(QStringLiteral("%1; файл не изменён").arg(error));
+            applied = splices.size();
+        } else {
+            for (int i = 0; i < items.size(); ++i) {
+                const QJsonObject edit = items.at(i);
                 QString find = edit.value(QStringLiteral("find")).toString();
                 QString replace = edit.value(QStringLiteral("replace")).toString();
                 normalizeEol(&find);
@@ -1401,24 +1900,10 @@ Result run(const Context &context, const QString &name, const QJsonObject &argum
                                                 edit.value(QStringLiteral("all")).toBool(false));
                 if (!error.isEmpty()) {
                     // Ничего не пишем: половина пакета — это худший вид правки.
-                    return failure(QStringLiteral("правка %1 из %2 не применена: %3; "
-                                                  "файл не изменён")
-                                       .arg(i + 1)
-                                       .arg(edits.size())
-                                       .arg(error));
+                    return editFailure(i, error);
                 }
                 ++applied;
             }
-        } else {
-            QString find = arguments.value(QStringLiteral("find")).toString();
-            QString replace = arguments.value(QStringLiteral("replace")).toString();
-            normalizeEol(&find);
-            normalizeEol(&replace);
-            const QString error = applyEdit(&updated, find, replace,
-                                            arguments.value(QStringLiteral("all")).toBool(false));
-            if (!error.isEmpty())
-                return failure(QStringLiteral("%1: %2").arg(error, path));
-            applied = 1;
         }
 
         const QByteArray bytes = encode(updated, original.bom, original.crlf);
@@ -1443,6 +1928,11 @@ Result run(const Context &context, const QString &name, const QJsonObject &argum
                             .arg(path)
                             .arg(applied)
                             .arg(lineCount(original.text), lineCount(updated));
+        // Диф в ответе: модель видит, что именно легло на диск, и заметит, если
+        // попала не туда. Карточка вызова показывает то же без чтения файла.
+        const QString diff = changedDiff(original.text, updated);
+        if (!diff.isEmpty())
+            result.output += QLatin1Char('\n') + diff;
         if (!snapError.isEmpty()) {
             result.output += QStringLiteral("\nснимок прежней версии не сделан: %1 — "
                                             "откатить эту правку будет нечем")

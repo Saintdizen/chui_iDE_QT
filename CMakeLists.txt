@@ -17,6 +17,33 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTORCC ON)
 
+# Предупреждения компилятора для наших исходников. Грамматики tree-sitter
+# глушатся отдельно (-w): это мегабайты сгенерированного кода, и их шум
+# заслонял бы вывод сборки. Строгий набор держит в чистоте src/ и tests/:
+# замечено, что -Wall -Wextra в одиночку ловит и мёртвые функции, и
+# «// … \» в конце строки (такая строка склеивает следующий комментарий),
+# и поля структуры, забытые в агрегатном инициализаторе.
+option(CHUI_STRICT_WARNINGS "Строгий набор предупреждений компилятора" ON)
+add_library(chui_warnings INTERFACE)
+if(CHUI_STRICT_WARNINGS)
+    if(MSVC)
+        target_compile_options(chui_warnings INTERFACE /W4)
+    else()
+        target_compile_options(chui_warnings INTERFACE
+            -Wall
+            -Wextra
+            -Wpedantic
+            # Свои вызовы не должны молча терять результат: [[nodiscard]] и
+            # функции без побочных эффектов иначе правятся «на глаз».
+            -Wunused
+            -Wmissing-field-initializers
+            # Многострочный комментарий через «\» в конце строки — невидимая
+            # ошибка: следующий // оказывается внутри предыдущего.
+            -Wcomment
+        )
+    endif()
+endif()
+
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)
 endif()
@@ -42,7 +69,7 @@ add_library(chui_skeleton STATIC
     src/ai/Skeleton.h
     src/ai/Skeleton.cpp
 )
-target_link_libraries(chui_skeleton PUBLIC Qt6::Core)
+target_link_libraries(chui_skeleton PUBLIC Qt6::Core PRIVATE chui_warnings)
 target_include_directories(chui_skeleton PUBLIC src)
 
 if(CHUI_WITH_TREE_SITTER)
@@ -177,7 +204,7 @@ add_library(chui_ast STATIC
     src/ast/AstTokens.cpp
     src/ast/TsLanguages.h
 )
-target_link_libraries(chui_ast PUBLIC Qt6::Core)
+target_link_libraries(chui_ast PUBLIC Qt6::Core PRIVATE chui_warnings)
 target_include_directories(chui_ast PUBLIC src)
 if(CHUI_WITH_TREE_SITTER)
     target_compile_definitions(chui_ast PRIVATE CHUI_HAVE_TREE_SITTER=1)
@@ -297,6 +324,8 @@ target_link_libraries(chui_ide PRIVATE
     chui_skeleton
     # Роли слов для подсветки: дерево разбора tree-sitter.
     chui_ast
+    # -Wall -Wextra для src/: см. option(CHUI_STRICT_WARNINGS) выше.
+    chui_warnings
 )
 
 if(TARGET Qt6::Test)
@@ -352,6 +381,30 @@ set_target_properties(chui_ide PROPERTIES
     WIN32_EXECUTABLE TRUE
     MACOSX_BUNDLE TRUE
 )
+
+# Копии qml/ в каталоге модуля (build/ChuiIde/qml) делает сам Qt: сгенерированный
+# qmldir ссылается на файлы относительно каталога модуля («Main 1.0
+# qml/Main.qml»), поэтому qt_add_qml_module держит правило «Copying chui_ide
+# qml sources into build dir». Они нужны и сборке (qmlimportscanner,
+# qmlcachegen читают модуль через qmldir), и линту: без копий qmllint не
+# разрешает ни типы модуля, ни свойства Theme — сотни ложных [import] и
+# [missing-property].
+#
+# Своё зеркало (rm -rf + copy_directory, было здесь раньше) оказалось лишним и
+# вредным: ninja запускал его одновременно с копированием и импорт-сканером, и
+# на каждой правке QML сборка падала с «Cannot open input file .../ChuiIde/
+# qml/X.qml» — файл удаляли на середине чтения. Чего Qt не делает — не убирает
+# мусор от удалённых из qml/ файлов (AiSettingsSheet.qml линтовался как живой);
+# это снимаем на конфигурации, когда список файлов модуля всё равно перечитан.
+file(GLOB _chui_qml_copied
+     RELATIVE ${CMAKE_CURRENT_BINARY_DIR}/ChuiIde/qml
+     ${CMAKE_CURRENT_BINARY_DIR}/ChuiIde/qml/*.qml)
+foreach(_chui_qml_file IN LISTS _chui_qml_copied)
+    if(NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/qml/${_chui_qml_file})
+        message(STATUS "qml/: убираю из каталога модуля ${_chui_qml_file}")
+        file(REMOVE ${CMAKE_CURRENT_BINARY_DIR}/ChuiIde/qml/${_chui_qml_file})
+    endif()
+endforeach()
 
 install(TARGETS chui_ide
     BUNDLE DESTINATION .

@@ -1,3 +1,5 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
@@ -126,7 +128,7 @@ Island {
             HeaderButton {
                 visible: panel.pythonTools
                 label: qsTr("Формат")
-                tip: qsTr("ruff format по активному файлу")
+                tip: qsTr("Форматировать файл (Shift+Alt+F): .py — ruff, остальное — сервер")
                 enabledButton: !panel.running
                 onClicked: if (panel.controller) panel.controller.formatActive()
             }

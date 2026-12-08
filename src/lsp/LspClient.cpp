@@ -706,6 +706,27 @@ QString codeActionKey(const QString &path, int line, int character)
            QString::number(character);
 }
 
+// Имя команды действия. В ответе textDocument/codeAction допустимы две формы:
+// CodeAction (edit/data и вложенная command-объект) и простой Command
+// {title, command-строка, arguments} — так clangd отдаёт свои твики. Обе формы
+// надо понимать: иначе правка попадает в список без единого способа её
+// применить.
+QString codeActionCommandName(const QJsonObject &action)
+{
+    const QJsonValue command = action.value(QStringLiteral("command"));
+    if (command.isString())
+        return command.toString();
+    return command.toObject().value(QStringLiteral("command")).toString();
+}
+
+QJsonValue codeActionCommandArguments(const QJsonObject &action)
+{
+    const QJsonValue command = action.value(QStringLiteral("command"));
+    if (command.isString())
+        return action.value(QStringLiteral("arguments"));
+    return command.toObject().value(QStringLiteral("arguments"));
+}
+
 // CodeAction[] → [{index, title, kind, preferred, disabled, hasEdit, command}].
 // index — с 1: по нему применяют действие. disabled — причина, если сервер
 // объявил действие недоступным (disabled.reason). hasEdit — правки пришли
@@ -724,7 +745,6 @@ QVariantList codeActionsFrom(const QJsonArray &entries, QVector<QJsonObject> *ac
         if (actions)
             actions->append(action);
         const QJsonValue disabled = action.value(QStringLiteral("disabled"));
-        const QJsonObject command = action.value(QStringLiteral("command")).toObject();
         out.append(QVariantMap{
             {QStringLiteral("index"), index},
             {QStringLiteral("title"), title},
@@ -734,7 +754,7 @@ QVariantList codeActionsFrom(const QJsonArray &entries, QVector<QJsonObject> *ac
              disabled.isObject() ? disabled.toObject().value(QStringLiteral("reason")).toString()
                                  : QString()},
             {QStringLiteral("hasEdit"), action.contains(QStringLiteral("edit"))},
-            {QStringLiteral("command"), command.value(QStringLiteral("command")).toString()},
+            {QStringLiteral("command"), codeActionCommandName(action)},
         });
     }
     return out;
@@ -786,6 +806,7 @@ bool LspClient::start(const ServerConfig &config, const QString &rootPath)
     m_inlayHintProvider = false;
     m_renameProvider = false;
     m_rangeFormattingProvider = false;
+    m_formattingProvider = false;
     m_documentText.clear();
     m_tokenData.clear();
     m_tokenResultIds.clear();
@@ -1291,6 +1312,28 @@ void LspClient::requestRangeFormatting(const QString &path, int startLine, int s
     sendRequest(method, params, id);
 }
 
+void LspClient::requestFormatting(const QString &path)
+{
+    if (!m_ready || !m_formattingProvider || path.isEmpty() || !m_versions.contains(path))
+        return;
+    QJsonObject textDocument;
+    textDocument.insert(QStringLiteral("uri"), QUrl::fromLocalFile(path).toString());
+    // options обязательны по протоколу; те же, что у диапазонного запроса.
+    QJsonObject options;
+    options.insert(QStringLiteral("tabSize"), 4);
+    options.insert(QStringLiteral("insertSpaces"), true);
+    QJsonObject params;
+    params.insert(QStringLiteral("textDocument"), textDocument);
+    params.insert(QStringLiteral("options"), options);
+
+    const int id = m_nextId++;
+    const QString method = QStringLiteral("textDocument/formatting");
+    m_requests.insert(id, method);
+    m_requestPaths.insert(id, path);
+    m_requestVersions.insert(id, m_versions.value(path));
+    sendRequest(method, params, id);
+}
+
 void LspClient::requestDiagnostics(const QString &path)
 {
     if (!m_ready || !m_pullDiagnostics || path.isEmpty() || !m_versions.contains(path))
@@ -1325,19 +1368,42 @@ void LspClient::requestCodeActions(const QString &path, int line, int character,
         return;
     QJsonObject textDocument;
     textDocument.insert(QStringLiteral("uri"), QUrl::fromLocalFile(path).toString());
-    // Спрашиваем про точку, а range обязателен: пустой диапазон в позиции — так
-    // сервер понимает «правки для места под курсором».
     QJsonObject position;
     position.insert(QStringLiteral("line"), qMax(0, line));
     position.insert(QStringLiteral("character"), qMax(0, character));
+    // range обязателен, и точка в позиции — не то же самое, что диапазон:
+    // clangd 18.1.3 на пустой диапазон отвечает пустым списком даже с
+    // диагностикой в контексте (проверено живьём), а с диапазоном диагностики —
+    // списком правок. Поэтому берём диапазон диагностики: сначала ту, что
+    // накрывает позицию, иначе первую присланную.
     QJsonObject range;
     range.insert(QStringLiteral("start"), position);
     range.insert(QStringLiteral("end"), position);
     QJsonArray items;
     for (const QVariant &entry : diagnostics) {
         const QVariantMap map = entry.toMap();
-        if (!map.isEmpty())
-            items.append(QJsonObject::fromVariantMap(map));
+        if (map.isEmpty())
+            continue;
+        const QJsonObject item = QJsonObject::fromVariantMap(map);
+        items.append(item);
+        const QJsonObject diagnosticRange = item.value(QStringLiteral("range")).toObject();
+        const int startLine = diagnosticRange.value(QStringLiteral("start"))
+                                  .toObject()
+                                  .value(QStringLiteral("line"))
+                                  .toInt(-1);
+        const int endLine = diagnosticRange.value(QStringLiteral("end"))
+                                .toObject()
+                                .value(QStringLiteral("line"))
+                                .toInt(-1);
+        if (startLine < 0 || endLine < 0)
+            continue;
+        // Первая подходящая — сразу в range; следующая может только заменить
+        // ту, что взята «на всякий случай» (позиция в неё не попала).
+        const bool covers = line >= startLine && line <= endLine;
+        if (covers || range.value(QStringLiteral("start")).toObject() == position)
+            range = diagnosticRange;
+        if (covers)
+            break;
     }
     // triggerKind 1 (Invoked): спросили руками, а не после набора символа.
     QJsonObject context;
@@ -1412,12 +1478,11 @@ void LspClient::sendCodeActionEdit(const QString &path, int line, int character,
     }
 
     // executeCommand: часть серверов правит файлы командой, а не edit-ом.
-    const QJsonObject command = action.value(QStringLiteral("command")).toObject();
-    const QString name = command.value(QStringLiteral("command")).toString();
+    const QString name = codeActionCommandName(action);
     if (!name.isEmpty()) {
         QJsonObject params;
         params.insert(QStringLiteral("command"), name);
-        params.insert(QStringLiteral("arguments"), command.value(QStringLiteral("arguments")));
+        params.insert(QStringLiteral("arguments"), codeActionCommandArguments(action));
         const int id = m_nextId++;
         const QString method = QStringLiteral("workspace/executeCommand");
         m_requests.insert(id, method);
@@ -1734,6 +1799,8 @@ void LspClient::handleResponse(const QJsonObject &response)
         handleRenameResponse(id, resultValue);
     } else if (method == QLatin1String("textDocument/rangeFormatting")) {
         handleRangeFormattingResponse(id, resultValue);
+    } else if (method == QLatin1String("textDocument/formatting")) {
+        handleFormattingResponse(id, resultValue);
     } else if (method == QLatin1String("textDocument/codeAction")) {
         handleCodeActionsResponse(id, resultValue);
     } else if (method == QLatin1String("textDocument/prepareCallHierarchy")) {
@@ -1813,6 +1880,10 @@ void LspClient::handleInitializeResult(const QJsonObject &result)
     m_renameProvider = providerEnabled(capabilities.value(QStringLiteral("renameProvider")));
     m_rangeFormattingProvider = providerEnabled(
         capabilities.value(QStringLiteral("documentRangeFormattingProvider")));
+    // Форматирование всего файла: отдельный признак от диапазонного — сервер
+    // вправе уметь одно и не уметь другого.
+    m_formattingProvider =
+        providerEnabled(capabilities.value(QStringLiteral("documentFormattingProvider")));
     // Быстрые правки: provider — bool или объект с resolveProvider (у clangd
     // объект: правки приходят сразу с edit, resolve нужен чужим серверам).
     const QJsonValue codeAction = capabilities.value(QStringLiteral("codeActionProvider"));
@@ -2212,6 +2283,19 @@ void LspClient::handleRangeFormattingResponse(int id, const QJsonValue &result)
     const QVariantList edits =
         result.isArray() ? textEditsFrom(result.toArray()) : QVariantList{};
     emit rangeFormattingResult(path, edits);
+}
+
+void LspClient::handleFormattingResponse(int id, const QJsonValue &result)
+{
+    const QString path = m_requestPaths.take(id);
+    const bool fresh = responseIsFresh(id, path);
+    m_requestVersions.remove(id);
+    if (path.isEmpty() || !fresh)
+        return;
+    // null — сервер нечего менять (файл уже выровнен): это не ошибка.
+    const QVariantList edits =
+        result.isArray() ? textEditsFrom(result.toArray()) : QVariantList{};
+    emit formattingResult(path, edits);
 }
 
 void LspClient::handleCodeActionsResponse(int id, const QJsonValue &result)

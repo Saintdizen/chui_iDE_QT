@@ -135,6 +135,12 @@ public:
     void requestRangeFormatting(const QString &path, int startLine, int startCharacter,
                                 int endLine, int endCharacter);
     bool supportsRangeFormatting(const QString &path);
+    // Форматирование всего файла средствами сервера
+    // (documentFormattingProvider). Нужно команде «Форматировать файл» для
+    // языков без своего инструмента (у Python это ruff). Документ должен быть
+    // открыт (см. prepareDocument); ответ — сигналом formatting().
+    void requestFormatting(const QString &path);
+    bool supportsFormatting(const QString &path);
     // Быстрые правки к диагностике. Список — сигналом codeActions(), применение
     // действия по номеру — requestApplyCodeAction(), результат — сигналом
     // codeActionEdit(). diagnostics — те строки диагностики, что относятся к
@@ -207,6 +213,8 @@ signals:
     void rename(const QString &path, int line, int character, const QVariantMap &edit);
     // Форматирование диапазона: [{line, character, endLine, endCharacter, newText}].
     void rangeFormatting(const QString &path, const QVariantList &edits);
+    // Форматирование всего файла — те же правки, только их бывает много.
+    void formatting(const QString &path, const QVariantList &edits);
     // Быстрые правки: [{index, title, kind, preferred, disabled, hasEdit, command}]
     // (см. LspClient::codeActionsResult).
     void codeActions(const QString &path, int line, int character, const QVariantList &actions);

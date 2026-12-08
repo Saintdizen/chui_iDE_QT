@@ -1,3 +1,5 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls
 import ChuiIde
@@ -1087,11 +1089,13 @@ CodeEditorItem {
             ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
             delegate: Rectangle {
+                id: completionRow
                 required property var modelData
                 required property int index
                 width: ListView.view ? ListView.view.width : 0
                 height: completionPopup.rowHeight
-                color: index === root.completionIndex ? Theme.selection : "transparent"
+                color: completionRow.index === root.completionIndex ? Theme.selection
+                                                                    : "transparent"
 
                 Text {
                     id: kindMark
@@ -1099,7 +1103,7 @@ CodeEditorItem {
                     anchors.leftMargin: 4
                     anchors.verticalCenter: parent.verticalCenter
                     text: "●"
-                    color: root.completionColor(modelData.kindName)
+                    color: root.completionColor(completionRow.modelData.kindName)
                     font.pixelSize: 9
                 }
 
@@ -1109,7 +1113,7 @@ CodeEditorItem {
                     anchors.right: kindDetail.left
                     anchors.rightMargin: 6
                     anchors.verticalCenter: parent.verticalCenter
-                    text: modelData.label
+                    text: completionRow.modelData.label
                     color: Theme.text
                     font.family: view.font.family
                     font.pixelSize: view.font.pixelSize - 1
@@ -1122,7 +1126,7 @@ CodeEditorItem {
                     anchors.rightMargin: 4
                     anchors.verticalCenter: parent.verticalCenter
                     width: Math.min(implicitWidth, parent.width * 0.45)
-                    text: modelData.detail || ""
+                    text: completionRow.modelData.detail || ""
                     color: Theme.textDim
                     font.family: view.font.family
                     font.pixelSize: view.font.pixelSize - 2
@@ -1135,7 +1139,7 @@ CodeEditorItem {
                 MouseArea {
                     anchors.fill: parent
                     onClicked: {
-                        root.completionIndex = index
+                        root.completionIndex = completionRow.index
                         root.acceptCompletion()
                     }
                 }
@@ -1151,29 +1155,31 @@ CodeEditorItem {
         model: root.inlayHints
 
         delegate: Rectangle {
+            id: inlayHint
             required property var modelData
             // Координаты — в content-координатах TextEdit; положение в root —
             // минус прокрутка Flickable.
             readonly property var place: view.positionToRectangle(
-                root.offsetAt(modelData.line, modelData.character))
+                root.offsetAt(inlayHint.modelData.line, inlayHint.modelData.character))
             visible: place.height > 0 && place.y + place.height > fl.contentY
                      && place.y < fl.contentY + fl.height
-            x: place.x - fl.contentX + (modelData.paddingLeft ? 3 : 0)
+            x: place.x - fl.contentX + (inlayHint.modelData.paddingLeft ? 3 : 0)
             y: place.y - fl.contentY
             width: inlayLabel.implicitWidth + 6
             height: inlayLabel.implicitHeight + 2
             radius: Theme.radiusSmall
             // Тип и параметр разными цветами: типы — постоянный шум, имена
             // параметров — подсказка при чтении вызова.
-            color: modelData.kindName === "parameter" ? Theme.hover : Theme.control
+            color: inlayHint.modelData.kindName === "parameter" ? Theme.hover : Theme.control
             opacity: 0.9
             z: 5
 
             Text {
                 id: inlayLabel
                 anchors.centerIn: parent
-                text: modelData.label
-                color: modelData.kindName === "parameter" ? Theme.textSecondary : Theme.textDim
+                text: inlayHint.modelData.label
+                color: inlayHint.modelData.kindName === "parameter" ? Theme.textSecondary
+                                                                    : Theme.textDim
                 font.family: Theme.monoFont
                 font.pixelSize: view.font.pixelSize - 2
             }

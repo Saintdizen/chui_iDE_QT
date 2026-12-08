@@ -1,3 +1,5 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls
 
@@ -87,6 +89,7 @@ Column {
         model: table.rows
 
         delegate: Item {
+            id: tableRow
             required property var modelData
             required property int index
 
@@ -100,7 +103,7 @@ Column {
 
                 Repeater {
                     objectName: "tableCells"
-                    model: modelData
+                    model: tableRow.modelData
 
                     delegate: Label {
                         required property var modelData

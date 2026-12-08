@@ -1,5 +1,6 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
-import QtQuick.Controls
 import ChuiIde
 
 // Контекстное меню поля ввода в стиле приложения. Заменяет штатное
@@ -14,7 +15,9 @@ import ChuiIde
 // Подключается присоединённым свойством поля:
 //     ContextMenu.menu: AppTextContextMenu { editor: field }
 AppMenu {
-    id: menu
+    // Имя id — contextMenu: id menu затенял одноимённое свойство попапа
+    // (qmllint: id-shadows-member).
+    id: contextMenu
 
     // Поле, для которого открыто меню: TextField, TextArea или TextInput.
     // Свойства и методы буфера у них общие, поэтому тип не уточняем.
@@ -24,48 +27,48 @@ AppMenu {
 
     AppMenuItem {
         text: qsTr("Отменить")
-        enabled: menu.editor && menu.editor.canUndo
-        onTriggered: menu.editor.undo()
+        enabled: contextMenu.editor && contextMenu.editor.canUndo
+        onTriggered: contextMenu.editor.undo()
     }
 
     AppMenuItem {
         text: qsTr("Повторить")
-        enabled: menu.editor && menu.editor.canRedo
-        onTriggered: menu.editor.redo()
+        enabled: contextMenu.editor && contextMenu.editor.canRedo
+        onTriggered: contextMenu.editor.redo()
     }
 
     AppMenuSeparator {}
 
     AppMenuItem {
         text: qsTr("Вырезать")
-        enabled: menu.hasSelection
-        onTriggered: menu.editor.cut()
+        enabled: contextMenu.hasSelection
+        onTriggered: contextMenu.editor.cut()
     }
 
     AppMenuItem {
         text: qsTr("Копировать")
-        enabled: menu.hasSelection
-        onTriggered: menu.editor.copy()
+        enabled: contextMenu.hasSelection
+        onTriggered: contextMenu.editor.copy()
     }
 
     AppMenuItem {
         text: qsTr("Вставить")
-        enabled: menu.editor && menu.editor.canPaste
-        onTriggered: menu.editor.paste()
+        enabled: contextMenu.editor && contextMenu.editor.canPaste
+        onTriggered: contextMenu.editor.paste()
     }
 
     AppMenuItem {
         text: qsTr("Удалить")
-        enabled: menu.hasSelection
-        onTriggered: menu.editor.remove(menu.editor.selectionStart,
-                                        menu.editor.selectionEnd)
+        enabled: contextMenu.hasSelection
+        onTriggered: contextMenu.editor.remove(contextMenu.editor.selectionStart,
+                                        contextMenu.editor.selectionEnd)
     }
 
     AppMenuSeparator {}
 
     AppMenuItem {
         text: qsTr("Выделить всё")
-        enabled: menu.editor && menu.editor.length > 0
-        onTriggered: menu.editor.selectAll()
+        enabled: contextMenu.editor && contextMenu.editor.length > 0
+        onTriggered: contextMenu.editor.selectAll()
     }
 }

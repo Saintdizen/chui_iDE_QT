@@ -2,7 +2,26 @@
 
 #include <QJsonArray>
 
+#include <initializer_list>
+
 namespace {
+
+// Есть ли в перечислении возможностей один из токенов. Пустой массив (или его
+// отсутствие) — молчание сервера, а не «не умеет»: вызывающий сам решает, что
+// считать ответом, и выставляет known только на непустом списке.
+bool listed(const QJsonArray &list, std::initializer_list<const char *> tokens)
+{
+    for (const QJsonValue &value : list) {
+        const QString item = value.toString().trimmed().toLower();
+        if (item.isEmpty())
+            continue;
+        for (const char *token : tokens) {
+            if (item == QLatin1String(token))
+                return true;
+        }
+    }
+    return false;
+}
 
 // Понимает ли модель изображения по одной из возможностей-массивов.
 // known выставляется в true, если сервер вообще что-то сказал: пустой массив
@@ -21,21 +40,54 @@ bool imageSupport(const QJsonObject &model, bool *known)
         if (list.isEmpty())
             continue;
         *known = true;
-        for (const QJsonValue &value : list) {
-            const QString item = value.toString().trimmed().toLower();
-            if (item == QLatin1String("image") || item == QLatin1String("images")
-                || item == QLatin1String("vision"))
-                return true;
+        if (listed(list, {"image", "images", "vision"}))
+            return true;
+    }
+    return false;
+}
+
+// Думает ли модель. Перечисление возможностей — это ответ (и «нет» в нём тоже
+// ответ: qwen3 без thinking в capabilities обычная модель), отсутствие списка —
+// молчание, и тогда признак берётся из имени (AiSettings::isReasoningModel).
+bool thinkingSupport(const QJsonObject &model, bool *known)
+{
+    const QJsonArray lists[] = {
+        // Ollama и совместимые обёртки: capabilities: ["completion", "thinking"].
+        model.value(QStringLiteral("capabilities")).toArray(),
+        // OpenRouter: supported_parameters с «reasoning» у думающих моделей.
+        model.value(QStringLiteral("supported_parameters")).toArray(),
+        model.value(QStringLiteral("features")).toArray(),
+    };
+
+    for (const QJsonArray &list : lists) {
+        if (list.isEmpty())
+            continue;
+        *known = true;
+        if (listed(list, {"thinking", "reasoning", "reasoning_content", "reasoning_effort",
+                          "include_reasoning"}))
+            return true;
+    }
+
+    // Флаг вместо перечисления: сервер ответил прямо. Объект вместо true —
+    // тоже ответ: сервер описал настройки размышлений, значит поддержка есть.
+    for (const char *key : {"reasoning", "thinking", "supports_reasoning", "supports_thinking"}) {
+        const QJsonValue value = model.value(QLatin1String(key));
+        if (value.isBool()) {
+            *known = true;
+            return value.toBool();
+        }
+        if (value.isObject() && !value.toObject().isEmpty()) {
+            *known = true;
+            return true;
         }
     }
     return false;
 }
 
-} // namespace
-
-namespace ModelCaps {
-
-QHash<QString, bool> visionModels(const QJsonObject &modelsReply)
+// Общий обход списка: check отвечает про одну модель и выставляет known.
+// В карту попадают только те модели, про которые сервер сказал явно.
+template <typename Check>
+QHash<QString, bool> capsByModel(const QJsonObject &modelsReply, Check check)
 {
     QHash<QString, bool> result;
     const QJsonArray models = modelsReply.value(QStringLiteral("data")).toArray();
@@ -45,11 +97,25 @@ QHash<QString, bool> visionModels(const QJsonObject &modelsReply)
         if (id.isEmpty())
             continue;
         bool known = false;
-        const bool images = imageSupport(model, &known);
+        const bool yes = check(model, &known);
         if (known)
-            result.insert(id, images);
+            result.insert(id, yes);
     }
     return result;
+}
+
+} // namespace
+
+namespace ModelCaps {
+
+QHash<QString, bool> visionModels(const QJsonObject &modelsReply)
+{
+    return capsByModel(modelsReply, imageSupport);
+}
+
+QHash<QString, bool> thinkingModels(const QJsonObject &modelsReply)
+{
+    return capsByModel(modelsReply, thinkingSupport);
 }
 
 } // namespace ModelCaps

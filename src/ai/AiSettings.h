@@ -4,6 +4,7 @@
 // Лежат в отдельном ini (QStandardPaths::AppConfigLocation/ai.ini), а не в
 // репозитории: ключ доступа — секрет, поэтому файл пишется с правами 0600.
 // Окружение остаётся запасным путём: env важнее файла только если файл пуст.
+#include <QHash>
 #include <QString>
 #include <QStringList>
 
@@ -57,7 +58,12 @@ struct AiSettings
     // Запасной список на случай, если /models спросить не удалось.
     static QStringList knownModels();
     static bool isReasoningModel(const QString &name);
+    // То же правило, но ответ /models главнее имени: caps — id -> думает ли
+    // (см. ModelCaps::thinkingModels). Нет записи в карте — сервер промолчал,
+    // и решает имя.
+    static bool isReasoningModel(const QString &name, const QHash<QString, bool> &caps);
     static bool supportsReasoning(const QStringList &known = knownModels());
+    static bool supportsReasoning(const QStringList &known, const QHash<QString, bool> &caps);
 
 
     static QString filePath();
@@ -67,8 +73,12 @@ struct AiSettings
     static AiSettings fromEnvironment();
 
     bool reasoning() const { return isReasoningModel(model); }
+    // Признак «думает» с поправкой на ответ сервера (/models).
+    bool reasoning(const QHash<QString, bool> &caps) const { return isReasoningModel(model, caps); }
     // true — переключили модель на подходящую; false — в known такой нет.
-    bool setReasoning(bool on, const QStringList &known = knownModels());
+    // caps — то, что сервер сказал о моделях (пусто — правило по имени).
+    bool setReasoning(bool on, const QStringList &known = knownModels(),
+                      const QHash<QString, bool> &caps = QHash<QString, bool>());
 
     // Своя база (Ollama, llama.cpp, прокси) — ключ не обязателен.
     bool isCustomBase() const { return baseUrl != QLatin1String(kDefaultBaseUrl); }

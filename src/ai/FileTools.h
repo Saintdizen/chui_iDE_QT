@@ -26,7 +26,10 @@ struct Context
     // модель видела. Нужен, потому что base_sha1 передаёт только модель: файл,
     // изменённый после чтения командой (run_command, git checkout, скрипт),
     // иначе правился бы молча — сверка с журналом ловит это и без отпечатка.
-    QHash<QString, QString> readStamps;
+    // {} не для красоты: с явным инициализатором агрегат Context{root, access}
+    // остаётся полным, и -Wmissing-field-initializers (const-объекты в тестах)
+    // не считает журнал забытым полем.
+    QHash<QString, QString> readStamps{};
 };
 
 struct Result

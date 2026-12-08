@@ -18,6 +18,7 @@
 
 class LspManager;
 class QFileSystemWatcher;
+class QTimer;
 
 // ApplicationController — фасад приложения для QML: вкладки документов, модель
 // дерева проекта, активный документ.
@@ -103,6 +104,10 @@ public:
     // Тесты: путь пустой — весь проект (pytest сам найдёт tests/ и pyproject).
     Q_INVOKABLE void runTests(const QString &path = QString());
     Q_INVOKABLE void lintActive();
+    // «Форматировать файл» (пункт меню «Правка», Shift+Alt+F): у Python — ruff,
+    // как и раньше; у прочих языков — `textDocument/formatting` языкового
+    // сервера (у clangd — clang-format, у qmlls — qmllintfmt). Правки сервера
+    // пишутся в файл, открытая вкладка перечитывается.
     Q_INVOKABLE void formatActive();
     Q_INVOKABLE void stopPython();
     // --- Node: запуск активного/указанного js-файла через node ---
@@ -256,6 +261,10 @@ private:
                            const QVariantList &actions);
     void finishCodeActionEdit(const QString &path, int line, int character,
                               const QVariantMap &edit);
+    // Ответ сервера на textDocument/formatting: правки — тем же путём, что у
+    // переименования и быстрых правок. Чужой ответ (тем же сигналом по языку
+    // может ответить кто угодно) отсеивается по m_formatPath.
+    void finishFormatting(const QString &path, const QVariantList &edits);
     // Перечитать открытые вкладки после правки сервера: буфер, индекс проекта
     // и версия документа у сервера иначе разошлись бы с файлом.
     void reloadAfterServerEdit(const QStringList &paths);
@@ -298,4 +307,9 @@ private:
     QString m_codeActionPath;
     int m_codeActionLine = 0;
     int m_codeActionCharacter = 0;
+    // Форматирование всего файла сервером: путь, по которому ждём ответ, и
+    // сторож: молчащий сервер (объявил и не ответил) не должен оставлять
+    // команду «в работе» навсегда.
+    QString m_formatPath;
+    QTimer *m_formatTimer = nullptr;
 };

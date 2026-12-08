@@ -89,6 +89,10 @@ public:
     bool supportsInlayHints() const { return m_inlayHintProvider; }
     bool supportsRename() const { return m_renameProvider; }
     bool supportsRangeFormatting() const { return m_rangeFormattingProvider; }
+    // Форматирование всего файла (documentFormattingProvider). Отдельный
+    // признак: сервер вправе уметь диапазон и не уметь файл целиком, и
+    // наоборот — у clangd есть оба, у части серверов только файл.
+    bool supportsFormatting() const { return m_formattingProvider; }
     // Быстрые правки к диагностике. Без объявленного codeActionProvider запрос
     // ушёл бы в пустоту, а агент принял бы молчание за «правок нет».
     bool supportsCodeActions() const { return m_codeActionProvider; }
@@ -175,6 +179,10 @@ public:
     void requestRangeFormatting(const QString &path, int startLine,
                                 int startCharacter, int endLine,
                                 int endCharacter);
+    // Форматирование всего файла: textDocument/formatting. Диапазон не нужен —
+    // нужен открытый документ (см. LspManager::prepareDocument). Ответ —
+    // сигналом formattingResult, правки в том же виде, что у диапазона.
+    void requestFormatting(const QString &path);
     // Быстрые правки: что сервер предлагает в этой позиции (добавить #include,
     // Q_OBJECT, импорт). diagnostics — те строки панели «Проблемы», что
     // относятся к позиции: по ним сервер и выбирает действия. Ответ — сигналом
@@ -271,6 +279,9 @@ signals:
     // Форматирование диапазона: [{line, character, endLine, endCharacter,
     // newText}].
     void rangeFormattingResult(const QString &path, const QVariantList &edits);
+    // Форматирование всего файла — те же правки, что у диапазона, но их может
+    // быть много: сервер выравнивает файл целиком.
+    void formattingResult(const QString &path, const QVariantList &edits);
     // Быстрые правки: [{index, title, kind, preferred, disabled, hasEdit,
     // command}]. index — с 1, его же ждёт requestApplyCodeAction. disabled —
     // причина, по которой сервер действие не даёт; пусто — доступно. Пустой
@@ -326,6 +337,7 @@ signals:
     void handlePrepareRenameResponse(int id, const QJsonValue &result);
     void handleRenameResponse(int id, const QJsonValue &result);
     void handleRangeFormattingResponse(int id, const QJsonValue &result);
+    void handleFormattingResponse(int id, const QJsonValue &result);
     void handleCodeActionsResponse(int id, const QJsonValue &result);
     void handleCallHierarchyPrepareResponse(int id, const QJsonValue &result);
     // Разбор incomingCalls и outgoingCalls: поля ответа одни и те же, разница
@@ -399,6 +411,7 @@ signals:
     bool m_inlayHintProvider = false;
     bool m_renameProvider = false;
     bool m_rangeFormattingProvider = false;
+    bool m_formattingProvider = false;
     bool m_codeActionProvider = false;
     // codeActionProvider.resolveProvider: сервер доскажет edit по запросу
     // codeAction/resolve (у clangd edit приходит сразу, у части серверов —

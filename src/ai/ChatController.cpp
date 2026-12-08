@@ -51,7 +51,8 @@ constexpr int kContextLimit = 20000;
 QString effortResetNote()
 {
     return QStringLiteral("уровень размышлений сброшен: выбранная модель не думает — "
-                          "включите модель с «reason»/«think» в имени.");
+                          "включите думающую: «reason»/«think» в имени или поддержка "
+                          "reasoning у провайдера.");
 }
 constexpr int kHistoryLimit = 20;
 // Сжатие контекста (см. ChatController::compactContext). Сводка — не ответ
@@ -648,7 +649,7 @@ void ChatController::setModelName(const QString &model)
     // Ручной выбор быстрой модели — это и есть та модель, в которую вернёт
     // снятие уровня: запоминаем её до того, как normalizeEffortForModel
     // погасит сам уровень (см. AiSettings::setReasoning).
-    if (!m_settings.reasoning())
+    if (!reasoning())
         m_settings.prevModel = trimmed;
     normalizeEffortForModel();
     m_settings.save();
@@ -672,13 +673,17 @@ QStringList ChatController::modelIds() const
 
 bool ChatController::reasoningAvailable() const
 {
-    return AiSettings::supportsReasoning(modelIds());
+    for (const QString &id : modelIds()) {
+        if (isReasoningModel(id))
+            return true;
+    }
+    return false;
 }
 
 QString ChatController::reasoningModel() const
 {
     for (const QString &id : modelIds()) {
-        if (AiSettings::isReasoningModel(id))
+        if (isReasoningModel(id))
             return id;
     }
     return QString();
@@ -686,21 +691,27 @@ QString ChatController::reasoningModel() const
 
 // Правило «модель думает» отдаётся в QML: шторка и значки композера раньше
 // держали свои регулярки и расходились с C++ (o3-mini: галочка включала,
-// пилюля гасла). Теперь источник один — AiSettings::isReasoningModel.
+// пилюля гасла). Источник один: ответ /models (ModelCaps::thinkingModels),
+// а имя — запасной путь для серверов, которые в списке отдают одни id
+// (DeepSeek, Ollama): qwen3:8b думает без «reason» в имени, а «…-pro»
+// у чужого провайдера может быть обычной моделью.
 bool ChatController::isReasoningModel(const QString &id) const
 {
-    return AiSettings::isReasoningModel(id);
+    return AiSettings::isReasoningModel(id, m_thinkingCaps);
 }
 
 void ChatController::setReasoning(bool on)
 {
-    if (on == m_settings.reasoning())
+    if (on == reasoning())
         return;
 
     // Переключение — это смена id модели, поэтому список берём реальный.
-    if (!m_settings.setReasoning(on, modelIds())) {
-        setSettingsNote(on ? QStringLiteral("в списке нет модели с «reason»/«think» в имени — впишите её руками")
-                           : QStringLiteral("нет обычной модели для отключения размышлений — выберите её в списке"));
+    if (!m_settings.setReasoning(on, modelIds(), m_thinkingCaps)) {
+        setSettingsNote(
+            on ? QStringLiteral("в списке нет думающей модели — ни по ответу сервера, "
+                                "ни по имени; впишите её руками")
+               : QStringLiteral(
+                     "нет обычной модели для отключения размышлений — выберите её в списке"));
         return;
     }
 
@@ -716,7 +727,7 @@ void ChatController::setReasoning(bool on)
 // true — уровень действительно сбросили: об этом надо сказать человеку.
 bool ChatController::normalizeEffortForModel()
 {
-    if (m_settings.reasoning() || m_settings.effort == QLatin1String("auto"))
+    if (reasoning() || m_settings.effort == QLatin1String("auto"))
         return false;
     m_settings.effort = QStringLiteral("auto");
     return true;
@@ -797,8 +808,8 @@ void ChatController::setEffort(const QString &effort)
     // уровень сам переключает модель на reasoning-вариант провайдера (у
     // DeepSeek это …-pro); без такого id уровень остаётся обещанием и пилюля
     // в композере гаснет (см. reasoningAvailable).
-    if (value != QLatin1String("auto") && !m_settings.reasoning()
-        && m_settings.setReasoning(true, modelIds())) {
+    if (value != QLatin1String("auto") && !reasoning()
+        && m_settings.setReasoning(true, modelIds(), m_thinkingCaps)) {
         m_contextWindow = resolveContextWindow(m_settings.model);
         applyServerVision();
         emit modelChanged();
@@ -988,16 +999,24 @@ void ChatController::handleProbe(QNetworkReply *reply)
     // Список от сервера — источник правды для выпадушки в настройках:
     // id моделей меняются, хардкодить их не надо.
     ids.sort();
-    if (ids != m_availableModels) {
+    const bool idsChanged = ids != m_availableModels;
+    if (idsChanged)
         m_availableModels = ids;
-        emit availableModelsChanged();
-    }
 
     // Возможности моделей: часть серверов сообщает их прямо в /models
-    // (OpenRouter — architecture.input_modalities, обёртки llama.cpp/vLLM —
-    // capabilities). Молчание сервера остаётся молчанием: флаг тогда ручной.
+    // (OpenRouter — architecture.input_modalities и supported_parameters,
+    // обёртки llama.cpp/vLLM/Ollama — capabilities). Молчание сервера остаётся
+    // молчанием: флаг vision тогда ручной, а «думает» решает имя.
     m_modelCaps = ModelCaps::visionModels(root);
     const bool visionApplied = applyServerVision();
+    // Признак «думает» берётся из того же ответа (см. isReasoningModel): от него
+    // зависят пилюля уровня и смена модели, поэтому об изменении сообщаем тем же
+    // сигналом, что и о списке моделей.
+    const QHash<QString, bool> thinkingCaps = ModelCaps::thinkingModels(root);
+    const bool capsChanged = thinkingCaps != m_thinkingCaps;
+    m_thinkingCaps = thinkingCaps;
+    if (idsChanged || capsChanged)
+        emit availableModelsChanged();
 
     QString note = ids.contains(m_settings.model)
                        ? QStringLiteral("связь есть: %1").arg(ids.join(QStringLiteral(", ")))
@@ -1011,6 +1030,11 @@ void ChatController::handleProbe(QNetworkReply *reply)
                           .arg(m_settings.model);
         if (visionApplied)
             note += QStringLiteral(" (флаг «понимает изображения» выставлен сам)");
+    }
+    if (m_thinkingCaps.contains(m_settings.model)) {
+        note += m_thinkingCaps.value(m_settings.model)
+                    ? QStringLiteral(" · сервер сообщает: %1 думает").arg(m_settings.model)
+                    : QStringLiteral(" · сервер сообщает: %1 не думает").arg(m_settings.model);
     }
     setSettingsNote(note);
 }
@@ -2156,7 +2180,7 @@ QByteArray ChatController::buildBody() const
     if (tokens > 0)
         body.insert(QStringLiteral("max_tokens"), tokens);
     // Reasoning-модели не поддерживают temperature/top_p — параметры игнорируются, лишнее не шлём.
-    if (m_settings.temperature >= 0 && !m_settings.reasoning())
+    if (m_settings.temperature >= 0 && !reasoning())
         body.insert(QStringLiteral("temperature"), m_settings.temperature);
     return QJsonDocument(body).toJson(QJsonDocument::Compact);
 }
@@ -2366,7 +2390,7 @@ void ChatController::requestCompaction(const QString &dump)
                      {QStringLiteral("messages"), messages},
                      {QStringLiteral("stream"), false},
                      {QStringLiteral("max_tokens"), kCompactMaxTokens}};
-    if (m_settings.temperature >= 0 && !m_settings.reasoning())
+    if (m_settings.temperature >= 0 && !reasoning())
         body.insert(QStringLiteral("temperature"), m_settings.temperature);
 
     QNetworkRequest request{QUrl(m_settings.baseUrl + QStringLiteral("/chat/completions"))};

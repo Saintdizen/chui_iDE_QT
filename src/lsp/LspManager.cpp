@@ -315,6 +315,7 @@ LspClient *LspManager::ensureSession(const QString &language)
     connect(client, &LspClient::prepareRenameResult, this, &LspManager::prepareRename);
     connect(client, &LspClient::renameResult, this, &LspManager::rename);
     connect(client, &LspClient::rangeFormattingResult, this, &LspManager::rangeFormatting);
+    connect(client, &LspClient::formattingResult, this, &LspManager::formatting);
     connect(client, &LspClient::codeActionsResult, this, &LspManager::codeActions);
     connect(client, &LspClient::codeActionEditResult, this, &LspManager::codeActionEdit);
     connect(client, &LspClient::message, this, [this, language](const QString &text) {
@@ -752,6 +753,21 @@ bool LspManager::supportsRangeFormatting(const QString &path)
 {
     LspClient *client = sessionForPath(path);
     return client && client->supportsRangeFormatting();
+}
+
+void LspManager::requestFormatting(const QString &path)
+{
+    if (!m_openText.contains(path))
+        return;
+    LspClient *client = sessionForPath(path);
+    if (client && client->supportsFormatting())
+        client->requestFormatting(path);
+}
+
+bool LspManager::supportsFormatting(const QString &path)
+{
+    LspClient *client = sessionForPath(path);
+    return client && client->supportsFormatting();
 }
 
 void LspManager::requestCodeActions(const QString &path, int line, int character,

@@ -82,9 +82,9 @@ class ChatController : public QAbstractListModel
     Q_PROPERTY(QString projectRoot READ projectRoot WRITE setProjectRoot NOTIFY projectRootChanged)
     // Id моделей, которые реально ответил {base}/models — заполняется проверкой связи.
     Q_PROPERTY(QStringList availableModels READ availableModels NOTIFY availableModelsChanged)
-    // Есть ли у провайдера модель с размышлениями (reason*/think*/*-pro) и какая
-    // именно. Пилюля композера не гадает по имени: без такой модели ей нечего
-    // включать, и она гаснет (см. reasoningAvailable).
+    // Есть ли у провайдера модель с размышлениями и какая именно. Признак берётся
+    // из ответа /models, имя — запасной путь (см. isReasoningModel): пилюля
+    // композера не гадает, без такой модели ей нечего включать, и она гаснет.
     Q_PROPERTY(bool reasoningAvailable READ reasoningAvailable NOTIFY availableModelsChanged)
     Q_PROPERTY(QString reasoningModel READ reasoningModel NOTIFY availableModelsChanged)
     Q_PROPERTY(QString statusText READ statusText NOTIFY statusTextChanged)
@@ -212,7 +212,8 @@ public:
     QString apiKey() const { return m_settings.apiKey; }
     QString baseUrl() const { return m_settings.baseUrl; }
     QString modelName() const { return m_settings.model; }
-    bool reasoning() const { return m_settings.reasoning(); }
+    // Думает ли выбранная модель: ответ /models главнее имени.
+    bool reasoning() const { return isReasoningModel(m_settings.model); }
     int maxTokens() const { return m_settings.maxTokens; }
     double temperature() const { return m_settings.temperature; }
     QString settingsNote() const { return m_settingsNote; }
@@ -228,6 +229,7 @@ public:
     QString effortBudgetText() const;
     // Правило «модель думает» для QML: шторка настроек и значки композера
     // спрашивают его, а не держат свои регулярки (расходились на o3-mini).
+    // Главный источник — ответ /models, имя — только запасной путь.
     Q_INVOKABLE bool isReasoningModel(const QString &id) const;
     bool promptPending() const { return m_promptRow >= 0; }
     int turnTokens() const;
@@ -687,6 +689,9 @@ private:
     // Возможности моделей из последнего ответа /models: id -> понимает ли
     // картинки. Пусто — сервер ничего не сообщил, флаг vision остаётся ручным.
     QHash<QString, bool> m_modelCaps;
+    // То же про размышления: id -> думает ли. Пусто — сервер молчал, и признак
+    // берётся из имени (AiSettings::isReasoningModel).
+    QHash<QString, bool> m_thinkingCaps;
 
     // Живая команда: указатель нужен, чтобы таймаут и cancel() могли убить
     // процесс, а не только оборвать HTTP-ответ.

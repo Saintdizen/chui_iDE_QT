@@ -1,3 +1,5 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
@@ -342,7 +344,7 @@ Rectangle {
                         if (m.button !== Qt.LeftButton || !rowItem.filePath.length)
                             return
                         if (rowItem.hasChildren > 0)
-                            treeView.toggleExpanded(row)
+                            treeView.toggleExpanded(rowItem.row)
                         else
                             panel.treeModel.activatePath(rowItem.filePath)
                     }

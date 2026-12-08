@@ -1,5 +1,6 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
-import QtQuick.Controls
 import QtQuick.Layouts
 import ChuiIde
 
@@ -18,6 +19,10 @@ AppDialog {
     acceptText: qsTr("Сохранить")
     implicitWidth: 860
     implicitHeight: 640
+
+    // Контроллер приложения приходит от Main обычным свойством: страницы
+    // разделов читают из него свои настройки и пишут их обратно.
+    property var controller: null
 
     // Разделы в порядке списка слева; key — им же раздел открывают снаружи.
     readonly property var sections: [
@@ -170,11 +175,13 @@ AppDialog {
             SettingsLspPage {
                 id: lspPage
                 objectName: "settingsLspPage"
+                controller: dialog.controller
             }
 
             SettingsPythonPage {
                 id: pythonPage
                 objectName: "settingsPythonPage"
+                controller: dialog.controller
             }
 
             SettingsAiPage {

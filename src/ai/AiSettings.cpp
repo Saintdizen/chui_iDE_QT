@@ -162,6 +162,17 @@ bool AiSettings::isReasoningModel(const QString &name)
         || lower == QLatin1String("pro");
 }
 
+// Ответ /models главнее имени: сервер может сказать про модель явно
+// (ModelCaps::thinkingModels). Имя — только запасной путь для тех серверов,
+// которые в списке отдают одни id (DeepSeek, Ollama).
+bool AiSettings::isReasoningModel(const QString &name, const QHash<QString, bool> &caps)
+{
+    const auto it = caps.constFind(name);
+    if (it != caps.constEnd())
+        return it.value();
+    return isReasoningModel(name);
+}
+
 bool AiSettings::supportsReasoning(const QStringList &known)
 {
     for (const QString &id : known) {
@@ -171,18 +182,29 @@ bool AiSettings::supportsReasoning(const QStringList &known)
     return false;
 }
 
-bool AiSettings::setReasoning(bool on, const QStringList &known)
+bool AiSettings::supportsReasoning(const QStringList &known, const QHash<QString, bool> &caps)
 {
-    if (on == reasoning())
+    for (const QString &id : known) {
+        if (isReasoningModel(id, caps))
+            return true;
+    }
+    return false;
+}
+
+bool AiSettings::setReasoning(bool on, const QStringList &known, const QHash<QString, bool> &caps)
+{
+    // Уже в нужном режиме — проверка с той же поправкой на ответ сервера, иначе
+    // «vendor-x-pro» по имени сошёл бы за думающую и модель не сменилась бы.
+    if (on == reasoning(caps))
         return true;
 
     if (on) {
         // Включение: запоминаем модель, к которой человек вернётся, когда
         // уровень снимет (её же сохраняем в ai.ini — prevModel).
-        if (!model.isEmpty() && !isReasoningModel(model))
+        if (!model.isEmpty() && !isReasoningModel(model, caps))
             prevModel = model;
-    } else if (!prevModel.isEmpty() && !isReasoningModel(prevModel)
-               && (known.isEmpty() || known.contains(prevModel))) {
+    } else if (!prevModel.isEmpty() && !isReasoningModel(prevModel, caps) &&
+               (known.isEmpty() || known.contains(prevModel))) {
         // Выключение — туда, откуда пришли, а не в первый не-reasoning id:
         // раньше здесь всегда оказывался deepseek-flash, даже если работали
         // на qwen2.5-coder:32b. Модель, которой у провайдера больше нет
@@ -192,13 +214,14 @@ bool AiSettings::setReasoning(bool on, const QStringList &known)
     }
 
     for (const QString &id : known) {
-        if (isReasoningModel(id) != on)
+        if (isReasoningModel(id, caps) != on)
             continue;
         model = id;
         return true;
     }
 
-    // Менять не на что: у провайдера нет модели с нужным режимом в имени.
+    // Менять не на что: у провайдера нет модели с нужным режимом (ни по ответу
+    // сервера, ни по имени).
     return false;
 }
 

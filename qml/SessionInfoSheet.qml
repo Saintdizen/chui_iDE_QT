@@ -1,3 +1,5 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
@@ -77,13 +79,14 @@ AppDialog {
             model: sheet.rows
 
             delegate: RowLayout {
+                id: infoRow
                 required property var modelData
                 Layout.fillWidth: true
                 spacing: 12
 
                 Label {
                     Layout.preferredWidth: 96
-                    text: modelData.label
+                    text: infoRow.modelData.label
                     color: Theme.textTertiary
                     font.pixelSize: 11
                 }
@@ -92,7 +95,7 @@ AppDialog {
                     // Путь сервера и проекта бывает длинным — переносим,
                     // а не обрезаем: именно его чаще всего и сверяют.
                     Layout.fillWidth: true
-                    text: modelData.value
+                    text: infoRow.modelData.value
                     color: Theme.text
                     font.pixelSize: 11
                     wrapMode: Text.WrapAnywhere
