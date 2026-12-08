@@ -1,5 +1,6 @@
 #include "ai/FileTools.h"
 
+#include "ai/FileHistory.h"
 #include "ai/ProjectIndex.h"
 #include "ai/Skeleton.h"
 #include "project/ProjectPath.h"
@@ -587,6 +588,54 @@ QString formatWorkspaceSymbols(const QString &root, const QString &query,
                        .arg(kReferenceLimit));
     }
     return out.join(QLatin1Char('\n'));
+}
+
+QString formatDocumentSymbols(const QString &path, const QVariantList &symbols)
+{
+    if (symbols.isEmpty()) {
+        // Пустая карта — ответ сервера, а не сбой; но объявлений в файле нет
+        // только тогда, когда их нет и в файле: совет тот же, что у скелета.
+        return QStringLiteral("%1 — объявлений не найдено (карта от сервера пуста): "
+                              "читай read_file по диапазону")
+            .arg(path);
+    }
+    QStringList found;
+    found.reserve(qMin(symbols.size(), kDocumentSymbolLimit));
+    for (const QVariant &value : symbols) {
+        if (found.size() >= kDocumentSymbolLimit)
+            break;
+        const QVariantMap symbol = value.toMap();
+        QString name = symbol.value(QStringLiteral("name")).toString();
+        if (name.isEmpty())
+            continue;
+        // container::name — так символ и зовётся у модели (ChatController::send).
+        const QString container = symbol.value(QStringLiteral("container")).toString();
+        if (!container.isEmpty())
+            name = container + QStringLiteral("::") + name;
+        const QString kind = symbol.value(QStringLiteral("kindName")).toString();
+        const int line = symbol.value(QStringLiteral("line"), 0).toInt();
+        // Отступ — по вложенности дерева: метод виден внутри класса, а не
+        // рядом с ним; больше восьми уровней не бывает даже в шаблонах.
+        const int depth = qBound(0, symbol.value(QStringLiteral("depth")).toInt(), 4);
+        QString entry = QStringLiteral("%1|%2%3")
+                            .arg(line + 1, 5)
+                            .arg(QString(depth * 2, QLatin1Char(' ')), kind);
+        entry += QLatin1Char(' ') + name;
+        const QString detail = symbol.value(QStringLiteral("detail")).toString();
+        if (!detail.isEmpty())
+            entry += QStringLiteral(" — ") + detail;
+        found.append(entry);
+    }
+    if (found.isEmpty())
+        return QStringLiteral("%1 — объявлений не найдено (карта от сервера пуста)").arg(path);
+    if (symbols.size() > found.size()) {
+        found.append(QStringLiteral("… карта обрезана: первые %1 объявлений")
+                         .arg(kDocumentSymbolLimit));
+    }
+    return QStringLiteral("%1 — карта файла (documentSymbol, объявлений %2):\n%3")
+        .arg(path)
+        .arg(symbols.size())
+        .arg(found.join(QLatin1Char('\n')));
 }
 
 QString formatCallHierarchy(const QString &root, const QVariantMap &hierarchy)
@@ -1373,6 +1422,12 @@ Result run(const Context &context, const QString &name, const QJsonObject &argum
         }
 
         const QByteArray bytes = encode(updated, original.bom, original.crlf);
+        // Снимок прежнего текста — до записи, а не после неё: падение
+        // посреди записи оставило бы и файл недописанным, и откат невозможным.
+        // Неудача снимка правку не отменяет — о ней сказано в выводе.
+        QString snapError;
+        const QString snapshotId =
+            FileHistory::save(context.root, filePath, raw, false, &snapError);
         // Атомарная запись (QSaveFile), как в ProjectReplace и CodeDocument:
         // при сбое на диске остаётся старый файл, а не половина нового. Права
         // существующего файла QSaveFile сохраняет сам.
@@ -1388,6 +1443,12 @@ Result run(const Context &context, const QString &name, const QJsonObject &argum
                             .arg(path)
                             .arg(applied)
                             .arg(lineCount(original.text), lineCount(updated));
+        if (!snapError.isEmpty()) {
+            result.output += QStringLiteral("\nснимок прежней версии не сделан: %1 — "
+                                            "откатить эту правку будет нечем")
+                                 .arg(snapError);
+        }
+        result.snapshotId = snapshotId;
         // Своя же правка — свежее чтение: следующая правка без base_sha1 не
         // должна упираться в устаревший журнал.
         result.stampPath = key;
@@ -1466,6 +1527,11 @@ Result run(const Context &context, const QString &name, const QJsonObject &argum
         normalizeEol(&text);
         const QByteArray content =
             exists ? encode(text, original.bom, original.crlf) : text.toUtf8();
+        // Снимок — до записи, как у edit_file. Нового файла до правки не было:
+        // снимок с absent говорит, что откат его удалит.
+        QString snapError;
+        const QString snapshotId =
+            FileHistory::save(context.root, filePath, raw, !exists, &snapError);
         // Тот же QSaveFile, что у edit_file: новый файл появляется сразу
         // целым, а старый переживает сбой записи.
         QSaveFile out(filePath);
@@ -1480,6 +1546,12 @@ Result run(const Context &context, const QString &name, const QJsonObject &argum
                             .arg(path)
                             .arg(content.size())
                             .arg(exists ? QStringLiteral("перезапись") : QStringLiteral("новый файл"));
+        if (!snapError.isEmpty()) {
+            result.output += QStringLiteral("\nснимок прежней версии не сделан: %1 — "
+                                            "откатить эту запись будет нечем")
+                                 .arg(snapError);
+        }
+        result.snapshotId = snapshotId;
         result.stampPath = key;
         result.stamp = fingerprint(content);
         result.writtenPaths.append(filePath);

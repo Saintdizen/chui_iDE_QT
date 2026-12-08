@@ -784,6 +784,9 @@ Island {
                     // локальный bool переехал бы на соседнее сообщение.
                     required property string toolName
                     required property string toolSummary
+                    // Путь файла, если вызов сохранил прежнюю версию (снимок
+                    // FileHistory): в шапке появляется «вернуть как было».
+                    required property string toolUndo
                     required property int toolMs
                     required property bool toolOk
                     required property bool toolExpanded
@@ -1058,6 +1061,10 @@ Island {
 
                                 RowLayout {
                                     id: toolHeaderRow
+                                    // Шапка выше хитбокса карточки (headerMouse
+                                    // лежит поверх неё): иначе клик по кнопке
+                                    // отката разворачивал бы карточку.
+                                    z: 1
                                     anchors.left: parent.left
                                     anchors.right: parent.right
                                     anchors.top: parent.top
@@ -1098,6 +1105,30 @@ Island {
                                         color: Theme.textTertiary
                                         font.family: Theme.uiFont
                                         font.pixelSize: 10
+                                    }
+
+                                    // Откат правки: снимок прежнего текста сделан
+                                    // до записи (ai/FileHistory). Видимость и путь —
+                                    // из модели: состояние строки переживает reuseItems.
+                                    Label {
+                                        objectName: "toolUndo"
+                                        visible: messageRow.toolUndo.length > 0
+                                        text: "вернуть как было"
+                                        color: undoMouse.containsMouse ? Theme.accent
+                                                                      : Theme.textTertiary
+                                        font.family: Theme.uiFont
+                                        font.pixelSize: 10
+
+                                        MouseArea {
+                                            id: undoMouse
+                                            // Поле вокруг текста: попасть в строку
+                                            // высотой 10 px мышью нереально.
+                                            anchors.fill: parent
+                                            anchors.margins: -4
+                                            hoverEnabled: true
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: ChatController.revertToolWrite(messageRow.index)
+                                        }
                                     }
 
                                     // Раскрытие показывает только значок: слово

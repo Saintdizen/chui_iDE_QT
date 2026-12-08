@@ -307,6 +307,7 @@ LspClient *LspManager::ensureSession(const QString &language)
     connect(client, &LspClient::definitionResult, this, &LspManager::definition);
     connect(client, &LspClient::referencesResult, this, &LspManager::references);
     connect(client, &LspClient::workspaceSymbolsResult, this, &LspManager::workspaceSymbols);
+    connect(client, &LspClient::documentSymbolsResult, this, &LspManager::documentSymbols);
     connect(client, &LspClient::callHierarchyResult, this, &LspManager::callHierarchy);
     connect(client, &LspClient::completionResult, this, &LspManager::completion);
     connect(client, &LspClient::signatureHelpResult, this, &LspManager::signatureHelp);
@@ -571,6 +572,19 @@ void LspManager::requestWorkspaceSymbols(const QString &query)
         client->requestWorkspaceSymbols(query);
         return;
     }
+}
+
+void LspManager::requestDocumentSymbol(const QString &path)
+{
+    LspClient *client = sessionForPath(path);
+    if (client)
+        client->requestDocumentSymbol(path);
+}
+
+bool LspManager::supportsDocumentSymbol(const QString &path)
+{
+    LspClient *client = sessionForPath(path);
+    return client && client->supportsDocumentSymbol();
 }
 
 bool LspManager::supportsReferences(const QString &path)

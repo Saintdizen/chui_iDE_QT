@@ -143,6 +143,10 @@ public:
         ToolOkRole,   // false — инструмент вернул ошибку
         ToolExpandedRole, // карточка раскрыта
         ToolSummaryRole, // первая строка вывода: короткая сводка в шапке
+        // Путь относительно корня, если вызов сохранил снимок прежнего текста
+        // (см. ai/FileHistory.h): в шапке карточки появляется «вернуть как
+        // было». Пустая строка — откатывать нечего.
+        ToolUndoRole,
         ThinkingExpandedRole, // размышления раскрыты целиком
         ThinkingMsRole, // сколько заняли размышления (0 — неизвестно)
         // Карточка вопроса ask_user: варианты и ответ тоже в модели, чтобы
@@ -169,6 +173,20 @@ public:
 
     // Чистая функция без состояния модели: вызывается и в потоке агента.
     static ToolFeed prepareToolFeed(const QString &output);
+
+    // Чем вызов может откатиться: снимок прежнего текста (FileHistory) и
+    // отпечаток того, что вызов записал. Отпечаток сверяется при откате:
+    // файл, изменённый после правки, не затирается.
+    struct UndoInfo
+    {
+        QString path;     // путь относительно корня проекта (пусто — отката нет)
+        QString snapshot; // id снимка
+        QString stamp;    // sha1 записанного файла
+    };
+
+    // «Вернуть как было» в карточке шага: файл возвращается к снимку, который
+    // сделала эта правка. Возвращает строку с итогом (она же уходит в статус).
+    Q_INVOKABLE QString revertToolWrite(int row);
 
     explicit ChatController(QObject *parent = nullptr);
     ~ChatController() override;
@@ -327,6 +345,11 @@ signals:
 private:
     struct Message
     {
+        // Снимок прежнего текста для кнопки отката: путь, id и отпечаток того,
+        // что записала правка. У несохранивших файл вызовов пусто.
+        QString toolUndo;
+        QString toolUndoSnapshot;
+        QString toolUndoStamp;
         QString kind;
         QString text;
         QString thinking;
@@ -462,6 +485,13 @@ private:
     // открытый документ не нужны: сервер ищет по своему индексу проекта.
     void startFindSymbol(const QJsonObject &call, const QJsonObject &arguments);
     void finishWorkspaceSymbols(const QString &query, const QVariantList &items);
+    // file_skeleton: карта файла от сервера (documentSymbol) — точные границы
+    // и detail там, где своя эвристика угадывает. false — сервер не умеет или
+    // файла нет у него: тогда вызов уходит в FileTools::run.
+    bool startSkeletonFromServer(const QJsonObject &call, const QJsonObject &arguments);
+    void finishDocumentSymbols(const QString &path, const QVariantList &items);
+    // Сервер промолчал — карта строится своим путём (Skeleton), а не пропадает.
+    void timeoutSkeleton();
     // diagnostics — срез модели панели. Перед срезом файлы (или всё, что
     // открыто у сервера) спрашиваются у сервера запросом textDocument/diagnostic:
     // агент пишет файлы мимо редактора, а clangd 3.17 push после такой правки
@@ -509,7 +539,8 @@ private:
     // (changeStartLine/EndLine), а выровнять его просим у сервера. true —
     // вызов отложен и завершится из finishFormat (или по таймауту).
     bool startFormatAfterEdit(const QJsonObject &call, const QString &output,
-                              const QString &stampPath, int startLine, int endLine);
+                              const QString &stampPath, int startLine, int endLine,
+                              const UndoInfo &undo = UndoInfo());
     void finishFormat(const QString &path, const QVariantList &edits);
     // Свой хвост вызова: сервер не ответил — завершаем без форматирования,
     // а не держим шаг агента.
@@ -517,11 +548,13 @@ private:
     // Вывод инструмента — отдельной записью в ленте (kind "tool"), чтобы шаг
     // агента было видно, а не только в подсказке статуса. Вставка идёт только
     // из готового ToolFeed: разбор markdown живёт в потоке агента.
-    int appendToolCard(const QString &name, const ToolFeed &feed, int elapsedMs, bool ok);
+    int appendToolCard(const QString &name, const ToolFeed &feed, int elapsedMs, bool ok,
+                       const UndoInfo &undo = UndoInfo());
     // Синхронный путь — для отладочной ленты (CHUI_DEBUG_AI_FEED).
     int appendToolResult(const QString &name, const QString &output, int elapsedMs, bool ok);
     // Асинхронный путь: вывод готовится в потоке агента, карточка — по finished.
-    void appendToolCardAsync(const QString &name, const QString &output, int elapsedMs, bool ok);
+    void appendToolCardAsync(const QString &name, const QString &output, int elapsedMs, bool ok,
+                             const UndoInfo &undo = UndoInfo());
     // Строка ответа текущего шага. «думает…» открывается заново ПОД карточками
     // инструментов: иначе финальный текст дописывается в строку, созданную до
     // первого вызова, и оказывается выше карточек — то есть вне видимой области,
@@ -536,10 +569,11 @@ private:
     // поэтому следующий стартует уже из его finished, а UI-поток не блокируется.
     void runNextCall();
     void completeCall(const QJsonObject &call, const QString &output, const ToolFeed &feed,
-                      int elapsedMs, bool ok);
+                      int elapsedMs, bool ok, const UndoInfo &undo = UndoInfo());
     // run_command: вывод бывает в сотни килобайт — карточка готовится в фоне,
     // шаговый цикл продолжается из finished (порядок шага не меняется).
-    void completeCallAsync(const QJsonObject &call, const QString &output, int elapsedMs, bool ok);
+    void completeCallAsync(const QJsonObject &call, const QString &output, int elapsedMs, bool ok,
+                           const UndoInfo &undo = UndoInfo());
     // web_fetch/web_answer: асинхронный GET, как run_command, но без QProcess —
     // ответ приходит в finished QNetworkReply. Сеть — исходящий трафик, поэтому
     // инструменты доступны только при полном доступе (проверка в startWeb, там же
@@ -729,6 +763,13 @@ private:
     QJsonObject m_symbolCall;
     QString m_symbolQuery;
     quint64 m_symbolSeq = 0;
+    // file_skeleton от сервера: путь — по нему отличаем свой ответ от чужого
+    // (сигналом ходит и редактор), вызов — чтобы завершить его из сигнала.
+    QJsonObject m_skelCall;
+    QString m_skelPath;
+    QJsonObject m_skelArguments; // для отката в FileTools по таймауту
+    quint64 m_skelSeq = 0;
+    QTimer *m_skelTimer = nullptr;
     // call_hierarchy: ожидание двух ответов сервера; поля те же, что у ссылок.
     QJsonObject m_callCall;
     QString m_callPath;
@@ -749,6 +790,10 @@ private:
     bool m_formatOk = true;
     int m_formatElapsedMs = 0;
     quint64 m_formatSeq = 0;
+    // Откат вызова, который ждёт форматирования: сервер переписывает файл ещё
+    // раз, поэтому отпечаток в undo обновляется по результату форматирования
+    // (снимок при этом тот же — прежний текст правки).
+    UndoInfo m_formatUndo;
     QTimer *m_formatTimer = nullptr;
     // Диагностика по запросу: вызов ждёт ответов по m_diagPending (пути, по
     // которым спросили) не дольше kDiagnosticsTimeoutMs. m_diagFilter — путь

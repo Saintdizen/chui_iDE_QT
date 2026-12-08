@@ -54,6 +54,10 @@ struct Result
     // правка без base_sha1 после обзора сверялась с пустым журналом и молча
     // писала поверх файла, изменённого в обход инструментов.
     QHash<QString, QString> stamps;
+    // id снимка прежнего текста (см. ai/FileHistory.h): по нему лента шага
+    // предлагает «вернуть как было». Пустой — правка ничего не писала или
+    // снимок не сделался.
+    QString snapshotId;
 };
 
 // Частичное чтение — правило, а не пожелание: без start_line/end_line файл
@@ -78,6 +82,9 @@ constexpr int kGlobLinesPerFile = 40;
 // байтам целиком, а минифицированную сборку в проекте незачем тащить в память
 // обзора. Выше порога в шапке честное «sha1 нет», а не хеш огрызка.
 // Тот же порог — потолок file_skeleton: скелет тоже читает файл целиком.
+// Карта от сервера (formatDocumentSymbols) читает не файл, а ответ сервера,
+// поэтому потолок у неё свой — по числу объявлений.
+constexpr int kDocumentSymbolLimit = 400;
 constexpr int kGlobHashLimit = 4 * 1024 * 1024;
 // Сколько вывода инструмента уходит модели: дальше — обрезка с пометкой.
 // 12 КБ ≈ 3 тыс. токенов ASCII (кириллица вдвое дороже) — цена одного шага,
@@ -121,6 +128,12 @@ QString formatReferences(const QString &root, const QVariantList &locations);
 // ответ — честная подсказка, куда смотреть дальше (file_skeleton/search_text).
 QString formatWorkspaceSymbols(const QString &root, const QString &query,
                                const QVariantList &symbols);
+
+// Вывод file_skeleton по ответу documentSymbol ({name, kindName, container,
+// detail, depth, line, endLine}; строки — с нуля): по строке на объявление —
+// «12|  метод send(int)» с видом, контейнером и detail. Вложенность —
+// отступом (depth): карта читается как дерево, а не как список.
+QString formatDocumentSymbols(const QString &path, const QVariantList &symbols);
 
 // Вывод call_hierarchy: шапка символа и по строке на второго участника —
 // «имя — путь:строка», где строка взята из fromRanges сервера (у самого

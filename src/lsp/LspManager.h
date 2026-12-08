@@ -104,6 +104,11 @@ public:
     // или он ещё стартует: тогда остаётся file_skeleton/search_text.
     bool prepareWorkspaceSymbols();
     void requestWorkspaceSymbols(const QString &query);
+    // Карта файла: documentSymbol по открытому документу (см. prepareDocument).
+    // Ответ — сигналом documentSymbols(); не умеет — supportsDocumentSymbol
+    // скажет об этом до запроса, и агенту останется своя карта (Skeleton).
+    void requestDocumentSymbol(const QString &path);
+    bool supportsDocumentSymbol(const QString &path);
     // «Кто это зовёт» и «кого зовёт»: prepareCallHierarchy + incomingCalls или
     // outgoingCalls двумя ответами сервера. Документ должен быть открыт (см.
     // prepareDocument). Ответ — сигналом callHierarchy() с полем direction.
@@ -178,6 +183,9 @@ signals:
     // Объявления по имени: {name, kindName, container, path, line, character}.
     // Пустой список — сервер ответил «нет такого»; query — эхо запроса.
     void workspaceSymbols(const QString &query, const QVariantList &items);
+    // Карта файла: {name, kindName, container, detail, depth, line, endLine}
+    // в порядке появления (см. LspClient::documentSymbolsResult).
+    void documentSymbols(const QString &path, const QVariantList &items);
     // Иерархия вызовов: {available, message, direction, item, calls} — см.
     // LspClient::callHierarchyResult. Пустой calls — символ есть, но его никто
     // не зовёт; available=false — сервер не умеет, причина в message.

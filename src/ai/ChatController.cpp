@@ -2,6 +2,7 @@
 
 #include "ai/ChatImages.h"
 #include "ai/ContextBudget.h"
+#include "ai/FileHistory.h"
 #include "ai/FileTools.h"
 #include "ai/Markdown.h"
 #include "ai/ProjectIndex.h"
@@ -200,6 +201,10 @@ constexpr int kDiagnosticsTimeoutMs = 3000;
 // Сервер отвечает быстро; молчание (сервер объявил codeAction, но не ответил)
 // не должно держать шаг.
 constexpr int kCodeActionTimeoutMs = 5000;
+// Сколько ждём карту файла (documentSymbol) для file_skeleton. Сервер отвечает
+// сразу после didOpen; молчание — повод построить свою карту, а не держать шаг
+// и не отдавать модели пустоту вместо файла.
+constexpr int kSkeletonTimeoutMs = 2500;
 constexpr int kCommandMaxTimeoutMs = 120000;
 
 // Оболочка, которой отдаётся команда инструмента. На Unix — /bin/sh -c
@@ -312,6 +317,9 @@ struct FileToolOutcome
     // Что легло на диск: серверу пора узнать о новом тексте
     // (см. ChatController::notifyLspFilesChanged).
     QStringList writtenPaths;
+    // id снимка прежнего текста (ai/FileHistory): по нему карточка
+    // предлагает «вернуть как было».
+    QString snapshotId;
 };
 
 FileToolOutcome runFileTool(const FileTools::Context &context, const QString &name,
@@ -326,7 +334,8 @@ FileToolOutcome runFileTool(const FileTools::Context &context, const QString &na
                            result.stamps,
                            result.changeStartLine,
                            result.changeEndLine,
-                           result.writtenPaths};
+                           result.writtenPaths,
+                           result.snapshotId};
 }
 
 } // namespace
@@ -442,6 +451,13 @@ ChatController::ChatController(QObject *parent)
     m_actionTimer->setInterval(kCodeActionTimeoutMs);
     connect(m_actionTimer, &QTimer::timeout, this, &ChatController::timeoutCodeAction);
 
+    // Карта файла от сервера: не ответил — file_skeleton строит свою (Skeleton),
+    // поэтому молчание сервера карту не отменяет, а только меняет источник.
+    m_skelTimer = new QTimer(this);
+    m_skelTimer->setSingleShot(true);
+    m_skelTimer->setInterval(kSkeletonTimeoutMs);
+    connect(m_skelTimer, &QTimer::timeout, this, &ChatController::timeoutSkeleton);
+
     m_statusText = defaultStatus();
 }
 
@@ -470,6 +486,12 @@ void ChatController::setLsp(LspManager *lsp)
     connect(m_lsp, &LspManager::workspaceSymbols, this,
             [this](const QString &query, const QVariantList &items) {
                 finishWorkspaceSymbols(query, items);
+            });
+    // Карта файла: тем же сигналом отвечает сервер и на запрос редактора — свой
+    // ответ узнаётся по пути (см. finishDocumentSymbols).
+    connect(m_lsp, &LspManager::documentSymbols, this,
+            [this](const QString &path, const QVariantList &items) {
+                finishDocumentSymbols(path, items);
             });
     connect(m_lsp, &LspManager::callHierarchy, this,
             [this](const QString &path, int line, int character, const QVariantMap &hierarchy) {
@@ -556,6 +578,8 @@ QVariant ChatController::data(const QModelIndex &index, int role) const
         return message.toolExpanded;
     case ToolSummaryRole:
         return message.toolSummary;
+    case ToolUndoRole:
+        return message.toolUndo;
     case ThinkingExpandedRole:
         return message.thinkingExpanded;
     case ThinkingMsRole:
@@ -590,6 +614,7 @@ QHash<int, QByteArray> ChatController::roleNames() const
         {ToolOkRole, QByteArrayLiteral("toolOk")},
         {ToolExpandedRole, QByteArrayLiteral("toolExpanded")},
         {ToolSummaryRole, QByteArrayLiteral("toolSummary")},
+        {ToolUndoRole, QByteArrayLiteral("toolUndo")},
         {ThinkingExpandedRole, QByteArrayLiteral("thinkingExpanded")},
         {ThinkingMsRole, QByteArrayLiteral("thinkingMs")},
         {PromptOptionsRole, QByteArrayLiteral("promptOptions")},
@@ -1148,6 +1173,8 @@ void ChatController::beginTurn(const QString &prompt)
     // Ожидание ссылок прошлого хода нового вопроса не касается: ответ старого
     // запроса в чужой шаг не пишется, поколение вызова сдвигается.
     m_refCall = QJsonObject();
+    m_skelCall = QJsonObject();
+    m_skelTimer->stop();
     m_callCall = QJsonObject();
     m_renameCall = QJsonObject();
     m_renamePrepared = false;
@@ -1511,6 +1538,8 @@ void ChatController::cancel()
     ++m_toolSeq;
     // Запрос ссылок, если он в полёте, уже не наш: его ответ в ленту не нужен.
     m_refCall = QJsonObject();
+    m_skelCall = QJsonObject();
+    m_skelTimer->stop();
     m_callCall = QJsonObject();
     m_renameCall = QJsonObject();
     m_renamePrepared = false;
@@ -2531,7 +2560,7 @@ QJsonArray ChatController::toolsSchema() const
 // Карточка инструмента. Сводка и блоки приходят готовыми из ToolFeed: весь
 // разбор markdown живёт в потоке агента, а UI-поток только вставляет строку.
 int ChatController::appendToolCard(const QString &name, const ToolFeed &feed, int elapsedMs,
-                                   bool ok)
+                                   bool ok, const UndoInfo &undo)
 {
     const int row = m_messages.size();
     beginInsertRows(QModelIndex(), row, row);
@@ -2543,6 +2572,11 @@ int ChatController::appendToolCard(const QString &name, const ToolFeed &feed, in
     message.toolSummary = feed.summary;
     message.toolMs = elapsedMs;
     message.toolOk = ok;
+    // Откат живёт на строке, а не в карточке: reuseItems иначе перенёс бы
+    // кнопку на соседний вызов (та же причина, что у toolExpanded).
+    message.toolUndo = undo.path;
+    message.toolUndoSnapshot = undo.snapshot;
+    message.toolUndoStamp = undo.stamp;
     // В «Подробной» плотности карточки раскрыты сразу — состояние всё равно
     // в модели, делегат его только читает (reuseItems).
     message.toolExpanded = m_settings.density == QLatin1String("detailed");
@@ -2565,17 +2599,17 @@ int ChatController::appendToolResult(const QString &name, const QString &output,
 // UI-поток за это время свободен: лента и редактор не замирают ни на шаге
 // «прочитай файл», ни на `run_command`, вернувшем мегабайт лога.
 void ChatController::appendToolCardAsync(const QString &name, const QString &output,
-                                         int elapsedMs, bool ok)
+                                         int elapsedMs, bool ok, const UndoInfo &undo)
 {
     const quint64 seq = ++m_toolSeq;
     auto *watcher = new QFutureWatcher<ToolFeed>(this);
     connect(watcher, &QFutureWatcher<ToolFeed>::finished, this,
-            [this, watcher, seq, name, elapsedMs, ok] {
+            [this, watcher, seq, name, elapsedMs, ok, undo] {
                 const ToolFeed feed = watcher->result();
                 watcher->deleteLater();
                 if (seq != m_toolSeq)
                     return; // ход отменён или начался новый — карточка устарела
-                appendToolCard(name, feed, elapsedMs, ok);
+                appendToolCard(name, feed, elapsedMs, ok, undo);
             });
     watcher->setFuture(QtConcurrent::run(m_agentPool, prepareToolFeed, output));
 }
@@ -2713,6 +2747,62 @@ void ChatController::finishWorkspaceSymbols(const QString &query, const QVariant
     qInfo("[INFO] TOOL find_symbol ok=1 %dms symbols=%d", elapsedMs, int(items.size()));
     completeCallAsync(call, FileTools::formatWorkspaceSymbols(m_projectRoot, query, items),
                       elapsedMs, true);
+}
+
+// file_skeleton: карта файла от сервера (documentSymbol) — сигнатуры, типы и
+// вложенность по документации сервера, а не по отступам. false — сервера нет,
+// файл ему незнаком или он ещё стартует: тогда работает своя карта (Skeleton).
+bool ChatController::startSkeletonFromServer(const QJsonObject &call,
+                                             const QJsonObject &arguments)
+{
+    if (!m_lsp)
+        return false;
+    const QString path = arguments.value(QStringLiteral("path")).toString().trimmed();
+    if (path.isEmpty())
+        return false;
+    bool inside = false;
+    const QString absolute = FileTools::resolveInProject(m_projectRoot, path, &inside);
+    if (!inside)
+        return false; // отказ и его текст — те же, что у FileTools
+    // prepareDocument и поднимает сервер, и открывает документ: documentSymbol
+    // спрашивает открытый документ, а не диск.
+    if (!m_lsp->prepareDocument(absolute) || !m_lsp->supportsDocumentSymbol(absolute))
+        return false;
+    m_skelCall = call;
+    m_skelPath = absolute;
+    m_skelArguments = arguments;
+    m_skelSeq = ++m_toolSeq;
+    m_skelTimer->start();
+    m_lsp->requestDocumentSymbol(absolute);
+    return true;
+}
+
+void ChatController::finishDocumentSymbols(const QString &path, const QVariantList &items)
+{
+    if (m_skelCall.isEmpty() || path != m_skelPath)
+        return;
+    m_skelTimer->stop();
+    const QJsonObject call = m_skelCall;
+    m_skelCall = QJsonObject();
+    const int elapsedMs = int(m_toolClock.elapsed());
+    qInfo("[INFO] TOOL file_skeleton ok=1 %dms server=1 symbols=%d", elapsedMs, int(items.size()));
+    // Путь — от корня проекта, как у остальных инструментов: абсолютный путь
+    // модели ничего не говорит о проекте.
+    const QString relative = QDir(m_projectRoot).relativeFilePath(path);
+    completeCallAsync(call, FileTools::formatDocumentSymbols(relative, items), elapsedMs, true);
+}
+
+// Сервер промолчал: карту строит своя ветка (FileTools + Skeleton), а не
+// пустота. Таймер один — второй вызов шага его перезапускает.
+void ChatController::timeoutSkeleton()
+{
+    if (m_skelCall.isEmpty())
+        return;
+    const QJsonObject call = m_skelCall;
+    const QJsonObject arguments = m_skelArguments;
+    m_skelCall = QJsonObject();
+    qInfo("[INFO] TOOL file_skeleton server timeout %dms", kSkeletonTimeoutMs);
+    startFileTool(call, QStringLiteral("file_skeleton"), arguments);
 }
 
 // call_hierarchy — «кто это зовёт» и обратный ход «кого зовёт»: уводит вверх
@@ -2958,6 +3048,58 @@ void ChatController::notifyLspFilesChanged(const QStringList &paths)
     m_lsp->notifyFilesChanged(paths);
 }
 
+// «Вернуть как было» в карточке шага: файл возвращается к снимку, который
+// сделала эта правка (см. ai/FileHistory.h). Откат отказывает, если файл
+// правили ещё раз или снимок уже израсходован — молча затирать чужие правки
+// нельзя, а именно их в файле и бывает.
+QString ChatController::revertToolWrite(int row)
+{
+    if (row < 0 || row >= m_messages.size())
+        return {};
+    Message &message = m_messages[row];
+    if (message.toolUndo.isEmpty() || message.toolUndoSnapshot.isEmpty())
+        return {};
+
+    const QString relative = message.toolUndo;
+    QString absolute;
+    QString sha1;
+    const QString error = FileHistory::restore(m_projectRoot, relative, message.toolUndoSnapshot,
+                                              message.toolUndoStamp, &absolute, &sha1);
+    if (!error.isEmpty()) {
+        const QString text = QStringLiteral("вернуть %1 не удалось: %2").arg(relative, error);
+        setStatus(text);
+        return text;
+    }
+
+    // Журнал чтения: текст в файле теперь тот, что был до правки, — по нему
+    // и сверяется следующая правка без base_sha1. Удалённый файл из журнала
+    // убирается: сверять будет нечего.
+    if (sha1.isEmpty()) {
+        m_readStamps.remove(relative);
+        ProjectIndex::invalidate(m_projectRoot);
+    } else {
+        mergeReadStamps(QHash<QString, QString>{{relative, sha1}}, true);
+    }
+    // Открытая вкладка перечитает файл сама (наблюдатель в ApplicationController),
+    // а серверу сказать надо: откат прошёл мимо него.
+    notifyLspFilesChanged(QStringList{absolute});
+
+    // Снимок израсходован: эта карточка больше не откатывается (следующая
+    // правка того же файла перезапишет снимок, и её id будет уже другим).
+    message.toolUndo.clear();
+    message.toolUndoSnapshot.clear();
+    message.toolUndoStamp.clear();
+    message.toolSummary = sha1.isEmpty()
+                              ? QStringLiteral("%1 · удалён как до правки").arg(relative)
+                              : QStringLiteral("%1 · возвращено как было").arg(relative);
+    const QModelIndex changed = index(row, 0);
+    emit dataChanged(changed, changed, {ToolUndoRole, ToolSummaryRole});
+
+    const QString text = QStringLiteral("вернул как было: %1").arg(relative);
+    setStatus(text);
+    return text;
+}
+
 // Форматирование сразу после своей правки. Диапазон приходит из FileTools
 // (общий префикс/суффикс двух версий текста), а применяет его сервер: своё
 // форматирование уже есть у clang-format, которое агент и так зовёт через
@@ -2966,7 +3108,8 @@ void ChatController::notifyLspFilesChanged(const QStringList &paths)
 // Сначала документ переоткрывается: агент пишет файл мимо редактора, и сервер
 // иначе считал бы диапазоны по старому тексту (и выровнял бы не то).
 bool ChatController::startFormatAfterEdit(const QJsonObject &call, const QString &output,
-                                          const QString &stampPath, int startLine, int endLine)
+                                          const QString &stampPath, int startLine, int endLine,
+                                          const UndoInfo &undo)
 {
     if (!m_lsp || stampPath.isEmpty() || startLine < 0)
         return false;
@@ -2986,6 +3129,7 @@ bool ChatController::startFormatAfterEdit(const QJsonObject &call, const QString
     m_formatCall = call;
     m_formatPath = absolute;
     m_formatOutput = output;
+    m_formatUndo = undo;
     m_formatOk = true;
     m_formatElapsedMs = int(m_toolClock.elapsed());
     m_formatSeq = ++m_toolSeq;
@@ -3010,7 +3154,8 @@ void ChatController::finishFormat(const QString &path, const QVariantList &edits
 
     // Сервер промолчал (null): выравнивать нечего, вызов завершается как обычно.
     if (edits.isEmpty()) {
-        completeCallAsync(call, output, elapsedMs, ok);
+        completeCallAsync(call, output, elapsedMs, ok, m_formatUndo);
+        m_formatUndo = UndoInfo();
         return;
     }
 
@@ -3039,7 +3184,14 @@ void ChatController::finishFormat(const QString &path, const QVariantList &edits
                 qInfo("[INFO] TOOL format ok=%d edits=%d", int(formatted.ok), count);
                 if (!m_busy)
                     return;
-                completeCallAsync(call, text, int(m_toolClock.elapsed()), ok);
+                // Сервер переписал файл ещё раз: откат сверяется с тем, что
+                // лежит на диске теперь, иначе он всегда отказывал бы «файл
+                // изменён после правки». Снимок при этом тот же — текст до
+                // правки агента, а не после форматирования.
+                if (formatted.ok && !formatted.stamp.isEmpty())
+                    m_formatUndo.stamp = formatted.stamp;
+                completeCallAsync(call, text, int(m_toolClock.elapsed()), ok, m_formatUndo);
+                m_formatUndo = UndoInfo();
             });
     watcher->setFuture(QtConcurrent::run(m_agentPool, [context, files]() {
         return FileTools::applyServerEdits(context, files);
@@ -3055,7 +3207,8 @@ void ChatController::timeoutFormat()
     const QJsonObject call = m_formatCall;
     m_formatCall = QJsonObject();
     completeCallAsync(call, m_formatOutput + QStringLiteral("\nформатирование: сервер не ответил"),
-                     m_formatElapsedMs, m_formatOk);
+                     m_formatElapsedMs, m_formatOk, m_formatUndo);
+    m_formatUndo = UndoInfo();
 }
 
 // rename_symbol — переименование символа по всему проекту средствами сервера.
@@ -3459,6 +3612,14 @@ void ChatController::startFileTool(const QJsonObject &call, const QString &name,
                            elapsedMs, false);
             return;
         }
+        // Снимок прежнего текста есть только у правок файла (FileHistory), и
+        // путь у него тот же, что у журнала чтения: относительно корня.
+        UndoInfo undo;
+        if (outcome.ok && !outcome.snapshotId.isEmpty()) {
+            undo.path = outcome.stampPath;
+            undo.snapshot = outcome.snapshotId;
+            undo.stamp = outcome.stamp;
+        }
         // Успешная правка — повод выровнять тронутые строки сервером (если он
         // это умеет): после чужого форматтера дословный find в следующем
         // edit_file перестал бы совпадать. Вызов тогда завершается из
@@ -3466,10 +3627,10 @@ void ChatController::startFileTool(const QJsonObject &call, const QString &name,
         if ((toolName == QLatin1String("edit_file") || toolName == QLatin1String("write_file")) &&
             outcome.ok &&
             startFormatAfterEdit(call, outcome.output, outcome.stampPath, outcome.changeStartLine,
-                                 outcome.changeEndLine)) {
+                                 outcome.changeEndLine, undo)) {
             return;
         }
-        completeCall(call, outcome.output, outcome.feed, elapsedMs, outcome.ok);
+        completeCall(call, outcome.output, outcome.feed, elapsedMs, outcome.ok, undo);
         runNextCall();
     });
 
@@ -3482,7 +3643,8 @@ void ChatController::startFileTool(const QJsonObject &call, const QString &name,
 // рабочий диалог шага (без этого следующий запрос упрётся в «tool_calls
 // missing»). Модели уходит обрезанный вывод — карточка живёт своей жизнью.
 void ChatController::completeCall(const QJsonObject &call, const QString &output,
-                                  const ToolFeed &feed, int elapsedMs, bool ok)
+                                  const ToolFeed &feed, int elapsedMs, bool ok,
+                                  const UndoInfo &undo)
 {
     const QString name =
         call.value(QStringLiteral("function")).toObject().value(QStringLiteral("name")).toString();
@@ -3495,13 +3657,13 @@ void ChatController::completeCall(const QJsonObject &call, const QString &output
         {QStringLiteral("content"), content},
     });
     noteToolOutput(name, content);
-    appendToolCard(name.isEmpty() ? QStringLiteral("tool") : name, feed, elapsedMs, ok);
+    appendToolCard(name.isEmpty() ? QStringLiteral("tool") : name, feed, elapsedMs, ok, undo);
 }
 
 // run_command: вывод бывает в сотни килобайт — карточка готовится в фоне,
 // шаговый цикл продолжается из finished (порядок шага не меняется).
 void ChatController::completeCallAsync(const QJsonObject &call, const QString &output,
-                                       int elapsedMs, bool ok)
+                                       int elapsedMs, bool ok, const UndoInfo &undo)
 {
     const QString name =
         call.value(QStringLiteral("function")).toObject().value(QStringLiteral("name")).toString();
@@ -3516,12 +3678,12 @@ void ChatController::completeCallAsync(const QJsonObject &call, const QString &o
     const quint64 seq = ++m_toolSeq;
     auto *watcher = new QFutureWatcher<ToolFeed>(this);
     connect(watcher, &QFutureWatcher<ToolFeed>::finished, this,
-            [this, watcher, seq, name, elapsedMs, ok] {
+            [this, watcher, seq, name, elapsedMs, ok, undo] {
                 const ToolFeed feed = watcher->result();
                 watcher->deleteLater();
                 if (seq == m_toolSeq)
                     appendToolCard(name.isEmpty() ? QStringLiteral("tool") : name, feed, elapsedMs,
-                                   ok);
+                                   ok, undo);
                 // Шаговый цикл продолжается только из finished: следующий вызов
                 // стартует после того, как карточка этого уже в ленте.
                 if (m_busy)
@@ -4088,6 +4250,14 @@ void ChatController::runNextCall()
         // Обратный ход к find_references: не «кто это использует», а «кто это
         // зовёт» — два ответа сервера подряд, как у rename.
         startCallHierarchy(call, arguments);
+        return;
+    }
+    if (name == QLatin1String("file_skeleton")) {
+        // Карта файла — сначала у сервера (documentSymbol): его карта точная и с
+        // detail, а своя (Skeleton) остаётся запасной — она угадывает границы.
+        if (startSkeletonFromServer(call, arguments))
+            return;
+        startFileTool(call, name, arguments);
         return;
     }
     if (name == QLatin1String("web_fetch") || name == QLatin1String("web_answer")) {

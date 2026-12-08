@@ -17,6 +17,9 @@ add_executable(chui_tests
     ${CMAKE_SOURCE_DIR}/src/ai/AiBalance.cpp
     ${CMAKE_SOURCE_DIR}/src/ai/ModelCaps.cpp
     ${CMAKE_SOURCE_DIR}/src/ai/FileTools.cpp
+    # Снимки прежней версии файла перед правкой (кнопка «вернуть как было»):
+    # каталог истории подменяется CHUI_HISTORY_DIR — тесты не пишут в боевой.
+    ${CMAKE_SOURCE_DIR}/src/ai/FileHistory.cpp
     ${CMAKE_SOURCE_DIR}/src/ai/ProjectIndex.cpp
     # Панель поиска по проекту: обёртка над индексом проверяется без QML —
     # роли строк, путь для перехода, победа последнего запроса.

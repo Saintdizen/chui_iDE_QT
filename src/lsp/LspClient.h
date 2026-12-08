@@ -139,6 +139,14 @@ public:
     // скажет об этом до запроса, чтобы агент шёл в file_skeleton/search_text.
     void requestWorkspaceSymbols(const QString &query);
     bool supportsWorkspaceSymbols() const { return m_workspaceSymbolProvider; }
+    // Карта файла: documentSymbol. В отличие от workspace/symbol ни позиции, ни
+    // имени не нужно — сервер отдаёт дерево объявлений открытого документа:
+    // имя, вид, detail (тип или сигнатура), строки и вложенность. Документ
+    // обязан быть открыт (см. LspManager::prepareDocument): без didOpen сервис
+    // ответит пустотой. Ответ — сигналом documentSymbolsResult(); не умеет —
+    // supportsDocumentSymbol скажет об этом до запроса.
+    void requestDocumentSymbol(const QString &path);
+    bool supportsDocumentSymbol() const { return m_documentSymbolProvider; }
 
     // Автодополнение. Параметры те же (документ и позиция каретки), ответ —
     // сигналом completionResult(); устаревший ответ отбрасывается так же, как
@@ -230,6 +238,10 @@ signals:
     // Пустой список — сервер ответил «нет такого», а не промолчал: молчание
     // видно по отсутствию сигнала вовсе.
     void workspaceSymbolsResult(const QString &query, const QVariantList &items);
+    // Карта файла: {name, kindName, container, detail, depth, line, endLine} —
+    // дерево уже развёрнуто в порядке появления (глубина — в depth, контейнер
+    // собран из имён родителей). Пустой список — в файле нет объявлений.
+    void documentSymbolsResult(const QString &path, const QVariantList &items);
     // Автодополнение: {label, detail, kind, kindName, sortText, filterText,
     // newText, edit:{line, character, endLine, endCharacter, newText},
     // additionalEdits:[то же]} — уже в порядке выдачи (sortText, затем label).
@@ -378,6 +390,7 @@ signals:
     // объект с опциями — для клиента это одно «умеет».
     bool m_referencesProvider = false;
     bool m_workspaceSymbolProvider = false;
+    bool m_documentSymbolProvider = false;
     // Имя, которое искали: сервер его не возвращает, а вызывающему нужно
     // отличать свой ответ от чужого запроса.
     QString m_symbolQuery;

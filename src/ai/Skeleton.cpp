@@ -127,15 +127,27 @@ Rule ruleFor(Lang lang, SV type, SV parent)
             return is(parent, "field_declaration_list") ? Rule{Act::Show, nullptr}
                                                         : Rule{Act::Descend, nullptr};
         if (is(type, "declaration")) {
+            // Объявление внутри template_declaration — обычное объявление:
+            // иначе шаблонная функция в теле класса пропадала бы целиком.
             const bool topLevel = is(parent, "translation_unit") || is(parent, "declaration_list")
-                                  || is(parent, "linkage_specification");
+                                  || is(parent, "linkage_specification")
+                                  || is(parent, "template_declaration");
             return topLevel ? Rule{Act::Show, nullptr} : Rule{Act::Skip, nullptr};
         }
         if (is(type, "type_definition") || is(type, "alias_declaration")
             || is(type, "using_declaration"))
             return {Act::Show, nullptr};
-        if (is(type, "template_declaration") || is(type, "linkage_specification"))
+        // Параметры шаблона и requires-условие — префикс к строке объявления
+        // (склейка в visit): без них «struct Outer {» не отличить от обычного.
+        if (is(type, "template_declaration"))
+            return {Act::Wrap, nullptr};
+        if (is(type, "linkage_specification"))
             return {Act::Descend, nullptr};
+        // Макрос-объявление без точки с запятой: Q_OBJECT, QML_ELEMENT,
+        // Q_PROPERTY(...). Грамматика видит выражение, читатель — объявление;
+        // без этой строки скелет Qt-класса теряет свойства и сигналы.
+        if (is(type, "expression_statement"))
+            return {Act::Show, nullptr};
         if (is(type, "preproc_include") || is(type, "preproc_def")
             || is(type, "preproc_function_def"))
             return {Act::Skip, nullptr};
@@ -251,6 +263,102 @@ int indexOutsideQuotes(const QString &text, QChar needle)
     return -1;
 }
 
+bool macroIdentStart(char c)
+{
+    return c >= 'A' && c <= 'Z';
+}
+
+bool macroIdentChar(char c)
+{
+    return (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+bool horizontalSpace(char c)
+{
+    return c == ' ' || c == '\t' || c == '\r';
+}
+
+// Макрос-объявление без точки с запятой (Q_OBJECT, QML_ELEMENT,
+// Q_DECLARE_METATYPE(QVector<int>), Q_PROPERTY(...)) ломает разбор: ERROR-узел
+// тянется до первого уцелевшего объявления, и класс, в котором стоит макрос,
+// пропадает из скелета целиком. Возвращаем грамматике точку с запятой —
+// переводы строк не добавляются, поэтому номера строк остаются исходными.
+// Трогаем только строки, начинающиеся с МАКРОСА_В_ВЕРХНЕМ_РЕГИСТРЕ: обычный
+// код (и настоящая синтаксическая ошибка) остаётся как есть.
+QByteArray repairMacroStatements(const QByteArray &bytes)
+{
+    QByteArray out;
+    out.reserve(bytes.size() + bytes.size() / 32 + 16);
+    const int size = bytes.size();
+    for (int i = 0; i < size;) {
+        if (!macroIdentStart(bytes.at(i))) {
+            out.append(bytes.at(i++));
+            continue;
+        }
+        int ident = i;
+        while (ident < size && macroIdentChar(bytes.at(ident)))
+            ++ident;
+        if (ident - i < 2) { // однобуквенные имена (T, U) — не макросы
+            out.append(bytes.mid(i, ident - i));
+            i = ident;
+            continue;
+        }
+        int end = ident;
+        while (end < size && horizontalSpace(bytes.at(end)))
+            ++end;
+        if (end < size && bytes.at(end) == '(') {
+            // Аргументы: скобки внутри литералов не считаются.
+            int depth = 0;
+            char quote = 0;
+            bool closed = false;
+            for (int q = end; q < size; ++q) {
+                const char c = bytes.at(q);
+                if (quote != 0) {
+                    if (c == '\\') {
+                        ++q;
+                        continue;
+                    }
+                    if (c == quote)
+                        quote = 0;
+                    continue;
+                }
+                if (c == '"' || c == '\'') {
+                    quote = c;
+                    continue;
+                }
+                if (c == '(') {
+                    ++depth;
+                } else if (c == ')' && --depth == 0) {
+                    end = q + 1;
+                    closed = true;
+                    break;
+                }
+            }
+            if (!closed) {
+                out.append(bytes.mid(i, ident - i));
+                i = ident;
+                continue;
+            }
+        } else if (end < size && bytes.at(end) != '\n') {
+            // «FOO bar = 1;» — макрос с параметром, а не сам по себе.
+            out.append(bytes.mid(i, ident - i));
+            i = ident;
+            continue;
+        }
+        int tail = end;
+        while (tail < size && horizontalSpace(bytes.at(tail)))
+            ++tail;
+        const bool terminated = tail < size
+                                && (bytes.at(tail) == ';' || bytes.at(tail) == '{'
+                                    || bytes.at(tail) == ':');
+        out.append(bytes.mid(i, end - i));
+        if (!terminated)
+            out.append(';');
+        i = end;
+    }
+    return out;
+}
+
 struct Builder
 {
     const QByteArray *bytes = nullptr;
@@ -263,7 +371,8 @@ struct Builder
 
 void addLine(Builder &b, TSNode node, const QString &prefix, const QString &text)
 {
-    if (text.isEmpty())
+    // Голый «;» — хвост класса или пустой оператор, а не объявление.
+    if (text.isEmpty() || text == QLatin1String(";"))
         return;
     if (b.lines.size() >= b.limit) {
         b.truncated = true;
@@ -273,6 +382,70 @@ void addLine(Builder &b, TSNode node, const QString &prefix, const QString &text
     if (b.lineLimit > 0 && line.size() > b.lineLimit)
         line = line.left(b.lineLimit);
     b.lines.append(QStringLiteral("%1|%2").arg(int(ts_node_start_point(node).row) + 1).arg(line));
+}
+
+// Конец макрос-объявления «МАКРО(...)» с балансом скобок и, если есть, «;»
+// после него. 0 — узел на макрос не похож.
+uint32_t macroStatementEnd(const QByteArray &bytes, uint32_t start, uint32_t end)
+{
+    uint32_t p = start;
+    while (p < end && horizontalSpace(bytes.at(int(p))))
+        ++p;
+    if (p >= end || !macroIdentStart(bytes.at(int(p))))
+        return 0;
+    const uint32_t ident = p;
+    while (p < end && macroIdentChar(bytes.at(int(p))))
+        ++p;
+    if (p - ident < 2)
+        return 0;
+    while (p < end && horizontalSpace(bytes.at(int(p))))
+        ++p;
+    if (p >= end || bytes.at(int(p)) != '(')
+        return 0;
+    int depth = 0;
+    char quote = 0;
+    for (; p < end; ++p) {
+        const char c = bytes.at(int(p));
+        if (quote != 0) {
+            if (c == '\\') {
+                ++p;
+                continue;
+            }
+            if (c == quote)
+                quote = 0;
+            continue;
+        }
+        if (c == '"' || c == '\'') {
+            quote = c;
+            continue;
+        }
+        if (c == '(')
+            ++depth;
+        else if (c == ')' && --depth == 0) {
+            ++p;
+            break;
+        }
+    }
+    if (depth != 0)
+        return 0;
+    while (p < end && horizontalSpace(bytes.at(int(p))))
+        ++p;
+    if (p < end && bytes.at(int(p)) == ';')
+        ++p;
+    return p;
+}
+
+// Сколько байтов текста разбор не понял: по этому весу сравниваются два
+// разбора одного файла (исходный и с расставленными «;»).
+uint32_t errorWeight(TSNode node)
+{
+    if (ts_node_is_error(node))
+        return ts_node_end_byte(node) - ts_node_start_byte(node);
+    uint32_t sum = ts_node_is_missing(node) ? 1 : 0;
+    const uint32_t count = ts_node_child_count(node);
+    for (uint32_t i = 0; i < count; ++i)
+        sum += errorWeight(ts_node_child(node, i));
+    return sum;
 }
 
 // Сигнатура узла: всё до начала поля-тела, затем нормализация и обрезка
@@ -293,17 +466,34 @@ QString signature(const QByteArray &bytes, TSNode node, const char *bodyField, L
         }
     }
 
-    // Битый разбор (например, макрос Q_OBJECT в классе): оставляем первую
-    // строку узла, иначе она склеится с соседним объявлением.
+    // Битый разбор (например, макрос Q_OBJECT в классе): у макрос-объявления
+    // берём всё до закрывающей скобки (многострочный Q_PROPERTY иначе рвётся
+    // посреди аргументов), у остального — первую строку, иначе она склеится
+    // с соседним объявлением.
     if (ts_node_has_error(node) && end > start) {
-        const int newline = bytes.indexOf('\n', int(start));
-        if (newline >= 0 && uint32_t(newline) < end)
-            end = uint32_t(newline);
+        const uint32_t macroEnd = macroStatementEnd(bytes, start, end);
+        if (macroEnd > 0) {
+            end = macroEnd;
+        } else {
+            const int newline = bytes.indexOf('\n', int(start));
+            if (newline >= 0 && uint32_t(newline) < end)
+                end = uint32_t(newline);
+        }
     }
 
     QString text = flatten(bytes, start, end);
     if (text.isEmpty())
         return text;
+
+    // Тело найдено полем — границы узла уже точные, и резать по первому «{»
+    // нельзя: в списке инициализации конструктора это инициализатор
+    // (m_arr{1, 2, 3}), а не тело.
+    if (*hasBody) {
+        text = text.trimmed();
+        if (!text.isEmpty() && lang != Lang::Py && !text.endsWith(QLatin1Char('{')))
+            text += QLatin1String(" {");
+        return text;
+    }
 
     const int brace = indexOutsideQuotes(text, QLatin1Char('{'));
     const int semi = indexOutsideQuotes(text, QLatin1Char(';'));
@@ -313,8 +503,10 @@ QString signature(const QByteArray &bytes, TSNode node, const char *bodyField, L
             text += QLatin1String(" {");
     } else if (semi >= 0) {
         text = text.left(semi + 1).trimmed();
-    } else if (*hasBody && lang != Lang::Py) {
-        text += QLatin1String(" {");
+    } else if (jsLike(lang)) {
+        // В TS/JS «;» у поля и сигнатуры — отдельный токен, вне узла: без него
+        // строка в скелете выглядит обрезанной («new Map<string, number>()»).
+        text += QLatin1Char(';');
     }
     return text;
 }
@@ -343,14 +535,41 @@ void visit(Builder &b, TSNode node, const char *parentType, const QString &prefi
         return;
     }
 
+    // Ключевые слова и пунктуация — листья, но их имена совпадают с именами
+    // узлов («module» в TS): без этой проверки объявление выводилось дважды.
+    if (!ts_node_is_named(node))
+        return;
+
     const SV type = ts_node_type(node);
-    const Rule rule = ruleFor(b.lang, type, SV(parentType != nullptr ? parentType : ""));
+    Rule rule = ruleFor(b.lang, type, SV(parentType != nullptr ? parentType : ""));
+
+    // Макрос-объявление, которое грамматика разобрала как локальную переменную
+    // (Q_PROPERTY(...), Q_ENUM(State) в теле класса): правило Skip спрятало бы
+    // его целиком, а читателю это объявление нужно.
+    if (rule.act == Act::Skip
+        && macroStatementEnd(*b.bytes, ts_node_start_byte(node), ts_node_end_byte(node)) > 0)
+        rule = Rule{Act::Show, nullptr};
 
     switch (rule.act) {
     case Act::Skip:
         return;
 
     case Act::Wrap: {
+        if (is(type, "template_declaration")) {
+            // Поле у объявления в грамматике C++ не помечено: объявление — это
+            // последний именованный ребёнок, после параметров и requires.
+            const uint32_t named = ts_node_named_child_count(node);
+            if (named > 0) {
+                const TSNode declaration = ts_node_named_child(node, named - 1);
+                const QString head =
+                    flatten(*b.bytes, ts_node_start_byte(node), ts_node_start_byte(declaration));
+                if (!head.isEmpty()) {
+                    visit(b, declaration, ts_node_type(node),
+                          prefix + head + QLatin1Char(' '));
+                    return;
+                }
+            }
+        }
         if (is(type, "export_statement")) {
             const TSNode declaration =
                 ts_node_child_by_field_name(node, "declaration", 11);
@@ -455,8 +674,29 @@ Result signatures(const QString &ext, const QString &text, int maxLines, int lin
         return result;
     }
 
+    // Битый разбор (чаще всего — макрос без «;») переразбираем с расставленными
+    // точками с запятой. Берём второй разбор, только если он понял больше
+    // текста: иначе остаётся первый, и сигнатуры сокращает обрезка по ошибке.
+    QByteArray repaired;
+    if (ts_node_has_error(ts_tree_root_node(tree))) {
+        QByteArray candidate = repairMacroStatements(bytes);
+        if (candidate != bytes) {
+            TSTree *clean = ts_parser_parse_string(parser, nullptr, candidate.constData(),
+                                                   uint32_t(candidate.size()));
+            if (clean != nullptr
+                && errorWeight(ts_tree_root_node(clean)) < errorWeight(ts_tree_root_node(tree))) {
+                ts_tree_delete(tree);
+                tree = clean;
+                repaired = std::move(candidate);
+            } else if (clean != nullptr) {
+                ts_tree_delete(clean);
+            }
+        }
+    }
+    const QByteArray &source = repaired.isEmpty() ? bytes : repaired;
+
     Builder builder;
-    builder.bytes = &bytes;
+    builder.bytes = &source;
     builder.lang = lang;
     builder.limit = qMax(1, maxLines);
     builder.lineLimit = lineLimit;

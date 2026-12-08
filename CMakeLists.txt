@@ -239,6 +239,10 @@ qt_add_executable(chui_ide
     src/ai/ModelCaps.cpp
     src/ai/FileTools.h
     src/ai/FileTools.cpp
+    # Снимки файла перед правкой агента: последняя версия живёт в каталоге
+    # приложения, поэтому откат есть и в дереве без git.
+    src/ai/FileHistory.h
+    src/ai/FileHistory.cpp
     src/ai/ProjectIndex.h
     src/ai/ProjectIndex.cpp
     src/ai/PromptOptions.h

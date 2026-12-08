@@ -206,6 +206,68 @@ QVariantList symbolsFrom(const QJsonValue &value)
     return symbols;
 }
 
+// Длина detail из DocumentSymbol: у clangd туда попадает сигнатура целиком,
+// а карта файла должна оставаться картой, а не вторым чтением тела.
+constexpr int kDocumentSymbolDetailLimit = 160;
+
+// DocumentSymbol[] → плоский список {name, kindName, container, detail, depth,
+// line, endLine}. Дерево разворачивается в порядке появления (children идут
+// после родителя), поэтому сортировать нечего — сервер и так отдаёт по местам.
+// Встречается и плоский вариант SymbolInformation (location вместо range,
+// containerName вместо parents) — он читается тем же проходом.
+void appendDocumentSymbols(const QJsonArray &level, const QString &container, int depth,
+                           QVariantList *symbols)
+{
+    for (const QJsonValue &entry : level) {
+        const QJsonObject symbol = entry.toObject();
+        const QString name = symbol.value(QStringLiteral("name")).toString();
+        if (name.isEmpty())
+            continue;
+        const QJsonObject location = symbol.value(QStringLiteral("location")).toObject();
+        // selectionRange — где стоит само имя; range шире (вся функция с
+        // телом), а агенту нужна строка со именем.
+        QJsonObject range = symbol.value(QStringLiteral("selectionRange")).toObject();
+        if (range.isEmpty())
+            range = symbol.value(QStringLiteral("range")).toObject();
+        if (range.isEmpty())
+            range = location.value(QStringLiteral("range")).toObject();
+        const QJsonObject start = range.value(QStringLiteral("start")).toObject();
+        const QJsonObject end = range.value(QStringLiteral("end")).toObject();
+
+        QVariantMap out;
+        out.insert(QStringLiteral("name"), name);
+        out.insert(QStringLiteral("kindName"),
+                   symbolKindName(symbol.value(QStringLiteral("kind")).toInt()));
+        QString parent = container;
+        const QString ownContainer = symbol.value(QStringLiteral("containerName")).toString();
+        if (parent.isEmpty() && !ownContainer.isEmpty())
+            parent = ownContainer;
+        if (!parent.isEmpty())
+            out.insert(QStringLiteral("container"), parent);
+        QString detail = symbol.value(QStringLiteral("detail")).toString().simplified();
+        if (!detail.isEmpty())
+            out.insert(QStringLiteral("detail"), detail.left(kDocumentSymbolDetailLimit));
+        out.insert(QStringLiteral("depth"), depth);
+        out.insert(QStringLiteral("line"), start.value(QStringLiteral("line")).toInt());
+        if (!end.isEmpty())
+            out.insert(QStringLiteral("endLine"), end.value(QStringLiteral("line")).toInt());
+        symbols->append(out);
+
+        const QJsonArray children = symbol.value(QStringLiteral("children")).toArray();
+        if (!children.isEmpty()) {
+            const QString nested = parent.isEmpty() ? name : parent + QStringLiteral("::") + name;
+            appendDocumentSymbols(children, nested, depth + 1, symbols);
+        }
+    }
+}
+
+QVariantList documentSymbolsFrom(const QJsonValue &value)
+{
+    QVariantList symbols;
+    appendDocumentSymbols(value.toArray(), QString(), 0, &symbols);
+    return symbols;
+}
+
 // CallHierarchyItem → {name, kindName, detail, path, line, character}: путь и
 // позиция — те же координаты, что у definition (строки и колонки с нуля),
 // поэтому сводятся тем же правилом «uri + range.start».
@@ -717,6 +779,7 @@ bool LspClient::start(const ServerConfig &config, const QString &rootPath)
     m_semanticDelta = false;
     m_referencesProvider = false;
     m_workspaceSymbolProvider = false;
+    m_documentSymbolProvider = false;
     m_symbolQuery.clear();
     m_pullDiagnostics = false;
     m_signatureHelpProvider = false;
@@ -1155,6 +1218,23 @@ void LspClient::requestWorkspaceSymbols(const QString &query)
     sendRequest(QStringLiteral("workspace/symbol"), params, id);
 }
 
+void LspClient::requestDocumentSymbol(const QString &path)
+{
+    // Только по открытому документу: documentSymbol не принимает текст, а
+    // версия в m_versions — след того, что didOpen уже ушёл.
+    if (!m_ready || !m_documentSymbolProvider || path.isEmpty() || !m_versions.contains(path))
+        return;
+    QJsonObject textDocument;
+    textDocument.insert(QStringLiteral("uri"), QUrl::fromLocalFile(path).toString());
+    QJsonObject params;
+    params.insert(QStringLiteral("textDocument"), textDocument);
+    const int id = m_nextId++;
+    const QString method = QStringLiteral("textDocument/documentSymbol");
+    m_requests.insert(id, method);
+    m_requestPaths.insert(id, path);
+    sendRequest(method, params, id);
+}
+
 void LspClient::requestCompletion(const QString &path, int line, int character)
 {
     requestAtPosition(QStringLiteral("textDocument/completion"), path, line, character);
@@ -1562,6 +1642,13 @@ void LspClient::handleResponse(const QJsonObject &response)
         // которого уже не будет.
         if (method == QLatin1String("workspace/symbol"))
             emit workspaceSymbolsResult(m_symbolQuery, QVariantList{});
+        // Отказ карты файла — тоже ответ; но вызывающему мало пустого списка
+        // (он не отличил бы его от «объявлений нет»), поэтому сигнала нет
+        // вовсе: file_skeleton дождётся своего таймаута и возьмёт свою карту.
+        if (method == QLatin1String("textDocument/documentSymbol")) {
+            m_requestPaths.remove(id);
+            m_requestVersions.remove(id);
+        }
         if (method == QLatin1String("textDocument/codeAction") ||
             method == QLatin1String("codeAction/resolve") ||
             method == QLatin1String("workspace/executeCommand")) {
@@ -1630,6 +1717,11 @@ void LspClient::handleResponse(const QJsonObject &response)
         // Ответ без диапазона (только файл) — тоже ответ: такое место
         // сводится к пути без строки (см. symbolsFrom).
         emit workspaceSymbolsResult(m_symbolQuery, symbolsFrom(resultValue));
+    } else if (method == QLatin1String("textDocument/documentSymbol")) {
+        // Карта файла: путь помним из запроса — в ответе его нет.
+        const QString path = m_requestPaths.take(id);
+        m_requestVersions.remove(id);
+        emit documentSymbolsResult(path, documentSymbolsFrom(resultValue));
     } else if (method == QLatin1String("textDocument/completion")) {
         handleCompletionResponse(id, resultValue);
     } else if (method == QLatin1String("textDocument/signatureHelp")) {
@@ -1703,6 +1795,9 @@ void LspClient::handleInitializeResult(const QJsonObject &result)
         providerEnabled(capabilities.value(QStringLiteral("referencesProvider")));
     m_workspaceSymbolProvider =
         providerEnabled(capabilities.value(QStringLiteral("workspaceSymbolProvider")));
+    // Карта файла: в спеке documentSymbolProvider — bool или DocumentSymbolOptions.
+    m_documentSymbolProvider =
+        providerEnabled(capabilities.value(QStringLiteral("documentSymbolProvider")));
     // Диагностика: в 3.17 это diagnosticProvider (по запросу), в чужих
     // реализациях встречается diagnosticsProvider — читаем оба имени.
     // Признак — только про запрос: push-диагностика приходит и без него
