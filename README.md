@@ -1251,6 +1251,14 @@ typescript@5`, node берётся из PATH). Ищется он сначала 
 только она. Нет программы в PATH — сервер просто не поднимается
 (`[INFO] LSP cpp: сервер не найден`), ничего не ломая.
 
+`clientCapabilities` в `initialize` — тоже часть контракта, а не формальность:
+`callHierarchy` и `inlayHint` клиент объявляет явно, потому что
+`typescript-language-server` без этого согласия не объявляет
+`callHierarchyProvider` вовсе (`null` в ответе) и запрос исходящих вызовов
+уходил бы в пустоту. clangd и qmlls этого не ждут (проверено живыми
+прогонами: `TestLsp::liveTypescriptCallHierarchy` — `twice` зовёт `value`,
+`TestLsp::liveTypescriptInlayHints` — `: number` и `x:` на файле `a.ts`).
+
 Всё это меняется без пересборки — «Настройки…» (Ctrl+,) → раздел «Языковые
 серверы» (`qml/SettingsDialog.qml`, страница `qml/SettingsLspPage.qml`):
 включённость по языку, программа (имя в PATH или

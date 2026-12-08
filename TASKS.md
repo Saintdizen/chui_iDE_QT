@@ -3,12 +3,13 @@
 Только открытое: сделанное и устаревшее убрано. Сверка 2026-12-08: `ctest`
 зелёный (15 с), в схеме 19 инструментов; живой ключ DeepSeek есть (35 симв.,
 `api.ini` в каталоге конфига): `/models` с ключом — 200, без — 401.
-Языковые серверы в среде есть: `clangd` 18.1.3, `pylsp`, `qmlls` 6.12.0
-(`/usr/bin/qmlls6`); нет только `typescript-language-server` (`node_modules`
-в дереве нет, `npm ls` пуст). Живой прогон (`CHUI_LSP_LIVE=1`) проходит
-целиком на всех трёх: находки прогона правят код (диапазон вместо точки
-в `codeAction`, форма `Command` в ответе сервера, конец файла «строкой за
-последней» у qmlls). `pylsp` в живом прогоне — из `build/lsp-venv`: диагностику
+Языковые серверы в среде есть все четыре: `clangd` 18.1.3, `pylsp`,
+`qmlls` 6.12.0 (`/usr/bin/qmlls6`) и `typescript-language-server` 6.1
+(поставлен в `node_modules` дерева, в `.gitignore`). Живой прогон
+(`CHUI_LSP_LIVE=1`) проходит целиком на всех: находки прогона правят код
+(диапазон вместо точки в `codeAction`, форма `Command` в ответе сервера,
+конец файла «строкой за последней» у qmlls, объявления `clientCapabilities`
+для `callHierarchy` и `inlayHint`). `pylsp` в живом прогоне — из `build/lsp-venv`: диагностику
 в нём даёт pyflakes, а в системный питон без root его не поставить (PEP 668).
 Интерпретатор называется окружением: `CHUI_LSP_PYTHON="build/lsp-venv/bin/
 python -m pylsp"` (команда целиком — в README, раздел про LSP).
@@ -100,12 +101,12 @@ python -m pylsp"` (команда целиком — в README, раздел п�
         композере — разовая подсказка под полем ввода, в окне настроек —
         раздел AI), окно не запускалось.
 - [ ] Живой взгляд на подсказку `initHint` в настройках LSP.
-  - [ ] Осталось: строка готова (`LspSettings::lspInitializationHint`, тест
-        `TestLspSettings::initializationHints`), кнопка «Вставить» проверена
-        чтением QML, но окно настроек не запускалось; и что после «Вставить» +
-        перезапуск сервера подсказки в коде правда появляются — тоже не
-        проверено.
-  - Сервер ставится заново: `npm i -D typescript@5 typescript-language-server`
+  - [x] Эффект подсказки проверен: с `lspInitializationHint` для typescript
+        сервер отдаёт две подсказки, без неё — пустой список
+        (`TestLsp::liveTypescriptInlayHints`).
+  - [ ] Осталось только про окно: сама кнопка «Вставить» и лист настроек
+        проверены чтением QML и тестом, но окно не запускалось.
+  - Сервер ставится так: `npm i -D typescript@5 typescript-language-server`
         (`typescript@5`, потому что `typescript` 7.x приходит без
         `lib/tsserver.js` и сервер падает на `initialize`).
 
@@ -136,26 +137,30 @@ python -m pylsp"` (команда целиком — в README, раздел п�
 держат тесты `TestLsp::liveQmllsDiagnosticsWithoutFixes` и
 `TestLsp::livePylspDiagnostics`: начнёт сервер предлагать правки — скажут они.
 
-- [ ] `call_hierarchy` — «кого зовёт».
-  - [ ] Осталось: обратный ход (`incomingCalls`) снят живьём
-        (`TestLsp::liveClangdCallHierarchy`: `value()` зовут из `twice()`), а
-        `outgoingCalls` clangd 18.1.3 не реализует: на запрос отвечает ошибкой
-        `method not found`, хотя провайдера объявляет. Клиент на это честно
-        говорит «не умеет» с причиной, но ответа-списка в этой среде не
-        получить: нужен сервер, который исходящие действительно умеет (у
-        `qmlls` провайдера нет, `typescript-language-server` не установлен).
-- [ ] `inlayHint` (этап 3) — подсказка типов в редакторе.
-  - [ ] Осталось: запрос и плашка в `CodeEditorView.qml` есть, подсказка
-        параметров снята на clangd живьём, вывод типов — нет: без
-        `initializationOptions` clangd молчит так же, как TS-сервер, а окно
-        редактора под этот прогон не открывалось. `qmlls` 6.12 провайдера не
-        объявляет; `typescript-language-server` отдаёт подсказки только
-        с `initializationOptions.preferences`.
+- [x] `call_hierarchy` — «кого зовёт» — сделано: обратный ход снят на clangd,
+      исходящий — на `typescript-language-server`
+      (`TestLsp::liveTypescriptCallHierarchy`: `twice` зовёт `value`). Пункт
+      держался не только в сервере, но и в клиенте: TS-сервер объявляет
+      `callHierarchyProvider` только когда клиент прислал
+      `textDocument.callHierarchy` в `clientCapabilities`; без этого поля в
+      ответе `null`, `supportsCallHierarchy` = ложь и запрос не уходил.
+      `LspClient::sendInitialize` теперь объявляет `callHierarchy` и
+      `inlayHint` — clangd и qmlls этого не ждут, живые прогоны зелёные.
+- [x] `inlayHint` (этап 3) — подсказка типов — сделано для клиента:
+      `TestLsp::liveTypescriptInlayHints` получает две подсказки на файле
+      `a.ts` (`: number` у переменной и `x:` у аргумента). Без
+      `initializationOptions.preferences` тот же запрос даёт пустой список —
+      проверено зондом в обе стороны, а `lspInitializationHint` их и выдаёт.
+      Плашка в `CodeEditorView.qml` по-прежнему проверена только чтением QML:
+      окно редактора под такой прогон не открывалось.
 - [ ] Этап 2. Pull-диагностика (`textDocument/diagnostic`): ошибки как вывод
       шага, а не только push в панель «Проблемы».
-  - [ ] Осталось: дело не в коде, а в сервере: `clangd` 18.1.3 (проверено
-        живьём) `diagnosticProvider` не объявляет и шлёт только push, как и
-        `qmlls` 6.12. Ветка проверена заглушкой —
+  - [ ] Осталось: дело не в коде, а в сервере — и теперь это сказано про все
+        три: `clangd` 18.1.3 (проверено живьём) `diagnosticProvider` не
+        объявляет и шлёт только push, как и `qmlls` 6.12;
+        `typescript-language-server` тоже (`TestLsp::liveTypescriptCapabilities`,
+        на `textDocument/diagnostic` отвечает «Unhandled method»). Ветка
+        проверена заглушкой —
         `TestLsp::pullDiagnosticsRoundTrip`,
         `TestChatController::diagnosticsPullsFromServer`.
 ## P4: ждёт большого дерева (замеры)

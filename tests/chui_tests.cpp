@@ -9548,6 +9548,89 @@ struct ClangdLiveFixture
     }
 };
 
+// Живой JS/TS-сервер из node_modules дерева. Программа ищется вверх от
+// каталога сборки, поэтому путь не зависит от того, куда положен build/:
+// глобальная установка в этой среде не нужна (npm-пакет в PATH не попадает,
+// его запускают через npx).
+QString typescriptLiveProgram()
+{
+    QDir dir(QCoreApplication::applicationDirPath());
+    for (int depth = 0; depth < 4; ++depth) {
+        const QString candidate =
+            dir.absoluteFilePath(QStringLiteral("node_modules/.bin/typescript-language-server"));
+        if (QFileInfo(candidate).isExecutable())
+            return candidate;
+        if (!dir.cdUp())
+            break;
+    }
+    return QString();
+}
+
+QString liveTypescriptSkipReason()
+{
+    if (!qEnvironmentVariableIsSet("CHUI_LSP_LIVE"))
+        return QStringLiteral("живой прогон выключен: нужен CHUI_LSP_LIVE=1");
+    if (typescriptLiveProgram().isEmpty()) {
+        return QStringLiteral("typescript-language-server не установлен: "
+                              "npm i -D typescript@5 typescript-language-server");
+    }
+    return QString();
+}
+
+// Файл и строки — те же, что у clangd-фикстуры: два направления
+// call_hierarchy сравниваются на одном и том же коде двух языков.
+struct TypescriptLiveFixture
+{
+    QTemporaryDir project;
+    QTemporaryDir config;
+    LspManager manager;
+    QString source;
+
+    // Строки и колонки — как в редакторе, с 1.
+    static constexpr int kTwiceLine = 1;
+    static constexpr int kTwiceColumn = 10;
+
+    TypescriptLiveFixture()
+    {
+        useTempLspSettings(config);
+        // Заглушку соседних тестов не тащим: она подменяет программу сервера.
+        qunsetenv("CHUI_LSP_STUB");
+        const QString program = typescriptLiveProgram();
+        qputenv("CHUI_LSP_TYPESCRIPT", (program + QStringLiteral(" --stdio")).toUtf8());
+        // preferences — то, без чего сервер молчит про inlayHint (проверено
+        // зондом: без них пустой список, с ними две подсказки).
+        LspSettings settings = LspSettings::load();
+        for (LspServerSettings &server : settings.servers) {
+            if (server.language == QLatin1String("typescript"))
+                server.initializationOptions = lspInitializationHint(server.language);
+        }
+        settings.save();
+        // Менеджер читает настройки в конструкторе, а фикстура пишет файл
+        // позже — поэтому отдаём ему готовые явно, как это делает лист
+        // «Языковые серверы» (без этого initializationOptions не доедут).
+        manager.setSettings(LspSettings::load());
+
+        source = writeFile(project, QStringLiteral("a.ts"),
+                           QByteArrayLiteral("function twice(x: number): number {\n"
+                                             "    return value(x) * 2;\n"
+                                             "}\n"
+                                             "\n"
+                                             "function value(x: number): number {\n"
+                                             "    return x + 1;\n"
+                                             "}\n"
+                                             "\n"
+                                             "const result = twice(21);\n"));
+        manager.setProjectRoot(project.path());
+    }
+
+    ~TypescriptLiveFixture()
+    {
+        manager.stopAll();
+        qunsetenv("CHUI_LSP_TYPESCRIPT");
+        qunsetenv("CHUI_LSP_INI");
+    }
+};
+
 } // namespace
 
 // Языковой сервер: рамки, рукопожатие, ответы на запросы сервера, разбор
@@ -9589,6 +9672,9 @@ private slots:
     void liveQmllsDiagnosticsWithoutFixes();
     void livePylspDiagnostics();
     void liveQmllsWatchedFiles();
+    void liveTypescriptCapabilities();
+    void liveTypescriptInlayHints();
+    void liveTypescriptCallHierarchy();
 };
 
 void TestLsp::handshakeAnswersServerRequests()
@@ -11157,6 +11243,96 @@ void TestLsp::liveQmllsWatchedFiles()
     manager.stopAll();
     qunsetenv("CHUI_LSP_QML");
     qunsetenv("CHUI_LSP_INI");
+}
+
+// Что объявляет живой typescript-language-server: два пункта из TASKS.md
+// держатся на этом — `inlayHint` (вывод типов) и pull-диагностика.
+// Третий сервер подряд говорит одно и то же про diagnosticProvider: его нет
+// ни у clangd 18.1.3, ни у qmlls 6.12, ни здесь — на запрос сервер отвечает
+// «Unhandled method textDocument/diagnostic».
+void TestLsp::liveTypescriptCapabilities()
+{
+    const QString reason = liveTypescriptSkipReason();
+    if (!reason.isEmpty())
+        QSKIP(qPrintable(reason));
+
+    TypescriptLiveFixture f;
+    QVERIFY(!f.source.isEmpty());
+    QVERIFY(f.manager.prepareDocument(f.source));
+    QTRY_VERIFY_WITH_TIMEOUT(f.manager.supportsInlayHints(f.source), 60000);
+    qInfo("[INFO] LSP live=typescript inlayHint=да callHierarchy=да pullDiagnostics=%s",
+          f.manager.supportsPullDiagnostics(f.source) ? "да" : "нет");
+    QVERIFY(f.manager.supportsCallHierarchy(f.source));
+    // Если сервер когда-нибудь научится pull-диагностике, проверка скажет об
+    // этом падением — и пункт в TASKS.md пора будет закрывать живьём.
+    QVERIFY(!f.manager.supportsPullDiagnostics(f.source));
+}
+
+// Вывод типов в коде: без preferences в initializationOptions сервер отдаёт
+// пустой список, с ними — тип переменной и имена параметров. Это и есть
+// живая проверка этапа 3 — в редакторе её видно плашкой, а клиент проверяется
+// здесь, без окна.
+void TestLsp::liveTypescriptInlayHints()
+{
+    const QString reason = liveTypescriptSkipReason();
+    if (!reason.isEmpty())
+        QSKIP(qPrintable(reason));
+
+    TypescriptLiveFixture f;
+    QVERIFY(!f.source.isEmpty());
+    QVERIFY(f.manager.prepareDocument(f.source));
+    QTRY_VERIFY_WITH_TIMEOUT(f.manager.supportsInlayHints(f.source), 60000);
+
+    QSignalSpy spy(&f.manager, &LspManager::inlayHints);
+    f.manager.requestInlayHints(f.source, 0, 8);
+    QVERIFY2(spy.wait(60000), "typescript-language-server не ответил на inlayHint за минуту");
+    const QVariantList hints = spy.last().at(1).toList();
+    QStringList labels;
+    bool hasParameter = false;
+    bool hasNumberType = false;
+    for (const QVariant &value : hints) {
+        const QVariantMap hint = value.toMap();
+        const QString label = hint.value(QStringLiteral("label")).toString();
+        labels << label;
+        if (hint.value(QStringLiteral("kindName")).toString() == QLatin1String("parameter"))
+            hasParameter = true;
+        if (label.contains(QStringLiteral("number")))
+            hasNumberType = true;
+    }
+    qInfo("[INFO] LSP live=typescript inlayHint hints=%d: %s", int(hints.size()),
+          qPrintable(labels.join(QStringLiteral(" | "))));
+    QVERIFY2(!hints.isEmpty(), "подсказок нет: проверь initializationOptions.preferences");
+    QVERIFY2(hasNumberType, qPrintable(labels.join(QStringLiteral(" | "))));
+    QVERIFY2(hasParameter, qPrintable(labels.join(QStringLiteral(" | "))));
+}
+
+// «Кого зовёт» — то, чего clangd 18.1.3 не умеет: объявляет провайдера и
+// отвечает «method not found». Здесь исходящий ход настоящий: `twice()` зовёт
+// `value()`, и ответ приходит списком, а не ошибкой.
+void TestLsp::liveTypescriptCallHierarchy()
+{
+    const QString reason = liveTypescriptSkipReason();
+    if (!reason.isEmpty())
+        QSKIP(qPrintable(reason));
+
+    TypescriptLiveFixture f;
+    QVERIFY(!f.source.isEmpty());
+    QVERIFY(f.manager.prepareDocument(f.source));
+    QTRY_VERIFY_WITH_TIMEOUT(f.manager.supportsCallHierarchy(f.source), 60000);
+
+    QSignalSpy spy(&f.manager, &LspManager::callHierarchy);
+    f.manager.requestCallHierarchy(f.source, TypescriptLiveFixture::kTwiceLine - 1,
+                                   TypescriptLiveFixture::kTwiceColumn - 1, /*outgoing=*/true);
+    QVERIFY2(spy.wait(60000), "typescript-language-server не ответил на outgoingCalls за минуту");
+    const QVariantMap outgoing = spy.last().at(3).toMap();
+    QCOMPARE(outgoing.value(QStringLiteral("direction")).toString(), QStringLiteral("outgoing"));
+    QVERIFY2(outgoing.value(QStringLiteral("available")).toBool(),
+             qPrintable(outgoing.value(QStringLiteral("message")).toString()));
+    QStringList callees;
+    for (const QVariant &value : outgoing.value(QStringLiteral("calls")).toList())
+        callees << value.toMap().value(QStringLiteral("name")).toString();
+    qInfo("[INFO] LSP live=typescript outgoingCalls: %s", qPrintable(callees.join(',')));
+    QVERIFY2(callees.contains(QStringLiteral("value")), qPrintable(callees.join(',')));
 }
 
 // Настройки серверов: реестр языков и файл lsp.ini — без процессов и сети.

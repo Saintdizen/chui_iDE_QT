@@ -938,12 +938,25 @@ void LspClient::sendInitialize()
     diagnostic.insert(QStringLiteral("dynamicRegistration"), false);
     diagnostic.insert(QStringLiteral("relatedDocumentSupport"), false);
 
+    // Иерархия вызовов и подсказки типов — то, что сервер включает только при
+    // согласии клиента. Живой замер на typescript-language-server: без
+    // textDocument.callHierarchy в clientCapabilities сервер не объявляет
+    // callHierarchyProvider вовсе (null), и «кого зовёт» на TS не работает ни
+    // на одном сервере, хотя сам сервер метод умеет. clangd и qmlls этого
+    // согласия не ждут, но и не противятся.
+    QJsonObject callHierarchy;
+    callHierarchy.insert(QStringLiteral("dynamicRegistration"), false);
+    QJsonObject inlayHint;
+    inlayHint.insert(QStringLiteral("dynamicRegistration"), false);
+
     QJsonObject textDocument;
     textDocument.insert(QStringLiteral("synchronization"), synchronization);
     textDocument.insert(QStringLiteral("publishDiagnostics"), publish);
     textDocument.insert(QStringLiteral("diagnostic"), diagnostic);
     textDocument.insert(QStringLiteral("semanticTokens"), semantic);
     textDocument.insert(QStringLiteral("completion"), completion);
+    textDocument.insert(QStringLiteral("callHierarchy"), callHierarchy);
+    textDocument.insert(QStringLiteral("inlayHint"), inlayHint);
 
     QJsonObject workspace;
     workspace.insert(QStringLiteral("configuration"), true);
