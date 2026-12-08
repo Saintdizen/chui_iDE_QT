@@ -93,6 +93,7 @@ void DiagnosticsModel::setFileDiagnostics(const QString &path, const QVariantLis
         entry.severity = item.value(QStringLiteral("severity")).toInt();
         entry.message = item.value(QStringLiteral("message")).toString();
         entry.source = item.value(QStringLiteral("source")).toString();
+        entry.code = item.value(QStringLiteral("code")).toString();
         m_entries.append(entry);
     }
     // Порядок — по файлу и строке: так список читается сверху вниз по проекту,
@@ -177,6 +178,10 @@ QVariantList DiagnosticsModel::codeActionContext(const QString &path, int line) 
         item.insert(QStringLiteral("message"), entry.message);
         if (!entry.source.isEmpty())
             item.insert(QStringLiteral("source"), entry.source);
+        // code — не украшение: tsserver выбирает быстрые правки по нему.
+        // Без code в контексте остаётся только refactor «Move to a new file».
+        if (!entry.code.isEmpty())
+            item.insert(QStringLiteral("code"), entry.code);
         items.append(item);
     }
     return items;

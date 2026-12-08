@@ -1300,7 +1300,12 @@ UI: нижняя панель «Проблемы» (Ctrl+Shift+M или меню
 `[unused-imports]`, `[syntax]`, `[incompatible-type]`, `[missing-property]`,
 ни на `[syntax.duplicate-ids]`, а `pylsp` так же молчит на диагнозах pyflakes;
 оба случая сняты живьём (`TestLsp::liveQmllsDiagnosticsWithoutFixes`,
-`TestLsp::livePylspDiagnostics`);
+`TestLsp::livePylspDiagnostics`). Третья мелочь — поле `code` в
+`context.diagnostics`: `typescript-language-server` без него отдаёт только
+refactor «Move to a new file» и ни одной быстрой правки к диагнозу, с ним —
+«Remove unused declaration». Поэтому `DiagnosticsModel` хранит `code` и
+отдаёт его в контексте (`TestLsp::liveTypescriptCodeActions`,
+`TestDiagnostics::codeActionContextIsLspShaped`);
 семантические токены видны прямо в редакторе и переживают правку — после
 `didChange` токены запрашиваются заново.
 
@@ -1348,7 +1353,9 @@ clang-format, qmlls — qmllintfmt. Молчание сервера обрыва
 `references` через границу файлов (объявление в заголовке, вызов в исходнике),
 `rename` с правками в двух файлах, `rangeFormatting` (правки сервера
 применяются к строке), `signatureHelp` по позиции внутри аргументов,
-`callHierarchy` в обе стороны и `codeAction` по настоящей диагностике; на
+`callHierarchy` в обе стороны и `codeAction` по настоящей диагностике;
+`typescript-language-server` — `inlayHint` с типами, `callHierarchy/outgoingCalls`,
+push-диагностику и быстрые правки с `edit`; на
 `qmlls` — `formatting` всего файла, пустой `codeAction` при объявленном
 провайдере (диагностику `qmllint` сервер шлёт сам, без `qmllintfmt` в `PATH`)
 и поведение `didChangeWatchedFiles`.

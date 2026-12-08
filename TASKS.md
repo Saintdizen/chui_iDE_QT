@@ -128,7 +128,9 @@ python -m pylsp"` (команда целиком — в README, раздел п�
 реализует его наполовину, а не в код.
 
 `codeAction` из этого списка закрыт проверкой, а не работой: провайдера
-объявляют все три сервера, а правки отдаёт только clangd. `qmlls` 6.12 при
+объявляют все серверы, а правки отдают clangd и `typescript-language-server`
+(второй — только когда в `context.diagnostics` есть `code`: без него остаётся
+один refactor, `TestLsp::liveTypescriptCodeActions`). `qmlls` 6.12 при
 этом и диагностику шлёт сам (`[qmllint]` на `didOpen`) — прежнее «без
 `qmllintfmt` диагностик не шлёт» неверно, — но на шесть проверенных категорий
 (`[unqualified]`, `[unused-imports]`, `[syntax]`, `[incompatible-type]`,
@@ -146,6 +148,12 @@ python -m pylsp"` (команда целиком — в README, раздел п�
       ответе `null`, `supportsCallHierarchy` = ложь и запрос не уходил.
       `LspClient::sendInitialize` теперь объявляет `callHierarchy` и
       `inlayHint` — clangd и qmlls этого не ждут, живые прогоны зелёные.
+- [x] Диагностика и быстрые правки четвёртого сервера — сделано: tsserver
+      шлёт push-диагностику (`TestLsp::liveTypescriptDiagnostics`: «Type
+      'string' is not assignable to type 'number'») и отдаёт правки с готовым
+      `edit`. Вторая находка — в клиенте: без поля `code` в
+      `context.diagnostics` сервер даёт только refactor «Move to a new file»;
+      `DiagnosticsModel` теперь хранит `code` и передаёт его.
 - [x] `inlayHint` (этап 3) — подсказка типов — сделано для клиента:
       `TestLsp::liveTypescriptInlayHints` получает две подсказки на файле
       `a.ts` (`: number` у переменной и `x:` у аргумента). Без

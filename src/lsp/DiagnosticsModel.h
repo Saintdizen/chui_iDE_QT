@@ -96,6 +96,11 @@ private:
         int severity = 3;
         QString message;
         QString source;
+        // code диагностики (у clangd — "-W…", у tsserver — "6133") строкой:
+        // протокол разрешает и число, и строку. Нужен не для показа, а для
+        // контекста codeAction — tsserver без него быстрых правок не
+        // предлагает вовсе, только refactor (проверено живьём).
+        QString code;
     };
 
     void rebuild();

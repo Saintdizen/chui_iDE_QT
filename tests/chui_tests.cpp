@@ -9675,6 +9675,8 @@ private slots:
     void liveTypescriptCapabilities();
     void liveTypescriptInlayHints();
     void liveTypescriptCallHierarchy();
+    void liveTypescriptDiagnostics();
+    void liveTypescriptCodeActions();
 };
 
 void TestLsp::handshakeAnswersServerRequests()
@@ -11335,6 +11337,83 @@ void TestLsp::liveTypescriptCallHierarchy()
     QVERIFY2(callees.contains(QStringLiteral("value")), qPrintable(callees.join(',')));
 }
 
+// Диагностика четвёртого сервера: tsserver шлёт push на didOpen, и клиент
+// разбирает её теми же полями, что у clangd и qmlls. Ошибка — настоящая
+// (строка в число), чтобы её привёл не линтер по стилю, а проверка типов.
+void TestLsp::liveTypescriptDiagnostics()
+{
+    const QString reason = liveTypescriptSkipReason();
+    if (!reason.isEmpty())
+        QSKIP(qPrintable(reason));
+
+    TypescriptLiveFixture f;
+    const QString broken = writeFile(f.project, QStringLiteral("bad.ts"),
+                                     QByteArrayLiteral("const size: number = \"строка\";\n"));
+    QVERIFY(!broken.isEmpty());
+    QSignalSpy spy(&f.manager, &LspManager::diagnostics);
+    QVERIFY(f.manager.prepareDocument(broken));
+    QVERIFY2(spy.wait(60000), "typescript-language-server не прислал диагностику за минуту");
+    QStringList messages;
+    for (const QVariant &value : spy.last().at(1).toList())
+        messages << value.toMap().value(QStringLiteral("message")).toString();
+    qInfo("[INFO] LSP live=typescript diagnostics=%d: %s", int(messages.size()),
+          qPrintable(messages.join(QStringLiteral(" | "))));
+    QVERIFY(!messages.isEmpty());
+    QVERIFY2(messages.join(QLatin1Char(' ')).contains(QStringLiteral("not assignable")),
+             qPrintable(messages.join(QStringLiteral(" | "))));
+}
+
+// Быстрые правки четвёртого сервера: tsserver не только объявляет
+// codeActionProvider, но и отдаёт готовые правки с edit — раньше «правки
+// отдаёт только clangd» было верно для трёх серверов, не для этого.
+void TestLsp::liveTypescriptCodeActions()
+{
+    const QString reason = liveTypescriptSkipReason();
+    if (!reason.isEmpty())
+        QSKIP(qPrintable(reason));
+
+    TypescriptLiveFixture f;
+    // Неиспользуемое объявление и импорт несуществующего модуля — две ошибки,
+    // к которым tsserver даёт разные правки.
+    const QString broken = writeFile(
+        f.project, QStringLiteral("quick.ts"),
+        QByteArrayLiteral("import { unused } from \"./nope\";\n\nconst size: number = 1;\n"));
+    QVERIFY(!broken.isEmpty());
+    // Контекст берётся у самой модели, как в приложении: именно она кладёт
+    // code диагностики в codeActionContext, а без него tsserver быстрых
+    // правок не даёт вовсе — только refactor «Move to a new file».
+    DiagnosticsModel model;
+    connect(&f.manager, &LspManager::diagnostics, &model,
+            [&model](const QString &path, const QVariantList &items) {
+                model.setFileDiagnostics(path, items);
+            });
+    QVERIFY(f.manager.prepareDocument(broken));
+    QTRY_VERIFY_WITH_TIMEOUT(f.manager.supportsCodeActions(broken), 60000);
+    QVariantList context;
+    QTRY_VERIFY_WITH_TIMEOUT(!(context = model.codeActionContext(broken, 2)).isEmpty(), 60000);
+
+    QSignalSpy spy(&f.manager, &LspManager::codeActions);
+    f.manager.requestCodeActions(broken, 2, 6, context);
+    QVERIFY2(spy.wait(60000), "typescript-language-server не ответил на codeAction за минуту");
+    const QVariantList actions = spy.last().at(3).toList();
+    QStringList titles;
+    bool editable = false;
+    for (const QVariant &value : actions) {
+        const QVariantMap action = value.toMap();
+        titles << action.value(QStringLiteral("title")).toString();
+        if (action.value(QStringLiteral("hasEdit")).toBool())
+            editable = true;
+    }
+    qInfo("[INFO] LSP live=typescript codeAction=%d: %s", int(actions.size()),
+          qPrintable(titles.join(QStringLiteral(" | "))));
+    QVERIFY2(!actions.isEmpty(), "tsserver не предложил правок");
+    QVERIFY2(editable, qPrintable(titles.join(QStringLiteral(" | "))));
+    // Быстрая правка к самой диагностике, а не только refactor: в контексте
+    // есть code — значит модель его не потеряла.
+    QVERIFY2(titles.join(QLatin1Char(' ')).contains(QStringLiteral("unused")),
+             qPrintable(titles.join(QStringLiteral(" | "))));
+}
+
 // Настройки серверов: реестр языков и файл lsp.ini — без процессов и сети.
 class TestLspSettings : public QObject
 {
@@ -12275,6 +12354,9 @@ void TestDiagnostics::codeActionContextIsLspShaped()
     first.insert(QStringLiteral("severity"), 1);
     first.insert(QStringLiteral("message"), QStringLiteral("нет ;"));
     first.insert(QStringLiteral("source"), QStringLiteral("clangd"));
+    // code тоже часть контекста: tsserver по нему выбирает быструю правку
+    // (без code остаётся только refactor — проверено живьём).
+    first.insert(QStringLiteral("code"), QStringLiteral("6133"));
     // Соседняя строка и чужой файл в контекст не попадают: сервер выбирает
     // действия по диагностике именно этой строки.
     QVariantMap other = first;
@@ -12296,6 +12378,7 @@ void TestDiagnostics::codeActionContextIsLspShaped()
     QCOMPARE(item.value(QStringLiteral("severity")).toInt(), 1);
     QCOMPARE(item.value(QStringLiteral("message")).toString(), QStringLiteral("нет ;"));
     QCOMPARE(item.value(QStringLiteral("source")).toString(), QStringLiteral("clangd"));
+    QCOMPARE(item.value(QStringLiteral("code")).toString(), QStringLiteral("6133"));
 
     // Строка без диагностики и пустой файл — пустой контекст, а не чужие строки.
     QVERIFY(model.codeActionContext(path, 0).isEmpty());
