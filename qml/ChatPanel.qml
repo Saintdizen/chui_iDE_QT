@@ -1484,8 +1484,8 @@ Island {
                 anchors.bottomMargin: 6
                 width: jumpRow.implicitWidth + 20
                 height: 28
-                // Пилюля: то же правило, что у Pill — радиус от высоты.
-                radius: height / 2
+                // Скругление — как у пилюль и чипов композера (см. Pill).
+                radius: Theme.radiusLarge
                 visible: !log.autoScroll && log.count > 0
                 color: jumpMouse.containsMouse ? Theme.accentFill : Theme.surfacePopup
                 border.width: 1

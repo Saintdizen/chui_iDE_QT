@@ -65,10 +65,12 @@ Rectangle {
     readonly property bool labelVisible: label.length > 0
                                          && (showLabel || iconKind.length === 0)
 
-    // Пилюля без подписи — кружок по высоте (значок 12 в 22): ряд не прыгает.
+    // Пилюля без подписи — квадрат по высоте (значок 12 в 22): ряд не прыгает.
     implicitWidth: labelVisible ? content.implicitWidth + 18 : 22
     implicitHeight: 22
-    radius: height / 2
+    // Скругление — общее с «+» и отправкой: ряд управления читается как
+    // одна полоса, а не «пилюли + квадратные кнопки».
+    radius: Theme.radiusLarge
     color: (clickable && (hover.hovered || menu.visible)) ? Theme.controlHover : Theme.control
     border.width: 1
     border.color: menu.visible ? Theme.accent : "transparent"
