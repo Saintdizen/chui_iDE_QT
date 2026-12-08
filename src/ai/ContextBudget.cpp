@@ -145,6 +145,17 @@ int messagesTokens(const QJsonArray &messages)
     return tokens;
 }
 
+// Схема инструментов едет модели на каждом шаге цикла: платится её текст,
+// разовая обвязка за наличие tools и по kToolOverhead на инструмент. Пустая
+// схема бесплатна: инструментов нет — обвязке неоткуда взяться.
+int toolSchemaTokens(const QJsonArray &schema)
+{
+    if (schema.isEmpty())
+        return 0;
+    return textTokens(QString::fromUtf8(QJsonDocument(schema).toJson(QJsonDocument::Compact))) +
+           kToolsBase + kToolOverhead * int(schema.size());
+}
+
 QString compactCommandOutput(const QString &text)
 {
     if (text.isEmpty())

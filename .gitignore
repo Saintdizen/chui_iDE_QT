@@ -72,3 +72,6 @@ Testing/
 
 # Screenshots at repo root (CHUI_DEBUG_SHOT accidents)
 /*.png
+
+# Python
+__pycache__/

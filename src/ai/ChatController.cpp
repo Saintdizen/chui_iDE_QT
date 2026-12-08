@@ -2218,12 +2218,15 @@ QByteArray ChatController::buildBody() const
     return QJsonDocument(body).toJson(QJsonDocument::Compact);
 }
 
-// Сколько токенов займёт следующий запрос: сообщения плюс схема инструментов.
-// Оценка, а не серверный счётчик: своего токенизатора в IDE нет, но ошибка в
-// десяток процентов на решении «сжимать или нет» не сказывается.
+// Сколько токенов займёт следующий запрос: обвязка запроса, сообщения и схема
+// инструментов. Оценка, а не серверный счётчик: своего токенизатора в IDE нет,
+// но обвязку, которую сервер считает сверх текста, прибавляем по живому замеру
+// (ContextBudget::kRequestOverhead, kToolOverhead) — иначе бюджет врёт в
+// большую сторону на сотни токенов и сжатие опаздывает.
 int ChatController::contextTokens() const
 {
-    return ContextBudget::messagesTokens(composeMessages()) + toolsTokens();
+    return ContextBudget::kRequestOverhead + ContextBudget::messagesTokens(composeMessages()) +
+           toolsTokens();
 }
 
 int ChatController::contextPercent() const
@@ -2258,14 +2261,16 @@ int ChatController::toolsTokens() const
         return 0;
     // Команда входит в ключ: тот же проект в новом ходу может прийти
     // с /explain — схема там короче, и старая цифра соврала бы в бюджете.
-    const QString key = m_settings.mode + QLatin1Char('|') + m_settings.access + QLatin1Char('|')
-                        + m_commandHint + QLatin1Char('|') + m_projectRoot;
+    const QString key = m_settings.mode + QLatin1Char('|') + m_settings.access + QLatin1Char('|') +
+                        m_commandHint + QLatin1Char('|') + m_projectRoot;
     if (m_toolsTokensKey == key)
         return m_toolsTokens;
     m_toolsTokensKey = key;
     const QJsonArray schema = toolsSchema();
-    m_toolsTokens = ContextBudget::textTokens(
-        QString::fromUtf8(QJsonDocument(schema).toJson(QJsonDocument::Compact)));
+    // Не только JSON текстом: сервер берёт ещё и обвязку на каждый инструмент
+    // (ContextBudget::kToolOverhead) — по живому замеру это 31 токен на
+    // инструмент, то есть ≈590 на полный набор из девятнадцати.
+    m_toolsTokens = ContextBudget::toolSchemaTokens(schema);
     // Цифра для живого лога: сколько инструментов и токенов стоит схема этого
     // хода. Сравнивать с полной (TestToolSchema печатает её потолок) — и есть
     // замер выигрыша подмножества той же линейкой, что у остального бюджета.

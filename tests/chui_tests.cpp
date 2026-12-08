@@ -4320,6 +4320,7 @@ private slots:
     void windowByModelId();
     void percentOfWindow();
     void messageTokensCountsCalls();
+    void toolSchemaCountsOverhead();
     void dropOldestKeepsGroupsWhole();
     void dropOldestLeavesShortHistoryAlone();
     void dropOldestAlwaysKeepsLastGroup();
@@ -4374,6 +4375,34 @@ void TestContextBudget::messageTokensCountsCalls()
     const int expected = 8 + ContextBudget::textTokens(QStringLiteral("read_file")) +
                          ContextBudget::textTokens(QStringLiteral("{\"path\":\"a.cpp\"}"));
     QCOMPARE(ContextBudget::messageTokens(assistant), expected);
+}
+
+// Схема инструментов — не только JSON: сервер берёт разовую обвязку за
+// наличие tools и добавку на каждый инструмент (живой замер DeepSeek: 200
+// и 13 токенов). Без поправки бюджет занижал вход на 16% на полном наборе
+// из девятнадцати — и порог сжатия опаздывал.
+void TestContextBudget::toolSchemaCountsOverhead()
+{
+    QCOMPARE(ContextBudget::toolSchemaTokens(QJsonArray{}), 0);
+    const QJsonObject tool{
+        {QStringLiteral("type"), QStringLiteral("function")},
+        {QStringLiteral("function"),
+         QJsonObject{{QStringLiteral("name"), QStringLiteral("list_dir")},
+                     {QStringLiteral("description"), QStringLiteral("Файлы каталога.")}}}};
+    const QJsonArray one{tool};
+    const QJsonArray three{tool, tool, tool};
+    const auto textOf = [](const QJsonArray &schema) {
+        return ContextBudget::textTokens(
+            QString::fromUtf8(QJsonDocument(schema).toJson(QJsonDocument::Compact)));
+    };
+    QCOMPARE(ContextBudget::toolSchemaTokens(one),
+             textOf(one) + ContextBudget::kToolsBase + ContextBudget::kToolOverhead);
+    QCOMPARE(ContextBudget::toolSchemaTokens(three),
+             textOf(three) + ContextBudget::kToolsBase + 3 * ContextBudget::kToolOverhead);
+    // Разовая обвязка одна на схему, а не на инструмент: три инструмента стоят
+    // на две добавки больше одного, а не втрое.
+    QCOMPARE(ContextBudget::toolSchemaTokens(three) - ContextBudget::toolSchemaTokens(one),
+             textOf(three) - textOf(one) + 2 * ContextBudget::kToolOverhead);
 }
 
 void TestContextBudget::dropOldestKeepsGroupsWhole()
