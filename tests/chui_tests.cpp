@@ -53,6 +53,7 @@
 #include <QCryptographicHash>
 #include <QDir>
 #include <QElapsedTimer>
+#include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
@@ -68,6 +69,7 @@
 #include <QSignalSpy>
 #include <QStandardPaths>
 #include <QTextBlock>
+#include <QTimer>
 #include <QTextDocument>
 
 #include <utility>
@@ -4663,9 +4665,11 @@ private slots:
     void htmlToTextKeepsTextAndDropsMarkup();
     void decodeEntitiesIsSinglePass();
     void decodeBodyPrefersBomAndMeta();
+    void decodeBodyKnowsSingleByteEncodings();
     void formatPageHasHeaderAndClip();
     void formatAnswerExplainsEmptyAnswer();
     void formatAnswerReadsFieldsAndTopics();
+    void livePages();
 };
 
 void TestWebTools::checkUrlAllowsOnlyPublicHttp()
@@ -4759,6 +4763,27 @@ void TestWebTools::decodeBodyPrefersBomAndMeta()
              QStringLiteral("<meta charset=\"utf-8\"><p>тест</p>"));
 }
 
+// Однобайтовые кодировки, которых нет в QStringConverter: живой повод —
+// lib.ru отдаёт koi8-r, и без таблицы кириллица приходила бы символами-
+// заменителями (до правки — 4746 замен на 7764 символа, 61% текста).
+void TestWebTools::decodeBodyKnowsSingleByteEncodings()
+{
+    // «Привет, мир» в cp1251 и «Привет» в koi8-r — байты известны.
+    const QByteArray cp1251 = QByteArray::fromHex("cff0e8e2e5f22c20ece8f0");
+    QCOMPARE(WebTools::decodeBody(cp1251, QStringLiteral("text/html; charset=windows-1251")),
+             QStringLiteral("Привет, мир"));
+    const QByteArray koi8r = QByteArray::fromHex("f0d2c9d7c5d4");
+    QCOMPARE(WebTools::decodeBody(koi8r, QStringLiteral("text/html; charset=koi8-r")),
+             QStringLiteral("Привет"));
+    // Имена у одной кодировки разные, а <meta> без заголовка тоже работает.
+    QCOMPARE(WebTools::decodeBody(cp1251, QStringLiteral("text/html; charset=CP1251")),
+             QStringLiteral("Привет, мир"));
+    const QByteArray meta = QByteArrayLiteral("<meta charset=windows-1251>") + cp1251;
+    QVERIFY(WebTools::decodeBody(meta, QString()).contains(QStringLiteral("Привет")));
+    // Незнакомая кодировка остаётся UTF-8 с заменителями, но текст не теряется.
+    QVERIFY(!WebTools::decodeBody(cp1251, QStringLiteral("text/html; charset=x-nope")).isEmpty());
+}
+
 void TestWebTools::formatPageHasHeaderAndClip()
 {
     const QString body(WebTools::kFetchTextLimit * 2, QLatin1Char('x'));
@@ -4808,6 +4833,109 @@ void TestWebTools::formatAnswerReadsFieldsAndTopics()
     QVERIFY(text.contains(QStringLiteral("источник: https://ru.wikipedia.org/wiki/Qt")));
     QVERIFY(text.contains(QStringLiteral("Qt Creator")));
     QVERIFY(text.contains(QStringLiteral("QML — https://doc.qt.io/qml")));
+}
+
+// Живая страница: тело, тип и то, что видно только в заголовках ответа.
+// Заглушка про это не расскажет: gzip ставит HTTP-слой Qt, а кодировку
+// задаёт сервер, а не <meta> в файле.
+namespace {
+struct LivePage
+{
+    QByteArray body;
+    QString contentType;
+    QByteArray encoding;  // Content-Encoding ответа
+    qint64 declared = -1; // Content-Length: сколько байт шло по проводу
+    int status = 0;
+    QString error;
+};
+
+LivePage fetchLive(const QString &address)
+{
+    LivePage page;
+    QNetworkAccessManager network;
+    QNetworkRequest request{QUrl(address)};
+    request.setHeader(QNetworkRequest::UserAgentHeader,
+                      QStringLiteral("chui_iDE/1.0 (+agent web tools)"));
+    request.setRawHeader("Accept", "text/html,application/json;q=0.9,text/plain;q=0.8,*/*;q=0.5");
+    QNetworkReply *reply = network.get(request);
+    QEventLoop loop;
+    QTimer timeout;
+    timeout.setSingleShot(true);
+    QObject::connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
+    QObject::connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
+    timeout.start(WebTools::kFetchTimeoutMs);
+    loop.exec();
+    page.status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    page.contentType = reply->header(QNetworkRequest::ContentTypeHeader).toString();
+    page.encoding = reply->rawHeader("Content-Encoding");
+    page.declared = reply->header(QNetworkRequest::ContentLengthHeader).toLongLong();
+    if (reply->error() != QNetworkReply::NoError)
+        page.error = reply->errorString();
+    page.body = reply->readAll();
+    reply->deleteLater();
+    return page;
+}
+} // namespace
+
+// Живой прогон сети: без CHUI_WEB_LIVE=1 проверок нет — ctest не должен
+// ходить в интернет по умолчанию. Печатает факты (сжатие, кодировка,
+// сколько текста в простыне), а утверждает только то, что ломаться не должно.
+void TestWebTools::livePages()
+{
+    if (!qEnvironmentVariableIsSet("CHUI_WEB_LIVE"))
+        QSKIP("живой прогон выключен: нужен CHUI_WEB_LIVE=1");
+
+    // 1. Сжатие. Qt сам просит gzip и, если распаковывает, тело больше
+    // Content-Length — именно это и проверяется: если распаковки нет, модель
+    // получит бинарь вместо текста.
+    const LivePage plain = fetchLive(QStringLiteral("https://example.com/"));
+    QVERIFY2(plain.error.isEmpty(), qPrintable(plain.error));
+    QCOMPARE(plain.status, 200);
+    const QString example = WebTools::pageText(plain.body, plain.contentType);
+    qInfo("[INFO] WEB live=example.com encoding=%s declared=%lld body=%d text=%d",
+          plain.encoding.constData(), plain.declared, int(plain.body.size()), int(example.size()));
+    // Текст, а не вёрстка и не бинарь: содержимое example.com менялось
+    // (было «Example Domain», стало «This domain is for use in documentation
+    // examples…»), поэтому проверка — про форму, а не про слова.
+    QVERIFY2(example.size() > 50, qPrintable(example.left(200)));
+    QVERIFY(!example.contains(QLatin1Char('<')));
+    QVERIFY(!example.contains(QChar(0xFFFD)));
+
+    // 2. Кодировка из заголовка сервера: lib.ru отдаёт koi8-r без <meta>.
+    // До таблицы в WebTools из 7764 символов текста 4746 были заменителями
+    // (61%) — теперь кириллица читается. Проверка ровно в этом: нуль замен.
+    const LivePage legacy = fetchLive(QStringLiteral("http://www.lib.ru/"));
+    if (legacy.error.isEmpty()) {
+        const QString legacyText = WebTools::pageText(legacy.body, legacy.contentType);
+        const int replaced = legacyText.count(QChar(0xFFFD));
+        qInfo("[INFO] WEB live=lib.ru тип=%s text=%d замен=%d", qPrintable(legacy.contentType),
+              int(legacyText.size()), replaced);
+        QVERIFY(!legacyText.isEmpty());
+        QCOMPARE(replaced, 0);
+    } else {
+        qInfo("[INFO] WEB live=lib.ru недоступен: %s", qPrintable(legacy.error));
+    }
+
+    // 3. Страница-простыня: HTML много, текста мало — проверяем, что модель
+    // получит осмысленный остаток, а не вёрстку.
+    const LivePage heavy = fetchLive(QStringLiteral("https://react.dev/"));
+    if (heavy.error.isEmpty()) {
+        const QString text = WebTools::pageText(heavy.body, heavy.contentType);
+        const QString clipped =
+            WebTools::formatPage(QUrl(QStringLiteral("https://react.dev/")), heavy.status,
+                                 heavy.contentType, heavy.body.size(), false, text);
+        qInfo("[INFO] WEB live=react.dev body=%d text=%d вывод=%d", int(heavy.body.size()),
+              int(text.size()), int(clipped.size()));
+        QVERIFY(!text.isEmpty());
+        // Тегов вёрстки нет, но «</div>» в тексте бывает законно: на react.dev
+        // это примеры кода, раскодированные из &lt;/div&gt;. Поэтому утверждение
+        // — про шапку и потолок, а не про угловые скобки.
+        QVERIFY(clipped.contains(QStringLiteral("url: https://react.dev/")));
+        // Шапка не должна съедать потолок: текст — по kFetchTextLimit.
+        QVERIFY(clipped.size() <= WebTools::kFetchTextLimit + 400);
+    } else {
+        qInfo("[INFO] WEB live=react.dev недоступен: %s", qPrintable(heavy.error));
+    }
 }
 
 // Цена схемы инструментов: она едет в каждом запросе шагового цикла, поэтому

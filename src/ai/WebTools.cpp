@@ -48,6 +48,66 @@ QString namedEntity(const QString &name)
     return table.value(name.toLower());
 }
 
+// Однобайтовые кодировки, которых QStringConverter не знает (у него только
+// UTF, Latin-1 и системная): вторая половина таблицы — данные, а не логика.
+// Живой повод: lib.ru отдаёт koi8-r, и до таблицы 61% текста приходило
+// символами-заменителями (см. TestWebTools::livePages).
+const char16_t kCp1251[128] = {
+    0x0402, 0x0403, 0x201A, 0x0453, 0x201E, 0x2026, 0x2020, 0x2021, 0x20AC, 0x2030, 0x0409, 0x2039,
+    0x040A, 0x040C, 0x040B, 0x040F, 0x0452, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+    0xFFFD, 0x2122, 0x0459, 0x203A, 0x045A, 0x045C, 0x045B, 0x045F, 0x00A0, 0x040E, 0x045E, 0x0408,
+    0x00A4, 0x0490, 0x00A6, 0x00A7, 0x0401, 0x00A9, 0x0404, 0x00AB, 0x00AC, 0x00AD, 0x00AE, 0x0407,
+    0x00B0, 0x00B1, 0x0406, 0x0456, 0x0491, 0x00B5, 0x00B6, 0x00B7, 0x0451, 0x2116, 0x0454, 0x00BB,
+    0x0458, 0x0405, 0x0455, 0x0457, 0x0410, 0x0411, 0x0412, 0x0413, 0x0414, 0x0415, 0x0416, 0x0417,
+    0x0418, 0x0419, 0x041A, 0x041B, 0x041C, 0x041D, 0x041E, 0x041F, 0x0420, 0x0421, 0x0422, 0x0423,
+    0x0424, 0x0425, 0x0426, 0x0427, 0x0428, 0x0429, 0x042A, 0x042B, 0x042C, 0x042D, 0x042E, 0x042F,
+    0x0430, 0x0431, 0x0432, 0x0433, 0x0434, 0x0435, 0x0436, 0x0437, 0x0438, 0x0439, 0x043A, 0x043B,
+    0x043C, 0x043D, 0x043E, 0x043F, 0x0440, 0x0441, 0x0442, 0x0443, 0x0444, 0x0445, 0x0446, 0x0447,
+    0x0448, 0x0449, 0x044A, 0x044B, 0x044C, 0x044D, 0x044E, 0x044F,
+};
+
+const char16_t kKoi8r[128] = {
+    0x2500, 0x2502, 0x250C, 0x2510, 0x2514, 0x2518, 0x251C, 0x2524, 0x252C, 0x2534, 0x253C, 0x2580,
+    0x2584, 0x2588, 0x258C, 0x2590, 0x2591, 0x2592, 0x2593, 0x2320, 0x25A0, 0x2219, 0x221A, 0x2248,
+    0x2264, 0x2265, 0x00A0, 0x2321, 0x00B0, 0x00B2, 0x00B7, 0x00F7, 0x2550, 0x2551, 0x2552, 0x0451,
+    0x2553, 0x2554, 0x2555, 0x2556, 0x2557, 0x2558, 0x2559, 0x255A, 0x255B, 0x255C, 0x255D, 0x255E,
+    0x255F, 0x2560, 0x2561, 0x0401, 0x2562, 0x2563, 0x2564, 0x2565, 0x2566, 0x2567, 0x2568, 0x2569,
+    0x256A, 0x256B, 0x256C, 0x00A9, 0x044E, 0x0430, 0x0431, 0x0446, 0x0434, 0x0435, 0x0444, 0x0433,
+    0x0445, 0x0438, 0x0439, 0x043A, 0x043B, 0x043C, 0x043D, 0x043E, 0x043F, 0x044F, 0x0440, 0x0441,
+    0x0442, 0x0443, 0x0436, 0x0432, 0x044C, 0x044B, 0x0437, 0x0448, 0x044D, 0x0449, 0x0447, 0x044A,
+    0x042E, 0x0410, 0x0411, 0x0426, 0x0414, 0x0415, 0x0424, 0x0413, 0x0425, 0x0418, 0x0419, 0x041A,
+    0x041B, 0x041C, 0x041D, 0x041E, 0x041F, 0x042F, 0x0420, 0x0421, 0x0422, 0x0423, 0x0416, 0x0412,
+    0x042C, 0x042B, 0x0417, 0x0428, 0x042D, 0x0429, 0x0427, 0x042A,
+};
+
+// Таблица по имени из заголовка или <meta>: имён у одной кодировки несколько
+// («windows-1251», «cp1251», «win-1251»), а неизвестное остаётся nullptr.
+const char16_t *singleByteTable(const QString &charset)
+{
+    const QString name = charset.trimmed().toLower();
+    if (name == QLatin1String("windows-1251") || name == QLatin1String("cp1251") ||
+        name == QLatin1String("win-1251") || name == QLatin1String("x-cp1251"))
+        return kCp1251;
+    if (name == QLatin1String("koi8-r") || name == QLatin1String("koi8r") ||
+        name == QLatin1String("koi8"))
+        return kKoi8r;
+    return nullptr;
+}
+
+// Декодирование однобайтовой кодировкой: младшие 128 — ASCII, старшие — из
+// таблицы. Недопустимый байт (в cp1251 это 0x98) остаётся символом-заменителем:
+// видно, что байт был, и видно, что его нет в кодировке.
+QString decodeSingleByte(const QByteArray &bytes, const char16_t *table)
+{
+    QString text;
+    text.reserve(bytes.size());
+    for (const char raw : bytes) {
+        const uchar byte = uchar(raw);
+        text.append(QChar(byte < 0x80 ? char16_t(byte) : table[byte - 0x80]));
+    }
+    return text;
+}
+
 // Одна сущность по её телу (без & и ;): «#39», «#x2F», «amp».
 QString decodeOne(const QString &body)
 {
@@ -73,9 +133,8 @@ QString decodeOne(const QString &body)
 // charset из Content-Type: `text/html; charset=windows-1251`.
 QString charsetFromContentType(const QString &contentType)
 {
-    static const QRegularExpression re(
-        QStringLiteral("charset\\s*=\\s*[\"']?([A-Za-z0-9._:-]+)"),
-        QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression re(QStringLiteral("charset\\s*=\\s*[\"']?([A-Za-z0-9._:-]+)"),
+                                       QRegularExpression::CaseInsensitiveOption);
     const auto match = re.match(contentType);
     return match.hasMatch() ? match.captured(1).toLower() : QString();
 }
@@ -98,8 +157,8 @@ bool looksLikeHtml(const QByteArray &body, const QString &contentType)
     const QString type = contentType.toLower();
     if (type.contains(QLatin1String("html")))
         return true;
-    if (type.contains(QLatin1String("json")) || type.contains(QLatin1String("text/plain"))
-        || type.contains(QLatin1String("xml")) || type.contains(QLatin1String("javascript")))
+    if (type.contains(QLatin1String("json")) || type.contains(QLatin1String("text/plain")) ||
+        type.contains(QLatin1String("xml")) || type.contains(QLatin1String("javascript")))
         return false;
     const QByteArray head = body.left(256).trimmed().toLower();
     return head.startsWith("<!doctype html") || head.startsWith("<html");
@@ -155,9 +214,9 @@ bool isLocalHost(const QString &host)
     // Хвостовая точка — тот же адрес, и «localhost.» тоже loopback.
     while (name.endsWith(QLatin1Char('.')))
         name.chop(1);
-    if (name == QLatin1String("localhost") || name.endsWith(QLatin1String(".localhost"))
-        || name.endsWith(QLatin1String(".local")) || name.endsWith(QLatin1String(".internal"))
-        || name.endsWith(QLatin1String(".home.arpa"))) {
+    if (name == QLatin1String("localhost") || name.endsWith(QLatin1String(".localhost")) ||
+        name.endsWith(QLatin1String(".local")) || name.endsWith(QLatin1String(".internal")) ||
+        name.endsWith(QLatin1String(".home.arpa"))) {
         return true;
     }
     // Не IP-литерал — обычное имя: его резолвит сеть, и подменить DNS ответом
@@ -167,8 +226,8 @@ bool isLocalHost(const QString &host)
     if (!address.setAddress(name))
         return false;
     // 0.0.0.0 и :: (Any) — это «любой интерфейс», тоже наружу нельзя.
-    const bool any = address == QHostAddress(QHostAddress::AnyIPv4)
-                     || address == QHostAddress(QHostAddress::AnyIPv6);
+    const bool any = address == QHostAddress(QHostAddress::AnyIPv4) ||
+                     address == QHostAddress(QHostAddress::AnyIPv6);
     if (any)
         return true;
     if (address.protocol() == QAbstractSocket::IPv4Protocol) {
@@ -193,9 +252,8 @@ bool isLocalHost(const QString &host)
             return true;
         return false;
     }
-    return address.isLoopback() || address.isLinkLocal() || address.isSiteLocal()
-           || address.isUniqueLocalUnicast() || address.isBroadcast()
-           || address.isMulticast();
+    return address.isLoopback() || address.isLinkLocal() || address.isSiteLocal() ||
+           address.isUniqueLocalUnicast() || address.isBroadcast() || address.isMulticast();
 }
 
 QString decodeEntities(const QString &text)
@@ -230,9 +288,8 @@ QString htmlToText(const QString &html)
     // Служебные блоки целиком: их содержимое модели не нужно (и это мегабайты
     // инлайн-скриптов у современных страниц).
     static const QRegularExpression hidden(
-        QStringLiteral(
-            "<(script|style|noscript|template|svg|head|iframe|object|canvas)\\b[^>]*>"
-            ".*?</\\1\\s*>"),
+        QStringLiteral("<(script|style|noscript|template|svg|head|iframe|object|canvas)\\b[^>]*>"
+                       ".*?</\\1\\s*>"),
         QRegularExpression::CaseInsensitiveOption | QRegularExpression::DotMatchesEverythingOption);
     text.remove(hidden);
     // Незакрытый служебный блок (страница обрезана потолком тела) — режем до конца.
@@ -286,10 +343,13 @@ QString decodeBody(const QByteArray &body, const QString &contentType)
     if (charset.isEmpty())
         charset = QStringLiteral("utf-8");
     // QStringConverter знает UTF-8/16/32, Latin-1 и системную кодировку;
-    // windows-1251 без ICU/Core5Compat он не разберёт — тогда UTF-8 с
-    // символами-заменителями, но не пустая строка.
+    // windows-1251 и koi8-r разбираются своей таблицей (singleByteTable),
+    // а незнакомая кодировка остаётся UTF-8 с символами-заменителями —
+    // текст страницы, а не пустая строка.
     if (const auto encoding = QStringConverter::encodingForName(charset))
         return QStringDecoder(*encoding)(bytes);
+    if (const char16_t *table = singleByteTable(charset))
+        return decodeSingleByte(bytes, table);
     return QString::fromUtf8(bytes);
 }
 
