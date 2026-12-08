@@ -4116,7 +4116,8 @@ void TestToolSchema::everyToolHasNameArgsAndOneLine()
 // срез готовой модели плюс одно предложение правила про «после правки сначала
 // диагностика») — у остальных описания не выросли. Дальше то же правило назвало
 // и test_command (329 → 334): диагностика без теста оставляла «готово»
-// непроверенным.
+// непроверенным. find_symbol (девятнадцатый) уместился без поднятия потолка:
+// описания соседних инструментов сжаты на ту же величину (1658 → 1649).
 void TestToolSchema::schemaAndRulesFitBudget()
 {
     const QJsonArray full = ToolSchema::definitions(QStringLiteral("full"));
@@ -4163,6 +4164,7 @@ void TestToolSchema::scopeDropsUnneededTools()
                                    QStringLiteral("file_skeleton"), QStringLiteral("search_text"),
                                    QStringLiteral("read_files"),
                                    QStringLiteral("find_references"),
+                                   QStringLiteral("find_symbol"),
                                    QStringLiteral("call_hierarchy"), QStringLiteral("diagnostics"),
                                    QStringLiteral("ask_user"), QStringLiteral("web_fetch"),
                                    QStringLiteral("web_answer")};
@@ -4378,6 +4380,9 @@ private slots:
     void balanceFromServer();
     void gitDiffGoesThroughCommand();
     void findReferencesGoesThroughServer();
+    void findSymbolGoesThroughServer();
+    void editorContextInStepHeader();
+    void editorContextSkipsFullFileWithSelection();
     void renameSymbolWritesFiles();
     void renameSymbolRefusesWhenServerSaysNo();
     void codeActionListsThenApplies();
@@ -4822,6 +4827,167 @@ void TestChatController::findReferencesGoesThroughServer()
     qunsetenv("CHUI_LSP_STUB");
     qunsetenv("CHUI_LSP_QML");
     qunsetenv("CHUI_LSP_INI");
+}
+
+// find_symbol — «где объявлен» без чтения файлов: имя уходит серверу
+// (workspace/symbol), ответ сводится к «container::name (вид) — путь:строка».
+// Объявление без диапазона остаётся путём: такой ответ не пропадает.
+void TestChatController::findSymbolGoesThroughServer()
+{
+    ChatFixture f;
+    // Заглушка отвечает на объявления URI открытого документа — он и нужен.
+    const QString a = f.project.filePath(QStringLiteral("a.qml"));
+    QVERIFY(writeFile(f.project, QStringLiteral("a.qml"),
+                      QByteArrayLiteral("int foo = 1;\nint bar = foo;\n")) == a);
+
+    QTemporaryDir lspDir;
+    QVERIFY(lspDir.isValid());
+    qputenv("CHUI_LSP_INI", QFile::encodeName(lspDir.filePath(QStringLiteral("lsp.ini"))));
+    qputenv("CHUI_LSP_STUB", QByteArrayLiteral("1"));
+    qputenv("CHUI_LSP_QML", QCoreApplication::applicationFilePath().toUtf8());
+
+    LspManager manager;
+    manager.setProjectRoot(f.project.path());
+    f.chat->setLsp(&manager);
+    // Открытых документов нет: сервер поднимается для первого файла проекта.
+    manager.prepareWorkspaceSymbols();
+    QTRY_VERIFY_WITH_TIMEOUT(manager.prepareWorkspaceSymbols(), 10000);
+    // Заглушка называет объявления по URI открытого документа: открываем файл
+    // после подъёма сервера — проверены оба пути, и старт с нуля, и ответ.
+    QVERIFY(manager.prepareDocument(a));
+
+    f.network.replies = {
+        chatReply(QString(),
+                  {toolCall(QStringLiteral("call_sym"), QStringLiteral("find_symbol"),
+                            QJsonObject{{QStringLiteral("query"), QStringLiteral("send")}})}),
+        chatReply(QStringLiteral("готово"))};
+    f.chat->sendRequest(
+        QVariantMap{{QStringLiteral("text"), QStringLiteral("где объявлен send?")}});
+    QTRY_VERIFY_WITH_TIMEOUT(!f.chat->busy(), 20000);
+
+    const int row = lastToolRow(*f.chat);
+    QVERIFY(row >= 0);
+    QCOMPARE(f.role(row, ChatController::ToolNameRole).toString(),
+             QStringLiteral("find_symbol"));
+    QCOMPARE(f.role(row, ChatController::ToolOkRole).toBool(), true);
+    const QString card = f.role(row, ChatController::TextRole).toString();
+    // Контейнер, вид и место с диапазоном — одной строкой, строка — с 1.
+    QVERIFY2(card.contains(QStringLiteral("Chat::send (method) — a.qml:3")), qPrintable(card));
+    // Объявление без диапазона — только путь, но тоже в списке.
+    QVERIFY2(card.contains(QStringLiteral("sendImpl (function) — a.qml")), qPrintable(card));
+
+    const QJsonObject tool =
+        findMessage(f.lastMessages(), QStringLiteral("tool"), QStringLiteral("call_sym"));
+    QVERIFY(
+        tool.value(QStringLiteral("content")).toString().contains(QStringLiteral("Chat::send")));
+
+    manager.stopAll();
+    f.chat->setLsp(nullptr);
+    qunsetenv("CHUI_LSP_STUB");
+    qunsetenv("CHUI_LSP_QML");
+    qunsetenv("CHUI_LSP_INI");
+}
+
+// Шапка шага: путь открытого файла и диапазон выделения едут в первом же
+// сообщении — «поправь тут» перестаёт требовать read_file. Текст выделения —
+// только если его прислал композер (флаг контекста активного файла).
+void TestChatController::editorContextInStepHeader()
+{
+    ChatFixture f;
+    // Файл в корне проекта: writeFile не создаёт каталогов, а путь в шапке
+    // всё равно проверяется от корня ("foo.cpp", не абсолютный).
+    const QString path = f.project.filePath(QStringLiteral("foo.cpp"));
+    QVERIFY(!writeFile(f.project, QStringLiteral("foo.cpp"),
+                       QByteArrayLiteral("int a = 1;\nint b = 2;\n"))
+                 .isEmpty());
+
+    f.network.replies = {chatReply(QStringLiteral("готово"))};
+    f.chat->sendRequest(QVariantMap{
+        {QStringLiteral("text"), QStringLiteral("поправь тут")},
+        {QStringLiteral("editor"),
+         QVariantMap{{QStringLiteral("path"), path},
+                     {QStringLiteral("from"), 3},
+                     {QStringLiteral("to"), 4},
+                     {QStringLiteral("text"), QStringLiteral("int a = 1;")}}}});
+    QTRY_VERIFY_WITH_TIMEOUT(!f.chat->busy(), 20000);
+
+    QString user;
+    const QJsonArray messages = f.lastMessages();
+    for (const QJsonValue &value : messages) {
+        const QJsonObject message = value.toObject();
+        if (message.value(QStringLiteral("role")).toString() == QLatin1String("user"))
+            user = message.value(QStringLiteral("content")).toString();
+    }
+    // Путь — от корня проекта, строки — как в редакторе (с 1), и правило
+    // «тут» рядом с диапазоном, а не отдельным блоком правил.
+    QVERIFY2(user.contains(QStringLiteral("Открыт файл foo.cpp, выделены строки 3–4")),
+             qPrintable(user));
+    QVERIFY2(user.contains(QStringLiteral("«Тут» — это выделение")), qPrintable(user));
+    QVERIFY2(user.contains(QStringLiteral("Выделено:")) , qPrintable(user));
+    QVERIFY2(user.contains(QStringLiteral("int a = 1;")), qPrintable(user));
+    // Сам вопрос — после шапки: модель читает сверху вниз и «тут» уже знает.
+    QVERIFY(user.indexOf(QStringLiteral("Открыт файл"))
+            < user.indexOf(QStringLiteral("поправь тут")));
+}
+
+// Полный текст активного документа при выделении не едет вторым блоком: файл
+// шёл дважды (шапка с выделением плюс всё содержимое), а платили за него на
+// каждом шаге. Взамен приходит строка о том, что остального текста модель не
+// видит. Без выделения (каретка) файл по-прежнему едет целиком: экономить
+// не на чем.
+void TestChatController::editorContextSkipsFullFileWithSelection()
+{
+    ChatFixture f;
+    const QString path = f.project.filePath(QStringLiteral("foo.cpp"));
+    const QByteArray body = QByteArrayLiteral("int a = 1;\nint b = 2;\n");
+    QVERIFY(!writeFile(f.project, QStringLiteral("foo.cpp"), body).isEmpty());
+
+    // Содержимое последнего вопроса человека: шапка контекста приклеена к нему.
+    const auto lastUser = [&f]() {
+        QString text;
+        const QJsonArray messages = f.lastMessages();
+        for (const QJsonValue &value : messages) {
+            const QJsonObject message = value.toObject();
+            if (message.value(QStringLiteral("role")).toString() == QLatin1String("user"))
+                text = message.value(QStringLiteral("content")).toString();
+        }
+        return text;
+    };
+
+    f.network.replies = {chatReply(QStringLiteral("готово"))};
+    f.chat->sendRequest(QVariantMap{
+        {QStringLiteral("text"), QStringLiteral("поправь тут")},
+        {QStringLiteral("contextName"), QStringLiteral("foo.cpp")},
+        {QStringLiteral("contextText"), QString::fromUtf8(body)},
+        {QStringLiteral("editor"),
+         QVariantMap{{QStringLiteral("path"), path},
+                     {QStringLiteral("from"), 1},
+                     {QStringLiteral("to"), 1},
+                     {QStringLiteral("text"), QStringLiteral("int a = 1;")}}}});
+    QTRY_VERIFY_WITH_TIMEOUT(!f.chat->busy(), 20000);
+
+    QString user = lastUser();
+    QVERIFY2(user.contains(QStringLiteral("Выделено:")), qPrintable(user));
+    QVERIFY2(user.contains(QStringLiteral("целиком не приложен")), qPrintable(user));
+    // Вторая строка есть только в полном тексте — его в этом ходу быть не должно.
+    QVERIFY2(!user.contains(QStringLiteral("int b = 2;")), qPrintable(user));
+
+    // Каретка без выделения: полный текст едет, иначе модели нечего читать.
+    f.network.replies = {chatReply(QStringLiteral("ладно"))};
+    f.chat->sendRequest(QVariantMap{
+        {QStringLiteral("text"), QStringLiteral("что в файле?")},
+        {QStringLiteral("contextName"), QStringLiteral("foo.cpp")},
+        {QStringLiteral("contextText"), QString::fromUtf8(body)},
+        {QStringLiteral("editor"),
+         QVariantMap{{QStringLiteral("path"), path},
+                     {QStringLiteral("from"), 2},
+                     {QStringLiteral("to"), 2},
+                     {QStringLiteral("empty"), true}}}});
+    QTRY_VERIFY_WITH_TIMEOUT(!f.chat->busy(), 20000);
+
+    user = lastUser();
+    QVERIFY2(user.contains(QStringLiteral("int b = 2;")), qPrintable(user));
+    QVERIFY2(!user.contains(QStringLiteral("целиком не приложен")), qPrintable(user));
 }
 
 // Форматирование после правки: edit_file пишет файл, а выровнять тронутые
@@ -5330,8 +5496,9 @@ void TestChatController::diagnosticsPullsFromServer()
     f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("что с ошибками?")}});
     QTRY_VERIFY_WITH_TIMEOUT(!f.chat->busy(), 20000);
 
-    // Ошибка пришла из ответа на запрос, а не из модели до вызова: в заглушке
-    // push по didOpen не бывает вовсе.
+    // Ошибка пришла из ответа на запрос, а не из push: заглушка push шлёт —
+    // сразу после ответа на workspace/configuration, — но вызов агента ждёт
+    // pullDiagnostics (строка 1 в push, строка 2 в ответе на запрос).
     QCOMPARE(model.count(), 1);
     const int row = lastToolRow(*f.chat);
     QVERIFY(row >= 0);
@@ -5448,9 +5615,10 @@ void TestChatController::webFetchEncodesPathWithSpace()
     FakeReplySpec page{QStringLiteral("<html><body><p>страница</p></body></html>")};
     page.contentType = QStringLiteral("text/html");
     f.network.replies = {
-        chatReply(QString(), {toolCall(QStringLiteral("call_fetch"), QStringLiteral("web_fetch"),
-                                       QJsonObject{{QStringLiteral("url"),
-                                                    QStringLiteral("https://example.com/Qt (framework)")}})}),
+        chatReply(QString(),
+                  {toolCall(QStringLiteral("call_fetch"), QStringLiteral("web_fetch"),
+                            QJsonObject{{QStringLiteral("url"),
+                                         QStringLiteral("https://example.com/Qt (framework)")}})}),
         page, chatReply(QStringLiteral("готово"))};
 
     f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("открой страницу")}});
@@ -5735,13 +5903,12 @@ void TestChatController::webFetchStopsAtTurnBudget()
     FakeReplySpec page{QStringLiteral("<p>Первая страница</p>")};
     page.contentType = QStringLiteral("text/html");
     f.network.replies = {
-        chatReply(QString(),
-                  {toolCall(QStringLiteral("call_one"), QStringLiteral("web_fetch"),
-                            QJsonObject{{QStringLiteral("url"),
-                                         QStringLiteral("https://example.com/one")}}),
-                   toolCall(QStringLiteral("call_two"), QStringLiteral("web_fetch"),
-                            QJsonObject{{QStringLiteral("url"),
-                                         QStringLiteral("https://example.com/two")}})}),
+        chatReply(QString(), {toolCall(QStringLiteral("call_one"), QStringLiteral("web_fetch"),
+                                       QJsonObject{{QStringLiteral("url"),
+                                                    QStringLiteral("https://example.com/one")}}),
+                              toolCall(QStringLiteral("call_two"), QStringLiteral("web_fetch"),
+                                       QJsonObject{{QStringLiteral("url"),
+                                                    QStringLiteral("https://example.com/two")}})}),
         page, chatReply(QStringLiteral("готово"))};
 
     f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("открой две")}});
@@ -5781,13 +5948,12 @@ void TestChatController::webFetchSpendsTimeBudget()
     FakeReplySpec stuck;
     stuck.hang = true; // finished не придёт вовсе: время съест таймаут
     f.network.replies = {
-        chatReply(QString(),
-                  {toolCall(QStringLiteral("call_one"), QStringLiteral("web_fetch"),
-                            QJsonObject{{QStringLiteral("url"),
-                                         QStringLiteral("https://example.com/slow")}}),
-                   toolCall(QStringLiteral("call_two"), QStringLiteral("web_fetch"),
-                            QJsonObject{{QStringLiteral("url"),
-                                         QStringLiteral("https://example.com/two")}})}),
+        chatReply(QString(), {toolCall(QStringLiteral("call_one"), QStringLiteral("web_fetch"),
+                                       QJsonObject{{QStringLiteral("url"),
+                                                    QStringLiteral("https://example.com/slow")}}),
+                              toolCall(QStringLiteral("call_two"), QStringLiteral("web_fetch"),
+                                       QJsonObject{{QStringLiteral("url"),
+                                                    QStringLiteral("https://example.com/two")}})}),
         stuck, chatReply(QStringLiteral("готово"))};
 
     f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("открой две")}});
@@ -5801,8 +5967,9 @@ void TestChatController::webFetchSpendsTimeBudget()
     QCOMPARE(cards.size(), 2);
 
     QCOMPARE(f.role(cards.at(0), ChatController::ToolOkRole).toBool(), false);
-    QVERIFY2(f.role(cards.at(0), ChatController::TextRole).toString().contains(
-                 QStringLiteral("таймаут 1 с")),
+    QVERIFY2(f.role(cards.at(0), ChatController::TextRole)
+                 .toString()
+                 .contains(QStringLiteral("таймаут 1 с")),
              qPrintable(f.role(cards.at(0), ChatController::TextRole).toString()));
     QCOMPARE(f.role(cards.at(1), ChatController::ToolOkRole).toBool(), false);
     const QString refused = f.role(cards.at(1), ChatController::TextRole).toString();
@@ -6045,8 +6212,7 @@ void TestChatController::reasoningRemembersPreviousModel()
     const QByteArray savedIni = qgetenv("CHUI_AI_INI");
     qputenv("CHUI_AI_INI", QFile::encodeName(config.filePath(QStringLiteral("ai.ini"))));
 
-    const QStringList known{QStringLiteral("deepseek-flash"),
-                            QStringLiteral("qwen2.5-coder:32b"),
+    const QStringList known{QStringLiteral("deepseek-flash"), QStringLiteral("qwen2.5-coder:32b"),
                             QStringLiteral("deepseek-v4-pro")};
     AiSettings settings;
     settings.model = QStringLiteral("qwen2.5-coder:32b");
@@ -7379,6 +7545,9 @@ int runStubLspServer()
             // часть объявлена bool, часть — объектом с опциями, как у настоящих
             // серверов (clangd, pylsp); для клиента обе формы — «умеет».
             capabilities.insert(QStringLiteral("referencesProvider"), true);
+            // Поиск по имени: отдельно от references — ни позиции, ни открытого
+            // документа не нужно, только имя запроса.
+            capabilities.insert(QStringLiteral("workspaceSymbolProvider"), true);
             capabilities.insert(QStringLiteral("diagnosticProvider"),
                                 QJsonObject{{QStringLiteral("interFileDependencies"), true},
                                             {QStringLiteral("workspaceDiagnostics"), false}});
@@ -7448,6 +7617,30 @@ int runStubLspServer()
                                  .arg(change.value(QStringLiteral("text")).toString()));
             }
             publish(pendingUri, parts.join(QLatin1Char('|')));
+        } else if (method == QLatin1String("workspace/didChangeWatchedFiles")) {
+            // Эхо событий файловой системы: тест видит по диагностике и то, что
+            // уведомление дошло, и с каким типом. Отвечаем на URI первого
+            // изменения — как сервер, который перечитал этот файл.
+            const QJsonArray changes = message.value(QStringLiteral("params"))
+                                           .toObject()
+                                           .value(QStringLiteral("changes"))
+                                           .toArray();
+            if (!changes.isEmpty()) {
+                const QJsonObject first = changes.at(0).toObject();
+                QStringList parts;
+                for (const QJsonValue &value : changes) {
+                    const QJsonObject change = value.toObject();
+                    const QString name =
+                        QFileInfo(QUrl(change.value(QStringLiteral("uri")).toString())
+                                      .toLocalFile())
+                            .fileName();
+                    parts.append(QStringLiteral("%1=%2")
+                                     .arg(name)
+                                     .arg(change.value(QStringLiteral("type")).toInt()));
+                }
+                publish(first.value(QStringLiteral("uri")).toString(),
+                        QStringLiteral("watched %1").arg(parts.join(QLatin1Char(','))));
+            }
         } else if (method == QLatin1String("textDocument/semanticTokens/full")) {
             // Один токен: строка 0, колонка 0, длина 3, тип 0 (keyword).
             QJsonObject result;
@@ -7597,6 +7790,38 @@ int runStubLspServer()
             response.insert(QStringLiteral("jsonrpc"), QStringLiteral("2.0"));
             response.insert(QStringLiteral("id"), id);
             response.insert(QStringLiteral("result"), locations);
+            send(response);
+        } else if (method == QLatin1String("workspace/symbol")) {
+            // Два объявления на одно имя: с диапазоном и контейнером (как у
+            // clangd для method) и без диапазона вообще (так приходит macro и
+            // namespace). Второе должно остаться с одним путём, а не пропасть.
+            const QString query = message.value(QStringLiteral("params"))
+                                      .toObject()
+                                      .value(QStringLiteral("query"))
+                                      .toString();
+            QJsonObject range;
+            range.insert(QStringLiteral("start"),
+                         QJsonObject{{QStringLiteral("line"), 2},
+                                     {QStringLiteral("character"), 4}});
+            range.insert(QStringLiteral("end"),
+                         QJsonObject{{QStringLiteral("line"), 2},
+                                     {QStringLiteral("character"), 4 + query.size()}});
+            QJsonObject withRange;
+            withRange.insert(QStringLiteral("name"), query);
+            withRange.insert(QStringLiteral("kind"), 6);
+            withRange.insert(QStringLiteral("containerName"), QStringLiteral("Chat"));
+            withRange.insert(QStringLiteral("location"),
+                             QJsonObject{{QStringLiteral("uri"), pendingUri},
+                                         {QStringLiteral("range"), range}});
+            QJsonObject uriOnly;
+            uriOnly.insert(QStringLiteral("name"), query + QStringLiteral("Impl"));
+            uriOnly.insert(QStringLiteral("kind"), 12);
+            uriOnly.insert(QStringLiteral("location"),
+                           QJsonObject{{QStringLiteral("uri"), pendingUri}});
+            QJsonObject response;
+            response.insert(QStringLiteral("jsonrpc"), QStringLiteral("2.0"));
+            response.insert(QStringLiteral("id"), id);
+            response.insert(QStringLiteral("result"), QJsonArray{withRange, uriOnly});
             send(response);
         } else if (method == QLatin1String("textDocument/signatureHelp")) {
             // Две перегрузки: активная — первая, активный параметр — второй,
@@ -7972,6 +8197,79 @@ LspSettings settingsWith(const QString &language, const QString &program,
     return settings;
 }
 
+// Живой прогон на настоящем сервере. Без `CHUI_LSP_LIVE=1` этих проверок нет:
+// обычный прогон тестов не должен зависеть от того, что стоит на машине.
+QString liveSkipReason()
+{
+    if (!qEnvironmentVariableIsSet("CHUI_LSP_LIVE"))
+        return QStringLiteral("живой прогон выключен: нужен CHUI_LSP_LIVE=1");
+    if (QStandardPaths::findExecutable(QStringLiteral("clangd")).isEmpty())
+        return QStringLiteral("clangd не найден в PATH");
+    return QString();
+}
+
+// Заголовок с объявлениями и исходник с вызовами: кросс-файловый случай — то,
+// ради чего живой прогон и делается (на одном файле references и rename ничего
+// не доказывают). Строки и колонки — как в редакторе, с 1.
+struct ClangdLiveFixture
+{
+    QTemporaryDir project;
+    QTemporaryDir config;
+    LspManager manager;
+    QString header;
+    QString source;
+    QString messy;
+
+    // `value()` в строке 5 исходника: колонка 12 (4 пробела + «return »).
+    static constexpr int kValueLine = 5;
+    static constexpr int kValueColumn = 12;
+    // `sum(1, 2)` в строке 10: колонка внутри аргументов.
+    static constexpr int kSumLine = 10;
+    static constexpr int kSumColumn = 16;
+
+    ClangdLiveFixture()
+    {
+        useTempLspSettings(config);
+        // Заглушку соседних тестов не тащим: она подменяет программу сервера.
+        qunsetenv("CHUI_LSP_STUB");
+        qputenv("CHUI_LSP_CPP", QByteArrayLiteral("clangd"));
+
+        header = writeFile(project, QStringLiteral("a.h"),
+                           QByteArrayLiteral("int value();\n"
+                                             "int sum(int left, int right);\n"));
+        source = writeFile(project, QStringLiteral("a.cpp"),
+                           QByteArrayLiteral("#include \"a.h\"\n"
+                                             "\n"
+                                             "int twice()\n"
+                                             "{\n"
+                                             "    return value() + value();\n"
+                                             "}\n"
+                                             "\n"
+                                             "int call()\n"
+                                             "{\n"
+                                             "    return sum(1, 2);\n"
+                                             "}\n"));
+        // Кривой файл для форматирования: выравнивать должен сервер, а не мы.
+        messy = writeFile(project, QStringLiteral("b.cpp"),
+                          QByteArrayLiteral("int   badly( int  x ) {return x;}\n"));
+        // Флаги сборки: с ними clangd знает язык и версию, а не угадывает.
+        writeFile(project, QStringLiteral("compile_commands.json"),
+                  QStringLiteral(R"([{"directory": "%1", "file": "%1/a.cpp", )"
+                                 R"("command": "clang++ -std=c++17 -c a.cpp"}])")
+                      .arg(project.path())
+                      .toUtf8());
+
+        manager.setProjectRoot(project.path());
+    }
+
+    ~ClangdLiveFixture()
+    {
+        manager.stopAll();
+        qunsetenv("CHUI_LSP_CPP");
+        qunsetenv("CHUI_LSP_INI");
+    }
+};
+
 } // namespace
 
 // Языковой сервер: рамки, рукопожатие, ответы на запросы сервера, разбор
@@ -7998,7 +8296,12 @@ private slots:
     void managerBatchesIncrementalChanges();
     void managerRoutesByExtension();
     void managerPreparesUnopenedDocument();
+    void watchedFilesNotifiedToServer();
     void managerAppliesSettings();
+    void liveClangdReferences();
+    void liveClangdRename();
+    void liveClangdRangeFormatting();
+    void liveClangdSignatureHelp();
 };
 
 void TestLsp::handshakeAnswersServerRequests()
@@ -8337,14 +8640,17 @@ void TestLsp::pullDiagnosticsRoundTrip()
 
     QSignalSpy readySpy(&client, &LspClient::ready);
     QSignalSpy diagSpy(&client, &LspClient::diagnostics);
+    // Отдельный сигнал ответа: по нему агент отличает свой ответ от push.
+    QSignalSpy pullSpy(&client, &LspClient::pullDiagnostics);
     QVERIFY(client.start(config, dir.path()));
     QTRY_COMPARE_WITH_TIMEOUT(readySpy.count(), 1, 10000);
     // Заглушка объявляет diagnosticProvider объектом — для клиента это «умеет».
     QVERIFY(client.supportsPullDiagnostics());
     client.openDocument(path, QStringLiteral("int a;\nint b;\n"));
 
-    // Кроме ответа на запрос тем же сигналом идёт push от заглушки (она
-    // публикует ошибку сразу после didOpen) — ищем именно свой ответ.
+    // Кроме ответа на запрос тем же сигналом diagnostics идёт push от заглушки
+    // (она публикует ошибку сразу после didOpen) — ищем именно свой ответ,
+    // а pullDiagnostics проверяем отдельно ниже.
     auto pullItem = [&diagSpy](const QString &message) {
         for (int i = 0; i < diagSpy.count(); ++i) {
             const QVariantList got = diagSpy.at(i).at(1).toList();
@@ -8370,6 +8676,16 @@ void TestLsp::pullDiagnosticsRoundTrip()
     QCOMPARE(item.value(QStringLiteral("source")).toString(), QStringLiteral("stub-pull"));
     // Текст ошибки — эхо previousResultId: первый запрос ушёл без него.
     QCOMPARE(item.value(QStringLiteral("message")).toString(), QStringLiteral("pull:"));
+    // В pullDiagnostics push не попадает: всё, что там есть, — ответ на запрос
+    // (у заглушки он помечен source=stub-pull, у push — stub). Иначе вызов
+    // агента завершался бы на push, не дождавшись своего ответа.
+    QVERIFY(pullSpy.count() >= 1);
+    for (int i = 0; i < pullSpy.count(); ++i) {
+        const QVariantList got = pullSpy.at(i).at(1).toList();
+        for (const QVariant &value : got)
+            QCOMPARE(value.toMap().value(QStringLiteral("source")).toString(),
+                     QStringLiteral("stub-pull"));
+    }
 
     client.requestDiagnostics(path);
     QTRY_VERIFY_WITH_TIMEOUT(!pullItem(QStringLiteral("pull:pull-1")).isEmpty(), 10000);
@@ -8409,8 +8725,7 @@ void TestLsp::pullDiagnosticsRestartForgetsResultId()
             const QVariantList items = diagSpy.at(i).at(1).toList();
             for (const QVariant &value : items) {
                 const QVariantMap item = value.toMap();
-                if (item.value(QStringLiteral("source")).toString() ==
-                    QLatin1String("stub-pull"))
+                if (item.value(QStringLiteral("source")).toString() == QLatin1String("stub-pull"))
                     messages.append(item.value(QStringLiteral("message")).toString());
             }
         }
@@ -8783,6 +9098,65 @@ void TestLsp::managerPreparesUnopenedDocument()
     qunsetenv("CHUI_LSP_INI");
 }
 
+// Правка агента идёт мимо редактора: сервер обязан узнать о новом тексте, иначе
+// диагностика в панели остаётся от старого содержимого. Открытый у нас документ
+// получает didChange (полную замену), неоткрытый — didChangeWatchedFiles.
+void TestLsp::watchedFilesNotifiedToServer()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString opened = writeFile(dir, QStringLiteral("p.qml"), QByteArrayLiteral("One\n"));
+    const QString edited = writeFile(dir, QStringLiteral("q.qml"), QByteArrayLiteral("old\n"));
+    QVERIFY(!opened.isEmpty() && !edited.isEmpty());
+    useTempLspSettings(dir);
+
+    qputenv("CHUI_LSP_STUB", QByteArrayLiteral("1"));
+    qputenv("CHUI_LSP_QML", QCoreApplication::applicationFilePath().toUtf8());
+    LspManager manager;
+    manager.setProjectRoot(dir.path());
+    QSignalSpy diagnosticsSpy(&manager, &LspManager::diagnostics);
+
+    QVERIFY(manager.prepareDocument(opened));
+    QTRY_COMPARE_WITH_TIMEOUT(diagnosticsSpy.count(), 1, 10000);
+    QCOMPARE(diagnosticsSpy.at(0).at(0).toString(), opened);
+
+    // Неоткрытый у нас файл: сервер узнаёт его событием, тип 2 (Changed).
+    manager.notifyFilesChanged({edited});
+    QTRY_COMPARE_WITH_TIMEOUT(diagnosticsSpy.count(), 2, 10000);
+    QCOMPARE(diagnosticsSpy.at(1).at(0).toString(), edited);
+    const QString watched = diagnosticsSpy.at(1)
+                                .at(1)
+                                .toList()
+                                .at(0)
+                                .toMap()
+                                .value(QStringLiteral("message"))
+                                .toString();
+    QVERIFY2(watched == QLatin1String("watched q.qml=2"), qPrintable(watched));
+
+    // Открытый: событие файловой системы его не обновит — нужен didChange.
+    {
+        QFile file(opened);
+        QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        file.write(QByteArrayLiteral("Two\n"));
+    }
+    manager.notifyFilesChanged({opened});
+    QTRY_COMPARE_WITH_TIMEOUT(diagnosticsSpy.count(), 3, 10000);
+    QCOMPARE(diagnosticsSpy.at(2).at(0).toString(), opened);
+    const QString echo = diagnosticsSpy.at(2)
+                             .at(1)
+                             .toList()
+                             .at(0)
+                             .toMap()
+                             .value(QStringLiteral("message"))
+                             .toString();
+    QVERIFY2(echo == QLatin1String("full"), qPrintable(echo));
+
+    manager.stopAll();
+    qunsetenv("CHUI_LSP_STUB");
+    qunsetenv("CHUI_LSP_QML");
+    qunsetenv("CHUI_LSP_INI");
+}
+
 void TestLsp::managerAppliesSettings()
 {
     QTemporaryDir dir;
@@ -8836,6 +9210,155 @@ void TestLsp::managerAppliesSettings()
 
     qunsetenv("CHUI_LSP_STUB");
     qunsetenv("CHUI_LSP_INI");
+}
+
+// Живая проверка этапа 1 (clangd из PATH): «кто это использует» через границу
+// файлов. Заглушка такой случай умеет, а настоящий сервер отвечает, только
+// когда проект собран (`compile_commands.json`) и документ открыт у него.
+void TestLsp::liveClangdReferences()
+{
+    const QString reason = liveSkipReason();
+    if (!reason.isEmpty())
+        QSKIP(qPrintable(reason));
+
+    ClangdLiveFixture f;
+    QVERIFY(!f.source.isEmpty());
+    QVERIFY(f.manager.prepareDocument(f.source));
+    QTRY_VERIFY_WITH_TIMEOUT(f.manager.supportsReferences(f.source), 60000);
+
+    QSignalSpy spy(&f.manager, &LspManager::references);
+    f.manager.requestReferences(f.source, ClangdLiveFixture::kValueLine - 1,
+                                ClangdLiveFixture::kValueColumn - 1);
+    QVERIFY2(spy.wait(60000), "clangd не ответил на references за минуту");
+
+    const QVariantList locations = spy.last().at(3).toList();
+    QStringList places;
+    for (const QVariant &value : locations) {
+        const QVariantMap location = value.toMap();
+        places << QStringLiteral("%1:%2").arg(
+            QFileInfo(location.value(QStringLiteral("path")).toString()).fileName(),
+            QString::number(location.value(QStringLiteral("line")).toInt() + 1));
+    }
+    const QString seen = places.join(QLatin1Char(','));
+    // Объявление в заголовке и вызов в исходнике — кросс-файловый случай.
+    QVERIFY2(places.contains(QStringLiteral("a.h:1")), qPrintable(seen));
+    QVERIFY2(places.contains(QStringLiteral("a.cpp:5")), qPrintable(seen));
+}
+
+// Живая проверка этапа 4 (clangd из PATH): один запрос rename правит и
+// объявление в заголовке, и вызовы в исходнике — список правок берётся из
+// ответа сервера, а не из нашего поиска по тексту.
+void TestLsp::liveClangdRename()
+{
+    const QString reason = liveSkipReason();
+    if (!reason.isEmpty())
+        QSKIP(qPrintable(reason));
+
+    ClangdLiveFixture f;
+    QVERIFY(!f.source.isEmpty());
+    QVERIFY(f.manager.prepareDocument(f.source));
+    QTRY_VERIFY_WITH_TIMEOUT(f.manager.supportsRename(f.source), 60000);
+
+    QSignalSpy spy(&f.manager, &LspManager::rename);
+    f.manager.requestRename(f.source, ClangdLiveFixture::kValueLine - 1,
+                            ClangdLiveFixture::kValueColumn - 1, QStringLiteral("amount"));
+    QVERIFY2(spy.wait(60000), "clangd не ответил на rename за минуту");
+
+    const QVariantMap edit = spy.last().at(3).toMap();
+    QStringList files;
+    bool renamed = false;
+    for (const QVariant &value : edit.value(QStringLiteral("files")).toList()) {
+        const QVariantMap file = value.toMap();
+        files << QFileInfo(file.value(QStringLiteral("path")).toString()).fileName();
+        for (const QVariant &textEdit : file.value(QStringLiteral("edits")).toList())
+            renamed = renamed || textEdit.toMap().value(QStringLiteral("newText")).toString() ==
+                                     QLatin1String("amount");
+    }
+    const QString seen = files.join(QLatin1Char(','));
+    QVERIFY2(edit.value(QStringLiteral("available")).toBool(), qPrintable(seen));
+    QVERIFY2(files.contains(QStringLiteral("a.h")), qPrintable(seen));
+    QVERIFY2(files.contains(QStringLiteral("a.cpp")), qPrintable(seen));
+    QVERIFY2(renamed, qPrintable(seen));
+}
+
+// Живая проверка форматирования (clangd из PATH): правки приходят от сервера,
+// а не от своего выравнивателя; запрос идёт по диапазону, как после правки
+// агента.
+void TestLsp::liveClangdRangeFormatting()
+{
+    const QString reason = liveSkipReason();
+    if (!reason.isEmpty())
+        QSKIP(qPrintable(reason));
+
+    ClangdLiveFixture f;
+    QVERIFY(!f.messy.isEmpty());
+    QVERIFY(f.manager.prepareDocument(f.messy));
+    QTRY_VERIFY_WITH_TIMEOUT(f.manager.supportsRangeFormatting(f.messy), 60000);
+
+    QSignalSpy spy(&f.manager, &LspManager::rangeFormatting);
+    f.manager.requestRangeFormatting(f.messy, 0, 0, 0, 40);
+    QVERIFY2(spy.wait(60000), "clangd не ответил на rangeFormatting за минуту");
+
+    const QVariantList edits = spy.last().at(1).toList();
+    QVERIFY(!edits.isEmpty());
+
+    // Форматирование проверяется по результату, а не по отдельным правкам:
+    // clangd режет выравнивание на куски (убрать пробел, вставить пробел), и
+    // «правка содержит нужный текст» тут ничего не значит. Файл однострочный,
+    // поэтому диапазоны — смещения в единственной строке.
+    const QString line = QStringLiteral("int   badly( int  x ) {return x;}");
+    QVector<QVariantMap> ordered;
+    for (const QVariant &value : edits) {
+        const QVariantMap edit = value.toMap();
+        // Строки не переезжают: сервер правит ту же строку, что и мы, иначе
+        // смещения ниже считались бы не от того текста.
+        QCOMPARE(edit.value(QStringLiteral("line")).toInt(), 0);
+        QCOMPARE(edit.value(QStringLiteral("endLine")).toInt(), 0);
+        ordered.append(edit);
+    }
+    // От конца к началу: правки не перекрываются, но смещения считаны от
+    // исходного текста, и после первой замены они бы уехали.
+    std::sort(ordered.begin(), ordered.end(),
+              [](const QVariantMap &left, const QVariantMap &right) {
+                  return left.value(QStringLiteral("character")).toInt() >
+                         right.value(QStringLiteral("character")).toInt();
+              });
+    QString formatted = line;
+    for (const QVariantMap &edit : std::as_const(ordered)) {
+        const int from = edit.value(QStringLiteral("character")).toInt();
+        const int to = edit.value(QStringLiteral("endCharacter")).toInt();
+        QVERIFY(from >= 0 && to >= from && to <= formatted.size());
+        formatted.replace(from, to - from, edit.value(QStringLiteral("newText")).toString());
+    }
+    QCOMPARE(formatted, QStringLiteral("int badly(int x) { return x; }"));
+}
+
+// Живая проверка этапа 3 (clangd из PATH): подсказка параметров по позиции
+// внутри аргументов. У qmlls 6.12 этого провайдера нет вовсе, поэтому
+// единственный сервер, на котором ветку видно, — clangd.
+void TestLsp::liveClangdSignatureHelp()
+{
+    const QString reason = liveSkipReason();
+    if (!reason.isEmpty())
+        QSKIP(qPrintable(reason));
+
+    ClangdLiveFixture f;
+    QVERIFY(!f.source.isEmpty());
+    QVERIFY(f.manager.prepareDocument(f.source));
+    QTRY_VERIFY_WITH_TIMEOUT(f.manager.supportsSignatureHelp(f.source), 60000);
+
+    QSignalSpy spy(&f.manager, &LspManager::signatureHelp);
+    f.manager.requestSignatureHelp(f.source, ClangdLiveFixture::kSumLine - 1,
+                                   ClangdLiveFixture::kSumColumn - 1);
+    QVERIFY2(spy.wait(60000), "clangd не ответил на signatureHelp за минуту");
+
+    const QVariantMap help = spy.last().at(3).toMap();
+    const QVariantList signatures = help.value(QStringLiteral("signatures")).toList();
+    QVERIFY(!signatures.isEmpty());
+    const QVariantMap active = signatures.first().toMap();
+    const QString label = active.value(QStringLiteral("label")).toString();
+    QVERIFY2(label.contains(QStringLiteral("sum")), qPrintable(label));
+    QCOMPARE(active.value(QStringLiteral("parameters")).toList().size(), 2);
 }
 
 // Настройки серверов: реестр языков и файл lsp.ini — без процессов и сети.

@@ -548,12 +548,17 @@ void ApplicationController::reloadAfterServerEdit(const QStringList &paths)
     // его один раз на всю пачку правок.
     if (!paths.isEmpty())
         ProjectIndex::invalidate(m_projectPath);
+    // Файлы, которых нет во вкладках: сервер узнает о них событием файловой
+    // системы. Открытые получают didChange ниже — по тексту документа.
+    QStringList closed;
     for (const QString &path : paths) {
         if (path.isEmpty())
             continue;
         CodeDocument *document = documentByPath(path);
-        if (!document)
+        if (!document) {
+            closed.append(path);
             continue;
+        }
         if (!document->isModified()) {
             QString error;
             if (!document->reloadIfChanged(&error) && !error.isEmpty())
@@ -565,6 +570,9 @@ void ApplicationController::reloadAfterServerEdit(const QStringList &paths)
         // Перезапись через QSaveFile (новый inode) выбивает путь из наблюдения.
         m_fileWatcher->addPath(path);
     }
+    // Неоткрытые: без события сервер ругался бы на старый текст (правка
+    // заголовка не видна в .cpp, который сервер держит открытым).
+    m_lsp->notifyFilesChanged(closed);
 }
 
 QStringList ApplicationController::dirtyPaths() const

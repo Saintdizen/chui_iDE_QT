@@ -170,6 +170,42 @@ QString symbolKindName(int kind)
     }
 }
 
+// SymbolInformation[] или WorkspaceSymbol[] → {name, kindName, container, path,
+// line, character}. У WorkspaceSymbol (3.17) location бывает и без диапазона:
+// тогда остаётся только файл — так clangd отвечает на macro и namespace.
+QVariantList symbolsFrom(const QJsonValue &value)
+{
+    QVariantList symbols;
+    const QJsonArray items = value.toArray();
+    for (const QJsonValue &entry : items) {
+        const QJsonObject symbol = entry.toObject();
+        const QString name = symbol.value(QStringLiteral("name")).toString();
+        const QJsonObject location = symbol.value(QStringLiteral("location")).toObject();
+        const QString uri = location.value(QStringLiteral("uri")).toString();
+        if (name.isEmpty() || uri.isEmpty())
+            continue;
+        QVariantMap out;
+        out.insert(QStringLiteral("name"), name);
+        out.insert(QStringLiteral("kindName"),
+                   symbolKindName(symbol.value(QStringLiteral("kind")).toInt()));
+        const QString container = symbol.value(QStringLiteral("containerName")).toString();
+        if (!container.isEmpty())
+            out.insert(QStringLiteral("container"), container);
+        out.insert(QStringLiteral("path"), QUrl(uri).toLocalFile());
+        const QJsonObject start = location.value(QStringLiteral("range"))
+                                      .toObject()
+                                      .value(QStringLiteral("start"))
+                                      .toObject();
+        if (!start.isEmpty()) {
+            out.insert(QStringLiteral("line"), start.value(QStringLiteral("line")).toInt());
+            out.insert(QStringLiteral("character"),
+                       start.value(QStringLiteral("character")).toInt());
+        }
+        symbols.append(out);
+    }
+    return symbols;
+}
+
 // CallHierarchyItem → {name, kindName, detail, path, line, character}: путь и
 // позиция — те же координаты, что у definition (строки и колонки с нуля),
 // поэтому сводятся тем же правилом «uri + range.start».
@@ -680,6 +716,8 @@ bool LspClient::start(const ServerConfig &config, const QString &rootPath)
     m_syncKind = 1;
     m_semanticDelta = false;
     m_referencesProvider = false;
+    m_workspaceSymbolProvider = false;
+    m_symbolQuery.clear();
     m_pullDiagnostics = false;
     m_signatureHelpProvider = false;
     m_inlayHintProvider = false;
@@ -826,6 +864,13 @@ void LspClient::sendInitialize()
     QJsonObject workspace;
     workspace.insert(QStringLiteral("configuration"), true);
     workspace.insert(QStringLiteral("workspaceFolders"), true);
+    // События файловой системы: клиент объявляет, что умеет присылать
+    // workspace/didChangeWatchedFiles, и шлёт их сам после правок агента.
+    // dynamicRegistration — согласие и на client/registerCapability: ответ на
+    // него уже есть в handleServerRequest, а наблюдение держим не мы, а правка.
+    QJsonObject watchedFiles;
+    watchedFiles.insert(QStringLiteral("dynamicRegistration"), true);
+    workspace.insert(QStringLiteral("didChangeWatchedFiles"), watchedFiles);
 
     QJsonObject capabilities;
     capabilities.insert(QStringLiteral("textDocument"), textDocument);
@@ -985,6 +1030,31 @@ void LspClient::saveDocument(const QString &path)
     sendNotification(QStringLiteral("textDocument/didSave"), params);
 }
 
+void LspClient::notifyFilesChanged(const QStringList &paths)
+{
+    // До initialize сервер не знает ни проекта, ни наших уведомлений: событие
+    // ушло бы в пустоту, а после ready оно уже не нужно.
+    if (!m_ready || paths.isEmpty())
+        return;
+    QJsonArray changes;
+    for (const QString &path : paths) {
+        if (path.isEmpty())
+            continue;
+        QJsonObject change;
+        change.insert(QStringLiteral("uri"), QUrl::fromLocalFile(path).toString());
+        // 1 — Created, 2 — Changed, 3 — Deleted (FileChangeType). Агент пишет
+        // существующий файл или новый — серверу в обоих случаях важнее
+        // перечитать путь, чем различать создание.
+        change.insert(QStringLiteral("type"), QFileInfo::exists(path) ? 2 : 3);
+        changes.append(change);
+    }
+    if (changes.isEmpty())
+        return;
+    QJsonObject params;
+    params.insert(QStringLiteral("changes"), changes);
+    sendNotification(QStringLiteral("workspace/didChangeWatchedFiles"), params);
+}
+
 void LspClient::requestSemanticTokens(const QString &path)
 {
     if (!m_ready || m_tokenTypes.isEmpty() || path.isEmpty())
@@ -1068,6 +1138,21 @@ void LspClient::requestReferences(const QString &path, int line, int character)
     // includeDeclaration ушёл бы на верхний уровень, и сервер его не нашёл бы.
     const QJsonObject extra{{QStringLiteral("context"), context}};
     requestAtPosition(QStringLiteral("textDocument/references"), path, line, character, extra);
+}
+
+void LspClient::requestWorkspaceSymbols(const QString &query)
+{
+    const QString trimmed = query.trimmed();
+    if (!m_ready || !m_workspaceSymbolProvider || trimmed.isEmpty())
+        return;
+    // Имя помним до ответа: сервер его не возвращает, а вызывающему нужно
+    // отличать свой ответ от чужого запроса.
+    m_symbolQuery = trimmed;
+    QJsonObject params;
+    params.insert(QStringLiteral("query"), trimmed);
+    const int id = m_nextId++;
+    m_requests.insert(id, QStringLiteral("workspace/symbol"));
+    sendRequest(QStringLiteral("workspace/symbol"), params, id);
 }
 
 void LspClient::requestCompletion(const QString &path, int line, int character)
@@ -1473,6 +1558,10 @@ void LspClient::handleResponse(const QJsonObject &response)
         }
         // Отказ быстрых правок — тоже ответ: без него вызвавший ждал бы сигнала,
         // которого уже не будет.
+        // Отказ поиска по имени — тоже ответ: иначе агент ждал бы сигнала,
+        // которого уже не будет.
+        if (method == QLatin1String("workspace/symbol"))
+            emit workspaceSymbolsResult(m_symbolQuery, QVariantList{});
         if (method == QLatin1String("textDocument/codeAction") ||
             method == QLatin1String("codeAction/resolve") ||
             method == QLatin1String("workspace/executeCommand")) {
@@ -1537,6 +1626,10 @@ void LspClient::handleResponse(const QJsonObject &response)
         handleDefinitionResponse(id, resultValue);
     } else if (method == QLatin1String("textDocument/references")) {
         handleReferencesResponse(id, resultValue);
+    } else if (method == QLatin1String("workspace/symbol")) {
+        // Ответ без диапазона (только файл) — тоже ответ: такое место
+        // сводится к пути без строки (см. symbolsFrom).
+        emit workspaceSymbolsResult(m_symbolQuery, symbolsFrom(resultValue));
     } else if (method == QLatin1String("textDocument/completion")) {
         handleCompletionResponse(id, resultValue);
     } else if (method == QLatin1String("textDocument/signatureHelp")) {
@@ -1608,6 +1701,8 @@ void LspClient::handleInitializeResult(const QJsonObject &result)
     // без них запрос ушёл бы в пустоту, а молчание вернулось бы как «нет».
     m_referencesProvider =
         providerEnabled(capabilities.value(QStringLiteral("referencesProvider")));
+    m_workspaceSymbolProvider =
+        providerEnabled(capabilities.value(QStringLiteral("workspaceSymbolProvider")));
     // Диагностика: в 3.17 это diagnosticProvider (по запросу), в чужих
     // реализациях встречается diagnosticsProvider — читаем оба имени.
     // Признак — только про запрос: push-диагностика приходит и без него
@@ -1739,6 +1834,9 @@ void LspClient::handleDiagnosticsResponse(int id, const QJsonValue &result)
               qUtf8Printable(m_config.languageId), int(items.size()),
               qUtf8Printable(QFileInfo(path).fileName()));
         emit diagnostics(path, items);
+        // Агенту — только ответ на его запрос: по diagnostics() он путался бы
+        // с push, который приходит от сервера сам (см. ChatController).
+        emit pullDiagnostics(path, items);
     } else if (!kind.isEmpty() && kind != QLatin1String("unchanged")) {
         // Другая форма (например, RelatedFullDocumentDiagnosticReport): списка
         // в ней нет в ожидаемом месте — без строки в логе это выглядело бы как

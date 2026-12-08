@@ -43,6 +43,11 @@ struct Result
     // диапазону, а не по всему файлу.
     int changeStartLine = -1;
     int changeEndLine = -1;
+    // Абсолютные пути того, что вызов записал на диск. Это не для модели, а для
+    // языкового сервера: агент пишет файл мимо редактора, сервер о новой версии
+    // не знает, и диагностика в панели остаётся от старого текста. По этому
+    // списку контроллер шлёт workspace/didChangeWatchedFiles.
+    QStringList writtenPaths;
     // Все отпечатки вызова сразу: read_files отдаёт обзор по маске, то есть
     // до kGlobFileLimit файлов в одном ответе, а stampPath называет только
     // один. Ключ — путь относительно корня, значение — sha1 файла. Без этого
@@ -109,6 +114,13 @@ constexpr int kReferenceLineLimit = 200;
 // файл мог быть не открытым, а read_file ради десяти строк звать незачем.
 // Повторные места на одной строке схлопываются, лишние — честной подписью.
 QString formatReferences(const QString &root, const QVariantList &locations);
+
+// Вывод find_symbol по ответу workspace/symbol ({name, kindName, container,
+// path, line, character}; строки — с нуля, line может отсутствовать): по
+// строке на объявление — «container::name (вид) — путь:строка». Пустой
+// ответ — честная подсказка, куда смотреть дальше (file_skeleton/search_text).
+QString formatWorkspaceSymbols(const QString &root, const QString &query,
+                               const QVariantList &symbols);
 
 // Вывод call_hierarchy: шапка символа и по строке на второго участника —
 // «имя — путь:строка», где строка взята из fromRanges сервера (у самого

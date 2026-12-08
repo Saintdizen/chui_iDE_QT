@@ -63,6 +63,9 @@ constexpr int kCompactEntryLimit = 1200;
 // Потолок одного файла контекста (вложение, упоминание): мегабайтный лог
 // не должен превратить вопрос в дорогой запрос. Режем по байтам ДО декодирования.
 constexpr qsizetype kContextFileLimit = 256 * 1024;
+// Потолок выделения в шапке шага: выделить можно и весь файл, а платим за это
+// на каждом шаге цикла. Путь и диапазон строк едут всегда — они короткие.
+constexpr qsizetype kSelectionLimit = 2000;
 // Содержимое файла контекста. Ошибки чтения не всплывают в ленту: файл мог
 // исчезнуть между выбором в композере и отправкой — тогда он просто не едет.
 QString readContextFile(const QString &path)
@@ -71,6 +74,21 @@ QString readContextFile(const QString &path)
     if (!file.open(QIODevice::ReadOnly))
         return QString();
     return QString::fromUtf8(file.read(kContextFileLimit));
+}
+
+// Один и тот же файл? Имя активного документа композер присылает без каталога
+// (`ChatPanel::contextFile`), а выделение — полным путём того же документа.
+// Поэтому сверяем и полный путь (имя с каталогом), и базовое имя: без этого
+// «файл уже едет выделением» не отличить от «это другой файл».
+bool sameContextFile(const QString &name, const QString &path, const QString &root)
+{
+    if (name.isEmpty() || path.isEmpty())
+        return false;
+    const QFileInfo named(QDir(root).absoluteFilePath(name));
+    const QFileInfo editor(path);
+    if (named.absoluteFilePath() == editor.absoluteFilePath())
+        return true;
+    return !name.contains(QLatin1Char('/')) && named.fileName() == editor.fileName();
 }
 
 // Команды композера. Список — единственный источник правды: QML показывает
@@ -291,6 +309,9 @@ struct FileToolOutcome
     // Какие строки изменила запись (с нуля) — диапазон для rangeFormatting.
     int changeStartLine = -1;
     int changeEndLine = -1;
+    // Что легло на диск: серверу пора узнать о новом тексте
+    // (см. ChatController::notifyLspFilesChanged).
+    QStringList writtenPaths;
 };
 
 FileToolOutcome runFileTool(const FileTools::Context &context, const QString &name,
@@ -304,7 +325,8 @@ FileToolOutcome runFileTool(const FileTools::Context &context, const QString &na
                            result.stamp,
                            result.stamps,
                            result.changeStartLine,
-                           result.changeEndLine};
+                           result.changeEndLine,
+                           result.writtenPaths};
 }
 
 } // namespace
@@ -445,6 +467,10 @@ void ChatController::setLsp(LspManager *lsp)
             [this](const QString &path, int line, int character, const QVariantList &locations) {
                 finishReferences(path, line, character, locations);
             });
+    connect(m_lsp, &LspManager::workspaceSymbols, this,
+            [this](const QString &query, const QVariantList &items) {
+                finishWorkspaceSymbols(query, items);
+            });
     connect(m_lsp, &LspManager::callHierarchy, this,
             [this](const QString &path, int line, int character, const QVariantMap &hierarchy) {
                 finishCallHierarchy(path, line, character, hierarchy);
@@ -471,9 +497,10 @@ void ChatController::setLsp(LspManager *lsp)
             [this](const QString &path, int line, int character, const QVariantMap &edit) {
                 finishCodeActionEdit(path, line, character, edit);
             });
-    // Диагностика: тем же сигналом ходит и push редактора — вызов агента
-    // завершает только ответ по файлу из m_diagPending (см. finishPullDiagnostics).
-    connect(m_lsp, &LspManager::diagnostics, this,
+    // Диагностика: push и ответ на запрос приходят разными сигналами (push —
+    // в diagnostics(), его читает модель панели), поэтому вызов агента ждёт
+    // именно ответ по файлу из m_diagPending (см. finishPullDiagnostics).
+    connect(m_lsp, &LspManager::pullDiagnostics, this,
             [this](const QString &path, const QVariantList &items) {
                 finishPullDiagnostics(path, items);
             });
@@ -1172,13 +1199,60 @@ QString ChatController::contextBlock(const QVariantMap &payload) const
                      .arg(name.isEmpty() ? QFileInfo(path).fileName() : name, content);
     };
 
+    // Шапка шага: где сейчас человек. Путь открытого файла и диапазон
+    // выделения едут всегда — это снимает «какой файл ты имеешь в виду» и
+    // целый read_file. Сам текст выделения приходит только тогда, когда его
+    // прислал композер (при включённом контексте активного файла): выделение
+    // бывает и на весь файл, а платим за него на каждом шаге.
+    const QVariantMap editor = payload.value(QStringLiteral("editor")).toMap();
+    const QString editorPath = editor.value(QStringLiteral("path")).toString();
+    // Пришёл ли текст выделения: по нему решается, слать ли активный файл целиком.
+    bool selectionSent = false;
+    if (!editorPath.isEmpty()) {
+        const int from = qMax(1, editor.value(QStringLiteral("from")).toInt());
+        const int to = qMax(from, editor.value(QStringLiteral("to")).toInt());
+        // Путь — от корня проекта, как у references: «../..» модели ничего
+        // не говорит о том, куда смотреть.
+        QString where = QDir(m_projectRoot).relativeFilePath(editorPath);
+        if (where.startsWith(QLatin1String("../")) || QDir::isAbsolutePath(where))
+            where = editorPath;
+        // Без выделения «тут» — каретка: правило то же, что и у выделения, а
+        // без него модель понимала бы «тут» как угодно.
+        const bool caret = editor.value(QStringLiteral("empty")).toBool() || from == to;
+        block += caret
+                     ? QStringLiteral("Открыт файл %1, каретка на строке %2. «Тут» — это она.\n\n")
+                           .arg(where)
+                           .arg(from)
+                     : QStringLiteral("Открыт файл %1, выделены строки %2–%3. «Тут» — это "
+                                      "выделение.\n\n")
+                           .arg(where)
+                           .arg(from)
+                           .arg(to);
+        QString selection = editor.value(QStringLiteral("text")).toString();
+        if (!selection.isEmpty()) {
+            if (selection.size() > kSelectionLimit) {
+                selection = selection.left(kSelectionLimit)
+                            + QStringLiteral("\n… выделение обрезано");
+            }
+            selectionSent = true;
+            block += QStringLiteral("Выделено:\n```\n%1\n```\n\n").arg(selection);
+        }
+    }
+
     // Активный файл: текст приходит из документа, диск может отставать.
+    // Если выше уже едет выделение из этого же файла, полный текст не
+    // прикладываем: файл шёл бы дважды, а платим за него на каждом шаге.
+    // Взамен — строка о том, что остального текста модель не видит.
     const QString activeText = payload.value(QStringLiteral("contextText")).toString();
     if (!activeText.isEmpty()) {
         const QString activeName = payload.value(QStringLiteral("contextName")).toString();
-        block += QStringLiteral("Файл %1:\n```\n%2\n```\n\n")
-                     .arg(activeName.isEmpty() ? QStringLiteral("без имени") : activeName,
-                          activeText);
+        const QString label = activeName.isEmpty() ? QStringLiteral("без имени") : activeName;
+        if (selectionSent && sameContextFile(activeName, editorPath, m_projectRoot))
+            block += QStringLiteral("Файл %1 целиком не приложен: выше — выделение из него. "
+                                    "Нужен остальной текст — read_file.\n\n")
+                         .arg(label);
+        else
+            block += QStringLiteral("Файл %1:\n```\n%2\n```\n\n").arg(label, activeText);
     }
 
     // Картинка — не текст: читать PNG как UTF-8 нельзя (в блок попал бы мусор),
@@ -2592,6 +2666,55 @@ void ChatController::finishReferences(const QString &path, int line, int charact
                       true);
 }
 
+// find_symbol — «где объявлен»: имя спрашивают у сервера (workspace/symbol),
+// а не ищут чтением файлов. Позиция не нужна, документ открывать не надо:
+// сервер отвечает по своему индексу проекта.
+void ChatController::startFindSymbol(const QJsonObject &call, const QJsonObject &arguments)
+{
+    const QString query = arguments.value(QStringLiteral("query")).toString().trimmed();
+    if (query.isEmpty()) {
+        completeCallAsync(call,
+                          QStringLiteral("нужно имя: query (например, ChatController::send)"),
+                          0, false);
+        return;
+    }
+    if (!m_lsp) {
+        completeCallAsync(call,
+                          QStringLiteral("языкового сервера нет: где объявлен символ — "
+                                         "file_skeleton или search_text"),
+                          0, false);
+        return;
+    }
+    // prepare поднимает сервер, если ни один ещё не запущен: без него поиск
+    // по имени молчал бы, и «где объявлен» превращалось бы в отказ новичку.
+    if (!m_lsp->prepareWorkspaceSymbols()) {
+        completeCallAsync(call,
+                          QStringLiteral("сервер не ищет по имени (workspace/symbol) или ещё "
+                                         "запускается: повтори или ищи file_skeleton/search_text"),
+                          0, false);
+        return;
+    }
+    m_symbolCall = call;
+    m_symbolQuery = query;
+    m_symbolSeq = ++m_toolSeq;
+    m_lsp->requestWorkspaceSymbols(query);
+}
+
+void ChatController::finishWorkspaceSymbols(const QString &query, const QVariantList &items)
+{
+    if (m_symbolCall.isEmpty() || !m_busy || m_symbolSeq != m_toolSeq)
+        return;
+    // Сервер отвечает тем же сигналом на чужие запросы — сверяем имя.
+    if (query != m_symbolQuery)
+        return;
+    const QJsonObject call = m_symbolCall;
+    m_symbolCall = QJsonObject();
+    const int elapsedMs = int(m_toolClock.elapsed());
+    qInfo("[INFO] TOOL find_symbol ok=1 %dms symbols=%d", elapsedMs, int(items.size()));
+    completeCallAsync(call, FileTools::formatWorkspaceSymbols(m_projectRoot, query, items),
+                      elapsedMs, true);
+}
+
 // call_hierarchy — «кто это зовёт» и обратный ход «кого зовёт»: уводит вверх
 // или вниз по символу. Путь тот же: запрос серверу, два его ответа
 // (prepareCallHierarchy, затем incomingCalls/outgoingCalls) и completeCallAsync
@@ -2762,8 +2885,9 @@ void ChatController::finishPullDiagnostics(const QString &path, const QVariantLi
     Q_UNUSED(items)
     if (m_diagCall.isEmpty() || m_diagSeq != m_toolSeq)
         return;
-    // Ответ мог прийти на запрос редактора (он спрашивает тем же сигналом) —
-    // чужой файл вызов агента не завершает.
+    // Ответ мог прийти на запрос редактора — он идёт тем же путём
+    // (`LspManager::pullDiagnostics`), поэтому чужой файл вызов не завершает.
+    // Push сюда не попадает вовсе: он приходит в `diagnostics()`.
     if (!m_diagPending.remove(path))
         return;
     if (!m_diagPending.isEmpty())
@@ -2823,6 +2947,15 @@ void ChatController::mergeReadStamps(const QHash<QString, QString> &stamps, bool
     }
     if (wrote)
         ProjectIndex::invalidate(m_projectRoot);
+}
+
+void ChatController::notifyLspFilesChanged(const QStringList &paths)
+{
+    if (!m_lsp || paths.isEmpty())
+        return;
+    // Список может прийти и от отменённого вызова: запись на диск уже была,
+    // и сервер обязан её увидеть. Поэтому вызов не сверяется с m_toolSeq.
+    m_lsp->notifyFilesChanged(paths);
 }
 
 // Форматирование сразу после своей правки. Диапазон приходит из FileTools
@@ -2896,6 +3029,7 @@ void ChatController::finishFormat(const QString &path, const QVariantList &edits
                 const FileTools::Result formatted = watcher->result();
                 watcher->deleteLater();
                 mergeReadStamps(formatted.stamps, !formatted.stamps.isEmpty());
+                notifyLspFilesChanged(formatted.writtenPaths);
                 const QString text =
                     formatted.ok
                         ? output + QStringLiteral("\nотформатировано сервером")
@@ -3060,6 +3194,7 @@ void ChatController::finishRename(const QString &path, int line, int character,
                 // Запись могла состояться и у отменённого вызова: журнал чтения
                 // обновляем до проверки состояния.
                 mergeReadStamps(result.stamps, !result.stamps.isEmpty());
+                notifyLspFilesChanged(result.writtenPaths);
                 const int elapsedMs = int(m_toolClock.elapsed());
                 qInfo("[INFO] TOOL rename_symbol ok=%d %dms name=%s", int(result.ok), elapsedMs,
                       qUtf8Printable(newName));
@@ -3245,6 +3380,7 @@ void ChatController::finishCodeActionEdit(const QString &path, int line, int cha
         // Запись могла состояться и у отменённого вызова: журнал чтения
         // обновляем до проверки состояния.
         mergeReadStamps(result.stamps, !result.stamps.isEmpty());
+        notifyLspFilesChanged(result.writtenPaths);
         const int elapsedMs = int(m_toolClock.elapsed());
         qInfo("[INFO] TOOL code_action ok=%d %dms", int(result.ok), elapsedMs);
         if (!m_busy)
@@ -3295,6 +3431,9 @@ void ChatController::startFileTool(const QJsonObject &call, const QString &name,
         if (!outcome.stampPath.isEmpty())
             stamps.insert(outcome.stampPath, outcome.stamp);
         mergeReadStamps(stamps, !stamps.isEmpty());
+        // Правка агента прошла мимо редактора: говорим серверу, а не ждём,
+        // что он заметит файл сам (правка заголовка меняет диагностику .cpp).
+        notifyLspFilesChanged(outcome.writtenPaths);
 
         // Пока задача считалась, мог наступить «стоп» или новый ход: результат
         // устаревшего запуска в чужой шаг не пишем. Сравнение по номеру, а не по
@@ -3937,6 +4076,12 @@ void ChatController::runNextCall()
         // Ответ ждёт языковой сервер: ветка асинхронная, как у run_command,
         // но ждём сигнал LspManager, а не finished процесса.
         startReferences(call, arguments);
+        return;
+    }
+    if (name == QLatin1String("find_symbol")) {
+        // Где объявлен: запрос к индексу сервера, ответ — сигналом, как у
+        // find_references. Позиции в аргументах нет — есть имя.
+        startFindSymbol(call, arguments);
         return;
     }
     if (name == QLatin1String("call_hierarchy")) {

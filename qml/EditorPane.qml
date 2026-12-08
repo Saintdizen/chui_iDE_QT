@@ -22,6 +22,32 @@ Rectangle {
             editor.gotoLine(line)
     }
 
+    // Выделение для шапки шага модели: путь открытого файла, диапазон строк
+    // (с 1) и — если просят — сам текст. null: файла нет или редактор скрыт
+    // (открыт терминал/запуск). Строки считает редактор: перевод смещения в
+    // строку — его работа, а не композера.
+    function selectionInfo(withText) {
+        if (!editor.visible || !pane.controller || !pane.controller.activeDocument)
+            return null;
+        const doc = pane.controller.activeDocument;
+        if (doc.filePath.length === 0)
+            return null;
+        const view = editor.view;
+        const from = Math.min(view.selectionStart, view.selectionEnd);
+        const to = Math.max(view.selectionStart, view.selectionEnd);
+        const info = {
+            path: doc.filePath,
+            from: editor.lineAt(from) + 1,
+            to: editor.lineAt(to) + 1,
+            empty: from === to
+        };
+        // Текст — только для настоящего выделения: у каретки его нет, и
+        // строка «выделено: » с пустотой стоила бы токенов без смысла.
+        if (withText && from !== to)
+            info.text = view.text.substring(from, to);
+        return info;
+    }
+
     function focusEditor() {
         // Фокус нужен внутреннему TextEdit: у корневого CodeEditorItem
         // клавиатуру не перехватить, текст перестал бы набираться.

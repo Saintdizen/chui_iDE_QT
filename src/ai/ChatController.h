@@ -458,6 +458,10 @@ private:
     // find_references — единственный файловый инструмент с ответом не сразу:
     // сначала запрос к серверу, потом чтение строк-контекста в finishReferences.
     void startReferences(const QJsonObject &call, const QJsonObject &arguments);
+    // find_symbol: «где объявлен» — workspace/symbol по имени. Позиция и
+    // открытый документ не нужны: сервер ищет по своему индексу проекта.
+    void startFindSymbol(const QJsonObject &call, const QJsonObject &arguments);
+    void finishWorkspaceSymbols(const QString &query, const QVariantList &items);
     // diagnostics — срез модели панели. Перед срезом файлы (или всё, что
     // открыто у сервера) спрашиваются у сервера запросом textDocument/diagnostic:
     // агент пишет файлы мимо редактора, а clangd 3.17 push после такой правки
@@ -497,6 +501,10 @@ private:
     // многим файлам, остальные — один (stampPath/stamp). Запись на диск ещё и
     // сбрасывает индекс проекта: search_text должен видеть файлы как есть.
     void mergeReadStamps(const QHash<QString, QString> &stamps, bool wrote);
+    // Сказать языковым серверам, что файлы изменились мимо редактора:
+    // FileTools::Result::writtenPaths. Иначе сервер считает текст старым, и
+    // диагностика в панели врёт до перезапуска сервера.
+    void notifyLspFilesChanged(const QStringList &paths);
     // Форматирование сразу после своей правки: диапазон знает FileTools
     // (changeStartLine/EndLine), а выровнять его просим у сервера. true —
     // вызов отложен и завершится из finishFormat (или по таймауту).
@@ -716,6 +724,11 @@ private:
     int m_refLine = 0;
     int m_refCharacter = 0;
     quint64 m_refSeq = 0; // поколение вызова: «стоп» и новый ход его сдвигают
+    // find_symbol: ответ на workspace/symbol. Позиции нет — свой ответ от
+    // чужого отличаем по имени запроса (сервер отвечает тем же сигналом).
+    QJsonObject m_symbolCall;
+    QString m_symbolQuery;
+    quint64 m_symbolSeq = 0;
     // call_hierarchy: ожидание двух ответов сервера; поля те же, что у ссылок.
     QJsonObject m_callCall;
     QString m_callPath;

@@ -925,6 +925,14 @@ ApplicationWindow {
                     SplitView.maximumWidth: 560
                     SplitView.fillHeight: true
                     activeDocument: root.ctrl ? root.ctrl.activeDocument : null
+                    // Выделение редактора на момент отправки — в шапку шага
+                    // модели: путь, строки и (при включённом контексте) текст.
+                    // Через функцию, а не свойство: выделение нужно ровно в
+                    // submit, а связывание пересчитывало бы его на каждое
+                    // движение каретки.
+                    selectionProvider: function(withText) {
+                        return editorPane.selectionInfo(withText)
+                    }
 
                     // Отправили вопрос — клавиатура возвращается редактору: композер
                     // не держит фокус, пока в него снова не ткнут.

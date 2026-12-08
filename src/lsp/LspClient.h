@@ -111,6 +111,11 @@ public:
                         const QVector<TextChange> &changes);
     void closeDocument(const QString &path);
     void saveDocument(const QString &path);
+    // Файлы изменились мимо сервера (правка агента QSaveFile-ом): серверу
+    // уходит workspace/didChangeWatchedFiles с типом Changed. Без этого индекс
+    // сервера остаётся от старого текста, и диагностика в панели врёт до
+    // перезапуска сервера. Пути — абсолютные; неподнятый сервер их игнорирует.
+    void notifyFilesChanged(const QStringList &paths);
 
     // Запрос семантических токенов. Если сервер умеет delta и у нас есть его
     // previousResultId, уходит full/delta и в ответ приходит правка к прошлому
@@ -128,6 +133,12 @@ public:
     // без него «кто это использует» теряет саму функцию. Ответ — сигналом
     // referencesResult(), места сводятся тем же locationsFrom.
     void requestReferences(const QString &path, int line, int character);
+    // Где объявлен символ: workspace/symbol. В отличие от references позиция не
+    // нужна, а открытый документ не обязателен — сервер ищет по своему индексу.
+    // Ответ — сигналом workspaceSymbolsResult(); не умеет — supportsWorkspaceSymbols
+    // скажет об этом до запроса, чтобы агент шёл в file_skeleton/search_text.
+    void requestWorkspaceSymbols(const QString &query);
+    bool supportsWorkspaceSymbols() const { return m_workspaceSymbolProvider; }
 
     // Автодополнение. Параметры те же (документ и позиция каретки), ответ —
     // сигналом completionResult(); устаревший ответ отбрасывается так же, как
@@ -179,21 +190,26 @@ public:
     // Диагностика по запросу (3.17): push приходит когда захочет сервер, а этот
     // запрос отвечает сразу после правки. Уходит previousResultId прошлого
     // ответа — на него сервер может ответить «unchanged» и не слать список.
-    // Ответ приходит тем же сигналом diagnostics(), что и push: потребителю
-    // (модель панели, редактор) разницы нет, откуда он взялся.
+    // Ответ приходит и сигналом diagnostics() (модели панели всё равно,
+    // откуда взялось), и отдельным pullDiagnostics() — агенту нужно дождаться
+    // именно своего ответа, а push он отличить не мог бы.
     void requestDiagnostics(const QString &path);
 
     // Для тестов и лога.
     int receivedCount() const { return m_received; }
     int sentCount() const { return m_sent; }
 
-  signals:
+signals:
     void ready();
     // Сервер не поднялся или сломался: дальше звать его бессмысленно.
     void failed(const QString &reason);
     // Диагностика по файлу: {line, character, endLine, endCharacter, severity,
     // message, source, code} — строки и колонки с нуля, как в LSP.
     void diagnostics(const QString &path, const QVariantList &items);
+    // Ответ на requestDiagnostics — тот же список, но отдельным сигналом:
+    // по diagnostics() не видно, push это или ответ, а вызов агента должен
+    // завершаться ответом, а не срезом, который сервер прислал сам.
+    void pullDiagnostics(const QString &path, const QVariantList &items);
     // Семантические токены: {line, character, length, type, modifiers} —
     // type уже имя из легенды, а не индекс.
     void semanticTokens(const QString &path, const QVariantList &tokens);
@@ -210,6 +226,10 @@ public:
     // в тех, которых сервер не открывал).
     void referencesResult(const QString &path, int line, int character,
                           const QVariantList &locations);
+    // Объявления по имени: {name, kindName, container, path, line, character}.
+    // Пустой список — сервер ответил «нет такого», а не промолчал: молчание
+    // видно по отсутствию сигнала вовсе.
+    void workspaceSymbolsResult(const QString &query, const QVariantList &items);
     // Автодополнение: {label, detail, kind, kindName, sortText, filterText,
     // newText, edit:{line, character, endLine, endCharacter, newText},
     // additionalEdits:[то же]} — уже в порядке выдачи (sortText, затем label).
@@ -357,6 +377,10 @@ public:
     // Возможности из initialize (см. supportsReferences и соседние): bool или
     // объект с опциями — для клиента это одно «умеет».
     bool m_referencesProvider = false;
+    bool m_workspaceSymbolProvider = false;
+    // Имя, которое искали: сервер его не возвращает, а вызывающему нужно
+    // отличать свой ответ от чужого запроса.
+    QString m_symbolQuery;
     bool m_pullDiagnostics = false;
     bool m_signatureHelpProvider = false;
     bool m_inlayHintProvider = false;

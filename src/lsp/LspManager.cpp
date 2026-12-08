@@ -301,10 +301,12 @@ LspClient *LspManager::ensureSession(const QString &language)
         flushPendingDocuments(client, language);
     });
     connect(client, &LspClient::diagnostics, this, &LspManager::diagnostics);
+    connect(client, &LspClient::pullDiagnostics, this, &LspManager::pullDiagnostics);
     connect(client, &LspClient::semanticTokens, this, &LspManager::semanticTokens);
     connect(client, &LspClient::hoverResult, this, &LspManager::hover);
     connect(client, &LspClient::definitionResult, this, &LspManager::definition);
     connect(client, &LspClient::referencesResult, this, &LspManager::references);
+    connect(client, &LspClient::workspaceSymbolsResult, this, &LspManager::workspaceSymbols);
     connect(client, &LspClient::callHierarchyResult, this, &LspManager::callHierarchy);
     connect(client, &LspClient::completionResult, this, &LspManager::completion);
     connect(client, &LspClient::signatureHelpResult, this, &LspManager::signatureHelp);
@@ -384,9 +386,10 @@ void LspManager::openDocument(const QString &path, const QString &text)
     }
     client->openDocument(path, text);
     client->requestSemanticTokens(path);
-    // Диагностика по запросу: clangd 3.17 push не шлёт, и без этого файл
-    // оставался бы «чистым» до первой правки. Клиент сам решит, умеет ли
-    // сервер: без diagnosticProvider запрос — no-op.
+    // Диагностика по запросу — для серверов, которые её объявили. clangd 18
+    // diagnosticProvider не объявляет и шлёт только push (проверено живьём
+    // на 18.1.3), так что у него этот вызов — no-op. Решает клиент: без
+    // diagnosticProvider запрос не уходит.
     client->requestDiagnostics(path);
 }
 
@@ -433,6 +436,59 @@ void LspManager::saveDocument(const QString &path)
         client->saveDocument(path);
 }
 
+void LspManager::notifyFilesChanged(const QStringList &paths)
+{
+    if (paths.isEmpty())
+        return;
+
+    QStringList watched;
+    for (const QString &path : std::as_const(paths)) {
+        if (path.isEmpty())
+            continue;
+        // Открытый документ сервер ждёт не событием файловой системы, а
+        // didChange: иначе его текст разошёлся бы с диском. Перечитываем файл
+        // и шлём полную замену — правка агента шла мимо редактора.
+        if (m_openText.contains(path)) {
+            QFile file(path);
+            if (!file.open(QIODevice::ReadOnly))
+                continue;
+            const QString text = QString::fromUtf8(file.readAll());
+            file.close();
+            LspClient *client = m_sessions.value(m_openLanguage.value(path));
+            if (!client || !client->isReady())
+                continue; // сервер поднимется — didOpen возьмёт текст с диска
+            // Всё, что ещё не ушло серверу, перекрыто перечитанным файлом:
+            // правки считались от старого текста, применялись бы к новому.
+            m_pendingChanges.remove(path);
+            m_fullUpdates.remove(path);
+            if (QTimer *timer = m_updateTimers.take(path)) {
+                timer->stop();
+                timer->deleteLater();
+            }
+            m_openText.insert(path, text);
+            client->changeDocument(path, text);
+            // didSave сразу за didChange — не формальность: clangd 18.1.3
+            // пересчитывает диагностику зависимых файлов (открытый .cpp при
+            // правке его .h) только по сохранению. Проверено живьём: без
+            // didSave a.cpp остаётся с диагностикой от старого заголовка.
+            client->saveDocument(path);
+            continue;
+        }
+        watched.append(path);
+    }
+    if (watched.isEmpty())
+        return;
+
+    // Событие уходит всем живым серверам, а не только «своему»: правка
+    // заголовка касается и того языка, что держит .cpp рядом с ним, а гадать
+    // о зависимостях — работа сервера, не наша.
+    for (LspClient *client : std::as_const(m_sessions)) {
+        if (client && client->isReady())
+            client->notifyFilesChanged(watched);
+    }
+    qInfo("[INFO] LSP watched changed files=%d", int(watched.size()));
+}
+
 bool LspManager::prepareDocument(const QString &path)
 {
     if (path.isEmpty() || m_root.isEmpty())
@@ -457,6 +513,64 @@ bool LspManager::prepareDocument(const QString &path)
     file.close();
     openDocument(path, text);
     return true;
+}
+
+QString LspManager::firstFileWithServer() const
+{
+    if (m_root.isEmpty())
+        return {};
+    // Служебные каталоги — те же, что у индекса проекта: в build и .git искать
+    // исходник с сервером бессмысленно, а обход там дорогой.
+    static const QStringList skip{QStringLiteral("build"), QStringLiteral(".git"),
+                                  QStringLiteral("node_modules"), QStringLiteral(".cache"),
+                                  QStringLiteral("__pycache__")};
+    QStringList queue{m_root};
+    int seen = 0;
+    while (!queue.isEmpty() && seen < 500) {
+        const QString dir = queue.takeFirst();
+        const QFileInfoList entries = QDir(dir).entryInfoList(
+            QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks);
+        for (const QFileInfo &entry : entries) {
+            if (entry.isDir()) {
+                if (!skip.contains(entry.fileName()))
+                    queue.append(entry.absoluteFilePath());
+                continue;
+            }
+            if (++seen > 500)
+                break;
+            if (!languageForPath(entry.absoluteFilePath()).isEmpty())
+                return entry.absoluteFilePath();
+        }
+    }
+    return {};
+}
+
+bool LspManager::prepareWorkspaceSymbols()
+{
+    // Поиск по имени не привязан к файлу: годится любой живой сервер проекта,
+    // который объявил workspaceSymbolProvider.
+    for (LspClient *client : std::as_const(m_sessions)) {
+        if (client && client->isReady() && client->supportsWorkspaceSymbols())
+            return true;
+    }
+    // Ни один ещё не поднят: поднимаем сервер первого файла проекта. Он
+    // ответит на initialize не сразу — вызывающий скажет «повтори» и не
+    // получит ложного «не умеет».
+    const QString path = firstFileWithServer();
+    if (path.isEmpty())
+        return false;
+    LspClient *client = ensureSession(languageForPath(path));
+    return client && client->isReady() && client->supportsWorkspaceSymbols();
+}
+
+void LspManager::requestWorkspaceSymbols(const QString &query)
+{
+    for (LspClient *client : std::as_const(m_sessions)) {
+        if (!client || !client->isReady() || !client->supportsWorkspaceSymbols())
+            continue;
+        client->requestWorkspaceSymbols(query);
+        return;
+    }
 }
 
 bool LspManager::supportsReferences(const QString &path)

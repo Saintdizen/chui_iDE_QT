@@ -49,6 +49,12 @@ public:
     void updateDocument(const QString &path, int position, int removed, const QString &inserted);
     void closeDocument(const QString &path);
     void saveDocument(const QString &path);
+    // Файлы изменились мимо редактора (правка агента, rename, formatting):
+    // сервер обязан узнать о новом тексте. Открытые у нас документы получают
+    // полную замену (didChange), остальные — workspace/didChangeWatchedFiles.
+    // Без этого диагностика в панели остаётся от старого содержимого, пока
+    // сервер не перезапустят.
+    void notifyFilesChanged(const QStringList &paths);
 
     // Файл, которого у сервера нет (его не открывал редактор): прочитать с
     // диска и отправить didOpen. true — документ теперь известен серверу или
@@ -91,6 +97,13 @@ public:
     // prepareDocument): иначе запрос молча уйдёт в пустоту. Ответ — сигналом
     // references(); места могут быть в файлах, которых сервер не открывал.
     void requestReferences(const QString &path, int line, int character);
+    // Где объявлен символ: workspace/symbol — сервер ищет по своему индексу
+    // проекта, открытый документ и позиция не нужны. Ни один сервер ещё не
+    // поднят — подготовка поднимет его для первого файла проекта: иначе поиск
+    // по имени не работал бы до первого открытого файла. false — сервера нет
+    // или он ещё стартует: тогда остаётся file_skeleton/search_text.
+    bool prepareWorkspaceSymbols();
+    void requestWorkspaceSymbols(const QString &query);
     // «Кто это зовёт» и «кого зовёт»: prepareCallHierarchy + incomingCalls или
     // outgoingCalls двумя ответами сервера. Документ должен быть открыт (см.
     // prepareDocument). Ответ — сигналом callHierarchy() с полем direction.
@@ -149,6 +162,9 @@ public:
 signals:
     // {line, character, endLine, endCharacter, severity, message, source, code}
     void diagnostics(const QString &path, const QVariantList &items);
+    // То же, но только ответ на textDocument/diagnostic: push сюда не попадает —
+    // по нему агент понимает, что его запрос отвечен.
+    void pullDiagnostics(const QString &path, const QVariantList &items);
     // {line, character, length, type, modifiers}
     void semanticTokens(const QString &path, const QVariantList &items);
     // Подсказка наведения: text пустой — сервер ничего не сказал.
@@ -159,6 +175,9 @@ signals:
     // Ссылки: {path, line, character, endLine, endCharacter}. Пустой список —
     // сервер ответил «нигде не используется», а не промолчал.
     void references(const QString &path, int line, int character, const QVariantList &locations);
+    // Объявления по имени: {name, kindName, container, path, line, character}.
+    // Пустой список — сервер ответил «нет такого»; query — эхо запроса.
+    void workspaceSymbols(const QString &query, const QVariantList &items);
     // Иерархия вызовов: {available, message, direction, item, calls} — см.
     // LspClient::callHierarchyResult. Пустой calls — символ есть, но его никто
     // не зовёт; available=false — сервер не умеет, причина в message.
@@ -217,6 +236,10 @@ private:
     void scheduleUpdate(const QString &path);
     // Клиент, который уже открыл этот документ: по нему и спрашиваем.
     LspClient *sessionForPath(const QString &path);
+    // Первый файл проекта с известным языком: по нему поднимается сервер,
+    // когда поиск по имени просят до открытия хоть одного файла. Обход
+    // ленивый и с потолком — полный проход по дереву здесь не нужен.
+    QString firstFileWithServer() const;
 
     QString m_root;
     LspSettings m_settings;

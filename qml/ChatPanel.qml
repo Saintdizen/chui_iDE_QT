@@ -13,6 +13,10 @@ Island {
     // Документ активной вкладки — источник контекста для вопроса.
     property var activeDocument: null
     property bool useContext: true
+    // Выделение в редакторе на момент отправки: {path, from, to, empty, text}.
+    // Заполняет Main.qml — композер редактора не видит, а знать о нём должен
+    // только момент отправки: между вопросом и ответом человек двигает каретку.
+    property var selectionProvider: null
 
     readonly property string contextFile: {
         const doc = panel.activeDocument;
@@ -347,6 +351,13 @@ Island {
         if (panel.useContext && panel.contextFile.length > 0 && panel.activeDocument) {
             payload.contextName = panel.contextFile;
             payload.contextText = panel.activeDocument.text;
+        }
+        // Шапка шага: путь и строки едут всегда, текст выделения — только при
+        // включённом контексте активного файла (по флагу, как договорено).
+        if (typeof panel.selectionProvider === "function") {
+            const selection = panel.selectionProvider(panel.useContext);
+            if (selection && selection.path)
+                payload.editor = selection;
         }
         ChatController.sendRequest(payload);
 

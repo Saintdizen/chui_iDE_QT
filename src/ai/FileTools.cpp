@@ -537,6 +537,58 @@ QString formatReferences(const QString &root, const QVariantList &locations)
     return out.join(QLatin1Char('\n'));
 }
 
+QString formatWorkspaceSymbols(const QString &root, const QString &query,
+                               const QVariantList &symbols)
+{
+    if (symbols.isEmpty()) {
+        // Пустой ответ — не приговор: на холодном старте индекс сервера ещё
+        // строится, и clangd честно отвечает пустым списком (проверено живьём).
+        return QStringLiteral("объявлений «%1» сервер не нашёл (индекс мог ещё строиться): "
+                              "повтори, либо file_skeleton по подозреваемому файлу, либо "
+                              "search_text")
+            .arg(query);
+    }
+    // Путь — от корня проекта, как у references; вне корня (системный заголовок)
+    // — полный, иначе «../../usr/include/...» модели ничего не говорит.
+    const auto place = [&root](const QString &path, int line) {
+        QString name = QDir(root).relativeFilePath(path);
+        if (name.startsWith(QLatin1String("../")) || QDir::isAbsolutePath(name))
+            name = path;
+        return line < 0 ? name : QStringLiteral("%1:%2").arg(name).arg(line + 1);
+    };
+
+    QStringList out{QStringLiteral("объявлений «%1»: %2").arg(query).arg(symbols.size())};
+    int shown = 0;
+    for (const QVariant &value : symbols) {
+        if (shown >= kReferenceLimit)
+            break;
+        const QVariantMap symbol = value.toMap();
+        const QString path = symbol.value(QStringLiteral("path")).toString();
+        if (path.isEmpty())
+            continue;
+        // container::name — так символ узнаётся в C++ (ChatController::send),
+        // если сам сервер положил владельца в containerName.
+        QString name = symbol.value(QStringLiteral("name")).toString();
+        const QString container = symbol.value(QStringLiteral("container")).toString();
+        if (!container.isEmpty())
+            name = container + QStringLiteral("::") + name;
+        const QString kind = symbol.value(QStringLiteral("kindName")).toString();
+        QString entry = kind.isEmpty() ? name : QStringLiteral("%1 (%2)").arg(name, kind);
+        // Строки нет (WorkspaceSymbol без диапазона) — остаётся файл: это тоже
+        // ответ, и модели хватит пути, чтобы прочитать объявление.
+        const int line = symbol.value(QStringLiteral("line"), -1).toInt();
+        entry += QStringLiteral(" — ") + place(path, line);
+        out.append(QStringLiteral("- ") + entry);
+        ++shown;
+    }
+    if (symbols.size() > shown) {
+        out.append(QStringLiteral("… ещё %1: показаны первые %2")
+                       .arg(symbols.size() - shown)
+                       .arg(kReferenceLimit));
+    }
+    return out.join(QLatin1Char('\n'));
+}
+
 QString formatCallHierarchy(const QString &root, const QVariantMap &hierarchy)
 {
     // Направление — в самом ответе сервера: шапка и подписи у «кто зовёт» и
@@ -1033,6 +1085,7 @@ Result applyServerEdits(const Context &context, const QVariantList &files)
         // Своя запись — свежее чтение: отпечаток кладём в журнал, иначе
         // следующая правка без base_sha1 упёрлась бы в устаревший sha1.
         result.stamps.insert(plan.key, fingerprint(bytes));
+        result.writtenPaths.append(plan.filePath);
     }
 
     if (written.isEmpty())
@@ -1339,6 +1392,7 @@ Result run(const Context &context, const QString &name, const QJsonObject &argum
         // должна упираться в устаревший журнал.
         result.stampPath = key;
         result.stamp = fingerprint(bytes);
+        result.writtenPaths.append(filePath);
         // Диапазон для rangeFormatting: сервер выровняет только тронутое.
         const QPair<int, int> changed = changedLineRange(original.text, updated);
         result.changeStartLine = changed.first;
@@ -1428,6 +1482,7 @@ Result run(const Context &context, const QString &name, const QJsonObject &argum
                             .arg(exists ? QStringLiteral("перезапись") : QStringLiteral("новый файл"));
         result.stampPath = key;
         result.stamp = fingerprint(content);
+        result.writtenPaths.append(filePath);
         // Весь файл — это тоже диапазон; при новой записи он и есть правка.
         const QPair<int, int> changed = changedLineRange(exists ? original.text : QString(), text);
         result.changeStartLine = changed.first;
