@@ -116,6 +116,9 @@ int main(int argc, char *argv[])
                                                               QStringLiteral("ChatController"))) {
         chat->setLsp(controller.lsp());
         chat->setDiagnostics(controller.diagnostics());
+        // Что сервер говорит о модели сам (глубина, окно, модальности) — до
+        // первого вопроса, а не после похода в настройки: тихий /models.
+        chat->refreshModelCaps();
     }
 
     if (auto *root = engine.rootObjects().constFirst()) {

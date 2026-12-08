@@ -132,14 +132,18 @@ constexpr auto kDefaultBaseUrl = "https://api.deepseek.com";
 // Потолок вывода команды в памяти: модели всё равно уйдёт не больше 12 КБ,
 // а `yes` или `cat` мегабайтного лога не должны съесть память IDE.
 constexpr qsizetype kMaxCommandBytes = 256 * 1024;
-// Окно модели: таблица провайдеров (ContextBudget) плюс перекрытие окружением —
-// у локального сервера окно задаётся при запуске (`-c 8192`), и по имени
-// модели его не угадать, а проверка — один qEnvironmentVariableIsEmpty.
-int resolveContextWindow(const QString &model)
+// Окно модели: ответ /models главнее таблицы, а окружение главнее обоих.
+// У локального сервера окно задаётся при запуске (`-c 8192`) — его не угадает
+// ни таблица, ни сервер; а живой DeepSeek в /models называет 1048576 там, где
+// в таблице провайдеров стояло 128000 (было в 8 раз меньше правды).
+int resolveContextWindow(const QString &model, const QHash<QString, int> &server)
 {
     if (!qEnvironmentVariableIsEmpty("CHUI_AI_CONTEXT_TOKENS"))
         return qMax(ContextBudget::kMinWindow,
                     qEnvironmentVariableIntValue("CHUI_AI_CONTEXT_TOKENS"));
+    const int told = server.value(model.trimmed());
+    if (told > 0)
+        return qMax(ContextBudget::kMinWindow, told);
     return ContextBudget::windowForModel(model);
 }
 
@@ -249,22 +253,14 @@ QString shellQuote(const QString &text)
 QString statusHint(int status)
 {
     switch (status) {
-    case 400:
-        return QStringLiteral("400 — неверный формат запроса");
-    case 401:
-        return QStringLiteral("401 — ключ не принят");
-    case 402:
-        return QStringLiteral("402 — кончился баланс");
-    case 422:
-        return QStringLiteral("422 — неверные параметры");
-    case 429:
-        return QStringLiteral("429 — лимит запросов");
-    case 500:
-        return QStringLiteral("500 — сбой сервиса");
-    case 503:
-        return QStringLiteral("503 — сервис перегружен");
-    default:
-        return QStringLiteral("ошибка запроса");
+    case 400: return QStringLiteral("400 — неверный формат запроса");
+    case 401: return QStringLiteral("401 — ключ не принят");
+    case 402: return QStringLiteral("402 — кончился баланс");
+    case 422: return QStringLiteral("422 — неверные параметры");
+    case 429: return QStringLiteral("429 — лимит запросов");
+    case 500: return QStringLiteral("500 — сбой сервиса");
+    case 503: return QStringLiteral("503 — сервис перегружен");
+    default: return QStringLiteral("ошибка запроса");
     }
 }
 
@@ -281,8 +277,8 @@ QProcessEnvironment commandEnvironment()
     const QStringList keys = env.keys();
     for (const QString &key : keys) {
         const QString upper = key.toUpper();
-        bool secret = upper.startsWith(QLatin1String("CHUI_"))
-                      || upper.startsWith(QLatin1String("DEEPSEEK_"));
+        bool secret = upper.startsWith(QLatin1String("CHUI_")) ||
+                      upper.startsWith(QLatin1String("DEEPSEEK_"));
         for (const QString &hint : secretHints) {
             if (upper.contains(hint)) {
                 secret = true;
@@ -353,8 +349,8 @@ ChatController::ToolFeed ChatController::prepareToolFeed(const QString &output)
 
     const QStringList lines = body.split(QLatin1Char('\n'));
     if (lines.size() > kToolFeedLines) {
-        body = QStringList(lines.mid(0, kToolFeedLines)).join(QLatin1Char('\n'))
-               + QStringLiteral("\n… лента показывает начало вывода");
+        body = QStringList(lines.mid(0, kToolFeedLines)).join(QLatin1Char('\n')) +
+               QStringLiteral("\n… лента показывает начало вывода");
     }
     if (body.size() > kToolFeedLimit)
         body = body.left(kToolFeedLimit) + QStringLiteral("\n… вывод обрезан");
@@ -373,9 +369,8 @@ ChatController::ToolFeed ChatController::prepareToolFeed(const QString &output)
 }
 
 ChatController::ChatController(QObject *parent)
-    : QAbstractListModel(parent)
-    , m_ownedNetwork(new QNetworkAccessManager(this))
-    , m_network(m_ownedNetwork)
+    : QAbstractListModel(parent), m_ownedNetwork(new QNetworkAccessManager(this)),
+      m_network(m_ownedNetwork)
 {
     // Источник правды — ini в каталоге конфига (AiSettings), окружение —
     // запасной путь для тех, кто не хочет трогать настройки в окне.
@@ -390,9 +385,10 @@ ChatController::ChatController(QObject *parent)
         if (QFile::exists(AiSettings::filePath()))
             m_settings.save();
     }
-    // Окно контекста — из таблицы провайдеров (ContextBudget): по нему считается
-    // и процент в окне «Информация о сессии», и порог автосжатия.
-    m_contextWindow = resolveContextWindow(m_settings.model);
+    // Окно контекста — из таблицы провайдеров (ContextBudget) до первого
+    // ответа /models: по нему считается и процент в окне «Информация о сессии»,
+    // и порог автосжатия. Серверное окно перекроет таблицу, когда придёт.
+    m_contextWindow = resolveContextWindow(m_settings.model, m_windowCaps);
 
     // Отдельный пул агента: файловые инструменты и подготовка ленты (обрезка,
     // разбор markdown, подсветка кода) считаются здесь, а не в UI-потоке и не
@@ -507,9 +503,7 @@ void ChatController::setLsp(LspManager *lsp)
                 finishRename(path, line, character, edit);
             });
     connect(m_lsp, &LspManager::rangeFormatting, this,
-            [this](const QString &path, const QVariantList &edits) {
-                finishFormat(path, edits);
-            });
+            [this](const QString &path, const QVariantList &edits) { finishFormat(path, edits); });
     // Быстрые правки: тем же сигналом ходит и панель «Проблемы» — по позиции
     // и номеру поколения видно, наш это ответ или чужой.
     connect(m_lsp, &LspManager::codeActions, this,
@@ -559,46 +553,29 @@ QVariant ChatController::data(const QModelIndex &index, int role) const
 
     const Message &message = m_messages.at(index.row());
     switch (role) {
-    case KindRole:
-        return message.kind;
-    case TextRole:
-        return message.text;
-    case ThinkingRole:
-        return message.thinking;
-    case PendingRole:
-        return message.pending;
-    case BlocksRole:
-        return message.blocks;
-    case ToolNameRole:
-        return message.toolName;
-    case ToolMsRole:
-        return message.toolMs;
-    case ToolOkRole:
-        return message.toolOk;
-    case ToolExpandedRole:
-        return message.toolExpanded;
-    case ToolSummaryRole:
-        return message.toolSummary;
-    case ToolUndoRole:
-        return message.toolUndo;
-    case ThinkingExpandedRole:
-        return message.thinkingExpanded;
-    case ThinkingMsRole:
-        return message.thinkingMs;
-    case PromptOptionsRole:
-        return message.promptOptions;
-    case PromptAnsweredRole:
-        return message.promptAnswered;
-    case PromptAnswerRole:
-        return message.promptAnswer;
+    case KindRole: return message.kind;
+    case TextRole: return message.text;
+    case ThinkingRole: return message.thinking;
+    case PendingRole: return message.pending;
+    case BlocksRole: return message.blocks;
+    case ToolNameRole: return message.toolName;
+    case ToolMsRole: return message.toolMs;
+    case ToolOkRole: return message.toolOk;
+    case ToolExpandedRole: return message.toolExpanded;
+    case ToolSummaryRole: return message.toolSummary;
+    case ToolUndoRole: return message.toolUndo;
+    case ThinkingExpandedRole: return message.thinkingExpanded;
+    case ThinkingMsRole: return message.thinkingMs;
+    case PromptOptionsRole: return message.promptOptions;
+    case PromptAnsweredRole: return message.promptAnswered;
+    case PromptAnswerRole: return message.promptAnswer;
     case PromptCountdownRole:
         // Остаток времени есть только у висящего вопроса: у закрытой карточки
         // и у старых строк счётчика нет.
         if (message.promptAnswered || index.row() != m_promptRow)
             return QString();
         return promptCountdownText();
-    default:
-        return {};
+    default: return {};
     }
 }
 
@@ -654,7 +631,7 @@ void ChatController::setModelName(const QString &model)
     normalizeEffortForModel();
     m_settings.save();
     // У другой модели другое окно — порог сжатия считается от него.
-    m_contextWindow = resolveContextWindow(m_settings.model);
+    m_contextWindow = resolveContextWindow(m_settings.model, m_windowCaps);
     emit contextChanged();
     // Модель сменилась — если про неё сервер уже сказал, понимает ли она
     // картинки, флаг подставляется сразу (если его не выставили руками).
@@ -738,8 +715,8 @@ bool ChatController::normalizeEffortForModel()
 // max_tokens=8192 и получала отказ сервера — шаг падал молча (TASKS.md).
 int ChatController::responseBudget() const
 {
-    const int asked = m_settings.effortTokens() > 0 ? m_settings.effortTokens()
-                                                    : m_settings.maxTokens;
+    const int asked =
+        m_settings.effortTokens() > 0 ? m_settings.effortTokens() : m_settings.maxTokens;
     return ContextBudget::fitAnswerTokens(asked, m_contextWindow, contextTokens());
 }
 
@@ -748,8 +725,8 @@ int ChatController::responseBudget() const
 // бюджет — это «Высокая», которая на деле думает как «Низкая» (TASKS.md).
 void ChatController::noteClampedBudget()
 {
-    const int asked = m_settings.effortTokens() > 0 ? m_settings.effortTokens()
-                                                    : m_settings.maxTokens;
+    const int asked =
+        m_settings.effortTokens() > 0 ? m_settings.effortTokens() : m_settings.maxTokens;
     const int budget = responseBudget();
     if (asked <= 0 || budget >= asked || m_budgetNoteShown)
         return;
@@ -765,8 +742,8 @@ void ChatController::noteClampedBudget()
 QString ChatController::effortBudgetText() const
 {
     QStringList parts;
-    for (const QString &level : {QStringLiteral("low"), QStringLiteral("medium"),
-                                 QStringLiteral("high")}) {
+    for (const QString &level :
+         {QStringLiteral("low"), QStringLiteral("medium"), QStringLiteral("high")}) {
         parts.append(QString::number(ContextBudget::fitAnswerTokens(
             AiSettings::effortTokensFor(level), m_contextWindow, contextTokens())));
     }
@@ -803,14 +780,14 @@ void ChatController::setEffort(const QString &effort)
     if (value == m_settings.effort)
         return;
     m_settings.effort = value;
-    // Глубина — это бюджет размышляющей модели: у быстрой max_tokens режет
-    // только ответ, а «думать больше» она не станет. Поэтому выбранный
-    // уровень сам переключает модель на reasoning-вариант провайдера (у
-    // DeepSeek это …-pro); без такого id уровень остаётся обещанием и пилюля
-    // в композере гаснет (см. reasoningAvailable).
-    if (value != QLatin1String("auto") && !reasoning()
-        && m_settings.setReasoning(true, modelIds(), m_thinkingCaps)) {
-        m_contextWindow = resolveContextWindow(m_settings.model);
+    // Глубина едет двумя путями: параметром reasoning_effort, если сервер сам
+    // объявил уровни (см. buildBody), и сменой модели на reasoning-вариант
+    // провайдера — для тех, у кого глубина кодируется только id (у живого
+    // DeepSeek оба id думают, и модель не меняется). Без такого id уровень
+    // остаётся обещанием и пилюля в композере гаснет (см. reasoningAvailable).
+    if (value != QLatin1String("auto") && !reasoning() &&
+        m_settings.setReasoning(true, modelIds(), m_thinkingCaps)) {
+        m_contextWindow = resolveContextWindow(m_settings.model, m_windowCaps);
         applyServerVision();
         emit modelChanged();
         emit contextChanged();
@@ -913,8 +890,7 @@ void ChatController::toggleThinking(int row)
 }
 
 void ChatController::applySettings(const QString &apiKey, const QString &baseUrl,
-                                  const QString &model, int maxTokens,
-                                  double temperature)
+                                   const QString &model, int maxTokens, double temperature)
 {
     m_settings.apiKey = apiKey.trimmed();
     m_settings.baseUrl = baseUrl.trimmed();
@@ -926,7 +902,7 @@ void ChatController::applySettings(const QString &apiKey, const QString &baseUrl
     // говорим словами, а не молчим (ниже — в settingsNote).
     const bool effortReset = normalizeEffortForModel();
     m_settings.save();
-    m_contextWindow = resolveContextWindow(m_settings.model);
+    m_contextWindow = resolveContextWindow(m_settings.model, m_windowCaps);
 
     emit modelChanged();
     emit settingsChanged();
@@ -941,10 +917,27 @@ void ChatController::applySettings(const QString &apiKey, const QString &baseUrl
 
 void ChatController::testConnection()
 {
+    probeModels(false);
+}
+
+void ChatController::refreshModelCaps()
+{
+    // Без ключа (и без своей базы) запрос заведомо 401 — как у refreshBalance.
+    if (m_settings.apiKey.isEmpty() && !m_settings.isCustomBase())
+        return;
+    probeModels(true);
+}
+
+// Тихая проверка при старте: нужен только ответ (id, глубины, окно, модальности),
+// а не слова о связи. Заметку в настройках такой запрос не трогает: человек её
+// не просил, а сбой покажет первый же ответ чата.
+void ChatController::probeModels(bool silent)
+{
     if (m_probe) {
         m_probe->abort();
         m_probe = nullptr;
     }
+    m_probeSilent = silent;
 
     const QString base = m_settings.baseUrl;
     QNetworkRequest request{QUrl(base + QStringLiteral("/models"))};
@@ -952,7 +945,8 @@ void ChatController::testConnection()
         request.setRawHeader("Authorization", "Bearer " + m_settings.apiKey.toUtf8());
     request.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("chui_iDE"));
 
-    setSettingsNote(QStringLiteral("проверяю %1/models…").arg(base));
+    if (!silent)
+        setSettingsNote(QStringLiteral("проверяю %1/models…").arg(base));
     QNetworkReply *reply = m_network->get(request);
     m_probe = reply;
     // Ответ устаревшего запроса (его прервали новым) игнорируем: у aborted-реплая
@@ -979,9 +973,11 @@ void ChatController::handleProbe(QNetworkReply *reply)
     const QByteArray payload = reply->readAll();
     if (reply->error() != QNetworkReply::NoError) {
         const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-        setSettingsNote(QStringLiteral("нет связи: %1%2")
-                            .arg(status > 0 ? statusHint(status) + ": " : QString(),
-                                 reply->errorString()));
+        qInfo("[INFO] CAPS fail status=%d %s", status, qUtf8Printable(reply->errorString()));
+        if (!m_probeSilent)
+            setSettingsNote(
+                QStringLiteral("нет связи: %1%2")
+                    .arg(status > 0 ? statusHint(status) + ": " : QString(), reply->errorString()));
         return;
     }
 
@@ -992,7 +988,8 @@ void ChatController::handleProbe(QNetworkReply *reply)
         ids.append(value.toObject().value(QStringLiteral("id")).toString());
 
     if (ids.isEmpty()) {
-        setSettingsNote(QStringLiteral("сервер ответил, но моделей в ответе нет"));
+        if (!m_probeSilent)
+            setSettingsNote(QStringLiteral("сервер ответил, но моделей в ответе нет"));
         return;
     }
 
@@ -1015,19 +1012,39 @@ void ChatController::handleProbe(QNetworkReply *reply)
     const QHash<QString, bool> thinkingCaps = ModelCaps::thinkingModels(root);
     const bool capsChanged = thinkingCaps != m_thinkingCaps;
     m_thinkingCaps = thinkingCaps;
+    // Уровни глубины и окно контекста — из того же ответа. Без первых уровень
+    // размышлений подменялся потолком max_tokens (глубину он не задаёт), без
+    // второго окно бралось из таблицы (живой deepseek: 128000 в таблице против
+    // 1048576 в ответе сервера).
+    m_effortCaps = ModelCaps::effortLevels(root);
+    m_windowCaps = ModelCaps::contextWindows(root);
+    const int window = resolveContextWindow(m_settings.model, m_windowCaps);
+    if (window != m_contextWindow) {
+        m_contextWindow = window;
+        emit contextChanged();
+    }
     if (idsChanged || capsChanged)
         emit availableModelsChanged();
+
+    // Цифры для живого лога: что сервер сказал о моделях (глубина, окно).
+    // Без этого тихий запрос при старте был бы неотличим от «ничего не пришло».
+    qInfo("[INFO] CAPS model=%s effort=%s window=%d", qUtf8Printable(m_settings.model),
+          qUtf8Printable(m_effortCaps.value(m_settings.model).isEmpty()
+                             ? QStringLiteral("-")
+                             : m_effortCaps.value(m_settings.model).join(QLatin1Char('/'))),
+          m_windowCaps.value(m_settings.model));
+    if (m_probeSilent)
+        return;
 
     QString note = ids.contains(m_settings.model)
                        ? QStringLiteral("связь есть: %1").arg(ids.join(QStringLiteral(", ")))
                        : QStringLiteral("ключ живой, но модели %1 в списке нет: %2")
                              .arg(m_settings.model, ids.join(QStringLiteral(", ")));
     if (visionKnown()) {
-        note += m_settings.vision
-                    ? QStringLiteral(" · сервер сообщает: %1 понимает изображения")
-                          .arg(m_settings.model)
-                    : QStringLiteral(" · сервер сообщает: %1 не понимает изображения")
-                          .arg(m_settings.model);
+        note += m_settings.vision ? QStringLiteral(" · сервер сообщает: %1 понимает изображения")
+                                        .arg(m_settings.model)
+                                  : QStringLiteral(" · сервер сообщает: %1 не понимает изображения")
+                                        .arg(m_settings.model);
         if (visionApplied)
             note += QStringLiteral(" (флаг «понимает изображения» выставлен сам)");
     }
@@ -1036,6 +1053,13 @@ void ChatController::handleProbe(QNetworkReply *reply)
                     ? QStringLiteral(" · сервер сообщает: %1 думает").arg(m_settings.model)
                     : QStringLiteral(" · сервер сообщает: %1 не думает").arg(m_settings.model);
     }
+    // Уровни глубины и окно — словами: иначе «Высокая» на сервере, который
+    // глубину не объявил, обещает то, чего не шлёт (только потолок).
+    if (!m_effortCaps.value(m_settings.model).isEmpty())
+        note += QStringLiteral(" · глубина: %1")
+                    .arg(m_effortCaps.value(m_settings.model).join(QLatin1Char('/')));
+    if (m_windowCaps.contains(m_settings.model))
+        note += QStringLiteral(" · окно: %1 ток.").arg(m_windowCaps.value(m_settings.model));
     setSettingsNote(note);
 }
 
@@ -2172,10 +2196,19 @@ QByteArray ChatController::buildBody() const
         if (!tools.isEmpty())
             body.insert(QStringLiteral("tools"), tools);
     }
-    // Степень размышлений — это бюджет ответа: отдельного параметра
-    // «глубина» нет, max_tokens ограничивает длину цепочки. Потолок уже урезан
-    // по окну модели (см. responseBudget): иначе локальная модель с окном в 4К
-    // получала бы 8192 и отказывала, а шаг падал бы молча.
+    // Глубина размышлений — отдельный параметр, если сервер объявил его уровни
+    // в /models (живой DeepSeek: effort.supported_levels low/high/max, а сам
+    // reasoning_effort валидируется строго — 422 на чужое значение). Уровень
+    // «Авто» и молчание сервера — параметра нет: не навязывать.
+    const QString reasoningEffort =
+        AiSettings::effortParam(m_settings.effort, m_effortCaps.value(m_settings.model));
+    if (!reasoningEffort.isEmpty())
+        body.insert(QStringLiteral("reasoning_effort"), reasoningEffort);
+    // Потолок ответа остаётся: глубину он не задаёт, но длину цепочки режет
+    // (живой deepseek-v4-pro на простом вопросе ушёл в 2000 токенов и оборвался
+    // по max_tokens). Потолок уже урезан по окну модели (см. responseBudget):
+    // иначе локальная модель с окном в 4К получала бы 8192 и отказывала, а шаг
+    // падал бы молча.
     const int tokens = responseBudget();
     if (tokens > 0)
         body.insert(QStringLiteral("max_tokens"), tokens);

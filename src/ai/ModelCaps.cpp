@@ -1,6 +1,7 @@
 #include "ai/ModelCaps.h"
 
 #include <QJsonArray>
+#include <QStringList>
 
 #include <initializer_list>
 
@@ -46,11 +47,41 @@ bool imageSupport(const QJsonObject &model, bool *known)
     return false;
 }
 
+// Объявленные уровни глубины: effort.supported_levels (живой DeepSeek:
+// {"low","high","max"}, default_level "high") либо reasoning_effort с тем же
+// полем у совместимых обёрток. Пустой список — сервер про глубину молчит.
+QStringList effortLevelsOf(const QJsonObject &model)
+{
+    for (const char *key : {"effort", "reasoning_effort"}) {
+        const QJsonObject object = model.value(QLatin1String(key)).toObject();
+        const QJsonArray levels = object.value(QStringLiteral("supported_levels")).toArray();
+        QStringList result;
+        for (const QJsonValue &value : levels) {
+            const QString item = value.toString().trimmed().toLower();
+            if (!item.isEmpty() && !result.contains(item))
+                result.append(item);
+        }
+        if (!result.isEmpty())
+            return result;
+    }
+    return {};
+}
+
 // Думает ли модель. Перечисление возможностей — это ответ (и «нет» в нём тоже
 // ответ: qwen3 без thinking в capabilities обычная модель), отсутствие списка —
 // молчание, и тогда признак берётся из имени (AiSettings::isReasoningModel).
 bool thinkingSupport(const QJsonObject &model, bool *known)
 {
+    // Уровни глубины — ответ посильнее перечисления: сервер описал, как
+    // размышлениями управлять, значит они есть. Без этого живой DeepSeek
+    // (id и effort, других полей нет) попадал в запасной путь по имени,
+    // где deepseek-flash записан «быстрой», — и уровень гас в «Авто»,
+    // хотя reasoning_content приходил в каждом ответе.
+    if (!effortLevelsOf(model).isEmpty()) {
+        *known = true;
+        return true;
+    }
+
     const QJsonArray lists[] = {
         // Ollama и совместимые обёртки: capabilities: ["completion", "thinking"].
         model.value(QStringLiteral("capabilities")).toArray(),
@@ -116,6 +147,42 @@ QHash<QString, bool> visionModels(const QJsonObject &modelsReply)
 QHash<QString, bool> thinkingModels(const QJsonObject &modelsReply)
 {
     return capsByModel(modelsReply, thinkingSupport);
+}
+
+QHash<QString, QStringList> effortLevels(const QJsonObject &modelsReply)
+{
+    QHash<QString, QStringList> result;
+    const QJsonArray models = modelsReply.value(QStringLiteral("data")).toArray();
+    for (const QJsonValue &value : models) {
+        const QJsonObject model = value.toObject();
+        const QString id = model.value(QStringLiteral("id")).toString().trimmed();
+        if (id.isEmpty())
+            continue;
+        const QStringList levels = effortLevelsOf(model);
+        if (!levels.isEmpty())
+            result.insert(id, levels);
+    }
+    return result;
+}
+
+QHash<QString, int> contextWindows(const QJsonObject &modelsReply)
+{
+    QHash<QString, int> result;
+    const QJsonArray models = modelsReply.value(QStringLiteral("data")).toArray();
+    for (const QJsonValue &value : models) {
+        const QJsonObject model = value.toObject();
+        const QString id = model.value(QStringLiteral("id")).toString().trimmed();
+        if (id.isEmpty())
+            continue;
+        // Имена поля у провайдеров разные: context_window (DeepSeek, OpenAI-
+        // совместимые), context_length (vLLM и прочие обёртки).
+        int window = model.value(QStringLiteral("context_window")).toInt();
+        if (window <= 0)
+            window = model.value(QStringLiteral("context_length")).toInt();
+        if (window > 0)
+            result.insert(id, window);
+    }
+    return result;
 }
 
 } // namespace ModelCaps

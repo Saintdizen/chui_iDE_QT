@@ -40,12 +40,21 @@ struct AiSettings
     static QString normalizeEffort(const QString &value);
     static QString normalizeDensity(const QString &value);
     // Бюджет ответа под выбранную глубину; 0 — брать maxTokens из конфига.
-    // Отдельного параметра «силы размышлений» у провайдеров нет: уровень
-    // включает думающую модель (isReasoningModel) и задаёт ей бюджет.
+    // Это потолок, а не глубина: глубина у части провайдеров — отдельный
+    // параметр reasoning_effort (см. effortParam).
     // effortTokensFor — та же таблица по строке уровня: и интерфейсу, и
     // окружению нужны цифры без созданного объекта настроек.
     static int effortTokensFor(const QString &effort);
     int effortTokens() const;
+
+    // Уровень глубины в терминах сервера: ближайший из объявленных им же
+    // (effort.supported_levels в /models). Пустая строка — не слать ничего:
+    // уровень «Авто» или сервер про глубину молчит. Живой DeepSeek валидирует
+    // параметр строго (none|minimal|low|medium|high|xhigh|ultra|max) и отвечает
+    // 422 на чужое значение (проверено: reasoning_effort=banana), поэтому
+    // подставляем только из его же списка; при равном расстоянии берём более
+    // глубокий — «medium» на списке low/high/max становится high, а не low.
+    static QString effortParam(const QString &effort, const QStringList &supported);
 
     // Режим «размышлений» у провайдеров кодируется именем модели: у DeepSeek
     // она присылает reasoning_content отдельным полем, у локальных серверов это

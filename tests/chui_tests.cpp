@@ -3486,6 +3486,7 @@ private slots:
     void textOnlyIsExplicit();
     void ollamaThinkingCapability();
     void thinkingFlagAndSilence();
+    void deepseekEffortAndWindow();
 };
 
 void TestModelCaps::silenceGivesNothing()
@@ -3587,6 +3588,56 @@ void TestModelCaps::thinkingFlagAndSilence()
     QCOMPARE(caps.value(QStringLiteral("plain-llm")), false);
     QCOMPARE(caps.value(QStringLiteral("qwen3:32b")), true);
     QVERIFY(!caps.contains(QStringLiteral("deepseek-v4-pro")));
+}
+
+// Живой ответ api.deepseek.com (2026-12-08, сокращённый до полей, которые мы
+// читаем): у моделей нет ни capabilities, ни thinking — только id, name, окно,
+// модальности и объявленные уровни глубины (effort). Без разбора effort признак
+// «думает» уходил в запасной путь по имени, где deepseek-flash — «быстрая»,
+// и уровень в композере гас в «Авто», хотя reasoning_content приходил.
+void TestModelCaps::deepseekEffortAndWindow()
+{
+    const QJsonObject reply = QJsonDocument::fromJson(R"({
+        "object": "list",
+        "data": [
+            { "id": "deepseek-flash", "object": "model",
+              "name": "DeepSeek-V4.1-Flash",
+              "context_window": 1048576, "max_output_tokens": 393216,
+              "input_modalities": ["text", "image"],
+              "effort": { "supported_levels": ["low", "high", "max"],
+                          "default_level": "high" } },
+            { "id": "deepseek-v4-pro", "object": "model",
+              "context_window": 1048576, "input_modalities": ["text"],
+              "effort": { "supported_levels": ["low", "high", "max"] } },
+            { "id": "mystery" }
+        ]
+    })")
+                                  .object();
+
+    // Уровни глубины — ответ про размышления, и он главнее имени.
+    const QHash<QString, bool> caps = ModelCaps::thinkingModels(reply);
+    QCOMPARE(caps.value(QStringLiteral("deepseek-flash")), true);
+    QCOMPARE(caps.value(QStringLiteral("deepseek-v4-pro")), true);
+    QVERIFY(!caps.contains(QStringLiteral("mystery")));
+    QVERIFY(AiSettings::isReasoningModel(QStringLiteral("deepseek-flash"), caps));
+
+    // Сами уровни — чтобы выбрать ближайший к нашему low/medium/high.
+    const QHash<QString, QStringList> levels = ModelCaps::effortLevels(reply);
+    QCOMPARE(levels.value(QStringLiteral("deepseek-flash")),
+             (QStringList{QStringLiteral("low"), QStringLiteral("high"), QStringLiteral("max")}));
+    QVERIFY(!levels.contains(QStringLiteral("mystery")));
+
+    // Окно: в таблице ContextBudget для deepseek стоит 128000 — сервер знает лучше.
+    const QHash<QString, int> windows = ModelCaps::contextWindows(reply);
+    QCOMPARE(windows.value(QStringLiteral("deepseek-flash")), 1048576);
+    QCOMPARE(windows.value(QStringLiteral("deepseek-v4-pro")), 1048576);
+    QVERIFY(!windows.contains(QStringLiteral("mystery")));
+    QCOMPARE(ContextBudget::windowForModel(QStringLiteral("deepseek-flash")), 128000);
+
+    // Модальности из того же ответа: flash понимает картинки, pro — только текст.
+    const QHash<QString, bool> vision = ModelCaps::visionModels(reply);
+    QCOMPARE(vision.value(QStringLiteral("deepseek-flash")), true);
+    QCOMPARE(vision.value(QStringLiteral("deepseek-v4-pro")), false);
 }
 
 // ── Git-статус рабочего дерева ───────────────────────────────────────────────
@@ -5139,6 +5190,7 @@ private slots:
     void compactNowSummarizesHistory();
     void toolRulesTravelInSystem();
     void effortSelectsReasoningModel();
+    void reasoningEffortGoesToRequest();
     void reasoningRemembersPreviousModel();
     void effortBudgetClampsToWindow();
     void clampedBudgetNoteRepeatsEachTurn();
@@ -6966,6 +7018,87 @@ void TestChatController::effortSelectsReasoningModel()
     f.chat->setModelName(QStringLiteral("deepseek-flash"));
     QCOMPARE(f.chat->modelName(), QStringLiteral("deepseek-flash"));
     QCOMPARE(f.chat->effort(), QStringLiteral("auto"));
+
+    // Уровень в терминах сервера: живой DeepSeek объявляет low/high/max и
+    // валидирует параметр строго, поэтому шлём только из его же списка.
+    const QStringList deepseek{QStringLiteral("low"), QStringLiteral("high"),
+                               QStringLiteral("max")};
+    QCOMPARE(AiSettings::effortParam(QStringLiteral("low"), deepseek), QStringLiteral("low"));
+    QCOMPARE(AiSettings::effortParam(QStringLiteral("high"), deepseek), QStringLiteral("high"));
+    // medium в списке нет — из двух равных расстояний берём более глубокий.
+    QCOMPARE(AiSettings::effortParam(QStringLiteral("medium"), deepseek), QStringLiteral("high"));
+    QCOMPARE(AiSettings::effortParam(QStringLiteral("high"), QStringList{QStringLiteral("max")}),
+             QStringLiteral("max"));
+    QCOMPARE(AiSettings::effortParam(QStringLiteral("low"), QStringList{QStringLiteral("minimal")}),
+             QStringLiteral("minimal"));
+    // auto и молчание сервера — параметра нет вовсе.
+    QVERIFY(AiSettings::effortParam(QStringLiteral("auto"), deepseek).isEmpty());
+    QVERIFY(AiSettings::effortParam(QStringLiteral("high"), QStringList()).isEmpty());
+    // Чужое слово в списке сервера не повод слать его как есть.
+    QVERIFY(AiSettings::effortParam(QStringLiteral("low"), QStringList{QStringLiteral("banana")})
+                .isEmpty());
+}
+
+// Глубина размышлений едет параметром reasoning_effort, когда сервер сам объявил
+// уровни (живой DeepSeek: effort.supported_levels в /models). До этого уровня
+// подменялся одним max_tokens — глубину он не задаёт, только режет цепочку.
+void TestChatController::reasoningEffortGoesToRequest()
+{
+    ChatFixture f;
+    const QJsonObject root = QJsonDocument::fromJson(R"({
+        "object": "list",
+        "data": [
+            { "id": "deepseek-flash", "context_window": 1048576,
+              "effort": { "supported_levels": ["low", "high", "max"] } },
+            { "id": "silent-model" }
+        ]
+    })")
+                                 .object();
+    f.network.replies = {QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact))};
+    f.chat->testConnection();
+    QTRY_COMPARE(f.chat->availableModels().size(), 2);
+
+    // Окно — из ответа сервера, а не из таблицы провайдеров: у deepseek
+    // в таблице 128000, живой сервер называет 1048576.
+    f.chat->setModelName(QStringLiteral("deepseek-flash"));
+    QCOMPARE(f.chat->contextWindow(), 1048576);
+    // «Думает» — из объявленных уровней: по имени deepseek-flash «быстрая»,
+    // и уровень у неё гас бы в auto.
+    QVERIFY(f.chat->reasoning());
+
+    f.chat->setEffort(QStringLiteral("high"));
+    QCOMPARE(f.chat->modelName(), QStringLiteral("deepseek-flash"));
+    f.network.replies = {chatReply(QStringLiteral("готово"))};
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("привет")}});
+    QTRY_VERIFY(!f.chat->busy());
+    QCOMPARE(f.lastRequest().value(QStringLiteral("reasoning_effort")).toString(),
+             QStringLiteral("high"));
+
+    // Уровень, которого сервер не объявлял, становится ближайшим.
+    f.chat->setEffort(QStringLiteral("medium"));
+    f.network.replies = {chatReply(QStringLiteral("готово"))};
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("ещё")}});
+    QTRY_VERIFY(!f.chat->busy());
+    QCOMPARE(f.lastRequest().value(QStringLiteral("reasoning_effort")).toString(),
+             QStringLiteral("high"));
+
+    // «Auto» — не навязывать: параметра в теле нет (потолок остаётся).
+    f.chat->setEffort(QStringLiteral("auto"));
+    f.network.replies = {chatReply(QStringLiteral("готово"))};
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("ещё")}});
+    QTRY_VERIFY(!f.chat->busy());
+    QVERIFY(!f.lastRequest().contains(QStringLiteral("reasoning_effort")));
+
+    // Модель без объявленных уровней: параметр не шлём — сервер про глубину
+    // молчал, и неизвестное поле ему ни к чему. Уровень у неё гаснет в auto:
+    // раз сервер глубину не объявил, обещать нечего.
+    f.chat->setModelName(QStringLiteral("silent-model"));
+    QCOMPARE(f.chat->modelName(), QStringLiteral("silent-model"));
+    QCOMPARE(f.chat->effort(), QStringLiteral("auto"));
+    f.network.replies = {chatReply(QStringLiteral("готово"))};
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("ещё")}});
+    QTRY_VERIFY(!f.chat->busy());
+    QVERIFY(!f.lastRequest().contains(QStringLiteral("reasoning_effort")));
 }
 
 // «Снял размышления» ведёт туда, откуда пришёл: прежняя модель живёт в ai.ini
@@ -9281,6 +9414,7 @@ private slots:
     void liveQmllsFormatting();
     void liveQmllsDiagnosticsWithoutFixes();
     void livePylspDiagnostics();
+    void liveQmllsWatchedFiles();
 };
 
 void TestLsp::handshakeAnswersServerRequests()
@@ -10786,6 +10920,68 @@ void TestLsp::livePylspDiagnostics()
              "pylsp начал линтовать неоткрытые файлы: пункт в TASKS.md пора снять");
 
     manager.stopAll();
+    qunsetenv("CHUI_LSP_INI");
+}
+
+// qmlls 6.12 на workspace/didChangeWatchedFiles не реагирует вовсе: файл,
+// о котором не было didOpen, остаётся без диагностики — как и у pylsp. Правка
+// агента до сервера доходит другим путём: открытый документ получает didChange
+// (полная замена, текст перечитан с диска) и didSave за ним, и диагностика
+// снимается. Проверено живьём на одном прогоне — обоими концами.
+void TestLsp::liveQmllsWatchedFiles()
+{
+    const QString reason = liveQmllsSkipReason();
+    if (!reason.isEmpty())
+        QSKIP(qPrintable(reason));
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    // A открыт и с ошибкой, B лежит на диске с ошибкой, но серверу о нём
+    // скажут только уведомлением, без didOpen.
+    const QByteArray broken =
+        QByteArrayLiteral("import QtQuick\n\nItem {\n    width: undefinedName\n}\n");
+    const QString open = writeFile(dir, QStringLiteral("A.qml"), broken);
+    const QString never =
+        writeFile(dir, QStringLiteral("B.qml"),
+                  QByteArrayLiteral("import QtQuick\n\nItem {\n    height: otherName\n}\n"));
+    QVERIFY(!open.isEmpty() && !never.isEmpty());
+    useTempLspSettings(dir);
+    // Заглушку соседних тестов не тащим: она подменяет программу сервера.
+    qunsetenv("CHUI_LSP_STUB");
+    QString program = QStandardPaths::findExecutable(QStringLiteral("qmlls6"));
+    if (program.isEmpty())
+        program = QStandardPaths::findExecutable(QStringLiteral("qmlls"));
+    qputenv("CHUI_LSP_QML", QFile::encodeName(program));
+
+    LspManager manager;
+    manager.setProjectRoot(dir.path());
+    QHash<QString, QVariantList> byPath;
+    connect(&manager, &LspManager::diagnostics, &manager,
+            [&byPath](const QString &changed, const QVariantList &items) {
+                byPath.insert(changed, items);
+            });
+
+    // didOpen — тот путь, которым qmlls документ действительно получает.
+    manager.openDocument(open, QString::fromUtf8(broken));
+    QTRY_VERIFY_WITH_TIMEOUT(!byPath.value(open).isEmpty(), 60000);
+
+    // Уведомление о файле без didOpen: диагностики по нему нет. Три секунды —
+    // не ожидание ответа, а окно, в котором он бы уже пришёл.
+    manager.notifyFilesChanged(QStringList{never});
+    QTest::qWait(3000);
+    QVERIFY2(byPath.value(never).isEmpty(),
+             "qmlls начал линтовать неоткрытые файлы: пункт в TASKS.md пора снять");
+
+    // Правка агента для открытого файла: LspManager перечитывает диск и шлёт
+    // didChange + didSave, ошибка уходит без переоткрытия документа.
+    QVERIFY(!writeFile(dir, QStringLiteral("A.qml"),
+                       QByteArrayLiteral("import QtQuick\n\nItem {\n    width: 1\n}\n"))
+                 .isEmpty());
+    manager.notifyFilesChanged(QStringList{open});
+    QTRY_VERIFY_WITH_TIMEOUT(byPath.value(open).isEmpty(), 60000);
+
+    manager.stopAll();
+    qunsetenv("CHUI_LSP_QML");
     qunsetenv("CHUI_LSP_INI");
 }
 

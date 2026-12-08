@@ -259,8 +259,45 @@ QString AiSettings::normalizeDensity(const QString &value)
     return QStringLiteral("balanced");
 }
 
-// Отдельного параметра «глубины размышлений» в API нет: усилие задаёт лишь
-// потолок ответа. auto — не навязывать ничего, берём maxTokens из конфига.
+// Уровень глубины в терминах сервера. Порядок уровней — тот, что живой
+// DeepSeek называет в ответе на неверное значение параметра:
+// none|minimal|low|medium|high|xhigh|ultra|max. Наш набор (low|medium|high)
+// его подмножество, но лишние уровни в лестнице нужны: чужой сервер вправе
+// объявить minimal или ultra, и тогда medium обязан стать ближайшим к нему.
+QString AiSettings::effortParam(const QString &effort, const QStringList &supported)
+{
+    const QString level = normalizeEffort(effort);
+    if (level == QLatin1String("auto") || supported.isEmpty())
+        return QString();
+
+    static const QStringList ladder = {"none", "minimal", "low",   "medium",
+                                       "high", "xhigh",   "ultra", "max"};
+    const int wanted = ladder.indexOf(level);
+    if (wanted < 0)
+        return QString();
+
+    QString best;
+    int bestDistance = -1;
+    for (const QString &candidate : supported) {
+        const int index = ladder.indexOf(candidate);
+        if (index < 0)
+            continue;
+        const int distance = qAbs(index - wanted);
+        // Равное расстояние — берём более глубокий уровень: обещать меньше
+        // запрошенного (medium → low) значит врать про глубину.
+        if (bestDistance < 0 || distance < bestDistance ||
+            (distance == bestDistance && index > ladder.indexOf(best))) {
+            best = candidate;
+            bestDistance = distance;
+        }
+    }
+    return best;
+}
+
+// Потолок ответа под выбранную глубину: глубина у части провайдеров едет ещё
+// и параметром reasoning_effort, но и потолок остаётся — он ограничивает
+// длину цепочки (живой deepseek-v4-pro на простом вопросе упёрся в него).
+// auto — не навязывать ничего, берём maxTokens из конфига.
 int AiSettings::effortTokensFor(const QString &effort)
 {
     if (effort == QStringLiteral("low"))
