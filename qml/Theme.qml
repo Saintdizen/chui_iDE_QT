@@ -147,7 +147,9 @@ QtObject {
 
     // Семейства embedded-шрифтов (см. qml/assets/fonts.qrc,
     // регистрируются в main.cpp через QFontDatabase::addApplicationFont).
-    // В файлах Inter семейство записано как "Inter 18pt" — по нему и ищем.
-    readonly property string uiFont: "Inter 18pt"
+    // Файлы переменные, поэтому имя семейства — без веса и optical size:
+    // ровно "Inter" и "JetBrains Mono". Вес/курсив в QML задаётся обычно,
+    // через font.weight и font.italic (Qt берёт их из осей шрифта).
+    readonly property string uiFont: "Inter"
     readonly property string monoFont: "JetBrains Mono"
 }

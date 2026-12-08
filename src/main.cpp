@@ -43,32 +43,18 @@ int main(int argc, char *argv[])
 
     QApplication app(argc, argv);
 
-    // Embedded-шрифты: Inter 18pt для UI, JetBrains Mono для кода.
-    // Грузим все веса и начертания: QFontDatabase подбирает Light/Medium/
-    // SemiBold/Bold и курсив только из отдельных файлов.
+    // Embedded-шрифты: Inter для UI, JetBrains Mono для кода. Оба файла
+    // переменные (variable font): один ttf на всё семейство — начертания
+    // (Light…Bold, курсив) QFontDatabase берёт из named instance по wght/ital,
+    // поэтому отдельных файлов на вес больше не нужно. Семейства в файлах —
+    // ровно "Inter" и "JetBrains Mono": по ним и ищет Theme.uiFont/monoFont.
     // Ресурсы объявлены в qml/assets/fonts.qrc. Загружать только после
     // создания QApplication: QFontDatabase требует живого QGuiApplication.
     static const char *const kFontFiles[] = {
-        ":/fonts/Inter/Inter_18pt-Regular.ttf",
-        ":/fonts/Inter/Inter_18pt-Italic.ttf",
-        ":/fonts/Inter/Inter_18pt-Light.ttf",
-        ":/fonts/Inter/Inter_18pt-LightItalic.ttf",
-        ":/fonts/Inter/Inter_18pt-Medium.ttf",
-        ":/fonts/Inter/Inter_18pt-MediumItalic.ttf",
-        ":/fonts/Inter/Inter_18pt-SemiBold.ttf",
-        ":/fonts/Inter/Inter_18pt-SemiBoldItalic.ttf",
-        ":/fonts/Inter/Inter_18pt-Bold.ttf",
-        ":/fonts/Inter/Inter_18pt-BoldItalic.ttf",
-        ":/fonts/JetBrainsMono/JetBrainsMono-Regular.ttf",
+        ":/fonts/Inter/Inter.ttf",
+        ":/fonts/Inter/Inter-Italic.ttf",
+        ":/fonts/JetBrainsMono/JetBrainsMono.ttf",
         ":/fonts/JetBrainsMono/JetBrainsMono-Italic.ttf",
-        ":/fonts/JetBrainsMono/JetBrainsMono-Light.ttf",
-        ":/fonts/JetBrainsMono/JetBrainsMono-LightItalic.ttf",
-        ":/fonts/JetBrainsMono/JetBrainsMono-Medium.ttf",
-        ":/fonts/JetBrainsMono/JetBrainsMono-MediumItalic.ttf",
-        ":/fonts/JetBrainsMono/JetBrainsMono-SemiBold.ttf",
-        ":/fonts/JetBrainsMono/JetBrainsMono-SemiBoldItalic.ttf",
-        ":/fonts/JetBrainsMono/JetBrainsMono-Bold.ttf",
-        ":/fonts/JetBrainsMono/JetBrainsMono-BoldItalic.ttf",
     };
     for (const char *file : kFontFiles) {
         const int id = QFontDatabase::addApplicationFont(QString::fromLatin1(file));
