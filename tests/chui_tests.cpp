@@ -3421,12 +3421,27 @@ void TestUsage::estimateRoughly()
     const int mixedTokens = ChatUsage::estimateTokens(mixed);
     QVERIFY2(mixedTokens >= 28 && mixedTokens <= 36, qPrintable(QString::number(mixedTokens)));
 
-    // Длинная неразрывная серия (base64, хеш) не должна схлопываться: на
-    // 4000 'x' токенизатор тратит ≈500 токенов, на 4000 'я' — 4000 и 2000.
+    // Серия из одного и того же символа — не слово, а данные (padding,
+    // разделитель, хвост base64): токен покрывает 8 символов латиницы, 3 цифры,
+    // 1 кириллицы, до 64 — пунктуации. Живой замер DeepSeek: 4000 'x' — 501,
+    // 4000 'я' — 3996, 1000 '7' — 334, 1000 '=' — 17. Слово-линейка давала
+    // 591, 1229, 153 и 52: первое и четвёртое завышали (на файле из повторов
+    // сжатие срабатывало раньше срока), а кириллица с цифрами занижали втрое —
+    // вот это была сторона, на которой сервер отвечает 400.
     const int ascii = ChatUsage::estimateTokens(QString(4000, QLatin1Char('x')));
-    QVERIFY2(ascii > 400 && ascii < 1200, qPrintable(QString::number(ascii)));
+    QVERIFY2(ascii >= 495 && ascii <= 525, qPrintable(QString::number(ascii)));
     const int cyrillic = ChatUsage::estimateTokens(QString(4000, QChar(0x044F)));
+    QVERIFY2(cyrillic >= 3950 && cyrillic <= 4150, qPrintable(QString::number(cyrillic)));
     QVERIFY(cyrillic > ascii);
+    const int digits = ChatUsage::estimateTokens(QString(1000, QLatin1Char('7')));
+    QVERIFY2(digits >= 320 && digits <= 350, qPrintable(QString::number(digits)));
+    const int dashes = ChatUsage::estimateTokens(QString(1000, QLatin1Char('=')));
+    QVERIFY2(dashes >= 14 && dashes <= 20, qPrintable(QString::number(dashes)));
+
+    // Короткая серия — это `aa`, `--` и `####`: она считается как слово, иначе
+    // четыре одинаковых символа стоили бы ноль токенов.
+    QCOMPARE(ChatUsage::estimateTokens(QString(4, QLatin1Char('a'))), 1);
+    QCOMPARE(ChatUsage::estimateTokens(QString(8, QLatin1Char('#'))), 1);
 }
 
 void TestUsage::turnAddsUpBySteps()
@@ -5438,6 +5453,11 @@ private slots:
     void clampedBudgetNoteRepeatsEachTurn();
     void levelResetSpeaksWords();
     void thinkingCapabilityComesFromServer();
+    // Живой прогон сети (CHUI_AI_LIVE=1): зовёт ли модель web_fetch сама,
+    // хватает ли ей 12 КБ текста с шапкой и сколько это стоит по времени.
+    // Объявлен раньше соседнего живого слота намеренно: тот снимает
+    // CHUI_AI_LIVE перед test_command (рекурсия), и после него этот бы пропустился.
+    void liveModelFetchesPage();
     // Живой прогон (CHUI_AI_LIVE=1): зовёт ли модель diagnostics и test_command
     // после правки .cpp — правило едет в system, но проверки не было.
     void liveEditThenDiagnosticsAndTests();
@@ -7663,20 +7683,201 @@ void TestChatController::liveEditThenDiagnosticsAndTests()
     QVERIFY2(text.contains(QStringLiteral("return 2")), qPrintable(text));
 }
 
-    // ── ask_user: вёрстка карточки вопроса ───────────────────────────────────────
-    // Пиксельных тестов в проекте нет, поэтому карточка проверяется живьём:
-    // qml/PromptCard.qml собирается в модуль ChuiIde (см. tests/CMakeLists.txt),
-    // поднимается QML-движком без окна — и тест смотрит то, что иначе видно только
-    // на снимке CHUI_DEBUG_SHOT: шапку с остатком времени, нумерацию вариантов,
-    // поле ответа, подпись после ответа и то, что клик уходит сигналом.
-    class TestPromptCard : public QObject
-    {
-        Q_OBJECT
+// Живой прогон сетевых инструментов моделью (TASKS.md, P2). До ключа сеть
+// проверялась только нами: `TestWebTools::livePages` снимал страницы сам, а
+// зовёт ли модель `web_fetch` и что она делает с 12 КБ текста и шапкой — не
+// видел никто. Задача называет адрес и просит цифры из шапки: без вызова
+// инструмента ответить нечем, поэтому «позвала» — факт, а не догадка.
+void TestChatController::liveModelFetchesPage()
+{
+    const QString skip = liveAiSkipReason();
+    if (!skip.isEmpty())
+        QSKIP(qPrintable(skip));
 
-    private slots:
-        void pendingShowsQuestionOptionsAndCountdown();
-        void answeredHidesControlsAndShowsAnswer();
-        void answerAndSkipGoBySignals();
+    const AiSettings settings = liveAiSettings();
+    QVERIFY2(!settings.apiKey.isEmpty(), "ключ не найден ни в окружении, ни в ai.ini");
+
+    // Транспорт настоящий: подмена проверена в webFetch* выше, а здесь предмет —
+    // живая сеть и живая модель. Каталог проекта нужен не сети, а схеме: без
+    // существующего корня toolsEnabled() false, и модель инструментов не видит
+    // вовсе (первый прогон так и ответил — по памяти, без вызова). Каталог
+    // пустой: файловым инструментам в нём делать нечего.
+    QTemporaryDir project;
+    QVERIFY(project.isValid());
+    ChatController chat;
+    chat.setProjectRoot(project.path());
+    chat.setMode(QStringLiteral("agent"));
+    chat.setAccess(QStringLiteral("full"));
+    chat.applySettings(settings.apiKey, settings.baseUrl, settings.model, settings.maxTokens,
+                       settings.temperature);
+
+    struct Turn
+    {
+        qint64 ms = -1; // -1 — не уложились в дедлайн
+        QStringList tools;
+        QString output; // вывод последнего вызова: он же — сообщение модели
+        QString answer; // последний непустой ответ ассистента
+        int toolMs = 0;
+        bool ok = false;
+    };
+
+    // Ход целиком: пока модель шагает, вопрос (если переспросит) закрывает
+    // прогон, а не человек. Дедлайн щедрый и конечный: зациклившуюся модель
+    // ждать не надо.
+    const auto runTurn = [&chat](const QString &text) {
+        Turn turn;
+        const int first = chat.rowCount();
+        QElapsedTimer clock;
+        clock.start();
+        chat.sendRequest(QVariantMap{{QStringLiteral("text"), text}});
+        constexpr int kDeadlineMs = 180000;
+        while (chat.busy() && clock.elapsed() < kDeadlineMs) {
+            QTest::qWait(100);
+            if (chat.promptPending())
+                chat.answerPrompt(promptRowOf(chat), QStringLiteral("да, так и делай"));
+        }
+        if (chat.busy()) {
+            chat.cancel();
+            return turn;
+        }
+        turn.ms = clock.elapsed();
+        for (int row = first; row < chat.rowCount(); ++row) {
+            const QString kind = chat.data(chat.index(row), ChatController::KindRole).toString();
+            if (kind == QLatin1String("tool")) {
+                turn.tools.append(
+                    chat.data(chat.index(row), ChatController::ToolNameRole).toString());
+                turn.output = chat.data(chat.index(row), ChatController::TextRole).toString();
+                turn.toolMs = chat.data(chat.index(row), ChatController::ToolMsRole).toInt();
+                turn.ok = chat.data(chat.index(row), ChatController::ToolOkRole).toBool();
+            } else if (kind == QLatin1String("assistant")) {
+                const QString answer =
+                    chat.data(chat.index(row), ChatController::TextRole).toString();
+                if (!answer.trimmed().isEmpty())
+                    turn.answer = answer;
+            }
+        }
+        return turn;
+    };
+
+    // 1. Маленькая страница: про код ответа и текст можно узнать только вызовом —
+    // обе цифры есть в шапке, которую собирает WebTools::formatPage.
+    const Turn page = runTurn(QStringLiteral(
+        "Через web_fetch открой https://example.com/ и ответь одним сообщением: какой http-код "
+        "в шапке ответа и что написано в тексте страницы. Адрес ничем не заменяй."));
+    const QString trace = page.tools.isEmpty() ? QStringLiteral("(вызовов не было)")
+                                               : page.tools.join(QStringLiteral(" → "));
+    qInfo().noquote() << "живой ход 1:" << trace << "·" << page.ms << "мс";
+    QVERIFY2(page.ms >= 0, "ход 1 не уложился в 180 с");
+    QVERIFY2(page.tools.contains(QStringLiteral("web_fetch")),
+             qPrintable(QStringLiteral("модель не позвала web_fetch: %1").arg(trace)));
+    QVERIFY2(page.ok, qPrintable(page.output.left(300)));
+    // Шапка в карточке — та же строка, что ушла модели (completeCallAsync получает
+    // ровно этот output): видно и адрес, и код.
+    QVERIFY2(page.output.contains(QStringLiteral("url: https://example.com/")),
+             qPrintable(page.output.left(300)));
+    QVERIFY2(page.output.contains(QStringLiteral("http: 200")), qPrintable(page.output.left(300)));
+    // Текст страницы дошёл, а не одна шапка. Замен-заменителей быть не должно:
+    // их даёт неверная кодировка, а не сеть.
+    QVERIFY(page.output.size() > 100);
+    QVERIFY(!page.output.contains(QChar(0xFFFD)));
+    // Модель прочитала шапку: код назван в ответе.
+    QVERIFY2(page.answer.contains(QStringLiteral("200")), qPrintable(page.answer));
+    qInfo().noquote() << "ответ 1:" << page.answer.left(300);
+
+    // 2. Статья, которая в 12 КБ не влезает: потолок вывода проверяется только на
+    // тексте длиннее него. react.dev для этого не годится — 252 КБ вёрстки дают
+    // 8149 символов текста (это и записано живьём в livePages), а вот статья
+    // Википедии даёт десятки килобайт, и «… ответ обрезан» в выводе — это
+    // clipToBytes, а не сеть. Модель о пометке спрашивают прямо: видно, доходит
+    // ли до неё факт обрезки вместе с текстом.
+    const Turn heavy = runTurn(QStringLiteral(
+        "Через web_fetch открой https://ru.wikipedia.org/wiki/Qt и ответь одним сообщением: "
+        "сколько примерно символов текста ты получил, было ли в конце пометка об обрезке и о чём "
+        "эта страница. Оценивай по полученному тексту, а не по памяти."));
+    const QString heavyTrace = heavy.tools.isEmpty() ? QStringLiteral("(вызовов не было)")
+                                                     : heavy.tools.join(QStringLiteral(" → "));
+    qInfo().noquote() << "живой ход 2:" << heavyTrace << "·" << heavy.ms << "мс";
+    QVERIFY2(heavy.ms >= 0, "ход 2 не уложился в 180 с");
+    QVERIFY2(heavy.tools.contains(QStringLiteral("web_fetch")),
+             qPrintable(QStringLiteral("модель не позвала web_fetch: %1").arg(heavyTrace)));
+    QVERIFY2(heavy.ok, qPrintable(heavy.output.left(300)));
+    QVERIFY2(heavy.output.contains(QStringLiteral("http: 200")),
+             qPrintable(heavy.output.left(300)));
+    QVERIFY2(heavy.output.contains(QStringLiteral("url: https://ru.wikipedia.org/wiki/Qt")),
+             qPrintable(heavy.output.left(300)));
+    // Потолок 12 КБ вместе с шапкой — на этой же странице своим запросом:
+    // карточка о размере ушедшего модели молчит (в ней только начало вывода,
+    // kToolFeedLines), а formatPage — та же функция, которой контроллер
+    // собирает вывод.
+    const QString article = QStringLiteral("https://ru.wikipedia.org/wiki/Qt");
+    const LivePage wiki = fetchLive(article);
+    QVERIFY2(wiki.error.isEmpty(), qPrintable(wiki.error));
+    const QString wikiText = WebTools::pageText(wiki.body, wiki.contentType);
+    const QString wikiOut = WebTools::formatPage(QUrl(article), wiki.status, wiki.contentType,
+                                                 wiki.body.size(), false, wikiText);
+    const int split = wikiOut.indexOf(QStringLiteral("\n---\n"));
+    QVERIFY(split > 0);
+    // Потолок считается в байтах UTF-8 (kFetchTextLimit), а QString::size() —
+    // единицы UTF-16: 12 000 символов кириллицы проходили бы как 24 КБ. Поэтому
+    // и здесь байты, а не length().
+    const int outBytes = int(wikiOut.toUtf8().size());
+    const int headBytes = int(wikiOut.left(split).toUtf8().size());
+    const int textBytes = outBytes - headBytes - 5; // минус "\n---\n"
+    qInfo("[INFO] WEB live=12КБ html=%d текст=%d симв. вывод=%d Б (шапка %d Б, текст %d Б), "
+          "лента=%d симв.",
+          int(wiki.body.size()), int(wikiText.size()), outBytes, headBytes, textBytes,
+          int(heavy.output.size()));
+    // Карточка короче вывода: в ленте видно начало, а модели ушёл потолок. Если
+    // это перестанет быть так, сравнение поймает.
+    QVERIFY2(heavy.output.size() < wikiOut.size(),
+             qPrintable(QStringLiteral("в карточке не меньше, чем в выводе: %1 против %2")
+                            .arg(heavy.output.size())
+                            .arg(wikiOut.size())));
+    // Страница правда длиннее потолка — иначе обрезать было бы нечего, и
+    // проверка говорила бы о маленькой странице.
+    QVERIFY2(wikiOut.contains(QStringLiteral("… ответ обрезан")),
+             qPrintable(QStringLiteral("обрезки нет, текст %1 симв.").arg(wikiText.size())));
+    QVERIFY2(outBytes <= WebTools::kFetchTextLimit + headBytes + 20,
+             qPrintable(QStringLiteral("вывод больше потолка: %1 Б").arg(outBytes)));
+    // Шапка не съедает потолок: текста в выводе почти столько, сколько обещано.
+    QVERIFY2(textBytes > WebTools::kFetchTextLimit - 300,
+             qPrintable(QStringLiteral("текста меньше потолка: %1 Б").arg(textBytes)));
+
+    // Ответ — про эту страницу, а не про сеть вообще: имя из текста названо.
+    QVERIFY2(heavy.answer.contains(QStringLiteral("Qt")), qPrintable(heavy.answer));
+    // Обрезку модель назвала сама — значит, пометка доехала до неё вместе с
+    // текстом, а не осталась в нашем коде.
+    const bool noticed = heavy.answer.contains(QStringLiteral("обрезан"));
+    qInfo().noquote() << "ответ 2:" << heavy.answer.left(400) << "· обрезку назвал:" << noticed;
+    QVERIFY2(noticed, qPrintable(heavy.answer));
+
+    // Бюджет времени сети: цифры, а не ощущение. Вызов живёт в потолке 20 с,
+    // ход — в бюджете 45 с на сеть; здесь один вызов на ход, поэтому видно,
+    // сколько именно секунд отпущено модели, а сколько съела наша сеть.
+    QVERIFY2(page.toolMs < WebTools::kFetchTimeoutMs,
+             qPrintable(QStringLiteral("вызов дольше потолка: %1 мс").arg(page.toolMs)));
+    QVERIFY2(heavy.toolMs < WebTools::kFetchTimeoutMs,
+             qPrintable(QStringLiteral("вызов дольше потолка: %1 мс").arg(heavy.toolMs)));
+    qInfo("[INFO] WEB live моделью: пример=%dмс/%lldмс ход, статья=%dмс/%lldмс ход, "
+          "шапка=%d Б (потолок вызова %d мс, бюджет хода %d с)",
+          page.toolMs, page.ms, heavy.toolMs, heavy.ms, headBytes, WebTools::kFetchTimeoutMs,
+          WebTools::kWebSecondsPerTurn);
+}
+
+// ── ask_user: вёрстка карточки вопроса ───────────────────────────────────────
+// Пиксельных тестов в проекте нет, поэтому карточка проверяется живьём:
+// qml/PromptCard.qml собирается в модуль ChuiIde (см. tests/CMakeLists.txt),
+// поднимается QML-движком без окна — и тест смотрит то, что иначе видно только
+// на снимке CHUI_DEBUG_SHOT: шапку с остатком времени, нумерацию вариантов,
+// поле ответа, подпись после ответа и то, что клик уходит сигналом.
+class TestPromptCard : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void pendingShowsQuestionOptionsAndCountdown();
+    void answeredHidesControlsAndShowsAnswer();
+    void answerAndSkipGoBySignals();
     };
 
     namespace {

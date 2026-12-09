@@ -37,6 +37,13 @@ TOOL_CALL_OVERHEAD = 6
 TOOL_RESULT_OVERHEAD = 4
 
 
+# Серии из одного и того же символа (padding, разделитель): своя цена по живому
+# замеру на DeepSeek — см. kRepeat* в src/ai/ChatUsage.cpp.
+REPEAT_FROM = 9
+REPEAT_PUNCT_FROM = 64
+REPEAT = dict(lat=125, wide=1000, digit=334, punct=16)
+
+
 def kind(ch):
     if ch == "\n":
         return "nl"
@@ -59,6 +66,11 @@ def estimate(text):
         while i < n and text[i] != "\n" and kind(text[i]) == k:
             i += 1
             length += 1
+        # Один и тот же символ подряд — не слово: цена группы, а не словарные веса.
+        if length >= (REPEAT_PUNCT_FROM if k == "punct" else REPEAT_FROM) \
+                and k in REPEAT and len(set(text[i - length:i])) == 1:
+            promille += REPEAT[k] * length
+            continue
         over8 = max(0, length - 8)
         if k == "lat":
             promille += W["latin_run"] + W["latin_char"] * length + W["latin_char_over8"] * over8
@@ -167,6 +179,11 @@ def main():
         # точками не зависит от базы и обвязки схемы. Дублируется пара, а не
         # весь запрос: иначе в дельту попал бы второй user и preamble ответа.
         cases.append(("два хода", request + pair + pair, listing))
+
+    # Длинная однородная серия: у неё своя цена (8 символов латиницы на токен),
+    # и живой счёт здесь тоже нужен — оценка завышала её на 18%, а сжатие
+    # срабатывало на такой файл раньше срока.
+    cases.append(("серия 4000 x", [{"role": "user", "content": "x" * 4000}], None))
 
     print("\nоценка против живого prompt_tokens:")
     for label, messages, tools in cases:

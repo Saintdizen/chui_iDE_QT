@@ -72,6 +72,37 @@ constexpr int kSpaceRun = 1093;       // отступ: серия из двух 
 constexpr int kSpaceChar = 21;
 constexpr int kNewline = 798;         // перевод строки: ≈0.8 токена
 
+// Серия из одного и того же символа — не слово, а данные: padding, разделитель,
+// «хвост» base64 или хеша. Токенизатор склеивает её своими токенами, и цена
+// символа в ней другая — поэтому словарные веса выше к ней не применяются.
+// Сколько символов покрывает один токен, промилле на символ — живьём на
+// DeepSeek (deepseek-flash): латиница 8 (4000 'x' — 500 токенов), цифры 3
+// (1000 '7' — 334), кириллица 1 (4000 'я' — 4000, у cl100k так же),
+// пунктуация до 64 (1000 '=' — 17). Порог у пунктуации грубее: 100 дефисов
+// стоят 3 токена (30‰ на символ), и до сотни символов слово-линейка ближе.
+// Серия «одного символа» — от девяти символов: короче это `aa` и `--`, слова.
+constexpr int kRepeatFrom = 9;
+constexpr int kRepeatLatin = 125;
+constexpr int kRepeatWide = 1000;
+constexpr int kRepeatDigit = 334;
+constexpr int kRepeatPunctFrom = 64;
+constexpr int kRepeatPunct = 16;
+
+// Цена символа в серии из одного и того же символа, промилле; ноль — серия
+// считается как слово (короткая она или неоднородная).
+int repeatRate(Kind kind, int length)
+{
+    switch (kind) {
+    case Latin: return length >= kRepeatFrom ? kRepeatLatin : 0;
+    case Wide: return length >= kRepeatFrom ? kRepeatWide : 0;
+    case Digit: return length >= kRepeatFrom ? kRepeatDigit : 0;
+    case Punct: return length >= kRepeatPunctFrom ? kRepeatPunct : 0;
+    case Space:
+    case Newline: break;
+    }
+    return 0;
+}
+
 } // namespace
 
 namespace ChatUsage {
@@ -167,6 +198,15 @@ int estimateTokens(const QString &text)
     // символов: средняя ошибка ≈5% относительно cl100k и ≈10% относительно
     // o200k; прежняя формула «4 символа латиницы, 2 кириллицы» на том же
     // материале переоценивала на 10% и 24% (ошибка 17% и 29% на кусок).
+    //
+    // Серия из одного и того же символа считается не по этой линейке, а по
+    // измеренной цене группы (repeatRate): на 4000 'x' слово-линейка давала 591
+    // против живых 501 — сжатие срабатывало раньше срока, а на 4000 'я' давала
+    // 1229 против живых 4000 — это уже небезопасная сторона. Цена группы зависит
+    // от самого символа, а не от класса: у редких букв она короче (4000 'q'
+    // живьём 2000 против 510 по линейке), и это единственное место, где оценка
+    // может занизить — словаря токенизатора у нас нет.
+    //
     // Точнее любой оценки — живой prompt_tokens сервера: пары est≈/prompt=
     // в логе USAGE и строка CALIB и есть калибровка на конкретной модели.
     qint64 promille = 0;
@@ -174,12 +214,23 @@ int estimateTokens(const QString &text)
     int i = 0;
     while (i < size) {
         const Kind kind = kindOf(text.at(i));
+        const QChar first = text.at(i);
         ++i;
         // Серия того же класса до перевода строки: он закрывает любую серию.
         int length = 1;
+        bool same = true;
         while (i < size && text.at(i) != QLatin1Char('\n') && kindOf(text.at(i)) == kind) {
+            if (text.at(i) != first)
+                same = false;
             ++i;
             ++length;
+        }
+        // Один и тот же символ подряд — данные, а не слово: ровно у такой серии
+        // своя цена (см. repeatRate), и веса слов к ней не подходят.
+        const int rate = same ? repeatRate(kind, length) : 0;
+        if (rate > 0) {
+            promille += qint64(rate) * length;
+            continue;
         }
         const qint64 over8 = qMax(0, length - 8);
         switch (kind) {
