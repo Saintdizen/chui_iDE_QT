@@ -169,7 +169,14 @@ QStringList globFiles(const QString &root, const QString &pattern, int limit);
 // Пустая строка — способ не опознан: модель пользуется run_command как раньше.
 // Автоматический выбор писался для того, чтобы модель не гадала между
 // ctest/pytest/npm и не теряла шаг на «сборка не там».
-QString testCommand(const QString &root);
+// suite и function — фильтр по имени (класс/файл и функция); он входит в саму
+// строку в синтаксисе опознанного запускающего: ctest -R с разделителем «.*»
+// (Qt Test пишет «::», gtest — «.», и регулярное выражение кроет оба), pytest —
+// node id для файла и -k для имени, npm — позиция файла и -t, cargo — подстрока
+// «класс::функция», go — -run. make test фильтра не принимает: строка та же,
+// что без него. Пустые оба — команда целиком, как раньше.
+QString testCommand(const QString &root, const QString &suite = QString(),
+                    const QString &function = QString());
 
 // Скелет файла: сигнатуры с номерами строк по расширению (C++, C, QML,
 // Python, JS, Markdown). Для языков с грамматикой — AST tree-sitter

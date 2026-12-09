@@ -2611,6 +2611,58 @@ void TestFileTools::detectsTestCommand()
     QTemporaryDir go;
     QVERIFY(putFile(go.path() + QStringLiteral("/go.mod"), QByteArrayLiteral("module m")));
     QCOMPARE(FileTools::testCommand(go.path()), QStringLiteral("go test ./..."));
+
+    // Фильтр по имени входит в саму строку, а не заводит второй запуск:
+    // синтаксис у каждого запускающего свой, поэтому проверяется каждая ветка.
+    // ctest: -R — регулярное выражение, «.*» кроет и «Класс::функция» (Qt Test),
+    // и «Класс.функция» (gtest) без догадки о разделителе.
+    QCOMPARE(FileTools::testCommand(cmake.path(), QStringLiteral("TestFileTools"),
+                                    QStringLiteral("detectsTestCommand")),
+             QStringLiteral("ctest --test-dir build --output-on-failure "
+                            "-R 'TestFileTools.*detectsTestCommand'"));
+    QCOMPARE(FileTools::testCommand(cmake.path(), QString(),
+                                    QStringLiteral("detectsTestCommand")),
+             QStringLiteral("ctest --test-dir build --output-on-failure -R detectsTestCommand"));
+    // pytest: файл — node id (точнее -k), имя — -k, оба — выражение «и то, и то».
+    QCOMPARE(FileTools::testCommand(python.path(), QStringLiteral("tests/test_math.py"),
+                                    QStringLiteral("test_add")),
+             QStringLiteral("python3 -m pytest -q tests/test_math.py::test_add"));
+    QCOMPARE(FileTools::testCommand(python.path(), QStringLiteral("test_math"),
+                                    QStringLiteral("test_add")),
+             QStringLiteral("python3 -m pytest -q -k 'test_math and test_add'"));
+    // npm: файл — позиционный аргумент после «--», имя — -t (jest и vitest).
+    QCOMPARE(FileTools::testCommand(node.path(), QStringLiteral("math"), QStringLiteral("adds")),
+             QStringLiteral("npm test --silent -- math -t adds"));
+    QCOMPARE(FileTools::testCommand(cargo.path(), QStringLiteral("Suite"),
+                                    QStringLiteral("adds")),
+             QStringLiteral("cargo test --quiet Suite::adds"));
+    QCOMPARE(FileTools::testCommand(go.path(), QStringLiteral("TestSuite"),
+                                    QStringLiteral("Adds")),
+             QStringLiteral("go test ./... -run 'TestSuite.*Adds'"));
+
+    // Промах фильтра — предупреждение в выводе, а не отказ: строка та же, что
+    // без фильтра, и модель должна узнать, как читать «ничего не запускалось».
+    const FileTools::Result filtered =
+        FileTools::run(cmakeContext, QStringLiteral("test_command"),
+                       QJsonObject{{QStringLiteral("suite"), QStringLiteral("TestFileTools")}});
+    QVERIFY(filtered.ok);
+    QVERIFY(filtered.output.contains(QStringLiteral("-R TestFileTools")));
+    QVERIFY(filtered.output.contains(QStringLiteral("No tests were found")));
+    QVERIFY(!filtered.output.contains(QStringLiteral("не принимает")));
+
+    // make test фильтра не принимает: команда не изменилась, и об этом сказано.
+    QTemporaryDir make;
+    QVERIFY(putFile(make.path() + QStringLiteral("/Makefile"),
+                    QByteArrayLiteral("test:\n\tctest\n")));
+    QCOMPARE(FileTools::testCommand(make.path(), QStringLiteral("Suite"), QString()),
+             QStringLiteral("make test"));
+    const FileTools::Context makeContext{make.path(), QStringLiteral("full")};
+    const FileTools::Result ignored =
+        FileTools::run(makeContext, QStringLiteral("test_command"),
+                       QJsonObject{{QStringLiteral("function"), QStringLiteral("adds")}});
+    QVERIFY(ignored.ok);
+    QVERIFY(ignored.output.contains(QStringLiteral("make test")));
+    QVERIFY(ignored.output.contains(QStringLiteral("не принимает")));
 }
 
 // usage в ответах разных серверов: OpenAI и DeepSeek, прокси с input_tokens,
@@ -5095,7 +5147,9 @@ void TestToolSchema::everyToolHasNameArgsAndOneLine()
 // непроверенным. find_symbol (девятнадцатый) уместился без поднятия потолка:
 // описания соседних инструментов сжаты на ту же величину (1658 → 1649).
 // Последнее поднятие (1649 + 334 → 1696 + 371) — адрес правки символом и
-// номерами строк: четыре свойства и одно правило про выбор адреса.
+// номерами строк: четыре свойства и одно правило про выбор адреса. Фильтр
+// test_command (suite + function) уместился без поднятия: два свойства схемы
+// окупились хвостом «проекта» у pathProperty и тройкой описаний (1696 → 1675).
 void TestToolSchema::schemaAndRulesFitBudget()
 {
     const QJsonArray full = ToolSchema::definitions(QStringLiteral("full"));
@@ -5111,7 +5165,7 @@ void TestToolSchema::schemaAndRulesFitBudget()
     QCOMPARE(full.size(), 19);
     QVERIFY(!rules.isEmpty());
     QVERIFY(tokens > 0);
-    // Цифры — замер по 19 инструментам: 1696 + 371 = 2067. Последнее поднятие —
+    // Цифры — замер по 19 инструментам: 1675 + 371 = 2046. Последнее поднятие —
     // структурная адресация правки (symbol/body, start_line/end_line): это
     // новое умение, а не расписанное описание, и оно убирает из шага агента
     // копирование find целиком. Заодно сжаты соседние описания (read_file,

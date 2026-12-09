@@ -84,7 +84,9 @@ QJsonArray definitions(const QString &access, const QString &scope)
         return typed(QStringLiteral("boolean"), description);
     };
 
-    const QJsonObject pathProperty = stringProperty(QStringLiteral("путь от корня проекта"));
+    // «путь от корня» — в каждом втором инструменте: хвост «проекта» стоил бы
+    // десяток токенов на каждом шаге цикла и ничего не уточнял.
+    const QJsonObject pathProperty = stringProperty(QStringLiteral("путь от корня"));
 
     QJsonArray tools;
     tools.append(makeTool(
@@ -112,7 +114,7 @@ QJsonArray definitions(const QString &access, const QString &scope)
     // Если сервера для файла нет, инструмент честно скажет об этом в выводе.
     tools.append(makeTool(
         QStringLiteral("find_references"),
-        QStringLiteral("Кто использует символ в позиции: путь, строка и текст."),
+        QStringLiteral("Кто использует символ в позиции: путь, строка."),
         QJsonObject{{QStringLiteral("path"), pathProperty},
                     {QStringLiteral("line"), intProperty(QStringLiteral("строка с 1"))},
                     {QStringLiteral("character"), intProperty(QStringLiteral("колонка с 1"))}},
@@ -131,7 +133,7 @@ QJsonArray definitions(const QString &access, const QString &scope)
     // стоил бы ~100 токенов схемы на каждом шаге.
     tools.append(makeTool(
         QStringLiteral("call_hierarchy"),
-        QStringLiteral("Вызовы символа в позиции: имя, путь и строка вызова."),
+        QStringLiteral("Вызовы символа в позиции: имя, путь, строка."),
         QJsonObject{{QStringLiteral("path"), pathProperty},
                     {QStringLiteral("line"), intProperty(QStringLiteral("строка с 1"))},
                     {QStringLiteral("character"), intProperty(QStringLiteral("колонка с 1"))},
@@ -143,7 +145,7 @@ QJsonArray definitions(const QString &access, const QString &scope)
     // берётся после запроса к серверу (textDocument/diagnostic) — push после
     // правки агента приходит не всегда. Пустой path — весь проект.
     tools.append(makeTool(QStringLiteral("diagnostics"),
-                          QStringLiteral("Ошибки и предупреждения: путь или пусто — весь проект."),
+                          QStringLiteral("Ошибки и предупреждения: путь или весь проект."),
                           QJsonObject{{QStringLiteral("path"), pathProperty}}, QJsonArray{}));
     tools.append(makeTool(
         QStringLiteral("read_files"),
@@ -155,9 +157,15 @@ QJsonArray definitions(const QString &access, const QString &scope)
             {QStringLiteral("lines"),
              intProperty(QStringLiteral("строк из файла (40, потолок 200)"))}},
         QJsonArray{QStringLiteral("pattern")}));
-    tools.append(makeTool(QStringLiteral("test_command"),
-                          QStringLiteral("Готовая команда тестов проекта."), QJsonObject{},
-                          QJsonArray{}));
+    // Фильтр по имени — часть самой строки, а не отдельный запуск: у инструмента
+    // нет ни одного обязательного аргумента, и вызов без них даёт полный прогон,
+    // как раньше. Имена свойств короткие: схема едет в system на каждом шаге.
+    tools.append(makeTool(
+        QStringLiteral("test_command"), QStringLiteral("Готовая команда тестов проекта."),
+        QJsonObject{
+            {QStringLiteral("suite"), stringProperty(QStringLiteral("класс"))},
+            {QStringLiteral("function"), stringProperty(QStringLiteral("функция"))}},
+        QJsonArray{}));
     // git_diff — фиксированная команда, а не произвольный код: доступен и в
     // режиме «Спрашивать», как чтение файлов.
     tools.append(

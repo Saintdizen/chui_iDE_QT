@@ -1420,22 +1420,58 @@ QString shellQuote(const QString &text)
 #endif
 }
 
-QString testCommand(const QString &root)
+// Имя теста из фильтра: класс и функция через разделитель. Пусто — фильтра нет.
+// Разделитель у каждого запускающего свой (Qt Test «::», gtest «.», ctest и go —
+// регулярное выражение), поэтому склейка одна, а разделитель — аргумент.
+QString testFilter(const QString &suite, const QString &function, const QString &separator)
+{
+    if (suite.isEmpty())
+        return function;
+    if (function.isEmpty())
+        return suite;
+    return suite + separator + function;
+}
+
+QString testCommand(const QString &root, const QString &suiteName, const QString &functionName)
 {
     if (root.isEmpty())
         return QString();
+
+    const QString suite = suiteName.trimmed();
+    const QString function = functionName.trimmed();
+    const bool filtered = !suite.isEmpty() || !function.isEmpty();
 
     // CMake/CTest — свой случай первым: проект может быть на C++ и не иметь
     // ни package.json, ни Cargo.toml, а промах по каталогу сборки стоит шага.
     const QString buildDir = ctestDir(root);
     if (!buildDir.isEmpty()) {
-        return QStringLiteral("ctest --test-dir %1 --output-on-failure").arg(shellQuote(buildDir));
+        QString command =
+            QStringLiteral("ctest --test-dir %1 --output-on-failure").arg(shellQuote(buildDir));
+        if (filtered) {
+            // -R — регулярное выражение по имени теста, а разделитель класса и
+            // функции у фреймворков разный («Класс::функция» у Qt Test,
+            // «Класс.функция» у gtest): точка в регулярном выражении и значит
+            // «любой символ», так что фильтр ложится на оба варианта без догадки.
+            const QString regex = testFilter(suite, function, QStringLiteral(".*"));
+            command += QStringLiteral(" -R %1").arg(shellQuote(regex));
+        }
+        return command;
     }
     // pytest: маркеры конфигурации или сам каталог tests/.
     if (hasFile(root, QStringLiteral("pytest.ini")) || hasFile(root, QStringLiteral("tox.ini")) ||
         hasFile(root, QStringLiteral("conftest.py")) ||
         QFileInfo(root + QStringLiteral("/tests")).isDir()) {
-        return QStringLiteral("python3 -m pytest -q");
+        // Имя файла теста — это node id: он точнее -k и не требует угадывать
+        // класс. Иначе -k: подстрока имени теста, а класс с функцией сразу —
+        // выражение «класс and функция» (той же грамматикой pytest).
+        if (suite.contains(QLatin1Char('/')) || suite.endsWith(QLatin1String(".py"))) {
+            const QString nodeId = testFilter(suite, function, QStringLiteral("::"));
+            return QStringLiteral("python3 -m pytest -q %1").arg(shellQuote(nodeId));
+        }
+        if (!filtered)
+            return QStringLiteral("python3 -m pytest -q");
+        const QString expr = testFilter(suite, function, QStringLiteral(" and "));
+        return QStringLiteral("python3 -m pytest -q -k %1").arg(shellQuote(expr));
     }
     if (hasFile(root, QStringLiteral("package.json"))) {
         QFile file(root + QStringLiteral("/package.json"));
@@ -1443,15 +1479,33 @@ QString testCommand(const QString &root)
             const QByteArray text = file.readAll();
             // Ловим именно скрипт "test": иначе npm test молча напишет
             // «нет скрипта test» и шаг потерян.
-            if (text.contains("\"test\""))
-                return QStringLiteral("npm test --silent");
+            if (text.contains("\"test\"")) {
+                // jest и vitest: позиционный аргумент — файл (или его часть),
+                // -t — имя теста. Другого общего способа у npm нет.
+                QString command = QStringLiteral("npm test --silent");
+                if (!suite.isEmpty())
+                    command += QStringLiteral(" -- %1").arg(shellQuote(suite));
+                if (!function.isEmpty())
+                    command += QStringLiteral(" -t %1").arg(shellQuote(function));
+                return command;
+            }
         }
     }
-    if (hasFile(root, QStringLiteral("Cargo.toml")))
-        return QStringLiteral("cargo test --quiet");
-    if (hasFile(root, QStringLiteral("go.mod")))
-        return QStringLiteral("go test ./...");
+    if (hasFile(root, QStringLiteral("Cargo.toml"))) {
+        if (!filtered)
+            return QStringLiteral("cargo test --quiet");
+        return QStringLiteral("cargo test --quiet %1")
+            .arg(shellQuote(testFilter(suite, function, QStringLiteral("::"))));
+    }
+    if (hasFile(root, QStringLiteral("go.mod"))) {
+        if (!filtered)
+            return QStringLiteral("go test ./...");
+        // -run — тоже регулярное выражение по имени теста.
+        return QStringLiteral("go test ./... -run %1")
+            .arg(shellQuote(testFilter(suite, function, QStringLiteral(".*"))));
+    }
     // Makefile с целью test: правило ставится двоеточием в начале строки.
+    // Фильтра по имени make не принимает — вызывающий об этом скажет сам.
     QFile makefile(root + QStringLiteral("/Makefile"));
     if (makefile.open(QIODevice::ReadOnly)) {
         const QStringList lines = QString::fromUtf8(makefile.readAll()).split(QLatin1Char('\n'));
@@ -2152,17 +2206,34 @@ Result run(const Context &context, const QString &name, const QJsonObject &argum
     if (name == QLatin1String("test_command")) {
         // Только определение, без запуска: запуск — дело run_command, у него
         // свои таймауты и права. Модель получает готовую строку и может её
-        // сузить (один тест, фильтр по имени).
-        const QString command = testCommand(context.root);
+        // сузить (один тест, фильтр по имени): фильтр входит в саму строку,
+        // поэтому полный прогон и узкий стоят одинаково.
+        const QString suite = arguments.value(QStringLiteral("suite")).toString();
+        const QString function = arguments.value(QStringLiteral("function")).toString();
+        const QString command = testCommand(context.root, suite, function);
         if (command.isEmpty()) {
             return failure(QStringLiteral("не нашёл, как запускать тесты: нет CTest, pytest, "
                                           "npm test, cargo, go или make test — запусти "
                                           "run_command вручную"));
         }
         Result result;
-        result.output = QStringLiteral("тесты проекта: %1"
-                                       "\n(запуск — run_command с этой строкой)")
-                            .arg(command);
+        QString text = QStringLiteral("тесты проекта: %1"
+                                      "\n(запуск — run_command с этой строкой)")
+                           .arg(command);
+        if (!suite.trimmed().isEmpty() || !function.trimmed().isEmpty()) {
+            // Промах фильтра — не провал тестов, и знать об этом надо до
+            // запуска: иначе «код 8, ничего не запускалось» читается как
+            // красный прогон, и модель ищет поломку в коде.
+            text += QStringLiteral("\n(фильтр ничего не нашёл — это промах имени, а не тестов: "
+                                   "ctest даёт код 8 «No tests were found», pytest — код 5; "
+                                   "сверь имя через -N или --collect-only)");
+            // make test фильтра по имени не принимает: команда та же, что без
+            // него, и молчать об этом нельзя — модель решит, что сузила.
+            if (command == testCommand(context.root))
+                text += QStringLiteral("\n(этот запускающий фильтр по имени не принимает: "
+                                       "сузь вручную или правь цель)");
+        }
+        result.output = text;
         return result;
     }
 
