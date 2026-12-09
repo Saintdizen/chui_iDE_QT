@@ -14852,6 +14852,8 @@ class TestPython : public QObject
 private slots:
     void venvWinsOverPath();
     void moduleCheck();
+    void listDoesNotRunProcesses();
+    void checkReportsModules();
     void explicitInterpreterKeepsChoice();
     void settingsRoundTrip();
     void parsesPytestFailures();
@@ -14901,6 +14903,67 @@ void TestPython::moduleCheck()
     // Несуществующий интерпретатор — тот же ответ, без запуска.
     QVERIFY(!pythonHasModule(QStringLiteral("/нет/такого/python"), QStringLiteral("sys")));
     QVERIFY(!pythonHasModule(QString(), QStringLiteral("sys")));
+}
+
+// Список кандидатов — без запуска процессов: версию и модули спрашивает
+// проверка в фоновом потоке (pythonCheckInterpreter). Иначе открытие листа
+// настроек ждало бы python, а на медленном интерпретаторе — секунды.
+void TestPython::listDoesNotRunProcesses()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString binDir = dir.filePath(QStringLiteral(".venv/bin"));
+    QVERIFY(QDir().mkpath(binDir));
+    const QString fake = binDir + QStringLiteral("/python");
+    QFile script(fake);
+    QVERIFY(script.open(QIODevice::WriteOnly));
+    // Заглушка отвечает версией на любой -c: если бы список её спрашивал,
+    // версия появилась бы уже здесь.
+    script.write("#!/bin/sh\necho 3.99.0\n");
+    script.close();
+    QVERIFY(script.setPermissions(QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+
+    const QVector<PythonInterpreter> candidates = pythonInterpreters(dir.path());
+    QVERIFY(!candidates.isEmpty());
+    QCOMPARE(candidates.first().path, fake);
+    QVERIFY2(candidates.first().version.isEmpty(), "список запустил процесс");
+
+    // А проверка — спрашивает, и версия приходит уже оттуда.
+    QCOMPARE(pythonCheckInterpreter(fake).version, QStringLiteral("3.99.0"));
+}
+
+// Проверка интерпретатора — обычная функция без QObject: её зовёт рабочий
+// поток (QtConcurrent::mapped в ApplicationController), поэтому тест зовёт её
+// прямо здесь. Что важно: три ответа про модули совпадают с прямым вопросом,
+// а несуществующий путь даёт пустую проверку без запусков.
+void TestPython::checkReportsModules()
+{
+    const QString python = QStandardPaths::findExecutable(QStringLiteral("python3"));
+    if (python.isEmpty())
+        QSKIP("python3 нет в PATH");
+
+    const PythonInterpreterCheck check = pythonCheckInterpreter(python);
+    QCOMPARE(check.path, python);
+    QVERIFY2(!check.version.isEmpty(), "версия интерпретатора не спросилась");
+    QVERIFY(check.version.contains(QLatin1Char('.')));
+    QCOMPARE(check.pylsp, pythonHasModule(python, QStringLiteral("pylsp")));
+    QCOMPARE(check.pyflakes, pythonHasModule(python, QStringLiteral("pyflakes")));
+    QCOMPARE(check.pytest, pythonHasModule(python, QStringLiteral("pytest")));
+
+    const PythonInterpreterCheck missing =
+        pythonCheckInterpreter(QStringLiteral("/нет/такого/python"));
+    QVERIFY(missing.version.isEmpty());
+    QVERIFY(!missing.pylsp);
+    QVERIFY(!missing.pyflakes);
+    QVERIFY(!missing.pytest);
+
+    // Список — по порядку и той же длины, что и вход.
+    const QVector<PythonInterpreterCheck> many =
+        pythonCheckInterpreters({python, QStringLiteral("/нет/такого/python")});
+    QCOMPARE(many.size(), 2);
+    QCOMPARE(many.first().path, python);
+    QCOMPARE(many.first().version, check.version);
+    QCOMPARE(many.last().path, QStringLiteral("/нет/такого/python"));
 }
 
 void TestPython::explicitInterpreterKeepsChoice()

@@ -23,6 +23,11 @@ Item {
     property var candidates: []
     // Что реально пойдёт в запуск (после автоопределения).
     property string resolved: ""
+    // Результат фоновой проверки интерпретаторов: версия и модули
+    // [{path, version, pylsp, pyflakes, pytest}]. Приходит сигналом — проверка
+    // длиннее кадра, и ждать её при открытии листа нельзя.
+    property var checks: []
+    property bool checksRunning: false
 
     // Проверок, мешающих сохранению, у раздела нет.
     readonly property bool canSave: true
@@ -33,9 +38,32 @@ Item {
             interpreter: settings.interpreter || "",
             testArguments: settings.testArguments || ""
         }
-        candidates = page.controller ? page.controller.pythonInterpreters() : []
         resolved = settings.resolved || ""
+        refreshCandidates()
+        // Версия и модули — это запуск процессов: страница показывается сразу,
+        // а строки про pylsp и pytest появляются, когда проверка ответит.
+        if (page.controller)
+            page.controller.checkPythonInterpreters()
     }
+
+    // Список и готовые проверки перечитываются вместе: подпись кандидата
+    // собирает C++, и версия появляется в ней только после проверки.
+    function refreshCandidates() {
+        candidates = page.controller ? page.controller.pythonInterpreters() : []
+        checks = page.controller ? page.controller.pythonChecks : []
+        checksRunning = page.controller ? page.controller.pythonChecksRunning : false
+    }
+
+    // Проверка для пути; пустой объект — ещё не проверяли.
+    function checkFor(path) {
+        for (let i = 0; i < page.checks.length; ++i) {
+            if (page.checks[i].path === path)
+                return page.checks[i]
+        }
+        return ({})
+    }
+
+    readonly property var resolvedCheck: page.checkFor(page.resolved)
 
     function update(key, value) {
         const next = Object.assign({}, draft)
@@ -121,6 +149,41 @@ Item {
             elide: Text.ElideMiddle
         }
 
+        // Версия и модули — то, что решает, заработают ли инструменты.
+        // «Проверяю…» — потому что ответ приходит из фонового потока.
+        Label {
+            Layout.fillWidth: true
+            visible: page.checks.length > 0 || page.checksRunning
+            text: {
+                if (page.checks.length === 0)
+                    return qsTr("Проверяю интерпретаторы: версия, pylsp, pyflakes, pytest…")
+                const check = page.resolvedCheck
+                if (check.path === undefined)
+                    return qsTr("Этот путь ещё не проверялся")
+                const mark = (on) => on ? qsTr("есть") : qsTr("нет")
+                let text = qsTr("pylsp: %1 · pyflakes: %2 · pytest: %3")
+                           .arg(mark(check.pylsp))
+                           .arg(mark(check.pyflakes))
+                           .arg(mark(check.pytest))
+                if (check.version)
+                    text = qsTr("Python %1 · %2").arg(check.version).arg(text)
+                return text
+            }
+            color: Theme.textTertiary
+            font.pixelSize: 10
+            wrapMode: Text.WordWrap
+        }
+
+        Label {
+            Layout.fillWidth: true
+            visible: page.resolvedCheck.path !== undefined && !page.resolvedCheck.pylsp
+            text: qsTr("Без pylsp не будет диагностики и линта: "
+                       + "pip install \"python-lsp-server[pyflakes]\"")
+            color: Theme.textTertiary
+            font.pixelSize: 10
+            wrapMode: Text.WordWrap
+        }
+
         Label {
             Layout.fillWidth: true
             text: qsTr("Этот же интерпретатор запускает pylsp — диагностика импортов "
@@ -171,6 +234,14 @@ Item {
             font.pixelSize: 10
             elide: Text.ElideMiddle
         }
+    }
+
+    // Проверка идёт в C++ (QtConcurrent) и возвращается сигналом: страница
+    // только перечитывает список, черновик не трогается — иначе ответ стёр бы
+    // путь, который человек в этот момент набирает.
+    Connections {
+        target: page.controller
+        function onPythonChecksChanged() { page.refreshCandidates() }
     }
 
     FileDialog {

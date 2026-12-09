@@ -4,6 +4,8 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QHash>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QProcess>
 #include <QSet>
 #include <QSettings>
@@ -33,6 +35,17 @@ QHash<QString, bool> &moduleCache()
 {
     static QHash<QString, bool> cache;
     return cache;
+}
+
+// Кэши выше читает и UI-поток (LspManager), и рабочий поток проверки
+// интерпретаторов (ApplicationController::checkPythonInterpreters), поэтому
+// сам QHash закрыт замком. Замок держится только на самом обращении: запуск
+// процесса идёт без него, иначе открытие настроек ждало бы pylsp-проверку
+// языкового сервера.
+QMutex &cacheMutex()
+{
+    static QMutex mutex;
+    return mutex;
 }
 
 // Один и тот же интерпретатор виден дважды: как venv/bin/python (симлинк на
@@ -94,9 +107,12 @@ QString pythonVersion(const QString &interpreter)
     const QString key = QFileInfo(interpreter).absoluteFilePath() + QLatin1Char('|')
                         + QString::number(QFileInfo(interpreter).size()) + QLatin1Char('|')
                         + QString::number(QFileInfo(interpreter).lastModified().toSecsSinceEpoch());
-    const auto cached = versionCache().constFind(key);
-    if (cached != versionCache().constEnd())
-        return cached.value();
+    {
+        const QMutexLocker lock(&cacheMutex());
+        const auto cached = versionCache().constFind(key);
+        if (cached != versionCache().constEnd())
+            return cached.value();
+    }
 
     QProcess process;
     process.setProgram(interpreter);
@@ -106,7 +122,10 @@ QString pythonVersion(const QString &interpreter)
                           QStringLiteral("import sys;print('%d.%d.%d' % sys.version_info[:3])")});
     process.start();
     if (!process.waitForStarted(2000)) {
-        versionCache().insert(key, QString());
+        {
+            const QMutexLocker lock(&cacheMutex());
+            versionCache().insert(key, QString());
+        }
         return QString();
     }
     QString version;
@@ -115,7 +134,10 @@ QString pythonVersion(const QString &interpreter)
         version = QString::fromLocal8Bit(process.readAllStandardOutput()).trimmed();
     }
     process.kill();
-    versionCache().insert(key, version);
+    {
+        const QMutexLocker lock(&cacheMutex());
+        versionCache().insert(key, version);
+    }
     return version;
 }
 
@@ -127,9 +149,12 @@ bool pythonHasModule(const QString &interpreter, const QString &module)
     const QFileInfo info(interpreter);
     const QString key = info.absoluteFilePath() + QLatin1Char('|') + module + QLatin1Char('|') +
                         QString::number(info.lastModified().toSecsSinceEpoch());
-    const auto cached = moduleCache().constFind(key);
-    if (cached != moduleCache().constEnd())
-        return cached.value();
+    {
+        const QMutexLocker lock(&cacheMutex());
+        const auto cached = moduleCache().constFind(key);
+        if (cached != moduleCache().constEnd())
+            return cached.value();
+    }
 
     QProcess process;
     process.setProgram(interpreter);
@@ -142,7 +167,10 @@ bool pythonHasModule(const QString &interpreter, const QString &module)
         present = process.waitForFinished(5000) && process.exitStatus() == QProcess::NormalExit &&
                   process.exitCode() == 0;
     process.kill();
-    moduleCache().insert(key, present);
+    {
+        const QMutexLocker lock(&cacheMutex());
+        moduleCache().insert(key, present);
+    }
     return present;
 }
 
@@ -160,7 +188,11 @@ QVector<PythonInterpreter> pythonInterpreters(const QString &projectRoot)
         entry.path = path;
         entry.source = source;
         entry.exists = exists;
-        entry.version = exists ? pythonVersion(path) : QString();
+        // Версию не спрашиваем: это запуск процесса на каждого кандидата, а
+        // список нужен в листе настроек сразу. Версии добирает фоновая
+        // проверка (pythonCheckInterpreter), и в списке они появляются,
+        // когда готовы.
+        entry.version = QString();
         result.append(entry);
     };
 
@@ -178,6 +210,34 @@ QVector<PythonInterpreter> pythonInterpreters(const QString &projectRoot)
             add(path, QStringLiteral("PATH"), true);
     }
     return result;
+}
+
+PythonInterpreterCheck pythonCheckInterpreter(const QString &path)
+{
+    PythonInterpreterCheck check;
+    check.path = path;
+    // Не запустившийся интерпретатор — это пустая проверка, а не ошибка: в
+    // списке он может быть выбранным, и «версии нет» честнее догадки.
+    if (!pythonInterpreterUsable(path))
+        return check;
+    check.version = pythonVersion(path);
+    // Именно эти три модуля решают, что из Python-инструментов вообще
+    // заработает: без pylsp нет диагностики, без pyflakes — линта, без
+    // pytest — тестов. ruff не спрашиваем: форматирование подсказывает свою
+    // установку само, а четвёртый процесс на кандидата — уже заметная пауза.
+    check.pylsp = pythonHasModule(path, QStringLiteral("pylsp"));
+    check.pyflakes = pythonHasModule(path, QStringLiteral("pyflakes"));
+    check.pytest = pythonHasModule(path, QStringLiteral("pytest"));
+    return check;
+}
+
+QVector<PythonInterpreterCheck> pythonCheckInterpreters(const QStringList &paths)
+{
+    QVector<PythonInterpreterCheck> checks;
+    checks.reserve(paths.size());
+    for (const QString &path : paths)
+        checks.append(pythonCheckInterpreter(path));
+    return checks;
 }
 
 QString pythonPreferredInterpreter(const PythonSettings &settings, const QString &projectRoot)

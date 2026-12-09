@@ -18,6 +18,7 @@
 
 class LspManager;
 class QFileSystemWatcher;
+class QThreadPool;
 class QTimer;
 
 // ApplicationController — фасад приложения для QML: вкладки документов, модель
@@ -46,6 +47,11 @@ class ApplicationController : public QObject
     Q_PROPERTY(bool canUndoReplace READ canUndoReplace NOTIFY canUndoReplaceChanged)
     // Запуск Python-инструментов: вывод, упавшие тесты, командная строка.
     Q_PROPERTY(PythonRunner *python READ python CONSTANT)
+    // Проверка интерпретаторов: у каждого — версия и модули pylsp/pyflakes/pytest.
+    // Любое поле — запуск процесса, поэтому счёт идёт в фоне (QtConcurrent),
+    // а раздел «Python» показывает то, что уже готово.
+    Q_PROPERTY(QVariantList pythonChecks READ pythonChecks NOTIFY pythonChecksChanged)
+    Q_PROPERTY(bool pythonChecksRunning READ pythonChecksRunning NOTIFY pythonChecksChanged)
     // Запуск через node: те же свойства, что у PythonRunner, — панель «Вывод»
     // показывает тот раннер, который запускался последним.
     Q_PROPERTY(NodeRunner *node READ node CONSTANT)
@@ -78,6 +84,8 @@ public:
     }
     bool canUndoReplace() const { return !m_replaceUndo.isEmpty(); }
     PythonRunner *python() const { return m_python; }
+    QVariantList pythonChecks() const { return m_pythonChecks; }
+    bool pythonChecksRunning() const { return m_pythonChecksRunning; }
     NodeRunner *node() const { return m_node; }
     // Раннер, чей вывод сейчас в панели: последний запущенный. QObject, а не
     // общий базовый класс: панель читает одинаковые свойства у обоих.
@@ -116,8 +124,13 @@ public:
     Q_INVOKABLE void runNodeFile();
     // Остановить то, что запущено: панель одна на оба раннера.
     Q_INVOKABLE void stopRun();
-    // Кандидаты в интерпретаторы: {path, version, source, exists}.
+    // Кандидаты в интерпретаторы: {path, version, source, exists, label, current}.
+    // Процессов не запускает: version берётся из уже готовой проверки.
     Q_INVOKABLE QVariantList pythonInterpreters() const;
+    // Начать проверку кандидатов в фоне: {path, version, pylsp, pyflakes, pytest}
+    // придут сигналом pythonChecksChanged. Повторный вызов на ходу ничего не
+    // делает: два счёта одного и того же только ссорились бы за результат.
+    Q_INVOKABLE void checkPythonInterpreters();
     Q_INVOKABLE QVariantMap pythonSettings() const;
     // Сохранить выбор интерпретатора и аргументы pytest; применяется сразу:
     // раннер и pylsp начинают работать с новым окружением.
@@ -196,6 +209,10 @@ public:
 
 signals:
     void activeDocumentChanged();
+    // Готов результат проверки интерпретаторов (или она началась:
+    // pythonChecksRunning). Страница «Python» берёт список отсюда, а не из
+    // возврата вызова — проверка длиннее кадра.
+    void pythonChecksChanged();
     void activeIndexChanged();
     void projectPathChanged();
     void tabsChanged();
@@ -286,6 +303,12 @@ private:
     FileTreeModel *m_fileTree = nullptr;
     // Python-инструменты: один процесс за раз, вывод — в нижнюю панель.
     PythonRunner *m_python = nullptr;
+    // Проверка интерпретаторов: свой пул на два потока (один кандидат — всё равно
+    // три-четыре процесса подряд). Глобальный пул QtConcurrent не берём: там
+    // могут считаться чужие задачи, и наоборот.
+    QThreadPool *m_pythonCheckPool = nullptr;
+    QVariantList m_pythonChecks;
+    bool m_pythonChecksRunning = false;
     // Node: тот же контракт, что у m_python, — вывод в ту же панель.
     NodeRunner *m_node = nullptr;
     QObject *m_activeRunner = nullptr;

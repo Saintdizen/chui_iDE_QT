@@ -14,12 +14,16 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QFileSystemWatcher>
+#include <QFutureWatcher>
 #include <QJsonDocument>
 #include <QProcess>
 #include <QRegularExpression>
 #include <QTextBlock>
 #include <QTextDocument>
+#include <QThreadPool>
 #include <QTimer>
+
+#include <QtConcurrent/QtConcurrentMap>
 
 // Сколько ждём ответ textDocument/formatting. У агента свой, короткий сторож
 // (ChatController::kFormatTimeoutMs): там правка уже на диске и выравнивание —
@@ -37,6 +41,12 @@ ApplicationController::ApplicationController(QObject *parent)
     // Пока ничего не запускали, панель «Вывод» показывает Python: она же и
     // раньше была его панелью, и подсказка в ней — про pytest и ruff.
     m_activeRunner = m_python;
+    // Проверка интерпретаторов — свой пул на два потока: каждый кандидат — это
+    // три-четыре процесса python, и в UI-потоке они держали бы весь лист
+    // настроек, а в глобальном пуле QtConcurrent ждали бы чужих задач.
+    m_pythonCheckPool = new QThreadPool(this);
+    m_pythonCheckPool->setMaxThreadCount(2);
+    m_pythonCheckPool->setObjectName(QStringLiteral("python-check"));
     // Файлы открытых вкладок: изменение снаружи (git checkout, генератор,
     // другой редактор) должно доехать до буфера, а не ждать переоткрытия.
     connect(m_fileWatcher, &QFileSystemWatcher::fileChanged, this,
@@ -1273,16 +1283,26 @@ QVariantList ApplicationController::pythonInterpreters() const
     QVariantList rows;
     const PythonSettings settings = PythonSettings::load();
     const QString current = pythonResolveInterpreter(settings, m_projectPath);
+    // Версию здесь не спрашиваем — это запуск процесса на кандидата, а список
+    // открывается сразу. Готовые версии берём из последней проверки
+    // (checkPythonInterpreters); до неё в подписи только источник и путь.
+    QHash<QString, QString> versions;
+    for (const QVariant &item : m_pythonChecks) {
+        const QVariantMap check = item.toMap();
+        versions.insert(check.value(QStringLiteral("path")).toString(),
+                        check.value(QStringLiteral("version")).toString());
+    }
     for (const PythonInterpreter &entry : ::pythonInterpreters(m_projectPath)) {
         QVariantMap row;
+        const QString version = versions.value(entry.path);
         row.insert(QStringLiteral("path"), entry.path);
-        row.insert(QStringLiteral("version"), entry.version);
+        row.insert(QStringLiteral("version"), version);
         row.insert(QStringLiteral("source"), entry.source);
         row.insert(QStringLiteral("exists"), entry.exists);
         // Подпись для списка: «3.12.3 · .venv проекта · /путь».
         QStringList parts;
-        if (!entry.version.isEmpty())
-            parts.append(entry.version);
+        if (!version.isEmpty())
+            parts.append(version);
         parts.append(entry.source);
         parts.append(entry.path);
         row.insert(QStringLiteral("label"), parts.join(QStringLiteral(" · ")));
@@ -1290,6 +1310,54 @@ QVariantList ApplicationController::pythonInterpreters() const
         rows.append(row);
     }
     return rows;
+}
+
+void ApplicationController::checkPythonInterpreters()
+{
+    // Два счёта одного и того же ссорились бы за результат: второй отменял бы
+    // первый, а его сигнал приходил бы уже на чужой список. Ждём текущий.
+    if (m_pythonChecksRunning)
+        return;
+
+    // Кого проверять: кандидатов проекта и PATH плюс выбранный вручную путь —
+    // его в списке может не быть, а узнать про него хочется тоже.
+    QStringList paths;
+    for (const PythonInterpreter &entry : ::pythonInterpreters(m_projectPath))
+        paths.append(entry.path);
+    const QString resolved = pythonResolveInterpreter(PythonSettings::load(), m_projectPath);
+    if (!resolved.isEmpty() && !paths.contains(resolved))
+        paths.append(resolved);
+    if (paths.isEmpty())
+        return;
+
+    m_pythonChecksRunning = true;
+    emit pythonChecksChanged();
+
+    auto *watcher = new QFutureWatcher<PythonInterpreterCheck>(this);
+    connect(watcher, &QFutureWatcher<PythonInterpreterCheck>::finished, this,
+            [this, watcher] {
+                const QFuture<PythonInterpreterCheck> future = watcher->future();
+                QVariantList rows;
+                for (int i = 0; i < future.resultCount(); ++i) {
+                    const PythonInterpreterCheck check = future.resultAt(i);
+                    QVariantMap row;
+                    row.insert(QStringLiteral("path"), check.path);
+                    row.insert(QStringLiteral("version"), check.version);
+                    row.insert(QStringLiteral("pylsp"), check.pylsp);
+                    row.insert(QStringLiteral("pyflakes"), check.pyflakes);
+                    row.insert(QStringLiteral("pytest"), check.pytest);
+                    rows.append(row);
+                }
+                m_pythonChecks = rows;
+                m_pythonChecksRunning = false;
+                watcher->deleteLater();
+                emit pythonChecksChanged();
+            });
+    // mapped, а не run: кандидаты не ждут друг друга, но пул держит два потока —
+    // десяток процессов python разом не нужен ни машине, ни человеку.
+    watcher->setFuture(
+        QtConcurrent::mapped(m_pythonCheckPool, paths,
+                             [](const QString &path) { return pythonCheckInterpreter(path); }));
 }
 
 QVariantMap ApplicationController::pythonSettings() const
