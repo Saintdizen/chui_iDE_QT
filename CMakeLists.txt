@@ -228,6 +228,8 @@ qt_add_executable(chui_ide
     src/editor/CodeEditorItem.cpp
     src/editor/CppHighlighter.h
     src/editor/CppHighlighter.cpp
+    src/editor/EditorSettings.h
+    src/editor/EditorSettings.cpp
     src/project/FileTreeModel.h
     src/project/FileTreeModel.cpp
     src/project/ProjectSearchModel.h
@@ -353,6 +355,7 @@ qt_add_qml_module(chui_ide
         qml/SettingsLspPage.qml
         qml/SettingsPythonPage.qml
         qml/SettingsAiPage.qml
+        qml/SettingsEditorPage.qml
         qml/RunPanel.qml
         qml/SessionInfoSheet.qml
         qml/PromptCard.qml

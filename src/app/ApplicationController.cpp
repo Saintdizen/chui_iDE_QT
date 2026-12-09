@@ -3,6 +3,7 @@
 #include "ai/ProjectIndex.h"
 #include "document/CodeDocument.h"
 #include "editor/CppHighlighter.h"
+#include "editor/EditorSettings.h"
 #include "lsp/LspManager.h"
 #include "lsp/LspSettings.h"
 #include "project/FileTreeModel.h"
@@ -1323,6 +1324,48 @@ bool ApplicationController::savePythonSettings(const QVariantMap &values)
 QString ApplicationController::pythonSettingsPath() const
 {
     return PythonSettings::filePath();
+}
+
+QVariantMap ApplicationController::editorSettings() const
+{
+    const EditorSettings settings = EditorSettings::load();
+    QVariantMap map;
+    map.insert(QStringLiteral("fontSize"), settings.fontSize);
+    map.insert(QStringLiteral("wrapLines"), settings.wrapLines);
+    map.insert(QStringLiteral("indentWidth"), settings.indentWidth);
+    map.insert(QStringLiteral("path"), EditorSettings::filePath());
+    return map;
+}
+
+bool ApplicationController::saveEditorSettings(const QVariantMap &values)
+{
+    // Загрузка-правка-запись, как у прочих настроек: незнакомые ключи черновика
+    // не затирают то, чего в окне нет.
+    EditorSettings settings = EditorSettings::load();
+    if (values.contains(QStringLiteral("fontSize")))
+        settings.fontSize = values.value(QStringLiteral("fontSize")).toInt();
+    if (values.contains(QStringLiteral("wrapLines")))
+        settings.wrapLines = values.value(QStringLiteral("wrapLines")).toBool();
+    if (values.contains(QStringLiteral("indentWidth")))
+        settings.indentWidth = values.value(QStringLiteral("indentWidth")).toInt();
+
+    QString error;
+    if (!settings.save(&error)) {
+        postStatus(error);
+        return false;
+    }
+    // Границы — в EditorSettings::save: из окна пришло уже обрезанное.
+    const EditorSettings saved = EditorSettings::load();
+    emit editorSettingsChanged();
+    postStatus(QStringLiteral("Редактор: шрифт %1 px, шаг %2")
+                   .arg(saved.fontSize)
+                   .arg(saved.indentWidth));
+    return true;
+}
+
+QString ApplicationController::editorSettingsPath() const
+{
+    return EditorSettings::filePath();
 }
 
 void ApplicationController::loadStartingProject()

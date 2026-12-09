@@ -25,10 +25,12 @@ AppDialog {
     property var controller: null
 
     // Разделы в порядке списка слева; key — им же раздел открывают снаружи.
+    // Порядок разделов — он же порядок страниц в StackLayout (currentIndex).
     readonly property var sections: [
         { key: "lsp", title: qsTr("Языковые серверы") },
         { key: "python", title: qsTr("Python") },
-        { key: "ai", title: qsTr("AI") }
+        { key: "ai", title: qsTr("AI") },
+        { key: "editor", title: qsTr("Редактор") }
     ]
     property int currentSection: 0
     // Раздел задан снаружи (openSection)? Обычное открытие («Настройки…»,
@@ -72,6 +74,7 @@ AppDialog {
         lspPage.reload()
         pythonPage.reload()
         aiPage.reload()
+        editorPage.reload()
     }
 
     // «Сохранить» пишет все разделы: у каждого свой файл, а лишний раз
@@ -80,6 +83,7 @@ AppDialog {
         lspPage.commit()
         pythonPage.commit()
         aiPage.commit()
+        editorPage.commit()
     }
 
     contentItem: RowLayout {
@@ -126,7 +130,7 @@ AppDialog {
                             anchors.fill: parent
                             radius: Theme.radius
                             color: sectionRow.current ? Theme.selection
-                                 : sectionRow.hovered ? Theme.control : "transparent"
+                                                      : sectionRow.hovered ? Theme.control : "transparent"
                         }
 
                         Text {
@@ -187,6 +191,12 @@ AppDialog {
             SettingsAiPage {
                 id: aiPage
                 objectName: "settingsAiPage"
+            }
+
+            SettingsEditorPage {
+                id: editorPage
+                objectName: "settingsEditorPage"
+                controller: dialog.controller
             }
         }
     }

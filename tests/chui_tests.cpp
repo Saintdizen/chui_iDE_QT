@@ -29,6 +29,7 @@
 #include "ast/AstTokens.h"
 #include "document/CodeDocument.h"
 #include "editor/CodeEditorItem.h"
+#include "editor/EditorSettings.h"
 #include "editor/CppHighlighter.h"
 #include "lsp/DiagnosticsModel.h"
 #include "lsp/LspClient.h"
@@ -68,6 +69,7 @@
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QProcess>
+#include <QSettings>
 #include <QSignalSpy>
 #include <QStandardPaths>
 #include <QTextBlock>
@@ -13894,6 +13896,80 @@ void TestCodeEditor::tabStopFollowsIndentWidth()
              qPrintable(QStringLiteral("шаг 8: таб %1 вместо %2").arg(eight).arg(four * 2)));
 }
 
+// editor.ini: умолчания, запись-чтение и границы. Путь подменяется
+// CHUI_EDITOR_INI — боевой файл разработчика тесты не трогают.
+class TestEditorSettings : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void defaultsWithoutFile();
+    void roundTripAndBounds();
+};
+
+void TestEditorSettings::defaultsWithoutFile()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    // Прежнее значение возвращаем: в main он выставлен на весь прогон, и
+    // стереть его значило бы пустить следующие тесты в боевой editor.ini.
+    const QByteArray savedIni = qgetenv("CHUI_EDITOR_INI");
+    qputenv("CHUI_EDITOR_INI", QFile::encodeName(dir.path() + "/editor.ini"));
+    const EditorSettings settings = EditorSettings::load();
+    // Умолчания — те же, что были зашиты в QML до появления раздела.
+    QCOMPARE(settings.fontSize, 13);
+    QCOMPARE(settings.wrapLines, false);
+    QCOMPARE(settings.indentWidth, 4);
+    qputenv("CHUI_EDITOR_INI", savedIni);
+}
+
+void TestEditorSettings::roundTripAndBounds()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QByteArray savedIni = qgetenv("CHUI_EDITOR_INI");
+    qputenv("CHUI_EDITOR_INI", QFile::encodeName(dir.path() + "/editor.ini"));
+
+    EditorSettings settings;
+    settings.fontSize = 17;
+    settings.wrapLines = true;
+    settings.indentWidth = 2;
+    QString error;
+    QVERIFY2(settings.save(&error), qPrintable(error));
+    const EditorSettings loaded = EditorSettings::load();
+    QCOMPARE(loaded.fontSize, 17);
+    QCOMPARE(loaded.wrapLines, true);
+    QCOMPARE(loaded.indentWidth, 2);
+
+    // Из файла может прийти что угодно (правили руками) — значения зажимаются:
+    // иначе шрифт в 1 px или шаг в 40 развалили бы раскладку редактора.
+    // Пишем через QSettings, а не байтами: тот кэширует разобранный файл и
+    // подмену «снаружи» в том же процессе не заметит, а боевой сценарий —
+    // именно правка значения, а не mtime.
+    {
+        QSettings ini(EditorSettings::filePath(), QSettings::IniFormat);
+        ini.beginGroup(QStringLiteral("editor"));
+        ini.setValue(QStringLiteral("fontSize"), 1);
+        ini.setValue(QStringLiteral("indentWidth"), 40);
+        ini.setValue(QStringLiteral("wrapLines"), true);
+        ini.endGroup();
+        ini.sync();
+    }
+    const EditorSettings clamped = EditorSettings::load();
+    QCOMPARE(clamped.fontSize, EditorSettings::kMinFontSize);
+    QCOMPARE(clamped.indentWidth, EditorSettings::kMaxIndent);
+
+    // Запись зажимает тоже: файл пишут не только из окна настроек.
+    EditorSettings wild;
+    wild.fontSize = 100;
+    wild.indentWidth = 0;
+    QVERIFY(wild.save());
+    const EditorSettings saved = EditorSettings::load();
+    QCOMPARE(saved.fontSize, EditorSettings::kMaxFontSize);
+    QCOMPARE(saved.indentWidth, EditorSettings::kMinIndent);
+    qputenv("CHUI_EDITOR_INI", savedIni);
+}
+
 // Python-инструменты: откуда берётся интерпретатор и что в выводе pytest
 // считается упавшим тестом. Оба — без запуска pytest и без окна.
 class TestPython : public QObject
@@ -14219,7 +14295,7 @@ void TestSettingsDialog::opensOnRequestedSection()
 {
     SettingsWindow window;
     QVERIFY(window.open());
-    QCOMPARE(window.sections.size(), 3);
+    QCOMPARE(window.sections.size(), 4);
     QCOMPARE(window.currentKey(), QStringLiteral("lsp"));
 
     // Хуки снимков зовут именно так: openSection(key) — и нужный раздел виден
@@ -14228,6 +14304,9 @@ void TestSettingsDialog::opensOnRequestedSection()
     QCOMPARE(window.currentKey(), QStringLiteral("ai"));
     QVERIFY(window.openSection(QStringLiteral("python")));
     QCOMPARE(window.currentKey(), QStringLiteral("python"));
+    // Четвёртый раздел — «Редактор»: шрифт, перенос строк и шаг отступа.
+    QVERIFY(window.openSection(QStringLiteral("editor")));
+    QCOMPARE(window.currentKey(), QStringLiteral("editor"));
     QVERIFY(window.openSection(QStringLiteral("нет-такого")));
     QCOMPARE(window.currentKey(), QStringLiteral("lsp"));
 }
@@ -14262,13 +14341,15 @@ void TestSettingsDialog::keyboardWalksSections()
     QTest::keyClick(&window.window, Qt::Key_Down);
     QCOMPARE(window.currentKey(), QStringLiteral("ai"));
     QTest::keyClick(&window.window, Qt::Key_Down);
-    QCOMPARE(window.currentKey(), QStringLiteral("ai"));
+    QCOMPARE(window.currentKey(), QStringLiteral("editor"));
+    QTest::keyClick(&window.window, Qt::Key_Down);
+    QCOMPARE(window.currentKey(), QStringLiteral("editor"));
     QTest::keyClick(&window.window, Qt::Key_Up);
-    QCOMPARE(window.currentKey(), QStringLiteral("python"));
-    QTest::keyClick(&window.window, Qt::Key_Tab);
     QCOMPARE(window.currentKey(), QStringLiteral("ai"));
     QTest::keyClick(&window.window, Qt::Key_Backtab);
     QCOMPARE(window.currentKey(), QStringLiteral("python"));
+    QTest::keyClick(&window.window, Qt::Key_Tab);
+    QCOMPARE(window.currentKey(), QStringLiteral("ai"));
 }
 
 int main(int argc, char **argv)
@@ -14289,6 +14370,12 @@ int main(int argc, char **argv)
     QTemporaryDir historyDir;
     Q_ASSERT(historyDir.isValid());
     qputenv("CHUI_HISTORY_DIR", QFile::encodeName(historyDir.path()));
+    // Настройки редактора (editor.ini) — тоже во временный файл на весь прогон:
+    // без этого тесты форматирования читали бы боевой editor.ini разработчика
+    // и отступ в них зависел бы от его настройки шага.
+    QTemporaryDir editorIniDir;
+    Q_ASSERT(editorIniDir.isValid());
+    qputenv("CHUI_EDITOR_INI", QFile::encodeName(editorIniDir.filePath(QStringLiteral("editor.ini"))));
 
     int failed = 0;
     {
@@ -14434,6 +14521,10 @@ int main(int argc, char **argv)
     {
         TestCodeEditor codeEditor;
         failed += QTest::qExec(&codeEditor, argc, argv);
+    }
+    {
+        TestEditorSettings editorSettings;
+        failed += QTest::qExec(&editorSettings, argc, argv);
     }
     {
         TestPython python;

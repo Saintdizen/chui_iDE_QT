@@ -1,5 +1,7 @@
 #include "lsp/LspClient.h"
 
+#include "editor/EditorSettings.h"
+
 #include <QCoreApplication>
 #include <QFileInfo>
 #include <QJsonArray>
@@ -1319,10 +1321,13 @@ void LspClient::requestRangeFormatting(const QString &path, int startLine, int s
     QJsonObject range;
     range.insert(QStringLiteral("start"), start);
     range.insert(QStringLiteral("end"), end);
-    // options обязательны по протоколу; отступ — четыре пробела, как у
-    // редактора (QML indentSelection) и всего проекта.
+    // options обязательны по протоколу; отступ — тот же, что у редактора
+    // (editor.ini, раздел «Редактор»): иначе после форматирования файл вставал
+    // бы по чужому шагу и разъезжался с тем, что видно на экране. Значение
+    // читается на каждый запрос, а не кэшируется: настройку могли поменять
+    // только что.
     QJsonObject options;
-    options.insert(QStringLiteral("tabSize"), 4);
+    options.insert(QStringLiteral("tabSize"), EditorSettings::load().indentWidth);
     options.insert(QStringLiteral("insertSpaces"), true);
     QJsonObject params;
     params.insert(QStringLiteral("textDocument"), textDocument);
@@ -1345,7 +1350,7 @@ void LspClient::requestFormatting(const QString &path)
     textDocument.insert(QStringLiteral("uri"), QUrl::fromLocalFile(path).toString());
     // options обязательны по протоколу; те же, что у диапазонного запроса.
     QJsonObject options;
-    options.insert(QStringLiteral("tabSize"), 4);
+    options.insert(QStringLiteral("tabSize"), EditorSettings::load().indentWidth);
     options.insert(QStringLiteral("insertSpaces"), true);
     QJsonObject params;
     params.insert(QStringLiteral("textDocument"), textDocument);

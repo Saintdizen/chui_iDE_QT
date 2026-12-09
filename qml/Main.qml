@@ -64,6 +64,21 @@ ApplicationWindow {
 
     readonly property var ctrl: controller
 
+    // Настройки редактора (editor.ini) раскладываются по Theme — оттуда их
+    // берёт CodeEditorView (размер шрифта, перенос строк, шаг отступа).
+    // Контроллер будит editorSettingsChanged после сохранения в окне настроек,
+    // поэтому редактор меняется сразу, без перезапуска.
+    function applyEditorSettings() {
+        if (!root.ctrl)
+            return
+        const settings = root.ctrl.editorSettings()
+        Theme.editorFontSize = settings.fontSize
+        Theme.editorWrapLines = settings.wrapLines
+        Theme.editorIndentWidth = settings.indentWidth
+    }
+
+    Component.onCompleted: applyEditorSettings()
+
     function toggleMaximize() {
         if (root.visibility === Window.Maximized)
             root.showNormal();
@@ -294,11 +309,11 @@ ApplicationWindow {
                     width: parent.width
                     // header — заголовок группы меню, sep — разделитель
                     height: menuRow.modelData.sep ? 9
-                                                 : (menuRow.modelData.header ? 24 : 28)
+                                                  : (menuRow.modelData.header ? 24 : 28)
                     Rectangle {
                         visible: !!menuRow.modelData.sep
                         anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter
-                                  leftMargin: 2; rightMargin: 2 }
+                            leftMargin: 2; rightMargin: 2 }
                         height: 1
                         color: Theme.border
                     }
@@ -344,12 +359,12 @@ ApplicationWindow {
                             onTapped: {
                                 menuPopup.close();
                                 switch (menuRow.modelData.a) {
-                                case "new":      if (root.ctrl) root.ctrl.newUntitled(); break;
-                                case "save":     root.saveActive(); break;
-                                case "saveAs":   saveDialog.open(); break;
-                                case "quit":     root.requestQuit(); break;
+                                case "new": if (root.ctrl) root.ctrl.newUntitled(); break;
+                                case "save": root.saveActive(); break;
+                                case "saveAs": saveDialog.open(); break;
+                                case "quit": root.requestQuit(); break;
                                 case "maximize": root.toggleMaximize(); break;
-                                case "chat":     root.chatVisible = !root.chatVisible; break;
+                                case "chat": root.chatVisible = !root.chatVisible; break;
                                 case "terminal": root.toggleTerminal(); break;
                                 case "projectSearch": root.toggleProjectSearch(); break;
                                 case "problems": root.toggleProblems(); break;
@@ -361,7 +376,7 @@ ApplicationWindow {
                                 case "runNodeFile": root.runNodeFile(); break;
                                 case "stopRun": root.stopRun(); break;
                                 case "settings": settingsDialog.open(); break;
-                                case "aiClear":    chatIsland.clearChat(); break;
+                                case "aiClear": chatIsland.clearChat(); break;
                                 }
                             }
                         }
@@ -1048,6 +1063,12 @@ ApplicationWindow {
 
     Connections {
         target: root.ctrl
+        // Сохранили раздел «Редактор» — применяем сразу: файл уже прочитан
+        // контроллером, здесь только раскладка по Theme.
+        function onEditorSettingsChanged() {
+            root.applyEditorSettings()
+        }
+
         // Языковой сервер ответил, куда ведёт имя под кареткой (F12/Ctrl+клик).
         // Строка в LSP считается с нуля, gotoLine — с единицы.
         function onDefinitionTarget(path, line) {

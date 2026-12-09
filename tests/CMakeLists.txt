@@ -58,6 +58,8 @@ add_executable(chui_tests
     # таба при рисовании. Раньше «4» стояло четырьмя копиями, а таб в файле
     # рисовался шириной Qt по умолчанию — проверяется без окна.
     ${CMAKE_SOURCE_DIR}/src/editor/CodeEditorItem.cpp
+    # editor.ini: загрузка и запись с границами — через CHUI_EDITOR_INI, без окна.
+    ${CMAKE_SOURCE_DIR}/src/editor/EditorSettings.cpp
     ${CMAKE_SOURCE_DIR}/src/ai/PromptOptions.cpp
     # Схема инструментов и правила к ней: цена в токенах замеряется тестом.
     ${CMAKE_SOURCE_DIR}/src/ai/ToolSchema.cpp
@@ -137,6 +139,8 @@ set(CHUI_TEST_QML_FILES
     ${CMAKE_SOURCE_DIR}/qml/SettingsLspPage.qml
     ${CMAKE_SOURCE_DIR}/qml/SettingsPythonPage.qml
     ${CMAKE_SOURCE_DIR}/qml/SettingsAiPage.qml
+    # Раздел «Редактор»: шаг отступа, шрифт и перенос — четвёртый лист окна.
+    ${CMAKE_SOURCE_DIR}/qml/SettingsEditorPage.qml
     # Панель «Проблемы»: быстрые правки к строке (TestDiagnostics). Корень
     # панели — Island, без него модуль в тесте не соберётся.
     ${CMAKE_SOURCE_DIR}/qml/Island.qml

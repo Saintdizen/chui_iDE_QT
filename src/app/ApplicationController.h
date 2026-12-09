@@ -124,6 +124,15 @@ public:
     Q_INVOKABLE bool savePythonSettings(const QVariantMap &values);
     Q_INVOKABLE QString pythonSettingsPath() const;
 
+    // --- Редактор: шрифт, перенос строк, ширина шага (editor.ini) ---
+    // Читает раздел «Редактор» окна настроек; saveEditorSettings пишет файл
+    // и будит сигнал editorSettingsChanged — Main применяет значения к Theme,
+    // а оттуда их берёт CodeEditorView. Настройки не в Theme, а в своём файле:
+    // Theme — константы всего окна, и чат от размера шрифта редактора не зависит.
+    Q_INVOKABLE QVariantMap editorSettings() const;
+    Q_INVOKABLE bool saveEditorSettings(const QVariantMap &values);
+    Q_INVOKABLE QString editorSettingsPath() const;
+
     // Вопросы к языковому серверу про место в активном документе.
     // position — смещение в QTextDocument (то же, что cursorPosition в TextEdit);
     // перевод в LSP-координаты (строка и колонка с нуля) — здесь, потому что
@@ -216,6 +225,9 @@ signals:
     void activeRunnerChanged();
     // Пришёл список быстрых правок (или причина, по которой его нет).
     void codeActionsChanged();
+    // editor.ini сохранён: Main перечитывает значения и раскладывает их по Theme
+    // (шрифт, перенос, шаг отступа) — редактор меняется без перезапуска.
+    void editorSettingsChanged();
 
 private:
     int indexOf(CodeDocument *doc) const;

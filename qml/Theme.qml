@@ -138,6 +138,14 @@ QtObject {
     readonly property int islandGap: 6
     readonly property int spacing: 8
     readonly property int fontSize: 13
+    // Редактор кода: размер шрифта, перенос строк и ширина шага отступа. Это
+    // единственные свойства темы, которые не константы: их пишет Main из
+    // editor.ini (раздел «Редактор» окна настроек), а читает CodeEditorView.
+    // Отдельно от fontSize намеренно — чат и панели не должны менять размер
+    // вместе с редактором. Значения по умолчанию — те, что были зашиты в QML.
+    property int editorFontSize: fontSize
+    property bool editorWrapLines: false
+    property int editorIndentWidth: 4
     // Высота строки дерева проекта — настройка проводника.
     readonly property int treeRowHeight: 24
     // Высота шапки островка: она же высота полосы табов. Одно значение на

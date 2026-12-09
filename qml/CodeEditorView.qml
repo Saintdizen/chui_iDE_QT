@@ -538,7 +538,10 @@ CodeEditorItem {
     }
 
     // ── Редактирование ──────────────────────────────────────────────────
-    // Табуляция: при выделении — по строкам, без выделения — четыре пробела.
+    // Шаг отступа идёт из настроек редактора: он же ширина таба (см. ниже).
+    indentWidth: Theme.editorIndentWidth
+
+    // Табуляция: при выделении — по строкам, без выделения — шаг отступа.
     // Шаг отступа — строкой из свойства indentWidth (C++): одна ширина на
     // Enter, на сдвиг выделения и на рисование таба (tabStopDistance).
     // Раньше «4» стояло здесь четырьмя копиями, а таб в файле рисовался
@@ -723,13 +726,15 @@ CodeEditorItem {
             selectionColor: Theme.accent
             selectedTextColor: Theme.surface
             font.family: Theme.monoFont
-            font.pixelSize: Theme.fontSize
+            // Размер и перенос — из настроек редактора (editor.ini); остальное
+            // окно живёт на Theme.fontSize и от этого не меняется.
+            font.pixelSize: Theme.editorFontSize
             // Ширина таба — в шагах отступа (indentPixels считает C++ по шрифту
             // редактора), а не по умолчанию Qt: иначе строка, отступленная
             // табами (чужой файл), встаёт не по той колонке, что в .clang-format
             // и в счётчике колонки статусбара.
             tabStopDistance: root.indentPixels
-            wrapMode: TextEdit.NoWrap
+            wrapMode: Theme.editorWrapLines ? TextEdit.Wrap : TextEdit.NoWrap
             persistentSelection: true
             focus: true
 

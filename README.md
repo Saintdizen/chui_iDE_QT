@@ -291,10 +291,22 @@ CHUI_DEBUG_DUMP=1 ./build/chui_ide src/main.cpp
   «Очистить переписку» — в гамбургер-меню («AI»), настройки — в общем окне (ниже).
 - Настройки — одно модальное окно «Настройки…» (`Ctrl+,` или гамбургер-меню,
   `qml/SettingsDialog.qml`): слева разделы «Языковые серверы», «Python», «AI»,
-  справа страница выбранного (`SettingsLspPage`/`SettingsPythonPage`/
-  `SettingsAiPage`). Правки живут в черновиках и уходят в `lsp.ini`/`python.ini`/
-  `ai.ini` только по кнопке «Сохранить» окна; битый JSON в `initializationOptions`
-  сохранять не даёт (у раздела в списке появляется пометка `!`).
+  «Редактор», справа страница выбранного (`SettingsLspPage`/`SettingsPythonPage`/
+  `SettingsAiPage`/`SettingsEditorPage`). Правки живут в черновиках и уходят
+  в `lsp.ini`/`python.ini`/`ai.ini`/`editor.ini` только по кнопке «Сохранить»
+  окна; битый JSON в `initializationOptions` сохранять не даёт (у раздела
+  в списке появляется пометка `!`).
+  Раздел «Редактор» — размер шрифта кнопками A−/A+ (9…32 px), перенос длинных
+  строк и ширина шага отступа (1…8, по умолчанию 4 — `TabWidth` из
+  `.clang-format`). Тот же шаг уходит в `options.tabSize` запросов
+  форматирования `LspClient` — отступ после clang-format совпадает с тем,
+  что видно в редакторе. Значения лежат в `editor.ini` (`CHUI_EDITOR_INI` подменяет
+  путь) и живут отдельно от `Theme.fontSize`: чат, панели и статусбар свой
+  размер не меняют. Находятся они в `Theme.editorFontSize`/`editorWrapLines`/
+  `editorIndentWidth` — туда их раскладывает `Main.qml` при старте и по сигналу
+  `editorSettingsChanged`, поэтому сохранение меняет редактор сразу; границы
+  зажимает `EditorSettings` (и при чтении файла тоже — правка руками не
+  развалит раскладку), проверяет `TestEditorSettings`.
 - Терминал внизу окна (Ctrl+` или меню «Вид» → «Терминал»): свой VT-эмулятор
   с 256 цветами и scrollback, псевдотерминал на POSIX и ConPTY на Windows.
   Несколько сессий вкладками (Ctrl+Shift+T — новая, Ctrl+PageUp/PageDown —
@@ -1417,8 +1429,9 @@ method`. Клиент согласие объявляет — и на висяч
 а чужим разделам (clangd, pylsp, qmlls) по-прежнему `null`.
 
 Форматирование всего файла — команда «Форматировать файл» (меню «Правка»,
-Shift+Alt+F): `textDocument/formatting` с теми же `options` (четыре пробела), что
-у диапазонного запроса, а ответ — те же `TextEdit`, так что путь разбора и
+Shift+Alt+F): `textDocument/formatting` с теми же `options`, что
+у диапазонного запроса, а `tabSize` в них — из `editor.ini`
+(`EditorSettings::indentWidth`, по умолчанию четыре), а ответ — те же `TextEdit`, так что путь разбора и
 записи один. Признак — отдельный (`documentFormattingProvider`): сервер вправе
 уметь диапазон и не уметь файл целиком. Правки пишутся тем же
 `FileTools::applyServerEdits`, что у `edit_file` и быстрых правок, открытая
