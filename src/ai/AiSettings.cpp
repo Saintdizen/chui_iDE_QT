@@ -11,6 +11,21 @@
 #include <sys/stat.h>
 #endif
 
+namespace {
+
+// Файл с ключом API — только для владельца. На Windows права закрывает сам
+// профиль пользователя, там этот вызов ничего не делает.
+void closeFromOthers(const QString &path)
+{
+#ifndef Q_OS_WIN
+    ::chmod(QFile::encodeName(path).constData(), S_IRUSR | S_IWUSR);
+#else
+    Q_UNUSED(path);
+#endif
+}
+
+} // namespace
+
 QString AiSettings::filePath()
 {
     // CHUI_AI_INI — отдельный файл настроек: смоук-тесты и портативный запуск
@@ -27,7 +42,7 @@ AiSettings AiSettings::load()
 {
     AiSettings settings = fromEnvironment();
 
-        const QString path = filePath();
+    const QString path = filePath();
     if (!QFile::exists(path))
         return settings;
 
@@ -69,8 +84,14 @@ AiSettings AiSettings::load()
 
 void AiSettings::save() const
 {
-        const QString path = filePath();
+    const QString path = filePath();
     QDir().mkpath(QFileInfo(path).absolutePath());
+
+    // Ключ доступа — секрет: чужим читать файл незачем. Права ставим и до, и
+    // после записи: QSettings пишет новый файл по umask (миг, когда он 0644
+    // с ключом внутри), а после sync() права надо вернуть, если файл
+    // пересоздался. Существующий файл закрываем сразу — окна чтения нет вовсе.
+    closeFromOthers(path);
 
     QSettings ini(path, QSettings::IniFormat);
     ini.beginGroup(QStringLiteral("ai"));
@@ -92,10 +113,7 @@ void AiSettings::save() const
     ini.endGroup();
     ini.sync();
 
-#ifndef Q_OS_WIN
-    // Ключ доступа — секрет: чужим читать файл незачем.
-    ::chmod(QFile::encodeName(path).constData(), S_IRUSR | S_IWUSR);
-#endif
+    closeFromOthers(path);
 }
 
 AiSettings AiSettings::fromEnvironment()

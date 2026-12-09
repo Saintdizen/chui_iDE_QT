@@ -105,6 +105,21 @@ QString sha1Hex(const QByteArray &bytes)
     return QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha1).toHex());
 }
 
+// Права на каталог и файл сессии. В буфере лежат скриншоты, а общий TMPDIR
+// (/tmp с umask 022) делает их читаемыми любому локальному пользователю:
+// каталог — 0700, файл — 0600. На системах, где так не задаётся (Windows),
+// вызов ничего не портит: там QFile::setPermissions трогает только «только
+// чтение», а каталог сессии и так лежит в профиле пользователя.
+void keepPrivate(const QString &path, bool directory)
+{
+    if (path.isEmpty())
+        return;
+    const QFileDevice::Permissions owner =
+        directory ? QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner
+                  : QFileDevice::ReadOwner | QFileDevice::WriteOwner;
+    QFile::setPermissions(path, owner);
+}
+
 // Жив ли процесс: каталоги сессий убираем по pid из имени. Для чужой ОС
 // (или если pid не читается) считаем сессию мёртвой — потеряется максимум
 // временный PNG, зато каталог не будет расти годами.
@@ -195,10 +210,24 @@ ClipboardHelper::~ClipboardHelper()
 
 QString ClipboardHelper::baseDir() const
 {
+    // Каталог — в TMPDIR (там же, где был): рядом с ним живёт уборка сессий,
+    // и смена места сломала бы совместимость с прежними запусками. Безопасность
+    // держится не на имени, а на правах и владельце: себе — 0700 на каталог и
+    // 0600 на файл, а чужой каталог с тем же именем в общем /tmp не берём
+    // вовсе — иначе скриншоты лежали бы в чужом дереве.
     const QString base = QStandardPaths::writableLocation(QStandardPaths::TempLocation);
     if (base.isEmpty())
         return QString();
-    return base + QLatin1Char('/') + QString::fromLatin1(kBaseDirName);
+    const QString folder = base + QLatin1Char('/') + QString::fromLatin1(kBaseDirName);
+#ifdef Q_OS_UNIX
+    // Каталог уже есть — проверяем, что он наш: чужой каталог с тем же именем
+    // в общем /tmp сделал бы скриншоты читаемыми для его владельца, а наши
+    // 0700 на него всё равно не встанут.
+    const QFileInfo info(folder);
+    if (info.exists() && info.ownerId() != ::geteuid())
+        return QString();
+#endif
+    return folder;
 }
 
 QVariantMap ClipboardHelper::attachmentForFile(const QString &path, QString *error) const
@@ -345,6 +374,10 @@ QVariantMap ClipboardHelper::storeImage(const QImage &image, const QString &name
             *error = QStringLiteral("не удалось создать каталог для картинки");
         return QVariantMap();
     }
+    // Скриншот — это содержимое экрана: закрываем его до записи, а не после
+    // (файл, созданный с правами по umask, успели бы прочитать).
+    keepPrivate(QFileInfo(dir).absolutePath(), true);
+    keepPrivate(dir, true);
 
     const QString fileName = QStringLiteral("paste-%1.png").arg(hash.left(12));
     const QString path = QDir(dir).filePath(fileName);
@@ -356,6 +389,7 @@ QVariantMap ClipboardHelper::storeImage(const QImage &image, const QString &name
             return QVariantMap();
         }
         file.close();
+        keepPrivate(path, false);
     }
     if (!m_tempFiles.contains(path))
         m_tempFiles.append(path);

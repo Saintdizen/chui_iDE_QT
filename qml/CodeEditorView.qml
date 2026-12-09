@@ -405,7 +405,8 @@ CodeEditorItem {
         setSelection(hit.start, hit.start)
         insertPlainText(replacement)
         // Сдвиг длин меняет все последующие позиции — пересчитываем заново,
-        // а не правим список вручную.
+        // а не правим список вручную. Здесь без паузы: список нужен сразу.
+        searchTimer.stop()
         searchChanged()
         if (findHits.length > 0) {
             findCurrent = Math.min(findCurrent, findHits.length - 1)
@@ -426,12 +427,12 @@ CodeEditorItem {
             insertPlainText(replacement)
         }
         endUndoBlock()
+        searchTimer.stop()
         searchChanged()
     }
 
-    // Подсветку рисует C++ (ExtraSelection): у TextEdit нет своего слоя
-    // подсветки, не ломающего выделение. QML только присылает C++ строку и
-    // просит пересчитать список вхождений.
+    // Подсветку кладёт C++ форматом символов (ExtraSelection у QTextDocument
+    // нет): QML только присылает строку и просит пересчитать список вхождений.
     function searchChanged() {
         // Подсветка меняет форматы документа, а TextEdit отвечает на это
         // textChanged — без флага searchChanged вызывал бы сам себя.
@@ -440,8 +441,8 @@ CodeEditorItem {
         inSearch = true
         findHits = findNeedle.length > 0 ? searchAll(findNeedle) : []
         findCurrent = findHits.length > 0 ? Math.min(Math.max(findCurrent, 0), findHits.length - 1) : -1
-        // Пустой запрос без подсветки — нечего снимать: clearHighlights()
-        // перебирает весь документ, а onTextChanged зовёт нас на каждый символ.
+        // Пустой запрос без подсветки — нечего снимать: вызов clearHighlights()
+        // на каждый символ текста был бы лишним.
         if (findNeedle.length > 0 || highlightsActive) {
             highlightMatches(findNeedle, findHits, findCurrent)
             highlightsActive = findNeedle.length > 0
@@ -453,6 +454,16 @@ CodeEditorItem {
     // логики wrap-around и case-sensitivity.
     function searchAll(needle) {
         return needle.length > 0 ? findMatches(needle) : []
+    }
+
+    // Enter/F3 не должны ждать паузы searchTimer: если пересчёт придержан,
+    // считаем вхождения сейчас — иначе первое нажатие после набора уходило бы в
+    // пустой список и выглядело как «ничего не найдено».
+    function flushSearch() {
+        if (!searchTimer.running)
+            return
+        searchTimer.stop()
+        searchChanged()
     }
 
     function syncSelection() {
@@ -470,6 +481,8 @@ CodeEditorItem {
 
     function closeFind() {
         findPanelOpened = false
+        // Придержанный пересчёт не должен ожить уже после закрытия панели.
+        searchTimer.stop()
         findNeedle = ""
         findHits = []
         findCurrent = -1
@@ -485,6 +498,8 @@ CodeEditorItem {
     }
 
     function findNext() {
+        if (findNeedle.length > 0)
+            flushSearch()
         if (findHits.length === 0) {
             // Панель закрыта, а F3 всё равно нажали — открываем и ищем.
             if (findNeedle.length === 0)
@@ -496,6 +511,8 @@ CodeEditorItem {
     }
 
     function findPrev() {
+        if (findNeedle.length > 0)
+            flushSearch()
         if (findHits.length === 0)
             return
         findCurrent = (findCurrent - 1 + findHits.length) % findHits.length
@@ -915,7 +932,7 @@ CodeEditorItem {
 
             // Показ «3 из 17» и подсветка вхождений — в CodeEditorView.search*.
             // Здесь только перевод курсора к началу найденного и обновление
-            // счётчика: саму подсветку кладёт C++ через ExtraSelection.
+            // счётчика: саму подсветку кладёт C++ форматом символов.
             onTextChanged: {
                 // Подсказка наведения относится к прежнему тексту — после
                 // правки её место уже не то.
@@ -923,7 +940,10 @@ CodeEditorItem {
                 // Подсказки в коде тоже посчитаны по прежнему тексту.
                 root.inlayHints = []
                 inlayTimer.restart()
-                root.searchChanged()
+                // Вхождения пересчитываются с паузой: проход по всему файлу
+                // на каждый символ — лишняя работа (см. searchTimer).
+                if (root.findNeedle.length > 0 || root.highlightsActive)
+                    searchTimer.restart()
                 root.textChangedForCompletion()
                 root.textChangedForSignature()
             }
@@ -1015,6 +1035,16 @@ CodeEditorItem {
         id: inlayTimer
         interval: 350
         onTriggered: root.requestInlayHintsNow()
+    }
+
+    // Пауза перед пересчётом вхождений поиска: searchChanged() зовётся и на
+    // каждый символ набора в поле, и на каждую правку документа, а стоит он
+    // прохода по файлу и подсветки (до 2000 мест). Панель поиска по проекту
+    // держит ту же паузу.
+    Timer {
+        id: searchTimer
+        interval: 160
+        onTriggered: root.searchChanged()
     }
 
     // Начальный запрос: файл мог быть открыт уже после того, как сервер
@@ -1288,10 +1318,13 @@ CodeEditorItem {
             ContextMenu.menu: AppTextContextMenu { editor: findField }
 
             // Набор в поле перезапускает поиск: подсветка идёт за кареткой.
+            // С паузой: пересчёт вхождений — проход по файлу плюс подсветка до
+            // 2000 мест, и на каждый символ это лишняя работа (см. searchTimer).
             onTextChanged: {
                 root.findNeedle = text
                 root.findCurrent = -1
-                root.searchChanged()
+                if (root.findPanelOpened)
+                    searchTimer.restart()
             }
 
             Keys.onPressed: (event) => {

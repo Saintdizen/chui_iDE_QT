@@ -54,6 +54,25 @@ QString effortResetNote()
                           "включите думающую: «reason»/«think» в имени или поддержка "
                           "reasoning у провайдера.");
 }
+// Ключ уходит в заголовке Authorization, и вопрос — телом запроса. По открытому
+// http к удалённому хосту и то, и другое видно любому в сети; локальный сервер
+// (ollama, llama.cpp) — обычное дело, и предупреждения он не заслуживает.
+// Заметка для человека, а не запрет: поставить https за прокси — его выбор.
+QString plainHttpNote(const AiSettings &settings)
+{
+    if (settings.apiKey.isEmpty())
+        return QString();
+    const QUrl url(settings.baseUrl);
+    if (!url.scheme().isEmpty()
+        && url.scheme().compare(QLatin1String("https"), Qt::CaseInsensitive) != 0)
+        return QString();
+    if (url.host().isEmpty() || WebTools::isLocalHost(url.host()))
+        return QString();
+    return QStringLiteral("ключ и вопросы идут по открытому http на %1 — в этой сети их видно. "
+                          "Для удалённой базы нужен https.")
+        .arg(url.host());
+}
+
 constexpr int kHistoryLimit = 20;
 // Сжатие контекста (см. ChatController::compactContext). Сводка — не ответ
 // человеку: 800 токенов хватает на «что просили, что читали, что правили,
@@ -385,6 +404,9 @@ ChatController::ChatController(QObject *parent)
         if (QFile::exists(AiSettings::filePath()))
             m_settings.save();
     }
+    if (const QString insecure = plainHttpNote(m_settings); !insecure.isEmpty())
+        m_settingsNote =
+            m_settingsNote.isEmpty() ? insecure : m_settingsNote + QLatin1Char('\n') + insecure;
     // Окно контекста — из таблицы провайдеров (ContextBudget) до первого
     // ответа /models: по нему считается и процент в окне «Информация о сессии»,
     // и порог автосжатия. Серверное окно перекроет таблицу, когда придёт.
@@ -908,11 +930,14 @@ void ChatController::applySettings(const QString &apiKey, const QString &baseUrl
     emit settingsChanged();
     emit contextChanged();
     setStatus(defaultStatus());
-    setSettingsNote(effortReset
-                        ? effortResetNote()
-                        : (m_settings.isCustomBase() || !m_settings.apiKey.isEmpty()
-                               ? QStringLiteral("сохранено в %1").arg(AiSettings::filePath())
-                               : QStringLiteral("ключ пуст: чат будет просить настройки")));
+    QString note = effortReset
+                       ? effortResetNote()
+                       : (m_settings.isCustomBase() || !m_settings.apiKey.isEmpty()
+                              ? QStringLiteral("сохранено в %1").arg(AiSettings::filePath())
+                              : QStringLiteral("ключ пуст: чат будет просить настройки"));
+    if (const QString insecure = plainHttpNote(m_settings); !insecure.isEmpty())
+        note = note.isEmpty() ? insecure : note + QLatin1Char('\n') + insecure;
+    setSettingsNote(note);
 }
 
 void ChatController::testConnection()

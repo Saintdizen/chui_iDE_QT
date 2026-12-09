@@ -5,6 +5,7 @@
 #include <QTextCursor>
 #include <QQmlEngine>
 #include <QQuickItem>
+#include <QVector>
 
 class QTextDocument;
 
@@ -110,7 +111,8 @@ public:
     Q_INVOKABLE void deleteSelectedText();
 
     // Поиск в файле. Возвращает список {start, length} — QML считает счётчик
-    // и переводит каретку, а подсветку рисует C++ через ExtraSelection.
+    // и переводит каретку, а подсветку кладёт C++ форматом символов
+    // (ExtraSelection есть только у QTextEdit, у QTextDocument его нет).
     Q_INVOKABLE QVariantList findMatches(const QString &needle, bool caseSensitive = false) const;
     Q_INVOKABLE void highlightMatches(const QString &needle, const QVariantList &hits, int current);
     Q_INVOKABLE void clearHighlights();
@@ -158,4 +160,14 @@ private:
     // до парного endEditBlock(), и курсор должен ждать между вызовами.
     QTextCursor m_undoBlock;
     bool m_undoBlockOpen = false;
+
+    // Диапазоны наложенной подсветки вхождений в координатах документа.
+    // По ним highlightMatches() помечает грязными только свои блоки, а
+    // clearHighlights() снимает фон только там, где он был: проход по всему
+    // документу на каждый символ набора — это перерисовка файла целиком.
+    struct HighlightRange {
+        int start = 0;
+        int end = 0;
+    };
+    QVector<HighlightRange> m_highlightRanges;
 };

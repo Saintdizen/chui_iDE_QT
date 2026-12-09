@@ -182,8 +182,18 @@ DiskRange segmentRange(const DiskSegment &seg, quint32 key3)
         const qsizetype pos = seg.tableOffset + qsizetype(mid) * kSegmentEntrySize;
         const quint32 midKey = u32(seg, pos);
         if (midKey == key3) {
-            range.count = u32(seg, pos + 8);
-            range.offset = seg.postingsOffset + qsizetype(u32(seg, pos + 4)) * 4;
+            const quint32 count = u32(seg, pos + 8);
+            const qsizetype offset = seg.postingsOffset + qsizetype(u32(seg, pos + 4)) * 4;
+            // Счётчик и смещение — из файла на диске. u32() сам за границу не
+            // читает, но огромный count (битый или подменённый кэш) — это
+            // миллиарды итераций в поиске и переполнение int в reserve().
+            // Список постингов обязан целиком влезать в сегмент.
+            if (offset < 0 || offset > seg.size
+                || qsizetype(count) > (seg.size - offset) / 4) {
+                return range;
+            }
+            range.count = count;
+            range.offset = offset;
             return range;
         }
         if (midKey < key3)

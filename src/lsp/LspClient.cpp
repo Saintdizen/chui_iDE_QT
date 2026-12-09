@@ -29,6 +29,14 @@ const char *const kSemanticTokenModifiers[] = {
     "abstract",    "async",      "modification", "documentation", "defaultLibrary",
 };
 
+// Потолок одного сообщения LSP и заодно потолок буфера без законченного
+// заголовка. Content-Length приходит от чужого процесса: без потолка сервер
+// (или тот, кто отвечает вместо него) держит поток UI в вечном цикле, а
+// память — в росте на любое число байт. Самые большие сообщения на практике —
+// диагностика и semanticTokens на файл в мегабайт, так что 32 МБ — запас
+// на порядок, а не граница возможного.
+constexpr qsizetype kMaxMessageBytes = 32 * 1024 * 1024;
+
 // contents у hover — либо строка, либо MarkedString {language, value}, либо
 // MarkupContent {kind, value}, либо массив того и другого. В любом случае
 // показываем текст: подсказка — это Text в QML, подсветки Markdown нет.
@@ -1680,29 +1688,56 @@ void LspClient::onReadyRead()
     // Читать «по сообщению» нельзя: поток режется произвольно, и в буфере может
     // оказаться половина тела или сразу три сообщения.
     while (true) {
-        const int headerEnd = m_buffer.indexOf("\r\n\r\n");
-        if (headerEnd < 0)
+        const qsizetype headerEnd = m_buffer.indexOf("\r\n\r\n");
+        if (headerEnd < 0) {
+            // Заголовок не кончается: сервер (или тот, кто говорит вместо него)
+            // льёт мусор. Буфер не растим — рамка такого размера уже не
+            // сообщение LSP, и держать её в памяти незачем.
+            if (m_buffer.size() > kMaxMessageBytes) {
+                m_buffer.clear();
+                fail(QStringLiteral("мусор в потоке: заголовка нет за %1 КБ")
+                         .arg(kMaxMessageBytes / 1024));
+            }
             return;
+        }
 
-        int length = -1;
+        // Длина тела — данные от чужого процесса, а не от нас. «2147483647»
+        // складывалось с длиной заголовка и переполняло int: проверка «тело ещё
+        // не пришло» становилась ложной, remove() с отрицательным смещением
+        // ничего не удалял, и цикл крутился вечно, занимая поток UI. Поэтому
+        // разбор в qint64 и потолок на любую длину.
+        qint64 length = -1;
         const QByteArray header = m_buffer.left(headerEnd);
         for (const QByteArray &rawLine : header.split('\n')) {
             const QByteArray line = rawLine.trimmed();
             const int colon = line.indexOf(':');
             if (colon <= 0)
                 continue;
-            if (line.left(colon).toLower() == QByteArrayLiteral("content-length"))
-                length = line.mid(colon + 1).trimmed().toInt();
+            if (line.left(colon).toLower() == QByteArrayLiteral("content-length")) {
+                bool ok = false;
+                length = line.mid(colon + 1).trimmed().toLongLong(&ok);
+                if (!ok)
+                    length = -1;
+            }
         }
         if (length < 0) {
+            m_buffer.clear();
             fail(QStringLiteral("ответ сервера без Content-Length"));
             return;
         }
-        if (m_buffer.size() < headerEnd + 4 + length)
+        if (length > kMaxMessageBytes) {
+            m_buffer.clear();
+            fail(QStringLiteral("слишком большое сообщение LSP: %1 байт (потолок %2)")
+                     .arg(length)
+                     .arg(kMaxMessageBytes));
+            return;
+        }
+        const qsizetype frameEnd = headerEnd + 4 + qsizetype(length);
+        if (m_buffer.size() < frameEnd)
             return;
 
-        const QByteArray body = m_buffer.mid(headerEnd + 4, length);
-        m_buffer.remove(0, headerEnd + 4 + length);
+        const QByteArray body = m_buffer.mid(headerEnd + 4, qsizetype(length));
+        m_buffer.remove(0, frameEnd);
 
         QJsonParseError error{};
         const QJsonDocument document = QJsonDocument::fromJson(body, &error);

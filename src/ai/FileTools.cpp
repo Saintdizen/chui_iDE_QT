@@ -1394,11 +1394,13 @@ QStringList globFiles(const QString &root, const QString &pattern, int limit)
 QString shellQuote(const QString &text)
 {
     // Простой путь в кавычки не берём: команду читает человек, и лишние
-    // кавычки в карточке только мешают.
+    // кавычки в карточке только мешают. Перевод строки — спецсимвол наравне
+    // с `;`: без кавычек он разделяет команды, а фильтр теста (suite/function)
+    // приходит от модели и потом уходит в run_command как есть.
 #ifdef Q_OS_WIN
-    static const QString special = QStringLiteral(" \t\"&|<>^()%");
+    static const QString special = QStringLiteral(" \t\r\n\"&|<>^()%");
 #else
-    static const QString special = QStringLiteral(" \t'\"$`\\&|;<>()*?[]#~");
+    static const QString special = QStringLiteral(" \t\r\n'\"$`\\&|;<>()*?[]#~");
 #endif
     bool needsQuotes = text.isEmpty();
     for (const QChar ch : text) {

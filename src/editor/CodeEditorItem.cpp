@@ -8,6 +8,23 @@
 #include <QTextCursor>
 #include <QTextDocument>
 
+namespace {
+// Пометить грязными блоки, попавшие в [start, end]. У QTextDocument смена
+// формата не сигналит изменения, и без этого подсветка не появится до
+// следующей правки текста. Только затронутые блоки: пометить весь документ
+// значит перерисовать и заново разложить файл целиком на каждом нажатии в
+// поле поиска и на каждой правке в редакторе.
+void markBlocksDirty(QTextDocument *document, int start, int end)
+{
+    const int last = qMax(0, document->characterCount() - 1);
+    const int from = qBound(0, start, last);
+    const int to = qBound(from, end, last);
+    for (QTextBlock block = document->findBlock(from); block.isValid() && block.position() <= to;
+         block = block.next())
+        document->markContentsDirty(block.position(), block.length());
+}
+} // namespace
+
 CodeEditorItem::CodeEditorItem(QQuickItem *parent)
     : QQuickItem(parent)
 {
@@ -148,6 +165,9 @@ void CodeEditorItem::setDocument(CodeDocument *document)
         disconnect(m_document, nullptr, this, nullptr);
 
     m_document = document;
+    // У нового документа свои координаты — прежние диапазоны подсветки к нему
+    // отношения не имеют.
+    m_highlightRanges.clear();
 
     if (m_document) {
         connect(m_document, &CodeDocument::contentsChanged,
@@ -435,23 +455,54 @@ QVariantList CodeEditorItem::findMatches(const QString &needle, bool caseSensiti
     QVariantList hits;
     if (needle.isEmpty() || !m_document)
         return hits;
-    const QTextDocument *document = m_document->textDocument();
+    QTextDocument *document = m_document->textDocument();
     if (!document)
         return hits;
 
-    const QString haystack = document->toPlainText();
+    // Потолок: на файле в сотни тысяч строк по одному символу список станет
+    // бесполезен для UI, а построение подсветки — заметно тормозить.
+    static constexpr int kMaxHits = 2000;
     const auto flags = caseSensitive ? Qt::CaseSensitive : Qt::CaseInsensitive;
 
-    // Потолок: на файле в сотни тысяч строк по одному символу список станет
-    // бесполезен для UI, а построение ExtraSelection'ов — заметно тормозить.
-    static constexpr int kMaxHits = 2000;
-    int at = haystack.indexOf(needle, 0, flags);
-    while (at >= 0 && hits.size() < kMaxHits) {
+    // Запрос с переводом строки QTextDocument::find не находит: он ищет внутри
+    // блока, а блоки разделены U+2029. Такой запрос (в поле поиска он
+    // недостижим: оно однострочное, но приходит из тестов) обслуживаем прежним
+    // способом — по копии текста.
+    if (needle.contains(QLatin1Char('\n'))) {
+        const QString haystack = document->toPlainText();
+        int at = haystack.indexOf(needle, 0, flags);
+        while (at >= 0 && hits.size() < kMaxHits) {
+            QVariantMap hit;
+            hit.insert(QStringLiteral("start"), at);
+            hit.insert(QStringLiteral("length"), needle.size());
+            hits.append(hit);
+            at = haystack.indexOf(needle, at + qMax(1, needle.size()), flags);
+        }
+        return hits;
+    }
+
+    QTextDocument::FindFlags findFlags;
+    if (caseSensitive)
+        findFlags |= QTextDocument::FindCaseSensitively;
+
+    // Идём курсором по документу, а не по копии текста: прежний вариант брал
+    // toPlainText() — копию всего файла на каждый вызов, — а вызов идёт и на
+    // каждый символ набора в поле поиска, и на каждую правку документа.
+    // Пустой курсор означает «с начала документа»; найденный курсор стоит на
+    // конце вхождения, поэтому следующий шаг идёт вперёд.
+    QTextCursor cursor;
+    while (hits.size() < kMaxHits) {
+        cursor = document->find(needle, cursor, findFlags);
+        if (cursor.isNull())
+            break;
+        const int start = cursor.selectionStart();
+        const int length = cursor.selectionEnd() - start;
+        if (length <= 0)
+            break;
         QVariantMap hit;
-        hit.insert(QStringLiteral("start"), at);
-        hit.insert(QStringLiteral("length"), needle.size());
+        hit.insert(QStringLiteral("start"), start);
+        hit.insert(QStringLiteral("length"), length);
         hits.append(hit);
-        at = haystack.indexOf(needle, at + qMax(1, needle.size()), flags);
     }
     return hits;
 }
@@ -459,10 +510,17 @@ QVariantList CodeEditorItem::findMatches(const QString &needle, bool caseSensiti
 void CodeEditorItem::highlightMatches(const QString &needle, const QVariantList &hits, int current)
 {
     QTextDocument *document = m_document ? m_document->textDocument() : nullptr;
-    if (!document || needle.isEmpty()) {
+    // Пустой запрос или ни одного вхождения — снимаем прежнюю подсветку: иначе
+    // фон остаётся на символах, которые с новым запросом уже не совпадают.
+    if (!document || needle.isEmpty() || hits.isEmpty()) {
         clearHighlights();
         return;
     }
+
+    // Прошлая подсветка снимается по своим диапазонам (их помнит
+    // m_highlightRanges), а не по всему документу: набор вхождений мог
+    // измениться, и старые диапазоны уже не те.
+    clearHighlights();
 
     // У QTextDocument нет ExtraSelection — он есть только у виджета QTextEdit.
     // В QML-сцене подсветку делаем форматом самих символов: QSyntaxHighlighter
@@ -470,47 +528,70 @@ void CodeEditorItem::highlightMatches(const QString &needle, const QVariantList 
     // FormatRange-и, перерисовав нужные блоки вручную через setCharFormat.
     const QColor dim(90, 140, 200, 70);
     const QColor active(90, 140, 200, 170);
+    const int last = qMax(0, document->characterCount() - 1);
 
+    m_highlightRanges.reserve(hits.size());
     for (int i = 0; i < hits.size(); ++i) {
         const QVariantMap hit = hits.at(i).toMap();
         const int start = hit.value(QStringLiteral("start")).toInt();
         const int length = hit.value(QStringLiteral("length")).toInt();
         if (length <= 0)
             continue;
+        // Документ мог измениться между поиском и подсветкой: позиции за его
+        // концом просто отбрасываем, а не падаем в setPosition.
+        if (start < 0 || start >= last)
+            continue;
+        const int end = qMin(start + length, last);
 
         QTextCursor cursor(document);
         cursor.setPosition(start);
-        cursor.setPosition(start + length, QTextCursor::KeepAnchor);
+        cursor.setPosition(end, QTextCursor::KeepAnchor);
 
         QTextCharFormat format;
         format.setBackground(i == current ? active : dim);
         // KeepAnchor + mergeCharFormat: не затирает подсветку синтаксиса,
         // только докидывает фон найденным символам.
         cursor.mergeCharFormat(format);
-    }
 
-    // mergeCharFormat не сигналит изменения — без этого подсветка не появится до
-    // следующей правки текста.
-    for (QTextBlock block = document->begin(); block.isValid(); block = block.next())
-        document->markContentsDirty(block.position(), block.length());
+        m_highlightRanges.append({start, end});
+        // mergeCharFormat не сигналит изменения — без этого подсветка не
+        // появится до следующей правки текста. Грязными помечаем только блоки,
+        // в которые легло вхождение.
+        markBlocksDirty(document, start, end);
+    }
 }
 
 void CodeEditorItem::clearHighlights()
 {
-    // Снять фон у всех вхождений, не трогая цвет букв от подсветки.
     QTextDocument *document = m_document ? m_document->textDocument() : nullptr;
-    if (!document)
+    if (!document || m_highlightRanges.isEmpty()) {
+        m_highlightRanges.clear();
         return;
+    }
 
-    QTextCursor cursor(document);
-    cursor.select(QTextCursor::Document);
-    QTextCharFormat format;
-    format.clearBackground();
-    cursor.mergeCharFormat(format);
-
-    // mergeCharFormat не сигналит изменения — просим перерисовать все блоки.
-    for (QTextBlock block = document->begin(); block.isValid(); block = block.next())
-        document->markContentsDirty(block.position(), block.length());
+    // Снять фон там, где он был наложен, не трогая цвет букв от подсветки.
+    // Выделение всего документа и markContentsDirty по всем блокам были полным
+    // проходом по файлу — на каждую смену запроса и на закрытие панели.
+    const int last = qMax(0, document->characterCount() - 1);
+    for (int i = 0; i < m_highlightRanges.size(); ++i) {
+        const int from = qBound(0, m_highlightRanges.at(i).start, last);
+        const int to = qBound(from, m_highlightRanges.at(i).end, last);
+        if (to <= from)
+            continue;
+        QTextCursor cursor(document);
+        cursor.setPosition(from);
+        cursor.setPosition(to, QTextCursor::KeepAnchor);
+        QTextCharFormat format;
+        // Именно кисть без заливки, а не clearBackground(): mergeCharFormat
+        // переносит только заданные свойства, а снятое свойство не задано —
+        // фон от этого не снимался (видно в TestCodeEditor::highlightMarksOnlyHits).
+        format.setBackground(QBrush(Qt::NoBrush));
+        cursor.mergeCharFormat(format);
+        // mergeCharFormat не сигналит изменения — просим перерисовать блоки,
+        // в которых был фон.
+        markBlocksDirty(document, from, to);
+    }
+    m_highlightRanges.clear();
 }
 
 QVariantMap CodeEditorItem::lineColumnAt(int position) const
@@ -590,6 +671,8 @@ void CodeEditorItem::applyDocument()
             m_park = new QTextDocument(this);
         if (m_sink->textDocument() != m_park)
             m_sink->setTextDocument(m_park);
+        // Документа больше нет — запомненные диапазоны подсветки к нему не вернуть.
+        m_highlightRanges.clear();
         return;
     }
 
@@ -609,6 +692,9 @@ void CodeEditorItem::applyDocument()
         return;
 
     m_sink->setTextDocument(document);
+    // У нового документа свои координаты: снимать фон по прежним диапазонам
+    // значит чистить чужие символы.
+    m_highlightRanges.clear();
     // Шрифт задаём ПОСЛЕ привязки: setTextDocument не переносит font() из
     // TextEdit в документ модели, а документ по умолчанию приходит с
     // "Sans Serif". Без этого редактор рисует системным шрифтом.

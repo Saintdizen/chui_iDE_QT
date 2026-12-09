@@ -74,6 +74,7 @@
 #include <QSignalSpy>
 #include <QStandardPaths>
 #include <QTextBlock>
+#include <QTextCursor>
 #include <QTimer>
 #include <QTextDocument>
 
@@ -183,6 +184,7 @@ private slots:
     void imageIsResized();
     void imageIsDedupedByHash();
     void imageKeepsTextFlag();
+    void imageIsPrivate();
     void staleSessionsArePurged();
 
 private:
@@ -322,6 +324,32 @@ void TestClipboard::imageKeepsTextFlag()
     // В буфере и картинка, и текст: по этому признаку QML подсказывает
     // Ctrl+Alt+V, иначе текст было бы не вставить.
     QVERIFY(result.value(QStringLiteral("hasText")).toBool());
+}
+
+// Скриншот — это содержимое экрана, а каталог сессии лежит в общем TMPDIR.
+// С umask 022 файл был бы 0644, каталог — 0755: любой локальный пользователь
+// читал бы вставленные картинки (а именно они уходят в модель). Права — 0600
+// на файл и 0700 на каталог.
+void TestClipboard::imageIsPrivate()
+{
+    setClipboardImage(testImage(800, 600));
+    const QVariantMap result = m_helper.classify();
+    const QVariantList attachments = result.value(QStringLiteral("attachments")).toList();
+    QCOMPARE(int(attachments.size()), 1);
+    const QString path = attachments.first().toMap().value(QStringLiteral("path")).toString();
+    QVERIFY(QFileInfo::exists(path));
+
+    const QFileDevice::Permissions file = QFileInfo(path).permissions();
+    QVERIFY(file.testFlag(QFileDevice::ReadOwner));
+    QVERIFY(!file.testFlag(QFileDevice::ReadGroup));
+    QVERIFY(!file.testFlag(QFileDevice::ReadOther));
+
+    const QFileDevice::Permissions folder =
+        QFileInfo(QFileInfo(path).absolutePath()).permissions();
+    QVERIFY(folder.testFlag(QFileDevice::ExeOwner));
+    QVERIFY(!folder.testFlag(QFileDevice::ExeGroup));
+    QVERIFY(!folder.testFlag(QFileDevice::ExeOther));
+    QVERIFY(!folder.testFlag(QFileDevice::ReadOther));
 }
 
 void TestClipboard::staleSessionsArePurged()
@@ -2855,6 +2883,15 @@ void TestFileTools::detectsTestCommand()
     QCOMPARE(FileTools::testCommand(go.path(), QStringLiteral("TestSuite"),
                                     QStringLiteral("Adds")),
              QStringLiteral("go test ./... -run 'TestSuite.*Adds'"));
+    // Имя из модели может быть чем угодно, а строка уходит в run_command: перевод
+    // строки — разделитель команд наравне с `;`, поэтому такое имя целиком
+    // в кавычках, а не второй командой в той же строке.
+    QCOMPARE(FileTools::testCommand(cmake.path(), QStringLiteral("Suite\nrm -rf /tmp/x"),
+                                    QString()),
+             QStringLiteral("ctest --test-dir build --output-on-failure "
+                            "-R 'Suite\nrm -rf /tmp/x'"));
+    QCOMPARE(FileTools::testCommand(cargo.path(), QStringLiteral("a;b"), QString()),
+             QStringLiteral("cargo test --quiet 'a;b'"));
 
     // Промах фильтра — предупреждение в выводе, а не отказ: строка та же, что
     // без фильтра, и модель должна узнать, как читать «ничего не запускалось».
@@ -3966,6 +4003,7 @@ private slots:
     void ollamaThinkingCapability();
     void thinkingFlagAndSilence();
     void deepseekEffortAndWindow();
+    void settingsFileIsPrivate();
 };
 
 void TestModelCaps::silenceGivesNothing()
@@ -4117,6 +4155,33 @@ void TestModelCaps::deepseekEffortAndWindow()
     const QHash<QString, bool> vision = ModelCaps::visionModels(reply);
     QCOMPARE(vision.value(QStringLiteral("deepseek-flash")), true);
     QCOMPARE(vision.value(QStringLiteral("deepseek-v4-pro")), false);
+}
+
+// В ai.ini лежит ключ API, а QSettings пишет файл по umask. Права — только
+// владельцу, и файл уже существует к моменту записи: окна, в котором ключ
+// лежит 0644, нет вовсе.
+void TestModelCaps::settingsFileIsPrivate()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("ai.ini"));
+    qputenv("CHUI_AI_INI", path.toUtf8());
+
+    AiSettings settings = AiSettings::fromEnvironment();
+    settings.apiKey = QStringLiteral("sk-test");
+    settings.save();
+    qunsetenv("CHUI_AI_INI");
+
+    QVERIFY(QFile::exists(path));
+    const QFileDevice::Permissions perms = QFileInfo(path).permissions();
+    QVERIFY(perms.testFlag(QFileDevice::ReadOwner));
+    QVERIFY(perms.testFlag(QFileDevice::WriteOwner));
+    QVERIFY(!perms.testFlag(QFileDevice::ReadGroup));
+    QVERIFY(!perms.testFlag(QFileDevice::ReadOther));
+    // Ключ действительно записан: проверка выше — про права, а не про пустой файл.
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    QVERIFY(file.readAll().contains("sk-test"));
 }
 
 // ── Git-статус рабочего дерева ───────────────────────────────────────────────
@@ -9580,6 +9645,35 @@ int runStubLspServer()
     if (!output.open(stdout, QIODevice::WriteOnly))
         return 1;
 
+    // Режим «битая рамка» — для проверки потолка: Content-Length, который не
+    // влезает ни в какой буфер и переполняет int при сложении с длиной
+    // заголовка. Никакого тела за ним не будет: клиент обязан отказаться
+    // сразу, а не крутиться в вечном цикле и не копить байты.
+    if (qEnvironmentVariable("CHUI_LSP_STUB") == QLatin1String("huge")) {
+        output.write("Content-Length: 2147483647\r\n\r\n");
+        output.flush();
+        // Дальше только читаем: после отказа клиент всё равно прощается по
+        // протоколу (shutdown/exit). На exit заглушка выходит сама — иначе
+        // QProcess пришлось бы убивать, а он пишет об этом в лог.
+        while (true) {
+            QByteArray header;
+            while (!header.endsWith("\r\n\r\n")) {
+                const QByteArray line = input.readLine();
+                if (line.isEmpty())
+                    return 0;
+                header += line;
+            }
+            const int marker = header.toLower().indexOf("content-length:");
+            if (marker < 0)
+                return 0;
+            const int length = header.mid(marker + 15).trimmed().split('\r').first().toInt();
+            if (length <= 0)
+                return 0;
+            if (input.read(length).contains("\"exit\""))
+                return 0;
+        }
+    }
+
     auto send = [&output](const QJsonObject &message) {
         const QByteArray body = QJsonDocument(message).toJson(QJsonDocument::Compact);
         output.write("Content-Length: " + QByteArray::number(body.size()) + "\r\n\r\n");
@@ -10711,6 +10805,7 @@ private slots:
     void managerRoutesByExtension();
     void managerPreparesUnopenedDocument();
     void watchedFilesNotifiedToServer();
+    void oversizedFrameIsRefused();
     void managerAppliesSettings();
     void liveClangdReferences();
     void liveClangdRename();
@@ -10769,6 +10864,31 @@ void TestLsp::handshakeAnswersServerRequests()
     QCOMPARE(item.value(QStringLiteral("line")).toInt(), 0);
     QCOMPARE(item.value(QStringLiteral("message")).toString(), QStringLiteral("заглушка: ошибка"));
     QVERIFY(client.receivedCount() >= 3);
+    client.stop();
+    qunsetenv("CHUI_LSP_STUB");
+}
+
+// Content-Length — данные от чужого процесса, а не от нас. «2147483647»
+// складывалось с длиной заголовка и переполняло int: проверка «тело ещё не
+// пришло» становилась ложной, remove() с отрицательным смещением ничего не
+// удалял, и цикл в потоке UI крутился вечно. Тест падал бы по таймауту, если
+// вернуть прежний разбор (а не по QTRY — зависанием всего прогона).
+void TestLsp::oversizedFrameIsRefused()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+
+    qputenv("CHUI_LSP_STUB", QByteArrayLiteral("huge"));
+    LspClient client;
+    LspClient::ServerConfig config;
+    config.program = QCoreApplication::applicationFilePath();
+    config.languageId = QStringLiteral("test");
+
+    QSignalSpy failedSpy(&client, &LspClient::failed);
+    QVERIFY(client.start(config, dir.path()));
+    QTRY_COMPARE_WITH_TIMEOUT(failedSpy.count(), 1, 10000);
+    // Отказ говорит, в чём дело: «слишком большое сообщение», а не «сервер упал».
+    QVERIFY(failedSpy.at(0).at(0).toString().contains(QStringLiteral("большое")));
     client.stop();
     qunsetenv("CHUI_LSP_STUB");
 }
@@ -14504,6 +14624,8 @@ class TestCodeEditor : public QObject
 private slots:
     void enterUsesIndentWidth();
     void tabStopFollowsIndentWidth();
+    void findMatchesWithoutTextCopy();
+    void highlightMarksOnlyHits();
 };
 
 void TestCodeEditor::enterUsesIndentWidth()
@@ -14570,6 +14692,81 @@ void TestCodeEditor::tabStopFollowsIndentWidth()
     // Ширина — в шагах отступа: удвоили шаг — удвоилась и ширина таба.
     QVERIFY2(qAbs(eight - four * 2) < 1.0,
              qPrintable(QStringLiteral("шаг 8: таб %1 вместо %2").arg(eight).arg(four * 2)));
+}
+
+// Поиск в файле идёт курсором по документу (QTextDocument::find), а не по копии
+// текста: прежний toPlainText() копировал файл целиком на каждый вызов, а вызов
+// идёт и на каждый символ набора, и на каждую правку в редакторе. Снаружи
+// проверяется то, что видит QML: позиции вхождений, регистр и потолок.
+void TestCodeEditor::findMatchesWithoutTextCopy()
+{
+    const QString text = QStringLiteral("alpha beta alpha\nAlpha gamma alpha_end\n");
+    CodeDocument document;
+    document.setFileContent(QStringLiteral("/tmp/chui-find.txt"), text);
+    CodeEditorItem editor;
+    editor.setDocument(&document);
+
+    // Без учёта регистра — четыре вхождения; координаты обязаны совпасть с
+    // координатами QString, иначе подсветка и переход лягут мимо.
+    const QVariantList hits = editor.findMatches(QStringLiteral("alpha"));
+    QCOMPARE(hits.size(), 4);
+    int from = 0;
+    for (const QVariant &entry : hits) {
+        const QVariantMap hit = entry.toMap();
+        const int expected = text.indexOf(QStringLiteral("alpha"), from, Qt::CaseInsensitive);
+        QVERIFY(expected >= 0);
+        QCOMPARE(hit.value(QStringLiteral("start")).toInt(), expected);
+        QCOMPARE(hit.value(QStringLiteral("length")).toInt(), 5);
+        from = expected + 1;
+    }
+
+    // С учётом регистра «Alpha» выпадает.
+    QCOMPARE(editor.findMatches(QStringLiteral("alpha"), true).size(), 3);
+    // Пустой запрос — пустой список, а не весь файл.
+    QVERIFY(editor.findMatches(QString()).isEmpty());
+    // Запрос с переводом строки в поле поиска не набрать (оно однострочное),
+    // но находится он и так — прежним проходом по копии текста.
+    QCOMPARE(editor.findMatches(QStringLiteral("alpha\nAlpha")).size(), 1);
+
+    // Потолок: список для UI, а не отчёт — больше 2000 вхождений не копим.
+    document.setFileContent(QStringLiteral("/tmp/chui-find-big.txt"),
+                            QString(3000, QLatin1Char('a')));
+    QCOMPARE(editor.findMatches(QStringLiteral("a")).size(), 2000);
+}
+
+// Подсветка вхождений: фон ложится на вхождения, а когда вхождений не осталось
+// — снимается. Проход по всему документу заменён на диапазоны (highlightRanges);
+// снаружи важно, что фон не остаётся на несовпавших символах.
+void TestCodeEditor::highlightMarksOnlyHits()
+{
+    CodeDocument document;
+    document.setFileContent(QStringLiteral("/tmp/chui-find.txt"),
+                            QStringLiteral("alpha beta\nalpha gamma\n"));
+    CodeEditorItem editor;
+    editor.setDocument(&document);
+
+    const QVariantList hits = editor.findMatches(QStringLiteral("alpha"));
+    QCOMPARE(hits.size(), 2);
+    editor.highlightMatches(QStringLiteral("alpha"), hits, 0);
+
+    QTextDocument *doc = document.textDocument();
+    QVERIFY(doc);
+    for (const QVariant &entry : hits) {
+        const int start = entry.toMap().value(QStringLiteral("start")).toInt();
+        QTextCursor cursor(doc);
+        cursor.setPosition(start);
+        cursor.setPosition(start + 5, QTextCursor::KeepAnchor);
+        QVERIFY2(cursor.charFormat().background().style() != Qt::NoBrush,
+                 "фон на вхождении не лёг");
+    }
+
+    // Запрос, который ничего не нашёл, обязан снять прежнюю подсветку: иначе фон
+    // остаётся на символах, уже не совпадающих с запросом.
+    editor.highlightMatches(QStringLiteral("нет-такого"), {}, -1);
+    QTextCursor first(doc);
+    first.setPosition(0);
+    first.setPosition(5, QTextCursor::KeepAnchor);
+    QCOMPARE(first.charFormat().background().style(), Qt::NoBrush);
 }
 
 // editor.ini: умолчания, запись-чтение и границы. Путь подменяется
