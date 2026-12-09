@@ -2106,6 +2106,139 @@ Result run(const Context &context, const QString &name, const QJsonObject &argum
         return result;
     }
 
+    if (name == QLatin1String("delete_file")) {
+        if (context.access != QLatin1String("full")) {
+            return failure(
+                QStringLiteral("удаление запрещено: доступ «Спрашивать». Покажи, что убрать."));
+        }
+        const QString filePath = resolveInProject(context.root, path, &inside);
+        if (!inside)
+            return failure(QStringLiteral("путь вне проекта: %1").arg(path));
+        const QFileInfo info(filePath);
+        if (!info.exists())
+            return failure(QStringLiteral("нет такого файла: %1").arg(path));
+        // Каталог — не файл: рекурсивное удаление дерева и его снимок — другая
+        // задача (откат пришлось бы собирать из множества снимков), а для дерева
+        // есть run_command rm -r при полном доступе.
+        if (info.isDir())
+            return failure(QStringLiteral("%1 — каталог: delete_file удаляет только файлы").arg(path));
+        QFile file(filePath);
+        if (!file.open(QIODevice::ReadOnly))
+            return failure(QStringLiteral("не открылся %1: %2").arg(path, file.errorString()));
+        const QByteArray raw = file.readAll();
+        file.close();
+        // Та же сверка, что у правки: файл, изменённый после чтения командой,
+        // удалять нельзя — модель видит не то, что лежит на диске.
+        const QString key = journalKey(context.root, filePath);
+        const QString refusal = staleRead(context, key, fingerprint(raw));
+        if (!refusal.isEmpty())
+            return failure(refusal);
+        // Снимок здесь — условие, а не страховка (в отличие от правки): байты
+        // удалённого файла больше негде взять, а без снимка такое удаление
+        // необратимо. Отказ лучше молчаливой потери.
+        QString snapError;
+        const QString snapshotId = FileHistory::save(context.root, filePath, raw, false, &snapError);
+        if (snapshotId.isEmpty()) {
+            return failure(QStringLiteral("удаление %1 отменено: снимок для отката не сделан (%2)")
+                               .arg(path, snapError));
+        }
+        if (!QFile::remove(filePath))
+            return failure(QStringLiteral("%1 не удалился").arg(path));
+        Result result;
+        result.output = QStringLiteral("удалено: %1 (%2 байт) — «вернуть как было» восстановит файл")
+                            .arg(path)
+                            .arg(raw.size());
+        result.snapshotId = snapshotId;
+        result.stampPath = key;
+        // Файла больше нет, и пустой отпечаток — именно это состояние диска:
+        // по нему откат сверяет, что удалённый файл никто не создал заново.
+        result.stamp = QString();
+        result.writtenPaths.append(filePath);
+        return result;
+    }
+
+    if (name == QLatin1String("move_file")) {
+        if (context.access != QLatin1String("full")) {
+            return failure(
+                QStringLiteral("перемещение запрещено: доступ «Спрашивать». Покажи, что куда."));
+        }
+        const QString sourcePath = resolveInProject(context.root, path, &inside);
+        if (!inside)
+            return failure(QStringLiteral("путь вне проекта: %1").arg(path));
+        const QString destination =
+            arguments.value(QStringLiteral("destination")).toString().trimmed();
+        if (destination.isEmpty())
+            return failure(QStringLiteral("move_file: не указан destination — новый путь"));
+        bool destinationInside = false;
+        const QString targetPath = resolveInProject(context.root, destination, &destinationInside);
+        if (!destinationInside)
+            return failure(QStringLiteral("путь вне проекта: %1").arg(destination));
+        if (sourcePath == targetPath)
+            return failure(QStringLiteral("move_file: path и destination — один и тот же файл: %1")
+                               .arg(path));
+        const QFileInfo info(sourcePath);
+        if (!info.exists())
+            return failure(QStringLiteral("нет такого файла: %1").arg(path));
+        if (info.isDir())
+            return failure(
+                QStringLiteral("%1 — каталог: move_file перемещает только файлы").arg(path));
+        // Замена по новому пути не делается: у снимка один файл, и откат такого
+        // перемещения затёр бы чужой файл на старом месте.
+        if (QFileInfo::exists(targetPath)) {
+            return failure(QStringLiteral("move_file: %1 уже существует — перемещение с заменой "
+                                          "не делается")
+                               .arg(destination));
+        }
+        QFile file(sourcePath);
+        if (!file.open(QIODevice::ReadOnly))
+            return failure(QStringLiteral("не открылся %1: %2").arg(path, file.errorString()));
+        const QByteArray raw = file.readAll();
+        file.close();
+        const QString key = journalKey(context.root, sourcePath);
+        const QString refusal = staleRead(context, key, fingerprint(raw));
+        if (!refusal.isEmpty())
+            return failure(refusal);
+        // Снимок — с новым путём в шапке: откат — обратный mv, и ему надо знать,
+        // откуда забирать файл. Не сделался — перемещение отменяется: иначе
+        // карточка обещала бы откат, которого нет.
+        QString snapError;
+        const QString snapshotId =
+            FileHistory::saveMove(context.root, sourcePath, targetPath, raw, &snapError);
+        if (snapshotId.isEmpty()) {
+            return failure(
+                QStringLiteral("перемещение %1 отменено: снимок для отката не сделан (%2)")
+                    .arg(path, snapError));
+        }
+        if (!QDir().mkpath(QFileInfo(targetPath).absolutePath())) {
+            return failure(QStringLiteral("не создался каталог для %1").arg(destination));
+        }
+        if (!QFile::rename(sourcePath, targetPath)) {
+            // Разные файловые системы (rename через них не проходит): копия
+            // с удалением даёт тот же результат, а недоделанную копию убираем.
+            if (!QFile::copy(sourcePath, targetPath) || !QFile::remove(sourcePath)) {
+                QFile::remove(targetPath);
+                return failure(QStringLiteral("%1 не переместился в %2").arg(path, destination));
+            }
+        }
+        const QString sha = fingerprint(raw);
+        Result result;
+        result.output = QStringLiteral("перемещено: %1 → %2 (%3 байт) — «вернуть как было» "
+                                       "вернёт файл на старый путь")
+                            .arg(path, destination)
+                            .arg(raw.size());
+        result.snapshotId = snapshotId;
+        // Откат сверяет отпечаток по новому пути, а journal-ключ — старый:
+        // карточка помнит undo.path, и это путь, который модель назвала как path.
+        result.stampPath = key;
+        result.stamp = sha;
+        // Новый путь сразу в журнале чтения: правка перемещённого файла без
+        // base_sha1 не должна спотыкаться о «изменился после чтения».
+        result.stamps.insert(journalKey(context.root, targetPath), sha);
+        result.writtenPaths.append(sourcePath);
+        result.writtenPaths.append(targetPath);
+        return result;
+    }
+
     if (name == QLatin1String("read_files")) {
         // Чтение по маске: «src/**/*.h» вместо десяти read_file подряд. Строки
         // нумерованы как у read_file, но диапазон здесь не задаётся: цель —

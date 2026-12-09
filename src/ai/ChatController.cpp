@@ -3126,8 +3126,12 @@ QString ChatController::revertToolWrite(int row)
     const QString relative = message.toolUndo;
     QString absolute;
     QString sha1;
-    const QString error = FileHistory::restore(m_projectRoot, relative, message.toolUndoSnapshot,
-                                              message.toolUndoStamp, &absolute, &sha1);
+    // Откат перемещения трогает два пути: файл возвращается на старое место и
+    // исчезает с нового — серверу надо сказать про оба.
+    QStringList alsoChanged;
+    const QString error =
+        FileHistory::restore(m_projectRoot, relative, message.toolUndoSnapshot,
+                             message.toolUndoStamp, &absolute, &sha1, &alsoChanged);
     if (!error.isEmpty()) {
         const QString text = QStringLiteral("вернуть %1 не удалось: %2").arg(relative, error);
         setStatus(text);
@@ -3145,7 +3149,7 @@ QString ChatController::revertToolWrite(int row)
     }
     // Открытая вкладка перечитает файл сама (наблюдатель в ApplicationController),
     // а серверу сказать надо: откат прошёл мимо него.
-    notifyLspFilesChanged(QStringList{absolute});
+    notifyLspFilesChanged(QStringList{absolute} + alsoChanged);
 
     // Снимок израсходован: эта карточка больше не откатывается (следующая
     // правка того же файла перезапишет снимок, и её id будет уже другим).

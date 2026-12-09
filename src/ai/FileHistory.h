@@ -2,6 +2,7 @@
 
 #include <QByteArray>
 #include <QString>
+#include <QStringList>
 
 // Снимки файла перед правкой агента (Local History в одну сторону): прежнее
 // содержимое правимого файла ложится в каталог приложения, поэтому откат
@@ -28,13 +29,22 @@ QString dirPath();
 QString save(const QString &root, const QString &filePath, const QByteArray &before, bool absent,
              QString *error = nullptr);
 
+// Снимок перед перемещением: байты те же, изменился путь. Откат — обратный mv:
+// файл возвращается на старое место и перестаёт существовать по новому (а не
+// остаётся в двух местах). В шапке снимка лежит новый путь: по нему откат
+// ищет файл и сверяет отпечаток — файл, изменённый после перемещения, не
+// возвращается: в нём есть более новые правки.
+QString saveMove(const QString &root, const QString &fromPath, const QString &toPath,
+                 const QByteArray &before, QString *error = nullptr);
+
 // Вернуть файл к снимку. Пустая строка — вернули, иначе причина отказа.
 // relativePath — путь так, как его видит модель (относительно корня), id —
 // то, что вернул save, writtenSha1 — отпечаток того, что записал вызов.
 // absolute — что переписано (или удалено), sha1 — отпечаток восстановленного
 // файла (пустой, если файл удалён): по нему обновляется журнал чтения.
+// alsoChanged — остальные тронутые пути (у отката перемещения — новый путь,
+// откуда файл убран): их надо сообщить языковому серверу.
 QString restore(const QString &root, const QString &relativePath, const QString &snapshotId,
                 const QString &writtenSha1, QString *absolute = nullptr,
-                QString *sha1 = nullptr);
-
+                QString *sha1 = nullptr, QStringList *alsoChanged = nullptr);
 } // namespace FileHistory

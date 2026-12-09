@@ -26,6 +26,7 @@ QStringList toolsNotForScope(const QString &scope)
     if (scope == QLatin1String("/explain") || scope == QLatin1String("/review")
         || scope == QLatin1String("/plan"))
         return {QStringLiteral("edit_file"), QStringLiteral("write_file"),
+                QStringLiteral("delete_file"), QStringLiteral("move_file"),
                 QStringLiteral("rename_symbol"), QStringLiteral("code_action"),
                 QStringLiteral("run_command"), QStringLiteral("test_command"),
                 QStringLiteral("git_diff")};
@@ -243,6 +244,21 @@ QJsonArray definitions(const QString &access, const QString &scope)
                         {QStringLiteral("overwrite"),
                          boolProperty(QStringLiteral("поверх без base_sha1 — осознанно"))}},
             QJsonArray{QStringLiteral("path"), QStringLiteral("content")}));
+        // Файл убрать и перенести было нечем: write_file только создаёт и
+        // перезаписывает, а run_command с rm/mv — произвольный код, которого в
+        // режиме «Спрашивать» нет вовсе. Оба инструмента делают снимок
+        // (FileHistory), и карточка предлагает откат: у удаления — восстановление
+        // байтов, у перемещения — обратный mv.
+        tools.append(makeTool(
+            QStringLiteral("delete_file"),
+            QStringLiteral("Удалить файл (откат — восстановление байтов)."),
+            QJsonObject{{QStringLiteral("path"), pathProperty}},
+            QJsonArray{QStringLiteral("path")}));
+        tools.append(makeTool(
+            QStringLiteral("move_file"), QStringLiteral("Переместить файл (откат — обратный mv)."),
+            QJsonObject{{QStringLiteral("path"), pathProperty},
+                        {QStringLiteral("destination"), stringProperty(QStringLiteral("новый путь"))}},
+            QJsonArray{QStringLiteral("path"), QStringLiteral("destination")}));
         // Переименование — правка текста сразу в нескольких файлах, поэтому
         // тоже только при полном доступе. Позиция ищется языковым сервером:
         // без него search_text дал бы одноимённые чужие символы.
@@ -329,7 +345,9 @@ QString rules(const QString &access, const QString &scope)
                 "start_line/end_line+replace; base_sha1 — из шапки того же чтения (годится "
                 "и sha1 шапки read_files); файл, изменённый после чтения (и run_command), "
                 "сначала перечитай. Несколько правок одного файла — одним edits (адрес "
-                "у пакета один); write_file — новый файл или перезапись целиком. ");
+                "у пакета один); write_file — новый файл или перезапись целиком, убрать или "
+                "перенести файл — delete_file/move_file (не rm/mv через run_command), откат — "
+                "обратный mv. ");
         }
         if (!dropped.contains(QStringLiteral("web_fetch"))) {
             text += QStringLiteral("web_fetch — только по известному адресу (поиска нет), "

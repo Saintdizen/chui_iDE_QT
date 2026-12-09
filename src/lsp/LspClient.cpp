@@ -747,6 +747,36 @@ QJsonValue codeActionCommandArguments(const QJsonObject &action)
     return command.toObject().value(QStringLiteral("arguments"));
 }
 
+// Правки из аргументов команды. css (а с ним scss/less/html) из пакета
+// vscode-langservers-extracted отвечает на textDocument/codeAction не CodeAction
+// с edit, а Command: {title, command: "_css.applyCodeAction", arguments: [uri,
+// версия, TextEdit[]]}. Команда эта клиентская: сервер не объявляет
+// executeCommandProvider и на workspace/executeCommand отвечает -32601 Unhandled
+// method (снято зондом), поэтому отправлять её серверу некуда — правки лежат в
+// аргументах, и брать надо оттуда. Пустая карта значит «это не тот случай»:
+// дальше действие идёт обычным путём (resolve или executeCommand).
+QVariantMap codeActionArgumentsEdit(const QJsonObject &action)
+{
+    const QString name = codeActionCommandName(action);
+    if (!name.endsWith(QLatin1String(".applyCodeAction")))
+        return {};
+    QVariantMap out;
+    out.insert(QStringLiteral("available"), false);
+    const QJsonArray arguments = codeActionCommandArguments(action).toArray();
+    const QString path = QUrl(arguments.at(0).toString()).toLocalFile();
+    const QVariantList edits = textEditsFrom(arguments.at(2).toArray());
+    if (path.isEmpty() || edits.isEmpty()) {
+        out.insert(QStringLiteral("message"),
+                   QStringLiteral("действие %1 пришло без правок в аргументах").arg(name));
+        return out;
+    }
+    out.insert(QStringLiteral("available"), true);
+    out.insert(QStringLiteral("files"),
+               QVariantList{QVariantMap{{QStringLiteral("path"), path},
+                                        {QStringLiteral("edits"), edits}}});
+    return out;
+}
+
 // CodeAction[] → [{index, title, kind, preferred, disabled, hasEdit, command}].
 // index — с 1: по нему применяют действие. disabled — причина, если сервер
 // объявил действие недоступным (disabled.reason). hasEdit — правки пришли
@@ -1504,6 +1534,14 @@ void LspClient::sendCodeActionEdit(const QString &path, int line, int character,
                                          {QStringLiteral("character"), character},
                                      });
         sendRequest(method, action, id);
+        return;
+    }
+
+    // Команда с правками внутри аргументов (css и родня): сервер её не
+    // выполняет, а правки уже есть — отдаём их, не спрашивая сервер.
+    const QVariantMap fromArguments = codeActionArgumentsEdit(action);
+    if (!fromArguments.isEmpty()) {
+        emit codeActionEditResult(path, line, character, fromArguments);
         return;
     }
 

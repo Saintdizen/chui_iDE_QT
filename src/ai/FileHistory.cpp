@@ -49,6 +49,9 @@ struct Snapshot
     QString id;
     QString sha1; // отпечаток сохранённых байтов
     bool absent = false;
+    // Непусто — снимок сделан перемещением: файл лежит по этому пути (от корня),
+    // и откат — обратный mv, а не запись байтов на старое место.
+    QString movedTo;
     QByteArray bytes;
 };
 
@@ -60,6 +63,7 @@ QByteArray encode(const Snapshot &snapshot)
         {QStringLiteral("id"), snapshot.id},
         {QStringLiteral("sha1"), snapshot.sha1},
         {QStringLiteral("absent"), snapshot.absent},
+        {QStringLiteral("moveTo"), snapshot.movedTo},
         {QStringLiteral("at"), QDateTime::currentDateTimeUtc().toString(Qt::ISODate)},
     };
     const QByteArray line = QJsonDocument(header).toJson(QJsonDocument::Compact);
@@ -85,6 +89,7 @@ bool decode(const QByteArray &raw, Snapshot *snapshot, QString *error)
     snapshot->id = header.value(QStringLiteral("id")).toString();
     snapshot->sha1 = header.value(QStringLiteral("sha1")).toString();
     snapshot->absent = header.value(QStringLiteral("absent")).toBool();
+    snapshot->movedTo = header.value(QStringLiteral("moveTo")).toString();
     snapshot->bytes = raw.mid(eol + 1);
     return true;
 }
@@ -99,21 +104,11 @@ bool readAll(const QString &path, QByteArray *bytes)
     return true;
 }
 
-} // namespace
-
-QString dirPath()
-{
-    // CHUI_HISTORY_DIR — подмена каталога снимков для тестов и замеров,
-    // как CHUI_INDEX_CACHE у индекса: ctest не должен трогать боевую историю.
-    const QString override = qEnvironmentVariable("CHUI_HISTORY_DIR");
-    if (!override.isEmpty())
-        return override;
-    return QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)
-           + QStringLiteral("/history");
-}
-
-QString save(const QString &root, const QString &filePath, const QByteArray &before, bool absent,
-             QString *error)
+// Общая часть снимка: правка (movedTo пустой) и перемещение (movedTo — новый
+// путь). Разница только в шапке: откат перемещения — обратный mv, и новому
+// пути надо знать, откуда возвращать файл.
+QString store(const QString &root, const QString &filePath, const QByteArray &before, bool absent,
+              const QString &movedTo, QString *error)
 {
     const QString cleanRoot = ProjectPath::canonical(QDir(root).absolutePath());
     const QString clean = ProjectPath::canonical(filePath);
@@ -134,13 +129,23 @@ QString save(const QString &root, const QString &filePath, const QByteArray &bef
     snapshot.sha1 = fingerprint(before);
     snapshot.absent = absent;
     snapshot.bytes = absent ? QByteArray() : before;
+    if (!movedTo.isEmpty()) {
+        const QString cleanTo = ProjectPath::canonical(movedTo);
+        if (!ProjectPath::insideCanonical(cleanRoot, cleanTo)) {
+            if (error)
+                *error = QStringLiteral("путь вне проекта: %1").arg(movedTo);
+            return {};
+        }
+        snapshot.movedTo = QDir(cleanRoot).relativeFilePath(cleanTo);
+    }
     // id уникален для каждой правки: по нему карточка вызова узнаёт, её ли
     // снимок лежит на диске. Совпадение id у двух правок одного файла и того
     // же текста — не ошибка: вернуть в обоих случаях надо одно и то же.
-    snapshot.id = fingerprint(QStringLiteral("%1|%2|%3|%4")
+    snapshot.id = fingerprint(QStringLiteral("%1|%2|%3|%4|%5")
                                   .arg(snapshot.path, snapshot.sha1)
                                   .arg(QDateTime::currentMSecsSinceEpoch())
                                   .arg(int(absent))
+                                  .arg(snapshot.movedTo)
                                   .toUtf8())
                       .left(16);
 
@@ -166,8 +171,34 @@ QString save(const QString &root, const QString &filePath, const QByteArray &bef
     return snapshot.id;
 }
 
+} // namespace
+
+QString dirPath()
+{
+    // CHUI_HISTORY_DIR — подмена каталога снимков для тестов и замеров,
+    // как CHUI_INDEX_CACHE у индекса: ctest не должен трогать боевую историю.
+    const QString override = qEnvironmentVariable("CHUI_HISTORY_DIR");
+    if (!override.isEmpty())
+        return override;
+    return QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)
+           + QStringLiteral("/history");
+}
+
+QString save(const QString &root, const QString &filePath, const QByteArray &before, bool absent,
+             QString *error)
+{
+    return store(root, filePath, before, absent, QString(), error);
+}
+
+QString saveMove(const QString &root, const QString &fromPath, const QString &toPath,
+                 const QByteArray &before, QString *error)
+{
+    return store(root, fromPath, before, false, toPath, error);
+}
+
 QString restore(const QString &root, const QString &relativePath, const QString &snapshotId,
-                const QString &writtenSha1, QString *absolute, QString *sha1)
+                const QString &writtenSha1, QString *absolute, QString *sha1,
+                QStringList *alsoChanged)
 {
     const QString cleanRoot = ProjectPath::canonical(QDir(root).absolutePath());
     const QString path = ProjectPath::canonical(QDir(cleanRoot).absoluteFilePath(relativePath));
@@ -192,6 +223,46 @@ QString restore(const QString &root, const QString &relativePath, const QString 
         return QStringLiteral("снимок %1 устарел: файл правился ещё раз после этого "
                               "вызова — возвращать нечего")
             .arg(relativePath);
+    }
+
+    // Перемещение откатывается обратным mv: файл тот же, изменился только путь.
+    // Сверка идёт по новому адресу — старого файла уже нет, и общий блок ниже
+    // (где отпечаток диска сравнивается с записанным) отказал бы всегда.
+    if (!snapshot.movedTo.isEmpty()) {
+        const QString to =
+            ProjectPath::canonical(QDir(cleanRoot).absoluteFilePath(snapshot.movedTo));
+        if (!ProjectPath::insideCanonical(cleanRoot, to))
+            return QStringLiteral("снимок перемещения ведёт вне проекта: %1")
+                .arg(snapshot.movedTo);
+        QByteArray moved;
+        if (!QFile::exists(to))
+            return QStringLiteral("%1 больше нет по новому пути — вернуть нечего")
+                .arg(snapshot.movedTo);
+        if (!readAll(to, &moved))
+            return QStringLiteral("%1 не читается: откат не начат").arg(snapshot.movedTo);
+        const QString onDisk = fingerprint(moved);
+        if (onDisk.compare(writtenSha1, Qt::CaseInsensitive) != 0) {
+            return QStringLiteral("%1 изменён после перемещения (на диске %2, после перемещения "
+                                  "%3) — вернуть как было нельзя: в файле есть более новые "
+                                  "правки")
+                .arg(snapshot.movedTo, onDisk, writtenSha1);
+        }
+        // На старом месте кто-то успел создать файл: обратный mv затёр бы его.
+        if (QFile::exists(path))
+            return QStringLiteral("%1 уже существует — перемещение не откатить, не затерев его")
+                .arg(relativePath);
+        if (!QDir().mkpath(QFileInfo(path).absolutePath()))
+            return QStringLiteral("не создался каталог для %1").arg(relativePath);
+        if (!QFile::rename(to, path))
+            return QStringLiteral("%1 не вернулся на старое место").arg(relativePath);
+        if (absolute)
+            *absolute = path;
+        if (sha1)
+            *sha1 = snapshot.sha1.isEmpty() ? fingerprint(moved) : snapshot.sha1;
+        // Убранный новый путь — тоже событие для языкового сервера.
+        if (alsoChanged)
+            alsoChanged->append(to);
+        return {};
     }
 
     // Что сейчас на диске. Отпечаток сверяется с тем, что записал вызов:

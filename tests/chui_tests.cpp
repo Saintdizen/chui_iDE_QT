@@ -55,6 +55,7 @@
 #include <QClipboard>
 #include <QCryptographicHash>
 #include <QDir>
+#include <QDirIterator>
 #include <QElapsedTimer>
 #include <QEventLoop>
 #include <QFile>
@@ -591,6 +592,14 @@ private slots:
     void snapshotRefusesChangedFile();
     void writeSnapshotDeletesCreatedFile();
     void snapshotFailureKeepsEdit();
+    void deleteRefusesWithoutFullAccess();
+    void deleteRefusesDirectory();
+    void deleteRestoresByUndo();
+    void deleteRefusesWhenSnapshotFails();
+    void moveReversesByUndo();
+    void moveRefusesExistingDestination();
+    void moveRefusesStaleRead();
+    void moveUndoRefusesEditedDestination();
     void editSymbolBodyKeepsBracesAndIndent();
     void editSymbolReplacesWholeNode();
     void editSymbolRefusesOverload();
@@ -2472,6 +2481,209 @@ void TestFileTools::snapshotFailureKeepsEdit()
     QCOMPARE(readFileText(dir.filePath(QStringLiteral("a.txt"))), QStringLiteral("hello\n"));
 }
 
+// Удаление и перемещение — только при полном доступе: в режиме «Спрашивать»
+// их и в схеме нет, а вызов не должен проходить в обход схемы.
+void TestFileTools::deleteRefusesWithoutFullAccess()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(!writeFile(dir, QStringLiteral("a.txt"), QByteArrayLiteral("one\n")).isEmpty());
+
+    const FileTools::Context context{dir.path(), QStringLiteral("ask")};
+    const FileTools::Result removed =
+        FileTools::run(context, QStringLiteral("delete_file"), toolArgs(QStringLiteral("a.txt")));
+    QVERIFY(!removed.ok);
+    QVERIFY(removed.output.contains(QStringLiteral("запрещено")));
+
+    QJsonObject arguments = toolArgs(QStringLiteral("a.txt"));
+    arguments.insert(QStringLiteral("destination"), QStringLiteral("b.txt"));
+    const FileTools::Result moved =
+        FileTools::run(context, QStringLiteral("move_file"), arguments);
+    QVERIFY(!moved.ok);
+
+    QVERIFY(QFileInfo::exists(dir.filePath(QStringLiteral("a.txt"))));
+    QVERIFY(!QFileInfo::exists(dir.filePath(QStringLiteral("b.txt"))));
+}
+
+// Каталог — не файл: delete_file его не трогает и говорит причину, а не молчит.
+void TestFileTools::deleteRefusesDirectory()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(QDir(dir.path()).mkpath(QStringLiteral("sub")));
+    QVERIFY(!writeFile(dir, QStringLiteral("sub/a.txt"), QByteArrayLiteral("one\n")).isEmpty());
+
+    const FileTools::Context context{dir.path(), QStringLiteral("full")};
+    const FileTools::Result result =
+        FileTools::run(context, QStringLiteral("delete_file"), toolArgs(QStringLiteral("sub")));
+    QVERIFY(!result.ok);
+    QVERIFY(result.output.contains(QStringLiteral("каталог")));
+    QVERIFY(QFileInfo::exists(dir.filePath(QStringLiteral("sub/a.txt"))));
+}
+
+// Удалённый агент файл возвращается откатом побайтово — и BOM, и CRLF:
+// у удаления нет другой страховки, кроме снимка.
+void TestFileTools::deleteRestoresByUndo()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QByteArray original = QByteArray("\xEF\xBB\xBF") + QByteArrayLiteral("one\r\ntwo\r\n");
+    QVERIFY(!writeFile(dir, QStringLiteral("win.txt"), original).isEmpty());
+
+    const FileTools::Context context{dir.path(), QStringLiteral("full")};
+    const FileTools::Result result =
+        FileTools::run(context, QStringLiteral("delete_file"), toolArgs(QStringLiteral("win.txt")));
+    QVERIFY2(result.ok, qPrintable(result.output));
+    QVERIFY(!QFileInfo::exists(dir.filePath(QStringLiteral("win.txt"))));
+    QVERIFY(!result.snapshotId.isEmpty());
+    // Файла нет — состояние диска после вызова именно пустой отпечаток.
+    QVERIFY(result.stamp.isEmpty());
+
+    QString absolute;
+    QString sha1;
+    const QString error = FileHistory::restore(dir.path(), QStringLiteral("win.txt"),
+                                               result.snapshotId, result.stamp, &absolute, &sha1);
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+    QFile file(dir.filePath(QStringLiteral("win.txt")));
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    QCOMPARE(file.readAll(), original);
+    QCOMPARE(sha1.size(), 40);
+}
+
+// Снимок у удаления — условие, а не страховка: без него байты негде взять, и
+// удаление отменяется (правка в такой же ситуации проходит — там текст ещё на диске).
+void TestFileTools::deleteRefusesWhenSnapshotFails()
+{
+    QTemporaryDir dir;
+    QTemporaryDir broken;
+    QVERIFY(dir.isValid());
+    QVERIFY(broken.isValid());
+    const QString blocker = broken.filePath(QStringLiteral("blocker"));
+    QVERIFY(!writeFile(broken, QStringLiteral("blocker"), QByteArrayLiteral("x")).isEmpty());
+    const QByteArray savedDir = qgetenv("CHUI_HISTORY_DIR");
+    qputenv("CHUI_HISTORY_DIR", QFile::encodeName(blocker));
+
+    QVERIFY(!writeFile(dir, QStringLiteral("a.txt"), QByteArrayLiteral("one\n")).isEmpty());
+    const FileTools::Context context{dir.path(), QStringLiteral("full")};
+    const FileTools::Result result =
+        FileTools::run(context, QStringLiteral("delete_file"), toolArgs(QStringLiteral("a.txt")));
+
+    if (savedDir.isEmpty())
+        qunsetenv("CHUI_HISTORY_DIR");
+    else
+        qputenv("CHUI_HISTORY_DIR", savedDir);
+
+    QVERIFY(!result.ok);
+    QVERIFY(result.output.contains(QStringLiteral("снимок")));
+    QVERIFY(QFileInfo::exists(dir.filePath(QStringLiteral("a.txt"))));
+}
+
+// Откат перемещения — обратный mv, а не копия: файл возвращается на старое
+// место и исчезает с нового.
+void TestFileTools::moveReversesByUndo()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(!writeFile(dir, QStringLiteral("a.txt"), QByteArrayLiteral("one\ntwo\n")).isEmpty());
+
+    const FileTools::Context context{dir.path(), QStringLiteral("full")};
+    QJsonObject arguments = toolArgs(QStringLiteral("a.txt"));
+    arguments.insert(QStringLiteral("destination"), QStringLiteral("sub/b.txt"));
+    const FileTools::Result result =
+        FileTools::run(context, QStringLiteral("move_file"), arguments);
+    QVERIFY2(result.ok, qPrintable(result.output));
+    QVERIFY(!result.snapshotId.isEmpty());
+    QVERIFY(!QFileInfo::exists(dir.filePath(QStringLiteral("a.txt"))));
+    QCOMPARE(readFileText(dir.filePath(QStringLiteral("sub/b.txt"))), QStringLiteral("one\ntwo\n"));
+
+    QString absolute;
+    QString sha1;
+    QStringList alsoChanged;
+    const QString error =
+        FileHistory::restore(dir.path(), QStringLiteral("a.txt"), result.snapshotId, result.stamp,
+                             &absolute, &sha1, &alsoChanged);
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+    QCOMPARE(readFileText(dir.filePath(QStringLiteral("a.txt"))), QStringLiteral("one\ntwo\n"));
+    QVERIFY(!QFileInfo::exists(dir.filePath(QStringLiteral("sub/b.txt"))));
+    // Новый путь — тоже событие для сервера: файла там больше нет.
+    QCOMPARE(alsoChanged.size(), 1);
+    QCOMPARE(QFileInfo(alsoChanged.first()).canonicalFilePath(),
+             QFileInfo(dir.filePath(QStringLiteral("sub/b.txt"))).canonicalFilePath());
+
+    // Откатывать больше нечего: снимок израсходован (файл вернулся на место).
+    const QString again =
+        FileHistory::restore(dir.path(), QStringLiteral("a.txt"), result.snapshotId, result.stamp);
+    QVERIFY(!again.isEmpty());
+}
+
+// Перемещение с заменой не делается: у снимка один файл, и чужой файл по
+// новому пути не должен исчезнуть молча.
+void TestFileTools::moveRefusesExistingDestination()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(!writeFile(dir, QStringLiteral("a.txt"), QByteArrayLiteral("one\n")).isEmpty());
+    QVERIFY(!writeFile(dir, QStringLiteral("b.txt"), QByteArrayLiteral("two\n")).isEmpty());
+
+    const FileTools::Context context{dir.path(), QStringLiteral("full")};
+    QJsonObject arguments = toolArgs(QStringLiteral("a.txt"));
+    arguments.insert(QStringLiteral("destination"), QStringLiteral("b.txt"));
+    const FileTools::Result result =
+        FileTools::run(context, QStringLiteral("move_file"), arguments);
+    QVERIFY(!result.ok);
+    QVERIFY(result.output.contains(QStringLiteral("уже существует")));
+    QCOMPARE(readFileText(dir.filePath(QStringLiteral("a.txt"))), QStringLiteral("one\n"));
+    QCOMPARE(readFileText(dir.filePath(QStringLiteral("b.txt"))), QStringLiteral("two\n"));
+}
+
+// Файл, изменённый после чтения, не перемещается: журнал чтения тот же, что
+// у правки, а модель видит не то, что лежит на диске.
+void TestFileTools::moveRefusesStaleRead()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(!writeFile(dir, QStringLiteral("a.txt"), QByteArrayLiteral("one\n")).isEmpty());
+
+    FileTools::Context context{dir.path(), QStringLiteral("full")};
+    const FileTools::Result read =
+        FileTools::run(context, QStringLiteral("read_file"), toolArgs(QStringLiteral("a.txt")));
+    QVERIFY(read.ok && !read.stamp.isEmpty());
+    context.readStamps.insert(read.stampPath, read.stamp);
+
+    // Команда в обход инструментов поменяла файл — журнал чтения устарел.
+    QVERIFY(!writeFile(dir, QStringLiteral("a.txt"), QByteArrayLiteral("one\nmine\n")).isEmpty());
+    QJsonObject arguments = toolArgs(QStringLiteral("a.txt"));
+    arguments.insert(QStringLiteral("destination"), QStringLiteral("b.txt"));
+    const FileTools::Result result =
+        FileTools::run(context, QStringLiteral("move_file"), arguments);
+    QVERIFY(!result.ok);
+    QVERIFY(result.output.contains(QStringLiteral("изменился после чтения")));
+    QVERIFY(QFileInfo::exists(dir.filePath(QStringLiteral("a.txt"))));
+}
+
+// Откат перемещения не затирает работу, сделанную после агента: файл по
+// новому пути изменили — значит, обратный mv вернул бы не то, что переносили.
+void TestFileTools::moveUndoRefusesEditedDestination()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(!writeFile(dir, QStringLiteral("a.txt"), QByteArrayLiteral("one\n")).isEmpty());
+
+    const FileTools::Context context{dir.path(), QStringLiteral("full")};
+    QJsonObject arguments = toolArgs(QStringLiteral("a.txt"));
+    arguments.insert(QStringLiteral("destination"), QStringLiteral("b.txt"));
+    const FileTools::Result result =
+        FileTools::run(context, QStringLiteral("move_file"), arguments);
+    QVERIFY(result.ok);
+
+    QVERIFY(!writeFile(dir, QStringLiteral("b.txt"), QByteArrayLiteral("one\nmine\n")).isEmpty());
+    const QString error = FileHistory::restore(dir.path(), QStringLiteral("a.txt"),
+                                              result.snapshotId, result.stamp);
+    QVERIFY(error.contains(QStringLiteral("изменён после перемещения")));
+    QVERIFY(!QFileInfo::exists(dir.filePath(QStringLiteral("a.txt"))));
+    QCOMPARE(readFileText(dir.filePath(QStringLiteral("b.txt"))), QStringLiteral("one\nmine\n"));
+}
+
 void TestFileTools::referencesShowContext()
 {
     QTemporaryDir dir;
@@ -2935,6 +3147,7 @@ private slots:
     void regexSearchUsesIndexToo();
     void regexPrefilterKeepsMatches();
     void regexPrefilterUsesSegment();
+    void bigTreeMeasurements();
 };
 
 namespace {
@@ -3453,6 +3666,199 @@ void TestProjectIndex::segmentSurvivesIndexReset()
     QCOMPARE(ProjectIndex::segmentBuildCount(), builds + 2);
 
     ProjectIndex::setTextBudget(0);
+    ProjectIndex::invalidate();
+    qunsetenv("CHUI_INDEX_CACHE");
+}
+
+// Замер на большом дереве — то, что P4 в TASKS.md ждёт от настоящего
+// репозитория: корня в 100 тыс. файлов в системе нет (крупнейшее —
+// /usr/include на 8,3 тыс. по `find -type f`), поэтому дерево готовит
+// tests/tools/make-big-tree.py, а путь приходит в CHUI_INDEX_BIG. Без
+// переменной проверок нет: обычному прогону сто тысяч файлов не нужны.
+//
+//   python3 tests/tools/make-big-tree.py /tmp/chui-big-tree
+//   CHUI_INDEX_BIG=/tmp/chui-big-tree ./build/tests/chui_tests bigTreeMeasurements
+//
+// (аргумент — имя слота без класса: main зовёт qExec на каждый класс, и
+// «класс::слот» остальные классы сочли бы несуществующей функцией).
+//
+// Здесь три вопроса P4 и меряются: во что упирается сегмент постингов,
+// сколько каталогов отваливается от потолка наблюдений (и что тогда стоит
+// TTL 3 с) и что делает фильтр по литералам на дереве, где один файл больше
+// потолка индексации. Цифры печатаются, а проверки держат только то, что не
+// зависит от скорости диска: найденное находится, сегмент собирается один раз.
+void TestProjectIndex::bigTreeMeasurements()
+{
+    const QString root = qEnvironmentVariable("CHUI_INDEX_BIG");
+    if (root.isEmpty())
+        QSKIP("замер на большом дереве выключен: нужен CHUI_INDEX_BIG=<корень>");
+    QVERIFY2(QFileInfo(root).isDir(), qPrintable(root));
+
+    // Кэш сегмента — свой: мерить надо этот корень, а не чужой файл с диска.
+    QTemporaryDir cache;
+    QVERIFY(cache.isValid());
+    qputenv("CHUI_INDEX_CACHE", QFile::encodeName(cache.path()));
+    QVERIFY(ProjectIndex::attachWatcher());
+
+    // ── холодный обход: список путей, подпись (stat на каждый файл), память,
+    //    сегмент постингов — всё это один scanLocked ──
+    QElapsedTimer clock;
+    clock.start();
+    ProjectIndex::invalidate(root);
+    bool truncated = true;
+    const QStringList files = ProjectIndex::files(root, &truncated);
+    const qint64 coldMs = clock.elapsed();
+    QVERIFY(!truncated);
+    QVERIFY(files.size() >= 100000);
+
+    const ProjectIndex::Stats stats = ProjectIndex::stats(root);
+    qint64 segmentBytes = 0;
+    for (QDirIterator walk(cache.path(), QDir::Files, QDirIterator::Subdirectories);
+         walk.hasNext();) {
+        walk.next();
+        segmentBytes += walk.fileInfo().size();
+    }
+    qInfo().noquote() << QStringLiteral("[ЗАМЕР] список: файлов %1, холодный обход %2 мс")
+                             .arg(files.size())
+                             .arg(coldMs);
+    qInfo().noquote() << QStringLiteral("[ЗАМЕР] память: индексировано %1, текст %2 КБ, "
+                                        "триграмм %3, покрыт целиком %4")
+                             .arg(stats.indexed)
+                             .arg(stats.bytes / 1024)
+                             .arg(stats.postings)
+                             .arg(stats.covered);
+    qInfo().noquote() << QStringLiteral("[ЗАМЕР] сегмент: есть %1, файлов в нём %2 из %3, "
+                                        "на диске %4 КБ")
+                             .arg(stats.segment)
+                             .arg(stats.segmentFiles)
+                             .arg(files.size())
+                             .arg(segmentBytes / 1024);
+    QVERIFY(stats.segment);
+
+    // Сегмент покрыл не весь список — значит упёрлись в потолок пар
+    // (kMaxSegmentPairs), и файлы за покрытием читаются с диска на каждом
+    // поиске. На однородном дереве потолок не достигается, на дереве с
+    // разными словами в файлах — достигается, и проверки ниже это учитывают.
+    const bool segmentCapped = stats.segmentFiles < files.size();
+    qInfo().noquote() << QStringLiteral("[ЗАМЕР] потолок пар достигнут: %1")
+                             .arg(segmentCapped ? QStringLiteral("да")
+                                                : QStringLiteral("нет"));
+
+    // ── наблюдение: сколько каталогов попало под потолки ──
+    int dirs = 0;
+    for (QDirIterator walk(root, QDir::Dirs | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
+         walk.hasNext();) {
+        walk.next();
+        ++dirs;
+    }
+    qInfo().noquote() << QStringLiteral("[ЗАМЕР] наблюдение: каталогов в дереве %1 (потолок "
+                                        "%2), файлов в памяти %3 (потолок %4), "
+                                        "watchCapped %5, каталогов отвалилось %6")
+                             .arg(dirs)
+                             .arg(ProjectIndex::kMaxWatchedDirs)
+                             .arg(stats.indexed)
+                             .arg(ProjectIndex::kMaxWatchedFiles)
+                             .arg(stats.watchCapped)
+                             .arg(qMax(0, dirs - ProjectIndex::kMaxWatchedDirs));
+    QVERIFY(stats.watching);
+
+    // ── подстрочный поиск: в пределах TTL снимок свежий, файлы не читаются ──
+    clock.restart();
+    const ProjectIndex::Search warm =
+        ProjectIndex::search(root, QStringLiteral("marker17"), QString(), 1);
+    const qint64 warmMs = clock.elapsed();
+    QVERIFY(!warm.matches.isEmpty());
+
+    // Крупный файл на мегабайт: в память он не попадает никогда (потолок
+    // индексации 512 КБ), живёт только постингами сегмента. Покрыт список
+    // целиком — он отбирается постингами и читается один раз; за потолком пар
+    // его читают вместе со всем остатком списка (это и видно по счётчику).
+    clock.restart();
+    const ProjectIndex::Search far =
+        ProjectIndex::search(root, QStringLiteral("только_в_конце_большого"), QString(), 1);
+    const qint64 farMs = clock.elapsed();
+    QVERIFY(!far.matches.isEmpty());
+    QCOMPARE(far.indexed, 0);
+    if (!segmentCapped)
+        QCOMPARE(far.fromDisk, 1);
+    qInfo().noquote() << QStringLiteral("[ЗАМЕР] поиск: в памяти %1 мс (из индекса %2, с диска "
+                                        "%3), крупный файл (только сегмент) %4 мс (из индекса "
+                                        "%5, с диска %6)")
+                             .arg(warmMs)
+                             .arg(warm.indexed)
+                             .arg(warm.fromDisk)
+                             .arg(farMs)
+                             .arg(far.indexed)
+                             .arg(far.fromDisk);
+
+    // ── TTL вместо событий: снимок не покрыт целиком, поэтому через 3 с
+    //    первый же поиск обходит дерево заново ──
+    QTest::qWait(ProjectIndex::ttlMs() + 100);
+    clock.restart();
+    const ProjectIndex::Search afterTtl =
+        ProjectIndex::search(root, QStringLiteral("marker17"), QString(), 1);
+    const qint64 rescanMs = clock.elapsed();
+    QVERIFY(!afterTtl.matches.isEmpty());
+    qInfo().noquote() << QStringLiteral("[ЗАМЕР] после TTL %1 мс: пересборка %2 мс (снимок "
+                                        "считался устаревшим, события дерево не покрыли)")
+                             .arg(ProjectIndex::ttlMs())
+                             .arg(rescanMs);
+
+    // ── правка и пересборка: как после git checkout — подпись списка другая,
+    //    старый сегмент не годится и собирается заново ──
+    QFile edited(QDir(root).absoluteFilePath(QStringLiteral("m00/pkg0000/unit000001.cpp")));
+    QVERIFY(edited.open(QIODevice::Append));
+    QVERIFY(edited.write("int правка_после_checkout = 1;\n") > 0);
+    edited.close();
+    const int buildsBefore = ProjectIndex::segmentBuildCount();
+    ProjectIndex::invalidate(root);
+    clock.restart();
+    const ProjectIndex::Search rebuilt =
+        ProjectIndex::search(root, QStringLiteral("правка_после_checkout"), QString(), 1);
+    const qint64 rebuildMs = clock.elapsed();
+    QVERIFY(!rebuilt.matches.isEmpty());
+    QCOMPARE(ProjectIndex::segmentBuildCount(), buildsBefore + 1);
+    qInfo().noquote() << QStringLiteral("[ЗАМЕР] пересборка после правки: %1 мс (сегмент "
+                                        "собран заново: подпись списка изменилась)")
+                             .arg(rebuildMs);
+
+    // ── регулярка: с обязательным литералом и без ──
+    clock.restart();
+    const ProjectIndex::Search withLiteral = ProjectIndex::searchRegex(
+        root, QRegularExpression(QStringLiteral("marker(\\d+)\\s*=\\s*17")), QString(), 1);
+    const qint64 literalMs = clock.elapsed();
+    QVERIFY(!withLiteral.matches.isEmpty());
+
+    // Шаблон без единого литерала: фильтру зацепиться не за что, и с диска
+    // читается всё, что не влезло в память.
+    clock.restart();
+    const ProjectIndex::Search bare = ProjectIndex::searchRegex(
+        root, QRegularExpression(QStringLiteral("\\d{2}\\s*=\\s*\\d{2};")), QString(), 1);
+    const qint64 bareMs = clock.elapsed();
+    QVERIFY(!bare.matches.isEmpty());
+
+    // Крупный файл: он больше потолка индексации (512 КБ), но меньше потолка
+    // сегмента — значит отбирается постингами, а читается один раз (мегабайт,
+    // и только потом регулярка по нему).
+    clock.restart();
+    const ProjectIndex::Search bigFile = ProjectIndex::searchRegex(
+        root, QRegularExpression(QStringLiteral("big_line_\\d+\\s*=\\s*\\d+;")), QString(), 1);
+    const qint64 bigMs = clock.elapsed();
+    QVERIFY(!bigFile.matches.isEmpty());
+    qInfo().noquote() << QStringLiteral("[ЗАМЕР] регулярка: с литералом %1 мс (фильтр отсёк "
+                                        "%2, с диска %3), без литерала %4 мс (отсёк %5, "
+                                        "с диска %6), крупный файл по литералу %7 мс (с "
+                                        "диска %8)")
+                             .arg(literalMs)
+                             .arg(withLiteral.filtered)
+                             .arg(withLiteral.fromDisk)
+                             .arg(bareMs)
+                             .arg(bare.filtered)
+                             .arg(bare.fromDisk)
+                             .arg(bigMs)
+                             .arg(bigFile.fromDisk);
+
+    ProjectIndex::detachWatcher();
     ProjectIndex::invalidate();
     qunsetenv("CHUI_INDEX_CACHE");
 }
@@ -5096,6 +5502,7 @@ void TestToolSchema::accessGatesWriteTools()
     }
     // Сеть — тоже только при полном доступе: вопрос и адрес уходят наружу.
     for (const QString &name : {QStringLiteral("edit_file"), QStringLiteral("write_file"),
+                                QStringLiteral("delete_file"), QStringLiteral("move_file"),
                                 QStringLiteral("run_command"), QStringLiteral("code_action"),
                                 QStringLiteral("web_fetch"), QStringLiteral("web_answer")}) {
         QVERIFY2(full.contains(name), qPrintable(name));
@@ -5154,6 +5561,11 @@ void TestToolSchema::everyToolHasNameArgsAndOneLine()
 // номерами строк: четыре свойства и одно правило про выбор адреса. Фильтр
 // test_command (suite + function) уместился без поднятия: два свойства схемы
 // окупились хвостом «проекта» у pathProperty и тройкой описаний (1696 → 1675).
+// Поднятие до 1797 + 405 = 2202 — delete_file и move_file (пятнадцатый и
+// шестнадцатый в схеме: файл убрать и перенести было нечем — только
+// run_command, которого в режиме «Спрашивать» нет вовсе) плюс одна фраза
+// правила про них. Описания короткие намеренно, но откат назван в обоих: это
+// не подробность, а то, ради чего модель их и выберет.
 void TestToolSchema::schemaAndRulesFitBudget()
 {
     const QJsonArray full = ToolSchema::definitions(QStringLiteral("full"));
@@ -5166,17 +5578,18 @@ void TestToolSchema::schemaAndRulesFitBudget()
     // рост описаний, но молча пропускает исчезнувший или добавленный инструмент,
     // если соседние описания сжались на ту же цену. Цифра здесь — утверждение
     // о схеме, а не замер (замер печатает qInfo выше).
-    QCOMPARE(full.size(), 19);
+    QCOMPARE(full.size(), 21);
     QVERIFY(!rules.isEmpty());
     QVERIFY(tokens > 0);
-    // Цифры — замер по 19 инструментам: 1675 + 371 = 2046. Последнее поднятие —
+    // Цифры — замер по 21 инструменту: 1797 + 405 = 2202. Прошлое поднятие —
     // структурная адресация правки (symbol/body, start_line/end_line): это
     // новое умение, а не расписанное описание, и оно убирает из шага агента
-    // копирование find целиком. Заодно сжаты соседние описания (read_file,
-    // shaProperty, overwrite, rename_symbol) — на те же ~25 токенов.
-    QVERIFY2(tokens <= 1700, qPrintable(QStringLiteral("схема %1 токенов").arg(tokens)));
-    QVERIFY2(ruleTokens <= 375, qPrintable(QStringLiteral("правила %1 токенов").arg(ruleTokens)));
-    QVERIFY2(tokens + ruleTokens <= 2080,
+    // копирование find целиком. Новые два инструмента — тоже умение (файл
+    // убрать и перенести), и цена у них честная: два имени, три свойства и одна
+    // фраза правила.
+    QVERIFY2(tokens <= 1800, qPrintable(QStringLiteral("схема %1 токенов").arg(tokens)));
+    QVERIFY2(ruleTokens <= 410, qPrintable(QStringLiteral("правила %1 токенов").arg(ruleTokens)));
+    QVERIFY2(tokens + ruleTokens <= 2210,
              qPrintable(QStringLiteral("вместе %1 токенов").arg(tokens + ruleTokens)));
 
     // Доступ без правки — схема короче: описаний записи в ней нет.
@@ -5211,6 +5624,7 @@ void TestToolSchema::scopeDropsUnneededTools()
         QStringLiteral("web_fetch"),     QStringLiteral("web_answer")};
     // Запись, команды и дифф — в этих родах задачи не нужны.
     const QStringList writeTools = {QStringLiteral("edit_file"),     QStringLiteral("write_file"),
+                                    QStringLiteral("delete_file"),   QStringLiteral("move_file"),
                                     QStringLiteral("rename_symbol"), QStringLiteral("code_action"),
                                     QStringLiteral("run_command"),   QStringLiteral("test_command"),
                                     QStringLiteral("git_diff")};
@@ -10317,6 +10731,9 @@ private slots:
     void liveCssPullDiagnostics();
     void liveHtmlPullDiagnostics();
     void liveCssReferences();
+    void liveCssCodeAction();
+    void liveHtmlReferences();
+    void liveJsonIncrementalChanges();
 };
 
 void TestLsp::handshakeAnswersServerRequests()
@@ -12306,6 +12723,265 @@ void TestLsp::liveCssReferences()
     manager.stopAll();
     qunsetenv("CHUI_LSP_CSS");
     qunsetenv("CHUI_LSP_INI");
+}
+
+// css объявляет codeActionProvider, но правки отдаёт не всегда и не CodeAction
+// с edit, а Command: на неизвестное свойство (`a { colr: red; }`) приходят три
+// «Rename to 'color' / 'clear' / 'clip'» с `command: "_css.applyCodeAction"` и
+// аргументами [uri, версия, TextEdit[]], а на пустое значение (`color: ;`) —
+// пустой список (снято зондом, там же проверены пять видов ошибок). Команда
+// эта клиентская: executeCommandProvider сервер не объявляет и на
+// workspace/executeCommand отвечает -32601 Unhandled method, поэтому применить
+// действие можно только правками из аргументов (codeActionArgumentsEdit в
+// LspClient.cpp). Здесь проверяется весь путь панели «Проблемы»: список
+// действий → применение → запись правки в файл.
+void TestLsp::liveCssCodeAction()
+{
+    const QString reason = liveLangServerSkipReason(QStringLiteral("vscode-css-language-server"));
+    if (!reason.isEmpty())
+        QSKIP(qPrintable(reason));
+
+    QTemporaryDir project;
+    QVERIFY(project.isValid());
+    // Неизвестное свойство — единственная из проверенных ошибок css, на которую
+    // сервер отвечает правками.
+    const QString broken = QStringLiteral("a { colr: red; }\n");
+    const QString path = writeFile(project, QStringLiteral("a.css"), broken.toUtf8());
+    QVERIFY(!path.isEmpty());
+
+    QTemporaryDir lspDir;
+    QVERIFY(lspDir.isValid());
+    useTempLspSettings(lspDir);
+    qunsetenv("CHUI_LSP_STUB");
+    qputenv("CHUI_LSP_CSS", (lspLiveProgram(QStringLiteral("vscode-css-language-server")) +
+                             QStringLiteral(" --stdio"))
+                                .toUtf8());
+
+    LspManager manager;
+    manager.setProjectRoot(project.path());
+    QCOMPARE(manager.languageForPath(path), QStringLiteral("css"));
+    QVariantList brokenDiagnostics;
+    connect(&manager, &LspManager::diagnostics, &manager,
+            [&brokenDiagnostics, &path](const QString &changed, const QVariantList &items) {
+                if (changed == path)
+                    brokenDiagnostics = items;
+            });
+    QVERIFY(manager.prepareDocument(path));
+    QTRY_VERIFY_WITH_TIMEOUT(!brokenDiagnostics.isEmpty(), 60000);
+    QTRY_VERIFY_WITH_TIMEOUT(manager.supportsCodeActions(path), 60000);
+
+    // Тот же контекст, что строит DiagnosticsModel::codeActionContext: сервер
+    // правки даёт только когда в контексте есть диагностика с code.
+    QVariantList context;
+    for (const QVariant &value : std::as_const(brokenDiagnostics)) {
+        const QVariantMap item = value.toMap();
+        context.append(QVariantMap{
+            {QStringLiteral("range"),
+             QVariantMap{
+                 {QStringLiteral("start"),
+                  QVariantMap{{QStringLiteral("line"), item.value(QStringLiteral("line"))},
+                              {QStringLiteral("character"),
+                               item.value(QStringLiteral("character"))}}},
+                 {QStringLiteral("end"),
+                  QVariantMap{{QStringLiteral("line"), item.value(QStringLiteral("endLine"))},
+                              {QStringLiteral("character"),
+                               item.value(QStringLiteral("endCharacter"))}}}}},
+            {QStringLiteral("severity"), item.value(QStringLiteral("severity"))},
+            {QStringLiteral("message"), item.value(QStringLiteral("message"))},
+            {QStringLiteral("code"), item.value(QStringLiteral("code"))},
+            {QStringLiteral("source"), item.value(QStringLiteral("source"))},
+        });
+    }
+    QVERIFY(!context.isEmpty());
+
+    QSignalSpy spy(&manager, &LspManager::codeActions);
+    // Позиция — на самом имени свойства «colr» (строка 1 с 1, колонка 6).
+    manager.requestCodeActions(path, 0, 5, context);
+    QVERIFY2(spy.wait(60000), "css-сервер не ответил на codeAction за минуту");
+    const QVariantList actions = spy.last().at(3).toList();
+    QStringList seen;
+    for (const QVariant &value : actions) {
+        const QVariantMap action = value.toMap();
+        seen << QStringLiteral("%1 [%2] edit=%3 cmd=%4")
+                    .arg(action.value(QStringLiteral("title")).toString(),
+                         action.value(QStringLiteral("kind")).toString(),
+                         action.value(QStringLiteral("hasEdit")).toBool() ? QStringLiteral("да")
+                                                                         : QStringLiteral("нет"),
+                         action.value(QStringLiteral("command")).toString());
+    }
+    qInfo("[INFO] LSP live=css codeActions=%d: %s", int(actions.size()),
+          qPrintable(seen.join(QStringLiteral(" | "))));
+    QVERIFY2(!actions.isEmpty(), "css-сервер не предложил правок на неизвестное свойство");
+    // Правок в edit нет ни у одного действия: только команда с аргументами.
+    const QVariantMap first = actions.first().toMap();
+    QVERIFY2(!first.value(QStringLiteral("hasEdit")).toBool(),
+             qPrintable(seen.join(QStringLiteral(" | "))));
+    QCOMPARE(first.value(QStringLiteral("command")).toString(),
+             QStringLiteral("_css.applyCodeAction"));
+
+    // Применение: правка обязана прийти из аргументов команды, а не от сервера
+    // (executeCommand он не умеет).
+    QSignalSpy editSpy(&manager, &LspManager::codeActionEdit);
+    manager.requestApplyCodeAction(path, 0, 5, 1);
+    // Ответ на такую команду приходит сразу же, внутри вызова: спрашивать сервер
+    // не о чем. Поэтому wait() (он ждёт следующего сигнала) здесь был бы ложным
+    // провалом — проверяем, что сигнал уже есть.
+    QVERIFY2(editSpy.count() >= 1 || editSpy.wait(60000),
+             "применение действия не вернулось за минуту");
+    const QVariantMap edit = editSpy.last().at(3).toMap();
+    QVERIFY2(edit.value(QStringLiteral("available")).toBool(),
+             qPrintable(edit.value(QStringLiteral("message")).toString()));
+    // Тот же путь записи, что у панели «Проблемы» (ApplicationController).
+    FileTools::Context tools{project.path(), QStringLiteral("full"), {}};
+    const FileTools::Result result =
+        FileTools::applyServerEdits(tools, edit.value(QStringLiteral("files")).toList());
+    QVERIFY2(result.ok, qPrintable(result.output));
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    QCOMPARE(QString::fromUtf8(file.readAll()), QStringLiteral("a { color: red; }\n"));
+    file.close();
+
+    manager.stopAll();
+    qunsetenv("CHUI_LSP_CSS");
+    qunsetenv("CHUI_LSP_INI");
+}
+
+// html объявляет references (refs=1 в логе), но ищет он только по css-части:
+// внутри <style> на `.cls` находит и объявление, и использование, а на
+// class="cls" в разметке отвечает пустым списком — связку «атрибут ↔ селектор»
+// сервер не делает (снято зондом). Факт держит тест: начнёт связывать — он
+// скажет, и пункт в TASKS.md закроется сам.
+void TestLsp::liveHtmlReferences()
+{
+    const QString reason = liveLangServerSkipReason(QStringLiteral("vscode-html-language-server"));
+    if (!reason.isEmpty())
+        QSKIP(qPrintable(reason));
+
+    QTemporaryDir project;
+    QVERIFY(project.isValid());
+    // Класс .cls объявлен в первом правиле встроенного css и использован во
+    // втором; в разметке тот же класс стоит у <div>.
+    const QString html = QStringLiteral("<style>.cls { color: red; }\n"
+                                        "div.cls { color: blue; }</style>\n"
+                                        "<div class=\"cls\">x</div>\n");
+    const QString path = writeFile(project, QStringLiteral("a.html"), html.toUtf8());
+    QVERIFY(!path.isEmpty());
+
+    QTemporaryDir lspDir;
+    QVERIFY(lspDir.isValid());
+    useTempLspSettings(lspDir);
+    qunsetenv("CHUI_LSP_STUB");
+    qputenv("CHUI_LSP_HTML", (lspLiveProgram(QStringLiteral("vscode-html-language-server")) +
+                              QStringLiteral(" --stdio"))
+                                 .toUtf8());
+
+    LspManager manager;
+    manager.setProjectRoot(project.path());
+    QCOMPARE(manager.languageForPath(path), QStringLiteral("html"));
+    QVERIFY(manager.prepareDocument(path));
+    QTRY_VERIFY_WITH_TIMEOUT(manager.supportsReferences(path), 60000);
+
+    QSignalSpy spy(&manager, &LspManager::references);
+    // Позиция — на .cls в первом правиле (строка 1 с 1, колонка 9); координаты
+    // менеджера — с нуля.
+    manager.requestReferences(path, 0, 8);
+    QVERIFY2(spy.wait(60000), "html-сервер не ответил на references за минуту");
+    const QVariantList locations = spy.last().at(3).toList();
+    QStringList places;
+    for (const QVariant &value : locations) {
+        const QVariantMap location = value.toMap();
+        places << QStringLiteral("%1:%2").arg(
+            QFileInfo(location.value(QStringLiteral("path")).toString()).fileName(),
+            QString::number(location.value(QStringLiteral("line")).toInt() + 1));
+    }
+    const QString seen = places.join(QLatin1Char(','));
+    qInfo("[INFO] LSP live=html references=%d: %s", int(places.size()), qPrintable(seen));
+    QCOMPARE(places.size(), 2);
+    QVERIFY2(places.contains(QStringLiteral("a.html:1")), qPrintable(seen));
+    QVERIFY2(places.contains(QStringLiteral("a.html:2")), qPrintable(seen));
+
+    // Тот же класс в разметке: пустой список — ответ сервера, а не промах
+    // клиента (позиция внутри значения class).
+    const int before = spy.count();
+    manager.requestReferences(path, 2, 14);
+    QTRY_VERIFY_WITH_TIMEOUT(spy.count() > before, 60000);
+    QVERIFY2(spy.last().at(3).toList().isEmpty(),
+             "html-сервер связал class в разметке с селектором: пункт в TASKS.md пора снять");
+
+    manager.stopAll();
+    qunsetenv("CHUI_LSP_HTML");
+    qunsetenv("CHUI_LSP_INI");
+}
+
+// json объявляет TextDocumentSyncKind.Incremental, и клиент шлёт диапазоны
+// правок, но проверяла это только заглушка (incrementalChangeSentAsRanges).
+// Здесь дельта уходит настоящему серверу и он по ней пересчитывает документ:
+// запятая, вставленная диапазоном, даёт ошибку на третьей строке, а снятая
+// обратным диапазоном — пустой список. Полная замена текста такого различия не
+// показала бы: обе диагностики пришли бы и от неё.
+void TestLsp::liveJsonIncrementalChanges()
+{
+    const QString reason = liveJsonSkipReason();
+    if (!reason.isEmpty())
+        QSKIP(qPrintable(reason));
+
+    QTemporaryDir project;
+    QVERIFY(project.isValid());
+    const QString source = QStringLiteral("{\n  \"a\": 1\n}\n");
+    const QString path = writeFile(project, QStringLiteral("a.json"), source.toUtf8());
+    QVERIFY(!path.isEmpty());
+
+    LspClient client;
+    LspClient::ServerConfig config;
+    config.program = jsonLiveProgram();
+    config.arguments = QStringList{QStringLiteral("--stdio")};
+    config.languageId = QStringLiteral("json");
+
+    QSignalSpy readySpy(&client, &LspClient::ready);
+    QSignalSpy pullSpy(&client, &LspClient::pullDiagnostics);
+    QVERIFY2(client.start(config, project.path()), qPrintable(client.statusText()));
+    QTRY_COMPARE_WITH_TIMEOUT(readySpy.count(), 1, 60000);
+    QVERIFY2(client.supportsPullDiagnostics(), "сервер не объявил diagnosticProvider");
+
+    client.openDocument(path, source);
+    client.requestDiagnostics(path);
+    QTRY_VERIFY_WITH_TIMEOUT(pullSpy.count() >= 1, 60000);
+    QVERIFY2(pullSpy.last().at(1).toList().isEmpty(), "валидный json дал диагностику");
+
+    // Дельта: «1» → «1,». Позиции — смещения в текущем тексте документа.
+    const int counted = source.indexOf(QLatin1Char('1'));
+    QVERIFY(counted > 0);
+    client.changeDocument(path, QVector<LspClient::TextChange>{
+                                     LspClient::TextChange{counted, 1, QStringLiteral("1,")}});
+    int before = pullSpy.count();
+    client.requestDiagnostics(path);
+    QTRY_VERIFY_WITH_TIMEOUT(pullSpy.count() > before, 60000);
+    const QVariantList broken = pullSpy.last().at(1).toList();
+    QStringList messages;
+    for (const QVariant &value : broken)
+        messages << value.toMap().value(QStringLiteral("message")).toString();
+    qInfo("[INFO] LSP live=json incremental diagnostics=%d: %s", int(broken.size()),
+          qPrintable(messages.join(QStringLiteral(" | "))));
+    QVERIFY2(!broken.isEmpty(), "сервер не увидел запятую из диапазона правок");
+    // Вторая строка (1 с нуля) — та, где встала запятая: текст после дельты
+    // «{\n  "a": 1,\n}\n». Не применилась бы дельта — диагностики не было бы.
+    QCOMPARE(broken.first().toMap().value(QStringLiteral("line")).toInt(), 1);
+
+    // Обратная дельта убирает запятую — сервер обязан увидеть и это.
+    client.changeDocument(path, QVector<LspClient::TextChange>{
+                                     LspClient::TextChange{counted + 1, 1, QString()}});
+    before = pullSpy.count();
+    client.requestDiagnostics(path);
+    QTRY_VERIFY_WITH_TIMEOUT(pullSpy.count() > before, 60000);
+    const QVariantList after = pullSpy.last().at(1).toList();
+    QStringList afterMessages;
+    for (const QVariant &value : after)
+        afterMessages << value.toMap().value(QStringLiteral("message")).toString();
+    qInfo("[INFO] LSP live=json incremental after reverse=%d: %s", int(after.size()),
+          qPrintable(afterMessages.join(QStringLiteral(" | "))));
+    QVERIFY2(after.isEmpty(), qPrintable(afterMessages.join(QStringLiteral(" | "))));
+
+    client.stop();
 }
 
 // Настройки серверов: реестр языков и файл lsp.ini — без процессов и сети.
