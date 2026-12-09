@@ -130,10 +130,21 @@ int messageTokens(const QJsonObject &message)
     }
     const QJsonArray calls = message.value(QStringLiteral("tool_calls")).toArray();
     for (const QJsonValue &call : calls) {
-        const QJsonObject function = call.toObject().value(QStringLiteral("function")).toObject();
-        tokens += textTokens(function.value(QStringLiteral("name")).toString())
-                  + textTokens(function.value(QStringLiteral("arguments")).toString()) + 4;
+        const QJsonObject object = call.toObject();
+        const QJsonObject function = object.value(QStringLiteral("function")).toObject();
+        // id вызова — не служебное поле транспорта: сервер пишет его в запрос
+        // дважды (здесь и в tool_call_id ответа), у DeepSeek это 32 символа на
+        // каждую сторону. Без него шаг с вызовом занижался на 13%.
+        tokens += textTokens(object.value(QStringLiteral("id")).toString()) +
+                  textTokens(function.value(QStringLiteral("name")).toString()) +
+                  textTokens(function.value(QStringLiteral("arguments")).toString()) +
+                  kToolCallOverhead;
     }
+    // Ответ инструмента ссылается на вызов тем же id и стоит дороже обычного
+    // сообщения: кроме текста сервер считает ссылку и обёртку ответа.
+    const QString callId = message.value(QStringLiteral("tool_call_id")).toString();
+    if (!callId.isEmpty())
+        tokens += textTokens(callId) + kToolResultOverhead;
     return tokens;
 }
 

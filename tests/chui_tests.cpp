@@ -4364,7 +4364,8 @@ void TestContextBudget::messageTokensCountsCalls()
     QCOMPARE(ContextBudget::messageTokens(user),
              ContextBudget::textTokens(user.value("content").toString()) + 4);
 
-    // Вызов инструмента — тоже вход: имя и аргументы сервер считает.
+    // Вызов инструмента — тоже вход: имя, аргументы и id сервер считает
+    // текстом, плюс разметка вызова. Без id шаг с вызовом занижался на 13%.
     const QJsonObject call{
         {QStringLiteral("id"), QStringLiteral("call_1")},
         {QStringLiteral("type"), QStringLiteral("function")},
@@ -4374,9 +4375,24 @@ void TestContextBudget::messageTokensCountsCalls()
     const QJsonObject assistant{{QStringLiteral("role"), QStringLiteral("assistant")},
                                 {QStringLiteral("content"), QString()},
                                 {QStringLiteral("tool_calls"), QJsonArray{call}}};
-    const int expected = 8 + ContextBudget::textTokens(QStringLiteral("read_file")) +
-                         ContextBudget::textTokens(QStringLiteral("{\"path\":\"a.cpp\"}"));
+    const int expected = 4 + ContextBudget::textTokens(QStringLiteral("call_1")) +
+                         ContextBudget::textTokens(QStringLiteral("read_file")) +
+                         ContextBudget::textTokens(QStringLiteral("{\"path\":\"a.cpp\"}")) +
+                         ContextBudget::kToolCallOverhead;
     QCOMPARE(ContextBudget::messageTokens(assistant), expected);
+
+    // Ответ инструмента ссылается на вызов тем же id: он едет в запросе второй
+    // раз, и сервер берёт за него столько же. Проверка держит обе половины.
+    const QJsonObject result{{QStringLiteral("role"), QStringLiteral("tool")},
+                             {QStringLiteral("tool_call_id"), QStringLiteral("call_1")},
+                             {QStringLiteral("content"), QStringLiteral("src\nqml")}};
+    QCOMPARE(ContextBudget::messageTokens(result),
+             4 + ContextBudget::textTokens(QStringLiteral("call_1")) +
+                 ContextBudget::textTokens(QStringLiteral("src\nqml")) +
+                 ContextBudget::kToolResultOverhead);
+    // Обычное сообщение без идентификаторов обвязку шага не получает.
+    QCOMPARE(ContextBudget::messageTokens(user),
+             ContextBudget::textTokens(user.value("content").toString()) + 4);
 }
 
 // Схема инструментов — не только JSON: сервер берёт разовую обвязку за

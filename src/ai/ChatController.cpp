@@ -2268,8 +2268,9 @@ int ChatController::toolsTokens() const
     m_toolsTokensKey = key;
     const QJsonArray schema = toolsSchema();
     // Не только JSON текстом: сервер берёт ещё и обвязку на каждый инструмент
-    // (ContextBudget::kToolOverhead) — по живому замеру это 31 токен на
-    // инструмент, то есть ≈590 на полный набор из девятнадцати.
+    // (ContextBudget::kToolOverhead) — по живому замеру это 13 токенов на
+    // инструмент, плюс 200 разово за само наличие tools: ≈450 на полный набор
+    // из девятнадцати сверх текста схемы.
     m_toolsTokens = ContextBudget::toolSchemaTokens(schema);
     // Цифра для живого лога: сколько инструментов и токенов стоит схема этого
     // хода. Сравнивать с полной (TestToolSchema печатает её потолок) — и есть

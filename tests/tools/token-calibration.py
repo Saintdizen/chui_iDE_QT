@@ -33,6 +33,8 @@ REQUEST_OVERHEAD = 30
 MESSAGE_OVERHEAD = 4
 TOOLS_BASE = 200
 TOOL_OVERHEAD = 13
+TOOL_CALL_OVERHEAD = 6
+TOOL_RESULT_OVERHEAD = 4
 
 
 def kind(ch):
@@ -73,9 +75,22 @@ def estimate(text):
     return 0 if promille == 0 else (promille * 102 + 50000) // 100000
 
 
+def message_tokens(m):
+    tokens = MESSAGE_OVERHEAD + estimate(m.get("content") or "")
+    for call in m.get("tool_calls") or []:
+        # id вызова сервер пишет в запрос дважды — здесь и в tool_call_id
+        # ответа; без него шаг с вызовом занижался на 13% (362 против 318).
+        tokens += estimate(call.get("id") or "")
+        function = call.get("function") or {}
+        tokens += estimate(function.get("name") or "") \
+            + estimate(function.get("arguments") or "") + TOOL_CALL_OVERHEAD
+    if m.get("tool_call_id"):
+        tokens += estimate(m["tool_call_id"]) + TOOL_RESULT_OVERHEAD
+    return tokens
+
+
 def estimate_request(messages, tools=None):
-    tokens = REQUEST_OVERHEAD + sum(MESSAGE_OVERHEAD + estimate(m.get("content") or "")
-                                    for m in messages)
+    tokens = REQUEST_OVERHEAD + sum(message_tokens(m) for m in messages)
     if tools:
         tokens += estimate(json.dumps(tools, separators=(",", ":"), ensure_ascii=False)) \
             + TOOLS_BASE + TOOL_OVERHEAD * len(tools)
@@ -143,11 +158,15 @@ def main():
     request = one + [{"role": "user", "content": "Вызови list_dir для текущего каталога."}]
     call = ask_message(request, listing)
     if call and call.get("tool_calls"):
-        turn = request + [{"role": "assistant", "content": call.get("content") or "",
-                           "tool_calls": call["tool_calls"]},
-                          {"role": "tool", "tool_call_id": call["tool_calls"][0]["id"],
-                           "content": "src\nqml\ntests\nREADME.md"}]
-        cases.append(("ход с tool-ответом", turn, listing))
+        pair = [{"role": "assistant", "content": call.get("content") or "",
+                 "tool_calls": call["tool_calls"]},
+                {"role": "tool", "tool_call_id": call["tool_calls"][0]["id"],
+                 "content": "src\nqml\ntests\nREADME.md"}]
+        cases.append(("ход с tool-ответом", request + pair, listing))
+        # Второй такой же ход — прямая цена шага с инструментом: разница между
+        # точками не зависит от базы и обвязки схемы. Дублируется пара, а не
+        # весь запрос: иначе в дельту попал бы второй user и preamble ответа.
+        cases.append(("два хода", request + pair + pair, listing))
 
     print("\nоценка против живого prompt_tokens:")
     for label, messages, tools in cases:
