@@ -45,6 +45,7 @@
 #include "terminal/CommandLineTracker.h"
 #include "terminal/TerminalHistory.h"
 #include "terminal/TerminalProcess.h"
+#include "terminal/TerminalSearch.h"
 #include "terminal/TerminalSession.h"
 #include "terminal/TerminalTabs.h"
 #include "terminal/VtScreen.h"
@@ -8883,6 +8884,82 @@ void TestTerminalTabs::inputReturnsToLiveBottom()
     QVERIFY(screen->scrollOffset() > 0);
 }
 
+// Поиск по экрану и истории терминала: чистые функции над VtScreen, без PTY.
+// Проверяется то, что иначе видно только глазами: попадания в истории, а не
+// только на экране, длина в ячейках и широкий символ.
+class TestTerminalSearch : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void findsInHistoryAndScreen();
+    void countsWideCells();
+    void emptyNeedleFindsNothing();
+};
+
+void TestTerminalSearch::findsInHistoryAndScreen()
+{
+    // Экран в четыре строки, а выведено пять: первая строка уже история.
+    VtScreen screen(20, 4);
+    screen.feedText(QStringLiteral("alpha\r\nbeta alpha\r\ngamma\r\ndelta\r\nepsilon alpha"));
+    QCOMPARE(screen.scrollbackCount(), 1);
+    QCOMPARE(TerminalSearch::rowText(screen, -1), QStringLiteral("alpha"));
+    QCOMPARE(TerminalSearch::rowText(screen, 0), QStringLiteral("beta alpha"));
+    // Хвост из пробелов не входит: в сетке он есть, а в строке его нет.
+    QCOMPARE(TerminalSearch::rowText(screen, 1), QStringLiteral("gamma"));
+
+    const QVector<TerminalSearch::Hit> hits = TerminalSearch::findAll(screen, "alpha");
+    QCOMPARE(hits.size(), 3);
+    // Сверху вниз: сначала история (-1), потом экран.
+    QCOMPARE(hits.at(0).row, -1);
+    QCOMPARE(hits.at(0).column, 0);
+    QCOMPARE(hits.at(0).length, 5);
+    QCOMPARE(hits.at(1).row, 0);
+    QCOMPARE(hits.at(1).column, 5);
+    QCOMPARE(hits.at(2).row, 3);
+    QCOMPARE(hits.at(2).column, 8);
+
+    // Регистр: по умолчанию не важен, с true — только точное совпадение.
+    QCOMPARE(TerminalSearch::findAll(screen, QStringLiteral("ALPHA")).size(), 3);
+    QCOMPARE(TerminalSearch::findAll(screen, QStringLiteral("ALPHA"), true).size(), 0);
+
+    // Перекрывающиеся вхождения не считаются дважды («aa» в «aaaa» — два):
+    // так же считает поиск в редакторе, и подсветка не наезжает сама на себя.
+    VtScreen overlapping(10, 2);
+    overlapping.feedText(QStringLiteral("aaaa"));
+    QCOMPARE(TerminalSearch::findAll(overlapping, QStringLiteral("aa")).size(), 2);
+}
+
+void TestTerminalSearch::countsWideCells()
+{
+    // Широкий символ занимает две ячейки сетки: колонка и длина — в ячейках,
+    // иначе подсветка уезжала бы влево на каждом таком символе.
+    VtScreen screen(10, 2);
+    screen.feedText(QString::fromUtf8("\xe4\xb8\xadx\xe4\xb8\xad"));
+    QCOMPARE(TerminalSearch::rowText(screen, 0), QString::fromUtf8("\xe4\xb8\xadx\xe4\xb8\xad"));
+
+    const QVector<TerminalSearch::Hit> x = TerminalSearch::findAll(screen, QStringLiteral("x"));
+    QCOMPARE(x.size(), 1);
+    QCOMPARE(x.at(0).column, 2);
+    QCOMPARE(x.at(0).length, 1);
+
+    const QVector<TerminalSearch::Hit> wide =
+        TerminalSearch::findAll(screen, QString::fromUtf8("\xe4\xb8\xad"));
+    QCOMPARE(wide.size(), 2);
+    QCOMPARE(wide.at(0).column, 0);
+    QCOMPARE(wide.at(0).length, 2);
+    QCOMPARE(wide.at(1).column, 3);
+    QCOMPARE(wide.at(1).length, 2);
+}
+
+void TestTerminalSearch::emptyNeedleFindsNothing()
+{
+    // Пустая игла — не «всё»: иначе панель подсветила бы всю сетку.
+    VtScreen screen(10, 2);
+    screen.feedText(QStringLiteral("text\r\nmore"));
+    QVERIFY(TerminalSearch::findAll(screen, QString()).isEmpty());
+}
+
 #if defined(Q_OS_UNIX)
 
 // ---------------------------------------------------------------------------
@@ -14329,6 +14406,10 @@ int main(int argc, char **argv)
     {
         TestTerminalTabs tabs;
         failed += QTest::qExec(&tabs, argc, argv);
+    }
+    {
+        TestTerminalSearch terminalSearch;
+        failed += QTest::qExec(&terminalSearch, argc, argv);
     }
     {
         TestWebTools web;

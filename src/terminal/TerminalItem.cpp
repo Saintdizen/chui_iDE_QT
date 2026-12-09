@@ -69,6 +69,18 @@ TerminalItem::TerminalItem(QQuickItem *parent)
         m_cursorOn = !m_cursorOn;
         update();
     });
+
+    // Пересчёт поиска после вывода: вывод идёт пакетами, и считать историю
+    // (до 5000 строк) на каждый из них незачем — один раз, когда поток стих.
+    m_searchTimer.setSingleShot(true);
+    m_searchTimer.setInterval(200);
+    connect(&m_searchTimer, &QTimer::timeout, this, [this] {
+        if (m_needle.isEmpty())
+            return;
+        refreshSearch();
+        update();
+        emit searchChanged();
+    });
 }
 
 void TerminalItem::setSession(TerminalSession *session)
@@ -81,7 +93,14 @@ void TerminalItem::setSession(TerminalSession *session)
     if (m_session) {
         connect(m_session, &TerminalSession::screenChanged, this, &TerminalItem::onScreenChanged);
         connect(m_session, &TerminalSession::sizeChanged, this, [this] { update(); });
+        // Игла переживает переключение вкладки, но её попадания — нет: у другого
+        // экрана свои строки.
+        connect(m_session, &TerminalSession::screenChanged, this,
+                [this] { m_searchTimer.start(); });
     }
+    m_hits.clear();
+    m_searchCurrent = -1;
+    emit searchChanged();
     m_hasSelection = false;
     updateGridSize();
     emit sessionChanged();
@@ -207,6 +226,87 @@ void TerminalItem::focusTerminal()
     forceActiveFocus(Qt::MouseFocusReason);
 }
 
+// ---------------------------------------------------------------------------
+// Поиск по экрану и истории
+// ---------------------------------------------------------------------------
+
+void TerminalItem::search(const QString &needle)
+{
+    m_needle = needle;
+    m_searchCurrent = -1;
+    refreshSearch();
+    // Сразу к первому совпадению: набранная игла — это уже запрос, а не только
+    // подсветка (в редакторе так же).
+    if (!m_hits.isEmpty()) {
+        m_searchCurrent = 0;
+        jumpToHit();
+    }
+    update();
+    emit searchChanged();
+}
+
+void TerminalItem::findNext()
+{
+    if (m_hits.isEmpty())
+        return;
+    m_searchCurrent = (m_searchCurrent + 1) % int(m_hits.size());
+    jumpToHit();
+    update();
+    emit searchChanged();
+}
+
+void TerminalItem::findPrev()
+{
+    if (m_hits.isEmpty())
+        return;
+    // Из «ничего не выбрано» предыдущее — последнее.
+    m_searchCurrent = m_searchCurrent <= 0 ? int(m_hits.size()) - 1 : m_searchCurrent - 1;
+    jumpToHit();
+    update();
+    emit searchChanged();
+}
+
+void TerminalItem::clearSearch()
+{
+    if (m_needle.isEmpty() && m_hits.isEmpty())
+        return;
+    m_needle.clear();
+    m_hits.clear();
+    m_searchCurrent = -1;
+    m_searchTimer.stop();
+    update();
+    emit searchChanged();
+}
+
+void TerminalItem::refreshSearch()
+{
+    // Текущее попадание держится по номеру, а не по строке: после вывода строки
+    // съезжают, а «четвёртое совпадение» должно остаться четвёртым. Вид при
+    // пересчёте не дёргается — иначе живой вывод перебивал бы чтение истории.
+    const VtScreen *screen = m_session ? m_session->screen() : nullptr;
+    m_hits.clear();
+    if (screen && !m_needle.isEmpty())
+        m_hits = TerminalSearch::findAll(*screen, m_needle);
+    if (m_hits.isEmpty()) {
+        m_searchCurrent = -1;
+    } else if (m_searchCurrent < 0) {
+        m_searchCurrent = 0;
+    } else if (m_searchCurrent >= int(m_hits.size())) {
+        m_searchCurrent = int(m_hits.size()) - 1;
+    }
+}
+
+void TerminalItem::jumpToHit()
+{
+    if (!m_session || m_searchCurrent < 0 || m_searchCurrent >= int(m_hits.size()))
+        return;
+    VtScreen *screen = m_session->screen();
+    // Координаты у cellAt и у прокрутки одни: чтобы строка row встала верхом
+    // экрана, виду нужен сдвиг -row. Для строки на самом экране это 0, то есть
+    // живой низ — scrollBy сам обрезает сдвиг по истории.
+    screen->scrollBy(-m_hits.at(m_searchCurrent).row - screen->scrollOffset());
+}
+
 void TerminalItem::geometryChange(const QRectF &newGeometry, const QRectF &oldGeometry)
 {
     QQuickItem::geometryChange(newGeometry, oldGeometry);
@@ -309,6 +409,22 @@ void TerminalItem::paint(QPainter *painter)
                                   m_selectionColor);
                 column = end;
             }
+        }
+    }
+
+    // 2b. Совпадения поиска: текущее — ярче, остальные — бледнее. Рисуются
+    // после выделения, иначе совпадение внутри выделения было бы не видно.
+    if (!m_hits.isEmpty()) {
+        for (int i = 0; i < int(m_hits.size()); ++i) {
+            const TerminalSearch::Hit &hit = m_hits.at(i);
+            const int visualRow = hit.row + offset;
+            if (visualRow < 0 || visualRow >= rows)
+                continue;
+            QColor color = m_cursorColor;
+            color.setAlpha(i == m_searchCurrent ? 120 : 60);
+            painter->fillRect(QRectF(hit.column * m_cellWidth, visualRow * m_cellHeight,
+                                     hit.length * m_cellWidth, m_cellHeight),
+                              color);
         }
     }
 

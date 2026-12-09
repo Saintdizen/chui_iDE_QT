@@ -6,6 +6,7 @@
 #include <QtGui/QFont>
 #include <QtQuick/QQuickPaintedItem>
 
+#include "TerminalSearch.h"
 #include "TerminalSession.h"
 #include "VtScreen.h"
 
@@ -33,6 +34,11 @@ class TerminalItem : public QQuickPaintedItem
                    NOTIFY colorsChanged)
     // Сколько строк прокрутки уходит на одно деление колеса.
     Q_PROPERTY(int wheelStep READ wheelStep WRITE setWheelStep NOTIFY wheelStepChanged)
+    // Поиск по экрану и истории (scrollback): сколько совпадений и какое из них
+    // текущее (с нуля, -1 — ни одного). Содержимое терминала меняется само,
+    // поэтому попадания пересчитываются после вывода, а не только по запросу.
+    Q_PROPERTY(int searchCount READ searchCount NOTIFY searchChanged)
+    Q_PROPERTY(int searchCurrent READ searchCurrent NOTIFY searchChanged)
 
 public:
     explicit TerminalItem(QQuickItem *parent = nullptr);
@@ -61,10 +67,22 @@ public:
     Q_INVOKABLE void selectAll();
     Q_INVOKABLE void focusTerminal();
 
+    // Поиск по истории и экрану. search() ставит иглу и уводит вид к первому
+    // совпадению; findNext/findPrev ходят по кругу; clearSearch снимает
+    // подсветку. Пустая игла — тот же clearSearch.
+    Q_INVOKABLE void search(const QString &needle);
+    Q_INVOKABLE void findNext();
+    Q_INVOKABLE void findPrev();
+    Q_INVOKABLE void clearSearch();
+    int searchCount() const { return int(m_hits.size()); }
+    int searchCurrent() const { return m_searchCurrent; }
+
     void paint(QPainter *painter) override;
 
 signals:
     void sessionChanged();
+    // Число совпадений или текущее изменилось — панель обновляет «3 из 17».
+    void searchChanged();
     void fontChanged();
     void colorsChanged();
     void wheelStepChanged();
@@ -90,6 +108,10 @@ private:
     };
 
     void onScreenChanged();
+    // Пересчёт попаданий по текущей игле (экран и история).
+    void refreshSearch();
+    // Прокрутка к текущему совпадению: строка встаёт к верху экрана.
+    void jumpToHit();
     void applyFont();
     void updateGridSize();
     void sendKeySequence(const QByteArray &sequence);
@@ -116,6 +138,13 @@ private:
 
     QTimer m_blinkTimer;
     bool m_cursorOn = true;
+
+    // Игла поиска, попадания и текущее из них. Пересчёт — по таймеру после
+    // вывода: на каждый пакет байт пересканировать историю (до 5000 строк) незачем.
+    QString m_needle;
+    QVector<TerminalSearch::Hit> m_hits;
+    int m_searchCurrent = -1;
+    QTimer m_searchTimer;
 
     Point m_anchor;
     Point m_cursorPoint;

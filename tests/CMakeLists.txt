@@ -74,6 +74,8 @@ add_executable(chui_tests
     ${CMAKE_SOURCE_DIR}/src/terminal/TerminalSession.cpp
     # Вкладки: сессии панели и их заголовки (оболочку поднимает QML).
     ${CMAKE_SOURCE_DIR}/src/terminal/TerminalTabs.cpp
+    # Поиск по экрану и истории — чистые функции над VtScreen, без PTY.
+    ${CMAKE_SOURCE_DIR}/src/terminal/TerminalSearch.cpp
 )
 
 target_include_directories(chui_tests PRIVATE

@@ -296,6 +296,8 @@ qt_add_executable(chui_ide
     src/terminal/TerminalTabs.cpp
     src/terminal/TerminalItem.h
     src/terminal/TerminalItem.cpp
+    src/terminal/TerminalSearch.h
+    src/terminal/TerminalSearch.cpp
 )
 
 target_include_directories(chui_ide PRIVATE

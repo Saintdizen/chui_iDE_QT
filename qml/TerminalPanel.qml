@@ -81,6 +81,27 @@ Island {
         focusTerminal()
     }
 
+    // ── Поиск по экрану и истории ─────────────────────────────────────
+    // Своё состояние, а не свойство TerminalItem: игла и попадания живут в C++
+    // (там же подсветка), панель только знает, открыто ли поле.
+    property bool findOpen: false
+
+    function openFind() {
+        findOpen = true
+        findField.text = ""
+        view.clearSearch()
+        findField.forceActiveFocus()
+        findField.selectAll()
+    }
+
+    // Закрыли — подсветка снимается, клавиатура возвращается оболочке: иначе
+    // набранное после Esc уходило бы в поле поиска, а не в команду.
+    function closeFind() {
+        findOpen = false
+        view.clearSearch()
+        focusTerminal()
+    }
+
     function openHistory(anchor) {
         if (historyPopup.visible) {
             historyPopup.close()
@@ -131,6 +152,14 @@ Island {
         sequences: ["Ctrl+PageDown"]
         enabled: panel.active && tabs.count > 1
         onActivated: tabs.currentIndex = Math.min(tabs.count - 1, tabs.currentIndex + 1)
+    }
+    // Ctrl+Shift+G — поиск по экрану и истории. Не Ctrl+F: он принадлежит
+    // оболочке (в терминале это «вперёд по строке»), а Ctrl+Shift+F занят
+    // поиском по проекту.
+    Shortcut {
+        sequences: ["Ctrl+Shift+G"]
+        enabled: panel.active
+        onActivated: panel.findOpen ? panel.closeFind() : panel.openFind()
     }
 
     // ── Шапка островка ────────────────────────────────────────────────
@@ -270,6 +299,12 @@ Island {
                 onClicked: panel.newTab()
             }
             HeaderButton {
+                id: findButton
+                glyph: "\u2315"
+                tip: qsTr("Поиск по экрану и истории (Ctrl+Shift+G)")
+                onClicked: panel.findOpen ? panel.closeFind() : panel.openFind()
+            }
+            HeaderButton {
                 id: historyButton
                 glyph: "\u25f4"
                 tip: qsTr("История команд проекта")
@@ -336,6 +371,74 @@ Island {
                 primary: true
                 onClicked: panel.restartSession()
             }
+        }
+    }
+
+    // ── Поиск по экрану и истории ─────────────────────────────────────
+    // Панель поверх экрана, как поиск в редакторе (CodeEditorView.findPanel):
+    // поле, «N / M», Enter — следующее, Shift+Enter — предыдущее, Esc — закрыть.
+    // Подсветку совпадений и сам переход по истории делает TerminalItem:
+    // строки — его сетка, а не QML-модель.
+    Rectangle {
+        id: findPanel
+        visible: panel.findOpen
+        anchors.top: parent.top
+        anchors.right: parent.right
+        anchors.margins: 10
+        width: Math.min(parent.width - 20, 380)
+        height: 34
+        radius: Theme.radiusLarge
+        color: Theme.surfacePopup
+        border.color: Theme.border
+        border.width: 1
+        z: 10
+
+        TextField {
+            id: findField
+            anchors.left: parent.left
+            anchors.leftMargin: 8
+            anchors.verticalCenter: parent.verticalCenter
+            width: parent.width - findCount.width - 34
+            placeholderText: qsTr("Найти в истории…")
+            selectByMouse: true
+            font.family: Theme.monoFont
+            font.pixelSize: Theme.fontSize
+
+            // Контекстное меню — своё, в стиле окна.
+            ContextMenu.menu: AppTextContextMenu { editor: findField }
+
+            // Набор в поле перезапускает поиск: подсветка и переход идут за
+            // кареткой (TerminalItem::search).
+            onTextChanged: view.search(text)
+
+            Keys.onPressed: (event) => {
+                // Enter/F3 — следующее, Shift+Enter — предыдущее.
+                if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter
+                        || event.key === Qt.Key_F3) {
+                    if (event.modifiers & Qt.ShiftModifier)
+                        view.findPrev()
+                    else
+                        view.findNext()
+                    event.accepted = true
+                } else if (event.key === Qt.Key_Escape) {
+                    panel.closeFind()
+                    event.accepted = true
+                }
+            }
+        }
+
+        Text {
+            id: findCount
+            anchors.right: parent.right
+            anchors.rightMargin: 8
+            anchors.verticalCenter: parent.verticalCenter
+            // «3 / 17»: при пустом вводе — прочерк, а не «0 / 0».
+            text: view.searchCount === 0
+                  ? (findField.text.length > 0 ? qsTr("нет") : "")
+                  : (view.searchCurrent + 1) + " / " + view.searchCount
+            color: view.searchCount === 0 && findField.text.length > 0 ? Theme.red : Theme.text
+            font.family: Theme.monoFont
+            font.pixelSize: 12
         }
     }
 
