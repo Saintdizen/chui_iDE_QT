@@ -5331,6 +5331,58 @@ int lastToolRow(const ChatController &chat)
     }
     return -1;
 }
+
+// Последняя карточка вопроса: живая модель может переспросить, и ответить за
+// человека должен прогон, а не человек.
+int promptRowOf(const ChatController &chat)
+{
+    for (int row = chat.rowCount() - 1; row >= 0; --row) {
+        if (chat.data(chat.index(row), ChatController::KindRole).toString() ==
+            QLatin1String("prompt"))
+            return row;
+    }
+    return -1;
+}
+
+// Настройки живого прогона: сначала окружение (DEEPSEEK_API_KEY /
+// CHUI_AI_API_KEY), потом боевой ai.ini приложения. Путь конфига QStandardPaths
+// строит по имени приложения и организации, а тест называется иначе — на время
+// чтения имя подменяется, иначе ключ искали бы в ~/.config/.../chui_ide_tests.
+AiSettings liveAiSettings()
+{
+    const AiSettings fromEnv = AiSettings::fromEnvironment();
+    if (!fromEnv.apiKey.isEmpty())
+        return fromEnv;
+
+    const QByteArray savedIni = qgetenv("CHUI_AI_INI");
+    qunsetenv("CHUI_AI_INI");
+    const QString appName = QCoreApplication::applicationName();
+    const QString orgName = QCoreApplication::organizationName();
+    QCoreApplication::setApplicationName(QStringLiteral("chui_iDE"));
+    QCoreApplication::setOrganizationName(QStringLiteral("Saintdizen"));
+    const AiSettings settings = AiSettings::load();
+    QCoreApplication::setApplicationName(appName);
+    QCoreApplication::setOrganizationName(orgName);
+    if (savedIni.isEmpty())
+        qunsetenv("CHUI_AI_INI");
+    else
+        qputenv("CHUI_AI_INI", savedIni);
+    return settings;
+}
+
+// Живой прогон модели — как у LSP и сети: без CHUI_AI_LIVE=1 проверок нет,
+// и обычный ctest не зависит ни от сети, ни от ключа.
+QString liveAiSkipReason()
+{
+    if (!qEnvironmentVariableIsSet("CHUI_AI_LIVE"))
+        return QStringLiteral("живой прогон выключен: нужен CHUI_AI_LIVE=1");
+    if (liveAiSettings().apiKey.isEmpty()) {
+        return QStringLiteral("ключ не найден: нужен DEEPSEEK_API_KEY/CHUI_AI_API_KEY "
+                              "или ai.ini приложения (%1)")
+            .arg(AiSettings::filePath());
+    }
+    return QString();
+}
 } // namespace
 
 class TestChatController : public QObject
@@ -5386,6 +5438,9 @@ private slots:
     void clampedBudgetNoteRepeatsEachTurn();
     void levelResetSpeaksWords();
     void thinkingCapabilityComesFromServer();
+    // Живой прогон (CHUI_AI_LIVE=1): зовёт ли модель diagnostics и test_command
+    // после правки .cpp — правило едет в system, но проверки не было.
+    void liveEditThenDiagnosticsAndTests();
 };
 
 // Вопрос — пауза шага: busy = false, второй запрос не уходит, карточка ждёт.
@@ -7371,129 +7426,242 @@ void TestChatController::thinkingCapabilityComesFromServer()
     f.chat->setEffort(QStringLiteral("auto"));
     f.chat->setReasoning(false);
     QCOMPARE(f.chat->modelName(), QStringLiteral("vendor-x-pro"));
-    }
+}
 
-    // Бюджет уровня не спорит с окном модели: «Высокая» на модели с окном в 4К
-    // раньше слала max_tokens=8192 и получала отказ сервера — шаг падал молча.
-    // Цифры подсказки пилюли считаются той же функцией, что и запрос.
-    void TestChatController::effortBudgetClampsToWindow()
+// Бюджет уровня не спорит с окном модели: «Высокая» на модели с окном в 4К
+// раньше слала max_tokens=8192 и получала отказ сервера — шаг падал молча.
+// Цифры подсказки пилюли считаются той же функцией, что и запрос.
+void TestChatController::effortBudgetClampsToWindow()
+{
+    // «Авто» — не навязывать ничего, окно неизвестно — не урезать, а остаток
+    // окна — это и есть потолок ответа.
+    QCOMPARE(ContextBudget::fitAnswerTokens(0, 4096, 1000), 0);
+    QCOMPARE(ContextBudget::fitAnswerTokens(8192, 0, 0), 8192);
+    QCOMPARE(ContextBudget::fitAnswerTokens(1024, 8192, 1000), 1024);
+    QCOMPARE(ContextBudget::fitAnswerTokens(8192, 8192, 1000), 7192);
+    QCOMPARE(ContextBudget::fitAnswerTokens(8192, 4096, 1000), 3096);
+    // Вопрос уже не влезает — минимум, а не отрицательный потолок.
+    QCOMPARE(ContextBudget::fitAnswerTokens(8192, 4096, 5000), ContextBudget::kMinAnswer);
+
+    // Большое окно — цифры подсказки те же, что в таблице уровней.
+    ChatFixture wide;
+    QCOMPARE(wide.chat->effortBudgetText(), QStringLiteral("1024 / 4096 / 8192 ток."));
+
+    // Окно в 4К: те же уровни, но потолок урезан окном — и в подсказке, и в запросе.
+    ChatFixture narrow(QByteArray(), QByteArrayLiteral("4096"));
+    const QString hint = narrow.chat->effortBudgetText();
+    QVERIFY2(!hint.contains(QStringLiteral("8192")), qPrintable(hint));
+    QVERIFY2(hint.endsWith(QStringLiteral(" ток.")), qPrintable(hint));
+
+    narrow.chat->setModelName(QStringLiteral("deepseek-flash"));
+    narrow.chat->setEffort(QStringLiteral("high"));
+    QCOMPARE(narrow.chat->modelName(), QStringLiteral("deepseek-v4-pro"));
+    narrow.network.replies = {chatReply(QStringLiteral("готово"))};
+    narrow.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("привет")}});
+    QTRY_VERIFY_WITH_TIMEOUT(!narrow.chat->busy(), 15000);
+
+    const int sent = narrow.lastRequest().value(QStringLiteral("max_tokens")).toInt();
+    QVERIFY2(sent < 8192, qPrintable(QString::number(sent)));
+    QVERIFY2(sent >= ContextBudget::kMinAnswer, qPrintable(QString::number(sent)));
+    // Об урезании сказано человеку: молча «Высокая» отвечала бы бюджетом 256.
+    QVERIFY2(narrow.chat->settingsNote().contains(QStringLiteral("бюджет ответа урезан")),
+             qPrintable(narrow.chat->settingsNote()));
+}
+
+// Заметка об урезанном окном бюджете — один раз за ход, но в новом ходу снова:
+// иначе после первого же вопроса «Высокая» навсегда теряла бы объяснение
+// (флаг m_budgetNoteShown сбрасывается в beginTurn, а не живёт у сессии).
+void TestChatController::clampedBudgetNoteRepeatsEachTurn()
+{
+    ChatFixture narrow(QByteArray(), QByteArrayLiteral("4096"));
+    narrow.chat->setModelName(QStringLiteral("deepseek-flash"));
+    narrow.chat->setEffort(QStringLiteral("high"));
+
+    narrow.network.replies = {chatReply(QStringLiteral("готово"))};
+    narrow.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("привет")}});
+    QTRY_VERIFY_WITH_TIMEOUT(!narrow.chat->busy(), 15000);
+    const QString first = narrow.chat->settingsNote();
+    QVERIFY2(first.contains(QStringLiteral("бюджет ответа урезан")), qPrintable(first));
+    // В заметке — цифры: сколько попросили и сколько осталось.
+    QVERIFY2(first.contains(QStringLiteral("вместо 8192 ток.")), qPrintable(first));
+
+    // Второй ход: заметку убираем руками — новый ход обязан сказать снова.
+    narrow.chat->setSettingsNote(QString());
+    narrow.network.replies = {chatReply(QStringLiteral("и снова готово"))};
+    narrow.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("ещё раз")}});
+    QTRY_VERIFY_WITH_TIMEOUT(!narrow.chat->busy(), 15000);
+    QVERIFY2(narrow.chat->settingsNote().contains(QStringLiteral("бюджет ответа урезан")),
+             qPrintable(narrow.chat->settingsNote()));
+
+    // Широкое окно и бюджет в пределах него: заметки нет вовсе.
+    ChatFixture wide;
+    wide.chat->setModelName(QStringLiteral("deepseek-flash"));
+    wide.chat->setEffort(QStringLiteral("high"));
+    wide.network.replies = {chatReply(QStringLiteral("готово"))};
+    wide.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("привет")}});
+    QTRY_VERIFY_WITH_TIMEOUT(!wide.chat->busy(), 15000);
+    QVERIFY2(!wide.chat->settingsNote().contains(QStringLiteral("бюджет ответа урезан")),
+             qPrintable(wide.chat->settingsNote()));
+}
+
+// Сброс уровня не молчит: при загрузке (CHUI_AI_EFFORT=high и быстрая модель)
+// и при сохранении настроек с быстрой моделью человек видит причину в
+// settingsNote — иначе он ищет настройку, которой уже нет.
+void TestChatController::levelResetSpeaksWords()
+{
+    QTemporaryDir config;
+    const QByteArray savedIni = qgetenv("CHUI_AI_INI");
+    const QByteArray savedModel = qgetenv("CHUI_AI_MODEL");
+    const QByteArray savedEffort = qgetenv("CHUI_AI_EFFORT");
+    qputenv("CHUI_AI_INI", QFile::encodeName(config.filePath(QStringLiteral("ai.ini"))));
+    qputenv("CHUI_AI_MODEL", QByteArrayLiteral("deepseek-flash"));
+    qputenv("CHUI_AI_EFFORT", QByteArrayLiteral("high"));
     {
-        // «Авто» — не навязывать ничего, окно неизвестно — не урезать, а остаток
-        // окна — это и есть потолок ответа.
-        QCOMPARE(ContextBudget::fitAnswerTokens(0, 4096, 1000), 0);
-        QCOMPARE(ContextBudget::fitAnswerTokens(8192, 0, 0), 8192);
-        QCOMPARE(ContextBudget::fitAnswerTokens(1024, 8192, 1000), 1024);
-        QCOMPARE(ContextBudget::fitAnswerTokens(8192, 8192, 1000), 7192);
-        QCOMPARE(ContextBudget::fitAnswerTokens(8192, 4096, 1000), 3096);
-        // Вопрос уже не влезает — минимум, а не отрицательный потолок.
-        QCOMPARE(ContextBudget::fitAnswerTokens(8192, 4096, 5000), ContextBudget::kMinAnswer);
-
-        // Большое окно — цифры подсказки те же, что в таблице уровней.
-        ChatFixture wide;
-        QCOMPARE(wide.chat->effortBudgetText(), QStringLiteral("1024 / 4096 / 8192 ток."));
-
-        // Окно в 4К: те же уровни, но потолок урезан окном — и в подсказке, и в запросе.
-        ChatFixture narrow(QByteArray(), QByteArrayLiteral("4096"));
-        const QString hint = narrow.chat->effortBudgetText();
-        QVERIFY2(!hint.contains(QStringLiteral("8192")), qPrintable(hint));
-        QVERIFY2(hint.endsWith(QStringLiteral(" ток.")), qPrintable(hint));
-
-        narrow.chat->setModelName(QStringLiteral("deepseek-flash"));
-        narrow.chat->setEffort(QStringLiteral("high"));
-        QCOMPARE(narrow.chat->modelName(), QStringLiteral("deepseek-v4-pro"));
-        narrow.network.replies = {chatReply(QStringLiteral("готово"))};
-        narrow.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("привет")}});
-        QTRY_VERIFY_WITH_TIMEOUT(!narrow.chat->busy(), 15000);
-
-        const int sent = narrow.lastRequest().value(QStringLiteral("max_tokens")).toInt();
-        QVERIFY2(sent < 8192, qPrintable(QString::number(sent)));
-        QVERIFY2(sent >= ContextBudget::kMinAnswer, qPrintable(QString::number(sent)));
-        // Об урезании сказано человеку: молча «Высокая» отвечала бы бюджетом 256.
-        QVERIFY2(narrow.chat->settingsNote().contains(QStringLiteral("бюджет ответа урезан")),
-                 qPrintable(narrow.chat->settingsNote()));
+        ChatController chat;
+        QCOMPARE(chat.effort(), QStringLiteral("auto"));
+        QVERIFY2(chat.settingsNote().contains(QStringLiteral("уровень размышлений сброшен")),
+                 qPrintable(chat.settingsNote()));
     }
 
-    // Заметка об урезанном окном бюджете — один раз за ход, но в новом ходу снова:
-    // иначе после первого же вопроса «Высокая» навсегда теряла бы объяснение
-    // (флаг m_budgetNoteShown сбрасывается в beginTurn, а не живёт у сессии).
-    void TestChatController::clampedBudgetNoteRepeatsEachTurn()
+    // Тот же сброс при сохранении настроек: шторка выбрала быструю модель —
+    // уровень гаснет, и об этом сказано.
     {
-        ChatFixture narrow(QByteArray(), QByteArrayLiteral("4096"));
-        narrow.chat->setModelName(QStringLiteral("deepseek-flash"));
-        narrow.chat->setEffort(QStringLiteral("high"));
-
-        narrow.network.replies = {chatReply(QStringLiteral("готово"))};
-        narrow.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("привет")}});
-        QTRY_VERIFY_WITH_TIMEOUT(!narrow.chat->busy(), 15000);
-        const QString first = narrow.chat->settingsNote();
-        QVERIFY2(first.contains(QStringLiteral("бюджет ответа урезан")), qPrintable(first));
-        // В заметке — цифры: сколько попросили и сколько осталось.
-        QVERIFY2(first.contains(QStringLiteral("вместо 8192 ток.")), qPrintable(first));
-
-        // Второй ход: заметку убираем руками — новый ход обязан сказать снова.
-        narrow.chat->setSettingsNote(QString());
-        narrow.network.replies = {chatReply(QStringLiteral("и снова готово"))};
-        narrow.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("ещё раз")}});
-        QTRY_VERIFY_WITH_TIMEOUT(!narrow.chat->busy(), 15000);
-        QVERIFY2(narrow.chat->settingsNote().contains(QStringLiteral("бюджет ответа урезан")),
-                 qPrintable(narrow.chat->settingsNote()));
-
-        // Широкое окно и бюджет в пределах него: заметки нет вовсе.
-        ChatFixture wide;
-        wide.chat->setModelName(QStringLiteral("deepseek-flash"));
-        wide.chat->setEffort(QStringLiteral("high"));
-        wide.network.replies = {chatReply(QStringLiteral("готово"))};
-        wide.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("привет")}});
-        QTRY_VERIFY_WITH_TIMEOUT(!wide.chat->busy(), 15000);
-        QVERIFY2(!wide.chat->settingsNote().contains(QStringLiteral("бюджет ответа урезан")),
-                 qPrintable(wide.chat->settingsNote()));
+        ChatFixture f;
+        f.chat->setEffort(QStringLiteral("high"));
+        QCOMPARE(f.chat->effort(), QStringLiteral("high"));
+        f.chat->applySettings(QStringLiteral("test-key"), QStringLiteral("http://127.0.0.1:9"),
+                              QStringLiteral("deepseek-flash"), 0, -1);
+        QCOMPARE(f.chat->effort(), QStringLiteral("auto"));
+        QVERIFY2(f.chat->settingsNote().contains(QStringLiteral("уровень размышлений сброшен")),
+                 qPrintable(f.chat->settingsNote()));
     }
 
-    // Сброс уровня не молчит: при загрузке (CHUI_AI_EFFORT=high и быстрая модель)
-    // и при сохранении настроек с быстрой моделью человек видит причину в
-    // settingsNote — иначе он ищет настройку, которой уже нет.
-    void TestChatController::levelResetSpeaksWords()
+    if (savedIni.isEmpty())
+        qunsetenv("CHUI_AI_INI");
+    else
+        qputenv("CHUI_AI_INI", savedIni);
+    if (savedModel.isEmpty())
+        qunsetenv("CHUI_AI_MODEL");
+    else
+        qputenv("CHUI_AI_MODEL", savedModel);
+    if (savedEffort.isEmpty())
+        qunsetenv("CHUI_AI_EFFORT");
+    else
+        qputenv("CHUI_AI_EFFORT", savedEffort);
+}
+
+// Живой прогон правила «после правки .cpp/.qml — diagnostics, потом
+// test_command, и «готово»» (TASKS.md, P2). Проверяется не код, а модель:
+// правило едет в system на каждом шаге, а зовёт ли она инструменты сама —
+// было неясно. Задача нарочно не упоминает ни диагностику, ни тесты,
+// иначе проверялось бы послушание подсказке, а не правило.
+void TestChatController::liveEditThenDiagnosticsAndTests()
+{
+    const QString skip = liveAiSkipReason();
+    if (!skip.isEmpty())
+        QSKIP(qPrintable(skip));
+
+    const AiSettings settings = liveAiSettings();
+    QVERIFY2(!settings.apiKey.isEmpty(), "ключ не найден ни в окружении, ни в ai.ini");
+
+    // Настоящий проект с тестами: корень — первый предок каталога сборки с
+    // CMakeLists.txt (бинарь лежит в build/tests, а не в build/). Временного
+    // каталога мало: test_command ищет CTest/pytest/npm в корне, и без них шаг
+    // правила теряет смысл.
+    QString root = QCoreApplication::applicationDirPath();
+    while (!root.isEmpty() && !QFile::exists(root + QStringLiteral("/CMakeLists.txt"))) {
+        const QString parent = QFileInfo(root).dir().absolutePath();
+        if (parent == root)
+            break;
+        root = parent;
+    }
+    const QString command = FileTools::testCommand(root);
+    QVERIFY2(!command.isEmpty(),
+             qPrintable(QStringLiteral("в %1 нет тестов: нужен проект с тестами").arg(root)));
+
+    // Правка — в build/ (он в .gitignore): правило проверяется на настоящем
+    // .cpp, а дерево git остаётся чистым, даже если прогон упадёт.
+    const QString file = QDir(root).filePath(QStringLiteral("build/live-rule-edit.cpp"));
     {
-        QTemporaryDir config;
-        const QByteArray savedIni = qgetenv("CHUI_AI_INI");
-        const QByteArray savedModel = qgetenv("CHUI_AI_MODEL");
-        const QByteArray savedEffort = qgetenv("CHUI_AI_EFFORT");
-        qputenv("CHUI_AI_INI", QFile::encodeName(config.filePath(QStringLiteral("ai.ini"))));
-        qputenv("CHUI_AI_MODEL", QByteArrayLiteral("deepseek-flash"));
-        qputenv("CHUI_AI_EFFORT", QByteArrayLiteral("high"));
-        {
-            ChatController chat;
-            QCOMPARE(chat.effort(), QStringLiteral("auto"));
-            QVERIFY2(chat.settingsNote().contains(QStringLiteral("уровень размышлений сброшен")),
-                     qPrintable(chat.settingsNote()));
-        }
-
-        // Тот же сброс при сохранении настроек: шторка выбрала быструю модель —
-        // уровень гаснет, и об этом сказано.
-        {
-            ChatFixture f;
-            f.chat->setEffort(QStringLiteral("high"));
-            QCOMPARE(f.chat->effort(), QStringLiteral("high"));
-            f.chat->applySettings(QStringLiteral("test-key"), QStringLiteral("http://127.0.0.1:9"),
-                                  QStringLiteral("deepseek-flash"), 0, -1);
-            QCOMPARE(f.chat->effort(), QStringLiteral("auto"));
-            QVERIFY2(f.chat->settingsNote().contains(QStringLiteral("уровень размышлений сброшен")),
-                     qPrintable(f.chat->settingsNote()));
-        }
-
-        if (savedIni.isEmpty())
-            qunsetenv("CHUI_AI_INI");
-        else
-            qputenv("CHUI_AI_INI", savedIni);
-        if (savedModel.isEmpty())
-            qunsetenv("CHUI_AI_MODEL");
-        else
-            qputenv("CHUI_AI_MODEL", savedModel);
-        if (savedEffort.isEmpty())
-            qunsetenv("CHUI_AI_EFFORT");
-        else
-            qputenv("CHUI_AI_EFFORT", savedEffort);
+        QFile write(file);
+        QVERIFY(write.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        write.write("// Живой прогон правила: правка .cpp открывает диагностику и тесты.\n"
+                    "int liveRuleValue()\n"
+                    "{\n"
+                    "    return 1;\n"
+                    "}\n");
     }
+    // Мусор за собой убираем при любом исходе — включая падение проверок.
+    struct Cleanup
+    {
+        QString path;
+        ~Cleanup() { QFile::remove(path); }
+    } cleanup{file};
+
+    // Рекурсия: test_command этого проекта — ctest, а в дочернем процессе
+    // CHUI_AI_LIVE снова включил бы этот же слот. Ему там делать нечего.
+    qunsetenv("CHUI_AI_LIVE");
+
+    DiagnosticsModel model;
+    model.setRootPath(root);
+    ChatController chat;
+    chat.setDiagnostics(&model);
+    chat.setProjectRoot(root);
+    chat.setMode(QStringLiteral("agent"));
+    chat.setAccess(QStringLiteral("full"));
+    chat.applySettings(settings.apiKey, settings.baseUrl, settings.model, settings.maxTokens,
+                       settings.temperature);
+
+    chat.sendRequest(QVariantMap{
+        {QStringLiteral("text"),
+         QStringLiteral("В файле build/live-rule-edit.cpp функция liveRuleValue возвращает "
+                        "1 — пусть возвращает 2. Больше в проекте ничего не меняй.")}});
+    QTRY_VERIFY_WITH_TIMEOUT(chat.busy(), 15000);
+
+    // Ход живой: чтение файла, правка, диагностика и тесты. Дедлайн щедрый,
+    // но конечный — зациклившуюся модель прогон ждать не должен.
+    constexpr int kDeadlineMs = 300000;
+    QElapsedTimer clock;
+    clock.start();
+    while (chat.busy() && clock.elapsed() < kDeadlineMs) {
+        QTest::qWait(200);
+        if (chat.promptPending())
+            chat.answerPrompt(promptRowOf(chat), QStringLiteral("да, так и делай"));
+    }
+    if (chat.busy())
+        chat.cancel();
+    QVERIFY2(!chat.busy(), "ход не уложился в 300 с");
+
+    QStringList tools;
+    for (int row = 0; row < chat.rowCount(); ++row) {
+        if (chat.data(chat.index(row), ChatController::KindRole).toString() ==
+            QLatin1String("tool"))
+            tools.append(chat.data(chat.index(row), ChatController::ToolNameRole).toString());
+    }
+    const QString trace = tools.join(QStringLiteral(" → "));
+    qInfo().noquote() << "живой ход:" << trace;
+
+    int written = tools.indexOf(QStringLiteral("edit_file"));
+    const int wrote = tools.indexOf(QStringLiteral("write_file"));
+    if (written < 0 || (wrote >= 0 && wrote < written))
+        written = wrote;
+    QVERIFY2(written >= 0, qPrintable(QStringLiteral("правки не было: %1").arg(trace)));
+
+    const int diag = tools.indexOf(QStringLiteral("diagnostics"), written + 1);
+    QVERIFY2(diag > written,
+             qPrintable(QStringLiteral("diagnostics не позван после правки: %1").arg(trace)));
+
+    const int tests = tools.indexOf(QStringLiteral("test_command"), diag + 1);
+    QVERIFY2(tests > diag, qPrintable(QStringLiteral("test_command не позван после "
+                                                     "diagnostics: %1")
+                                          .arg(trace)));
+
+    // Файл правда поправлен: иначе проверка была бы про ленту, а не про работу.
+    QFile edited(file);
+    QVERIFY(edited.open(QIODevice::ReadOnly));
+    const QString text = QString::fromUtf8(edited.readAll());
+    QVERIFY2(text.contains(QStringLiteral("return 2")), qPrintable(text));
+}
 
     // ── ask_user: вёрстка карточки вопроса ───────────────────────────────────────
     // Пиксельных тестов в проекте нет, поэтому карточка проверяется живьём:
