@@ -1254,16 +1254,30 @@ JSON-массива: `%2F` в ключе QSettings раскодирует и з�
 Сервер по умолчанию: C/C++ — clangd, QML — qmlls6/qmlls (с `--no-cmake-calls`,
 чтобы правка QML не тянула сборку проекта), Python — pylsp, JS/TS —
 `typescript-language-server --stdio` (его ставит `npm i -g typescript-language-server
-typescript@5`, node берётся из PATH). Ищется он сначала в `node_modules/.bin` корня
+typescript@5`, node берётся из PATH), JSON — `vscode-json-language-server --stdio`,
+CSS — `vscode-css-language-server --stdio`, HTML — `vscode-html-language-server
+--stdio` (три последних — один пакет `vscode-langservers-extracted`:
+`npm i -D vscode-langservers-extracted`).
+Ищется он сначала в `node_modules/.bin` корня
 проекта, потом в PATH: пакет, поставленный в проект (`npm i -D`), в PATH не
 попадает, пока его не запустят через `npx`. Если сервер взят из `node_modules`
 проекта, а `node_modules/typescript/lib/tsserver.js` рядом нет, менеджер пишет об
 этом в статус до запуска: без этого файла tsserver поднимается, но на первый
 запрос отвечает `Cannot find module 'typescript'`. Именно `typescript@5`:
 по умолчанию npm теперь ставит TypeScript 7, где `tsserver.js` нет вовсе, и
-сервер падает на `initialize` (проверено живьём — см. TASKS.md). В реестре семь языков: cpp, qml, python и
+сервер падает на `initialize` (проверено живьём — см. TASKS.md). В реестре десять языков: cpp, qml, python,
 четыре JS/TS-диалекта — `javascript`, `javascriptreact`, `typescript`,
-`typescriptreact`. Диалект — это languageId протокола, а не отдельный сервер,
+`typescriptreact` — плюс `json` (`.json`/`.jsonc`), `css` (`.css`) и `html`
+(`.html`/`.htm`). Последние три — из одного пакета `vscode-langservers-extracted`,
+и это единственные серверы в среде, которые объявляют `diagnosticProvider` и
+отвечают на `textDocument/diagnostic`; запись в реестре делает их языками
+редактора, а не гостями теста (шаг агента `diagnostics` снят на json живьём —
+`TestChatController::liveDiagnosticsPullFromServer`, pull на css и html —
+`TestLsp::liveCssPullDiagnostics` и `liveHtmlPullDiagnostics`). CSS вдобавок
+объявляет `references`, так что `find_references` на `.css` работает
+(`TestLsp::liveCssReferences`). Сам html разметку не проверяет и ссылки ищет
+только по своим id: его диагностика — про вложенные `<style>`/`<script>`.
+Диалект — это languageId протокола, а не отдельный сервер,
 и tsserver разбирает JSX/TSX только со своим: с чужим он ругается на разметку.
 Поэтому `.jsx` и `.tsx` получают свои строки в `lsp.ini` (и в разделе настроек),
 хотя программа у них одна. Rust из реестра убран — для его файлов сервера нет. У clangd кандидаты —
@@ -1288,7 +1302,7 @@ typescript@5`, node берётся из PATH). Ищется он сначала 
 полный путь, кнопка выбора файла), аргументы, `initializationOptions` (JSON,
 проверяется до сохранения) и свой корень. Лист сразу показывает «сервер найден»
 или «не найден» — ошибку видно до сохранения; там, где сервер ставится не из
-дистрибутива (JS/TS, pylsp), рядом стоит готовая команда установки. Настройки лежат в
+дистрибутива (JS/TS, JSON/CSS/HTML, pylsp), рядом стоит готовая команда установки. Настройки лежат в
 `lsp.ini` рядом с `ai.ini` (`QStandardPaths::AppConfigLocation`);
 `CHUI_LSP_INI` подменяет путь (так делают тесты). Сохранение перезапускает
 только те языки, у которых изменился итоговый запуск, — clangd с его индексом
@@ -1345,10 +1359,28 @@ refactor «Move to a new file» и ни одной быстрой правки �
 захочет, и pull — запрос `textDocument/diagnostic`, если сервер объявил
 `diagnosticProvider`. clangd 18 его не объявляет и шлёт только push —
 проверено живьём на 18.1.3 (`publishDiagnostics` приходит на `didOpen`,
-`diagnosticProvider` в ответе `initialize` — null). Спрашиваем после
+`diagnosticProvider` в ответе `initialize` — null); так же ведут себя `qmlls`
+6.12 и `typescript-language-server`. Спрашиваем после
 `didOpen` и после каждой пачки правок, передавая `previousResultId` прошлого
 ответа — на него сервер вправе ответить `unchanged`; второй запрос до ответа
 не отправляется, вместо него запоминается просьба повторить (как у токенов).
+Сам ответ снят живьём на `vscode-json-language-server` (пакет
+`vscode-langservers-extracted`, `TestLsp::liveJsonPullDiagnostics`). Он
+объявляет `diagnosticProvider`, но обработчик `textDocument/diagnostic`
+включает только у клиента, объявившего `textDocument.diagnostic`: без этого
+согласия провайдер в `initialize` есть, а на запрос приходит `-32601 Unhandled
+method`. Клиент согласие объявляет — и на висячую запятую в `a.json` приходит
+`kind: full` (`source: json`, `severity: 1`), а после правки мимо сервера
+(`didChange` целым текстом и `didSave`) свой же запрос возвращает пустой
+список: push такие серверы после согласия не шлют вовсе. Ради этого этап и
+делался — шаг агента видит текст, который сам только что записал.
+
+У css и html (тот же пакет) к согласию добавляется второе условие: они
+спрашивают `workspace/configuration` и с `null` в ответе не проверяют ничего —
+на `a { color: ; }` приходит пустой список (снято зондом). Поэтому клиент
+отвечает им дефолтами VS Code (`{validate: true}` для css/javascript и
+`{validate: {styles, scripts}}` для html — `configurationFor` в `LspClient.cpp`),
+а чужим разделам (clangd, pylsp, qmlls) по-прежнему `null`.
 
 Форматирование всего файла — команда «Форматировать файл» (меню «Правка»,
 Shift+Alt+F): `textDocument/formatting` с теми же `options` (четыре пробела), что
@@ -1381,7 +1413,16 @@ clang-format, qmlls — qmllintfmt. Молчание сервера обрыва
 push-диагностику и быстрые правки с `edit`; на
 `qmlls` — `formatting` всего файла, пустой `codeAction` при объявленном
 провайдере (диагностику `qmllint` сервер шлёт сам, без `qmllintfmt` в `PATH`)
-и поведение `didChangeWatchedFiles`.
+и поведение `didChangeWatchedFiles`; `vscode-json-language-server` —
+pull-диагностику (первый из трёх серверов семейства, которые объявляют
+`diagnosticProvider` и отвечают на `textDocument/diagnostic`), и шаг агента на
+нём (`TestChatController::liveDiagnosticsPullFromServer`): `diagnostics` у
+`.json` поднимает сервер по реестру, получает ошибку ответом и кладёт её в
+карточку — json push не шлёт вовсе, значит другого пути у неё не было;
+`vscode-css-language-server` — pull-диагностику (`property value expected` на
+`a { color: ; }` и пустой список после правки) и `references` по классу .css;
+`vscode-html-language-server` — pull-диагностику вложенного `<style>` (`source:
+css`), которая держит ответ клиента на `workspace/configuration`.
 Без флага или без нужного сервера проверки `QSKIP` — обычный `ctest` от машины
 не зависит.
 

@@ -61,9 +61,9 @@ const QVector<LspLanguageDefaults> &lspDefaultLanguages()
     // имена без суффикса (их же подставляет лист настроек), потом версии от
     // новой к старой — пакеты из дистрибутива ставят только `clangd-18`
     // и симлинка `clangd` не делают.
-    // Языки: cpp, qml, python и четыре JS/TS-диалекта. Диалект — это languageId
-    // протокола, а не отдельный сервер: tsserver разбирает JSX и TSX только
-    // с languageId javascriptreact/typescriptreact, с иным — ругается на
+    // Языки: cpp, qml, python, четыре JS/TS-диалекта, json, css и html. Диалект — это
+    // languageId протокола, а не отдельный сервер: tsserver разбирает JSX и TSX
+    // только с languageId javascriptreact/typescriptreact, с иным — ругается на
     // разметку. Поэтому одна программа typescript-language-server стоит
     // в четырёх записях. Для остальных расширений сервера нет
     // (lspLanguageForPath вернёт пустую строку).
@@ -110,6 +110,33 @@ const QVector<LspLanguageDefaults> &lspDefaultLanguages()
          QStringLiteral("TypeScript (JSX)"),
          {QStringLiteral("tsx")},
          {QStringLiteral("typescript-language-server")},
+         {QStringLiteral("--stdio")}},
+        // JSON — единственный сервер в среде, который объявляет
+        // diagnosticProvider и отвечает на textDocument/diagnostic (этап 2).
+        // Запись в реестре делает его языком редактора: pull-диагностика
+        // приходит тем же путём, что у остальных, и шаг агента `diagnostics`
+        // видит свежий разбор, а не пропущенный push.
+        {QStringLiteral("json"),
+         QStringLiteral("JSON"),
+         {QStringLiteral("json"), QStringLiteral("jsonc")},
+         {QStringLiteral("vscode-json-language-server")},
+         {QStringLiteral("--stdio")}},
+        // CSS и HTML — из того же пакета vscode-langservers-extracted, что и
+        // json, и так же объявляют diagnosticProvider. Снято зондом: css
+        // отвечает на `a { color: ; }` ошибкой css-propertyvalueexpected,
+        // а html саму разметку не проверяет — его диагностика про вложенные
+        // <style>/<script> (source css или javascript). Обоим нужен ответ на
+        // workspace/configuration с validate: с null css-сервер молчит вовсе,
+        // см. configurationFor в LspClient.cpp.
+        {QStringLiteral("css"),
+         QStringLiteral("CSS"),
+         {QStringLiteral("css")},
+         {QStringLiteral("vscode-css-language-server")},
+         {QStringLiteral("--stdio")}},
+        {QStringLiteral("html"),
+         QStringLiteral("HTML"),
+         {QStringLiteral("html"), QStringLiteral("htm")},
+         {QStringLiteral("vscode-html-language-server")},
          {QStringLiteral("--stdio")}},
     };
     return entries;
@@ -169,15 +196,18 @@ QString lspInstallHint(const QString &language)
 {
     // Подсказка только там, где установка не сводится к пакету дистрибутива:
     // JS/TS ставятся npm, pylsp — pip.
-    if (language == QLatin1String("javascript") || language == QLatin1String("javascriptreact")
-        || language == QLatin1String("typescript")
-        || language == QLatin1String("typescriptreact")) {
+    if (language == QLatin1String("javascript") || language == QLatin1String("javascriptreact") ||
+        language == QLatin1String("typescript") || language == QLatin1String("typescriptreact")) {
         // Именно typescript@5: по умолчанию npm сегодня ставит TypeScript 7,
         // где нет lib/tsserver.js — typescript-language-server 6.1 падает на
         // initialize («provides no tsserver.js»). Проверено живьём
         // (TASKS.md, живая проверка JS/TS-сервера).
         return QStringLiteral("npm i -D typescript@5 typescript-language-server");
     }
+    // json, css и html — один пакет vscode-langservers-extracted.
+    if (language == QLatin1String("json") || language == QLatin1String("css") ||
+        language == QLatin1String("html"))
+        return QStringLiteral("npm i -D vscode-langservers-extracted");
     if (language == QLatin1String("python"))
         return QStringLiteral("pip install python-lsp-server");
     return QString();

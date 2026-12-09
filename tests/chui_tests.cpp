@@ -5398,6 +5398,14 @@ QString liveAiSkipReason()
     }
     return QString();
 }
+
+// Живой pull-сервер объявлен ниже, рядом с остальными LSP-фикстурами; шаг
+// агента проверяется выше и без этих имён не соберётся.
+QString lspLiveProgram(const QString &program);
+QString liveLangServerSkipReason(const QString &program);
+QString jsonLiveProgram();
+QString liveJsonSkipReason();
+void useTempLspSettings(const QTemporaryDir &dir);
 } // namespace
 
 class TestChatController : public QObject
@@ -5461,6 +5469,9 @@ private slots:
     // Живой прогон (CHUI_AI_LIVE=1): зовёт ли модель diagnostics и test_command
     // после правки .cpp — правило едет в system, но проверки не было.
     void liveEditThenDiagnosticsAndTests();
+    // Живой pull-сервер на языке из реестра (CHUI_LSP_LIVE=1): шаг `diagnostics`
+    // получает ошибку ответом на textDocument/diagnostic, а не заглушкой.
+    void liveDiagnosticsPullFromServer();
 };
 
 // Вопрос — пауза шага: busy = false, второй запрос не уходит, карточка ждёт.
@@ -7683,6 +7694,76 @@ void TestChatController::liveEditThenDiagnosticsAndTests()
     QVERIFY2(text.contains(QStringLiteral("return 2")), qPrintable(text));
 }
 
+// Живой pull-сервер на языке из реестра (TASKS.md, P3). До этой записи json
+// жил только в тесте клиента (`liveJsonPullDiagnostics`): ветка была снята,
+// а шаг агента — только заглушкой. Теперь json в реестре редактора, и сервер
+// поднимается тем же путём, что clangd/qmlls, только программа называется
+// окружением: во временном проекте node_modules нет (как CHUI_LSP_CPP="clangd").
+// Предмет проверки — карточка шага: json push не шлёт вовсе, значит ошибка
+// в ней могла появиться только из ответа на textDocument/diagnostic.
+void TestChatController::liveDiagnosticsPullFromServer()
+{
+    const QString skip = liveJsonSkipReason();
+    if (!skip.isEmpty())
+        QSKIP(qPrintable(skip));
+
+    ChatFixture f;
+    // Висячая запятая: ошибка самого json, без схем и настроек.
+    const QString a = writeFile(f.project, QStringLiteral("a.json"),
+                                QByteArrayLiteral("{\n  \"a\": 1,\n  \"b\": 2,\n}\n"));
+    QVERIFY(!a.isEmpty());
+
+    QTemporaryDir lspDir;
+    QVERIFY(lspDir.isValid());
+    useTempLspSettings(lspDir);
+    // Заглушку соседних тестов не тащим: она подменяет программу сервера.
+    qunsetenv("CHUI_LSP_STUB");
+    qunsetenv("CHUI_LSP_PULL");
+    qputenv("CHUI_LSP_JSON", (jsonLiveProgram() + QStringLiteral(" --stdio")).toUtf8());
+
+    DiagnosticsModel model;
+    model.setRootPath(f.project.path());
+    LspManager manager;
+    manager.setProjectRoot(f.project.path());
+    // Модель панели в приложении обновляет ApplicationController; в тесте его
+    // нет, поэтому сигнал менеджера ведём в модель сами — так же, как в бою.
+    QObject::connect(&manager, &LspManager::diagnostics, &model,
+                     [&model](const QString &path, const QVariantList &items) {
+                         model.setFileDiagnostics(path, items);
+                     });
+    f.chat->setLsp(&manager);
+    f.chat->setDiagnostics(&model);
+
+    // Язык — из реестра: расширение .json получает сервер, а не пустую строку.
+    QCOMPARE(manager.languageForPath(a), QStringLiteral("json"));
+    QVERIFY(manager.prepareDocument(a));
+    QTRY_VERIFY_WITH_TIMEOUT(manager.supportsPullDiagnostics(a), 60000);
+
+    f.network.replies = {
+        chatReply(QString(),
+                  {toolCall(QStringLiteral("call_pull"), QStringLiteral("diagnostics"),
+                            QJsonObject{{QStringLiteral("path"), QStringLiteral("a.json")}})}),
+        chatReply(QStringLiteral("готово"))};
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("что с ошибками?")}});
+    QTRY_VERIFY_WITH_TIMEOUT(!f.chat->busy(), 60000);
+
+    const int row = lastToolRow(*f.chat);
+    QVERIFY(row >= 0);
+    QCOMPARE(f.role(row, ChatController::ToolNameRole).toString(), QStringLiteral("diagnostics"));
+    QCOMPARE(f.role(row, ChatController::ToolOkRole).toBool(), true);
+    const QString card = f.role(row, ChatController::TextRole).toString();
+    qInfo("[INFO] TOOL live=json diagnostics: %s", qPrintable(card));
+    // Запятая в третьей строке, с единицы — как видит человек.
+    QVERIFY2(card.contains(QStringLiteral("a.json:3: ошибка")), qPrintable(card));
+    QVERIFY2(card.contains(QStringLiteral("ошибок 1")), qPrintable(card));
+
+    manager.stopAll();
+    f.chat->setLsp(nullptr);
+    f.chat->setDiagnostics(nullptr);
+    qunsetenv("CHUI_LSP_JSON");
+    qunsetenv("CHUI_LSP_INI");
+}
+
 // Живой прогон сетевых инструментов моделью (TASKS.md, P2). До ключа сеть
 // проверялась только нами: `TestWebTools::livePages` снимал страницы сам, а
 // зовёт ли модель `web_fetch` и что она делает с 12 КБ текста и шапкой — не
@@ -7878,878 +7959,874 @@ private slots:
     void pendingShowsQuestionOptionsAndCountdown();
     void answeredHidesControlsAndShowsAnswer();
     void answerAndSkipGoBySignals();
+};
+
+namespace {
+// Карточка из того же файла, что и в приложении: если вёрстка уедет,
+// тест это заметит — копии файла в тестах нет.
+struct Card
+{
+    QQmlEngine engine;
+    std::unique_ptr<QObject> object;
+    QQuickItem *item = nullptr;
+
+    bool open(const QVariantMap &props = QVariantMap())
+    {
+        // Тип берётся из модуля ChuiIde (qmldir собирается из qml/ приложения),
+        // а не по пути к файлу: так тест ловит и то, что карточка забыта в
+        // QML_FILES, и то, что она переименована.
+        QQmlComponent component(&engine);
+        component.setData(QByteArrayLiteral("import ChuiIde\nPromptCard {}"), QUrl());
+        object.reset(component.create());
+        if (!object) {
+            qWarning("PromptCard: %s", qUtf8Printable(component.errorString()));
+            return false;
+        }
+        item = qobject_cast<QQuickItem *>(object.get());
+        if (!item) {
+            qWarning("PromptCard: корень не Item (QQuickItem)");
+            return false;
+        }
+        object->setProperty("autoFocus", false); // окна нет — фокус некуда
+        object->setProperty("width", 480);       // раскладка как в ленте
+        for (auto it = props.cbegin(); it != props.cend(); ++it)
+            object->setProperty(it.key().toUtf8().constData(), it.value());
+        return true;
+    }
+
+    QObject *child(const char *name) const
+    {
+        return item ? item->findChild<QObject *>(QString::fromLatin1(name)) : nullptr;
+    }
+
+    QString text(const char *name) const
+    {
+        QObject *obj = child(name);
+        return obj ? obj->property("text").toString() : QString();
+    }
+
+    bool visibleOf(const char *name) const
+    {
+        QObject *obj = child(name);
+        return obj ? obj->property("visible").toBool() : false;
+    }
+
+    // Варианты создаёт Repeater: у делегатов QObject-родитель — сам Repeater,
+    // поэтому findChild по карточке их не видит, а itemAt(count) — видит.
+    QObject *optionsRepeater() const { return child("promptOptions"); }
+
+    int optionCount() const
+    {
+        QObject *repeater = optionsRepeater();
+        return repeater ? repeater->property("count").toInt() : -1;
+    }
+
+    QObject *optionAt(int index) const
+    {
+        QObject *repeater = optionsRepeater();
+        QQuickItem *button = nullptr;
+        if (!repeater ||
+            !QMetaObject::invokeMethod(repeater, "itemAt", Q_RETURN_ARG(QQuickItem *, button),
+                                       Q_ARG(int, index)))
+            return nullptr;
+        return button;
+    }
+};
+} // namespace
+
+// Открытая карточка: вопрос, нумерованные варианты, поле и обе кнопки,
+// а в шапке — пауза хода и остаток времени из модели.
+void TestPromptCard::pendingShowsQuestionOptionsAndCountdown()
+{
+    Card card;
+    QVERIFY(card.open(
+        {{QStringLiteral("question"), QStringLiteral("Править?")},
+         {QStringLiteral("options"),
+          QStringList{QStringLiteral("да"), QStringLiteral("нет"), QStringLiteral("покажи план")}},
+         {QStringLiteral("countdown"), QStringLiteral("осталось 14:59")}}));
+
+    QCOMPARE(card.text("promptQuestion"), QStringLiteral("Править?"));
+    QCOMPARE(card.text("promptHeader"),
+             QStringLiteral("вопрос агента · ждёт ответа · осталось 14:59"));
+
+    QCOMPARE(card.optionCount(), 3);
+    QObject *first = card.optionAt(0);
+    QObject *third = card.optionAt(2);
+    QVERIFY(first && third);
+    QCOMPARE(first->property("text").toString(), QStringLiteral("1. да"));
+    QCOMPARE(third->property("text").toString(), QStringLiteral("3. покажи план"));
+
+    // Свой ответ: поле и кнопки видны, подписи — как в карточке.
+    QVERIFY(card.visibleOf("promptOptionsFlow"));
+    QVERIFY(card.visibleOf("promptInputRow"));
+    QVERIFY(card.child("promptAnswer"));
+    QCOMPARE(card.text("promptSubmit"), QStringLiteral("Ответить"));
+    QCOMPARE(card.text("promptSkip"), QStringLiteral("Пропустить"));
+    // Подписи ответа у открытого вопроса нет.
+    QVERIFY(!card.visibleOf("promptAnswerLabel"));
+
+    // Без таймаута в шапке нет счётчика, но пауза названа.
+    Card noTimeout;
+    QVERIFY(noTimeout.open({{QStringLiteral("question"), QStringLiteral("Править?")}}));
+    QCOMPARE(noTimeout.text("promptHeader"), QStringLiteral("вопрос агента · ждёт ответа"));
+}
+
+// Закрытая карточка: кнопки и поле убраны, вместо них — что выбрали.
+void TestPromptCard::answeredHidesControlsAndShowsAnswer()
+{
+    Card card;
+    QVERIFY(card.open({{QStringLiteral("question"), QStringLiteral("Править?")},
+                       {QStringLiteral("options"), QStringList{QStringLiteral("да")}},
+                       {QStringLiteral("answered"), true},
+                       {QStringLiteral("answer"), QStringLiteral("нет")},
+                       {QStringLiteral("countdown"), QStringLiteral("осталось 14:59")}}));
+
+    QCOMPARE(card.text("promptHeader"), QStringLiteral("вопрос агента"));
+    QVERIFY(!card.visibleOf("promptOptionsFlow"));
+    QVERIFY(!card.visibleOf("promptInputRow"));
+    QVERIFY(card.visibleOf("promptAnswerLabel"));
+    QCOMPARE(card.text("promptAnswerLabel"), QStringLiteral("→ нет"));
+
+    // Пропуск без ответа так и подписан: карточка не врёт о решении.
+    Card skipped;
+    QVERIFY(skipped.open({{QStringLiteral("answered"), true}}));
+    QCOMPARE(skipped.text("promptAnswerLabel"), QStringLiteral("→ без ответа"));
+}
+
+// Решение уходит сигналами: пустое поле не отправляется, вариант и «Ответить»
+// дают chosen, «Пропустить» — skipped. Сама карточка ничего не знает о модели.
+void TestPromptCard::answerAndSkipGoBySignals()
+{
+    Card card;
+    QVERIFY(card.open(
+        {{QStringLiteral("question"), QStringLiteral("Править?")},
+         {QStringLiteral("options"), QStringList{QStringLiteral("да"), QStringLiteral("нет")}}}));
+    QSignalSpy chosen(card.object.get(), SIGNAL(chosen(QString)));
+    QSignalSpy skipped(card.object.get(), SIGNAL(skipped()));
+    QVERIFY(chosen.isValid());
+    QVERIFY(skipped.isValid());
+
+    // Пустое поле — не ответ: для него есть «Пропустить».
+    QMetaObject::invokeMethod(card.object.get(), "submit");
+    QCOMPARE(chosen.count(), 0);
+
+    card.child("promptAnswer")->setProperty("text", QStringLiteral("  свой ответ \n"));
+    QMetaObject::invokeMethod(card.object.get(), "submit");
+    QCOMPARE(chosen.count(), 1);
+    QCOMPARE(chosen.at(0).at(0).toString(), QStringLiteral("свой ответ"));
+    // Поле очищено: тот же текст не отправится дважды.
+    QCOMPARE(card.child("promptAnswer")->property("text").toString(), QString());
+
+    // Клик по варианту — тоже ответ, и уходит текстом варианта.
+    QObject *second = card.optionAt(1);
+    QVERIFY(second);
+    QMetaObject::invokeMethod(second, "clicked");
+    QCOMPARE(chosen.count(), 2);
+    QCOMPARE(chosen.at(1).at(0).toString(), QStringLiteral("нет"));
+
+    QMetaObject::invokeMethod(card.object.get(), "skip");
+    QCOMPARE(skipped.count(), 1);
+    QCOMPARE(chosen.count(), 2); // пропуск — не ответ
+}
+
+// ── пилюля композера: подпись, placeholder и доступность выбора ──────────────
+// Пилюля — единственный контрол, который показывает состояние и раскрывает
+// меню вариантов. Проверяем то, чего не видно на снимке: подпись
+// «подпись: значение», placeholder вместо значения, когда выбирать нечего,
+// и то, что без вариантов (или при selectable = false) меню не открывается.
+class TestPill : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void labelShowsCaptionAndValue();
+    void noChoiceStaysLabel();
+    void iconComesFromOption();
+    void labelCanBeHidden();
+};
+
+namespace {
+struct Pill
+{
+    QQmlEngine engine;
+    std::unique_ptr<QObject> object;
+    QQuickItem *item = nullptr;
+
+    bool open(const QVariantMap &props = QVariantMap())
+    {
+        // Тип берётся из модуля ChuiIde — того же, что в приложении: копии файла нет.
+        QQmlComponent component(&engine);
+        component.setData(QByteArrayLiteral("import ChuiIde\nPill {}"), QUrl());
+        object.reset(component.create());
+        if (!object) {
+            qWarning("Pill: %s", qUtf8Printable(component.errorString()));
+            return false;
+        }
+        item = qobject_cast<QQuickItem *>(object.get());
+        if (!item) {
+            qWarning("Pill: корень не Item (QQuickItem)");
+            return false;
+        }
+        for (auto it = props.cbegin(); it != props.cend(); ++it)
+            object->setProperty(it.key().toUtf8().constData(), it.value());
+        return true;
+    }
+
+    QString stringOf(const char *name) const
+    {
+        return object ? object->property(name).toString() : QString();
+    }
+
+    bool boolOf(const char *name) const { return object && object->property(name).toBool(); }
+
+    QColor colorOf(const char *name) const
+    {
+        return object ? object->property(name).value<QColor>() : QColor();
+    }
+};
+} // namespace
+
+// Подпись пилюли — «подпись: значение», а не голый ключ: в композере четыре
+// пилюли подряд, и по одному «Авто» не понять, о чём оно.
+void TestPill::labelShowsCaptionAndValue()
+{
+    Pill pill;
+    QVERIFY(pill.open(
+        {// подпись и варианты — как в композере
+         {QStringLiteral("caption"), QStringLiteral("Размышления")},
+         {QStringLiteral("currentKey"), QStringLiteral("high")},
+         {QStringLiteral("options"),
+          QVariantList{QVariantMap{{QStringLiteral("key"), QStringLiteral("auto")},
+                                   {QStringLiteral("title"), QStringLiteral("Авто")}},
+                       QVariantMap{{QStringLiteral("key"), QStringLiteral("high")},
+                                   {QStringLiteral("title"), QStringLiteral("Высокая")}}}}}));
+    QCOMPARE(pill.stringOf("label"), QStringLiteral("Размышления: Высокая"));
+    QVERIFY(pill.boolOf("clickable"));
+
+    // Ключа нет среди вариантов (модель пропала из /models) — показываем сам
+    // ключ, а не прочерк: человек должен видеть, что именно выбрано.
+    Pill unknown;
+    QVERIFY(unknown.open({{QStringLiteral("currentKey"), QStringLiteral("test-model")}}));
+    QCOMPARE(unknown.stringOf("label"), QStringLiteral("test-model"));
+    QVERIFY(!unknown.boolOf("clickable"));
+}
+
+// У провайдера нет думающей модели — выбирать нечего: пилюля остаётся
+// подписью с placeholder, а меню не открывается.
+void TestPill::noChoiceStaysLabel()
+{
+    Pill pill;
+    QVERIFY(pill.open({{QStringLiteral("caption"), QStringLiteral("Размышления")},
+                       {QStringLiteral("currentKey"), QStringLiteral("auto")},
+                       {QStringLiteral("selectable"), false},
+                       {QStringLiteral("placeholder"), QStringLiteral("нет модели")}}));
+    QCOMPARE(pill.stringOf("label"), QStringLiteral("Размышления: нет модели"));
+    QVERIFY(!pill.boolOf("clickable"));
+}
+
+// Значок берётся из выбранного варианта: у «Размышлений» лампочка одна, а цвет
+// по уровню разный, поэтому рисунок и краска живут в options, а не в пилюле.
+void TestPill::iconComesFromOption()
+{
+    auto option = [](const QString &key, const QString &title, const QString &tint) {
+        return QVariantMap{{QStringLiteral("key"), key},
+                           {QStringLiteral("title"), title},
+                           {QStringLiteral("icon"), QStringLiteral("bulb")},
+                           {QStringLiteral("tint"), tint}};
     };
+    Pill pill;
+    QVERIFY(pill.open({{QStringLiteral("caption"), QStringLiteral("Размышления")},
+                       {QStringLiteral("currentKey"), QStringLiteral("high")},
+                       {QStringLiteral("options"),
+                        QVariantList{option(QStringLiteral("auto"), QStringLiteral("Авто"),
+                                            QStringLiteral("#8a8a8a")),
+                                     option(QStringLiteral("high"), QStringLiteral("Высокая"),
+                                            QStringLiteral("#db34f2"))}}}));
+    QCOMPARE(pill.stringOf("iconKind"), QStringLiteral("bulb"));
+    QCOMPARE(pill.colorOf("iconColor"), QColor(QStringLiteral("#db34f2")));
 
-    namespace {
-    // Карточка из того же файла, что и в приложении: если вёрстка уедет,
-    // тест это заметит — копии файла в тестах нет.
-    struct Card
-    {
-        QQmlEngine engine;
-        std::unique_ptr<QObject> object;
-        QQuickItem *item = nullptr;
+    // Выбора нет — остаётся значок самой пилюли, но тусклый: подпись
+    // «нет модели» без картинки выпадала бы из ряда соседних пилюль.
+    Pill dead;
+    QVERIFY(dead.open({{QStringLiteral("icon"), QStringLiteral("bulb")},
+                       {QStringLiteral("selectable"), false},
+                       {QStringLiteral("currentKey"), QStringLiteral("auto")}}));
+    QCOMPARE(dead.stringOf("iconKind"), QStringLiteral("bulb"));
+    QVERIFY(dead.colorOf("iconColor").alpha() > 0);
+    QVERIFY(dead.colorOf("iconColor").alpha() < 255);
+}
 
-        bool open(const QVariantMap &props = QVariantMap())
-        {
-            // Тип берётся из модуля ChuiIde (qmldir собирается из qml/ приложения),
-            // а не по пути к файлу: так тест ловит и то, что карточка забыта в
-            // QML_FILES, и то, что она переименована.
-            QQmlComponent component(&engine);
-            component.setData(QByteArrayLiteral("import ChuiIde\nPromptCard {}"), QUrl());
-            object.reset(component.create());
-            if (!object) {
-                qWarning("PromptCard: %s", qUtf8Printable(component.errorString()));
-                return false;
-            }
-            item = qobject_cast<QQuickItem *>(object.get());
-            if (!item) {
-                qWarning("PromptCard: корень не Item (QQuickItem)");
-                return false;
-            }
-            object->setProperty("autoFocus", false); // окна нет — фокус некуда
-            object->setProperty("width", 480);       // раскладка как в ленте
-            for (auto it = props.cbegin(); it != props.cend(); ++it)
-                object->setProperty(it.key().toUtf8().constData(), it.value());
-            return true;
-        }
+// Пилюля доступа живёт без подписи — только замок: «Спрашивать» и «Полный
+// доступ» длиной с три соседние пилюли, а состояние читается по дужке.
+// Значок и меню вариантов при этом никуда не деваются, а если значка нет,
+// подпись остаётся: пустое пятно вместо пилюли ничего не сказало бы.
+void TestPill::labelCanBeHidden()
+{
+    const QVariantList locks{QVariantMap{{QStringLiteral("key"), QStringLiteral("ask")},
+                                         {QStringLiteral("title"), QStringLiteral("Спрашивать")},
+                                         {QStringLiteral("icon"), QStringLiteral("lock")}},
+                             QVariantMap{{QStringLiteral("key"), QStringLiteral("full")},
+                                         {QStringLiteral("title"), QStringLiteral("Полный доступ")},
+                                         {QStringLiteral("icon"), QStringLiteral("lockOpen")}}};
 
-        QObject *child(const char *name) const
-        {
-            return item ? item->findChild<QObject *>(QString::fromLatin1(name)) : nullptr;
-        }
+    Pill pill;
+    QVERIFY(pill.open({{QStringLiteral("currentKey"), QStringLiteral("full")},
+                       {QStringLiteral("options"), locks}}));
+    QVERIFY(pill.boolOf("labelVisible"));
 
-        QString text(const char *name) const
-        {
-            QObject *obj = child(name);
-            return obj ? obj->property("text").toString() : QString();
-        }
-
-        bool visibleOf(const char *name) const
-        {
-            QObject *obj = child(name);
-            return obj ? obj->property("visible").toBool() : false;
-        }
-
-        // Варианты создаёт Repeater: у делегатов QObject-родитель — сам Repeater,
-        // поэтому findChild по карточке их не видит, а itemAt(count) — видит.
-        QObject *optionsRepeater() const { return child("promptOptions"); }
-
-        int optionCount() const
-        {
-            QObject *repeater = optionsRepeater();
-            return repeater ? repeater->property("count").toInt() : -1;
-        }
-
-        QObject *optionAt(int index) const
-        {
-            QObject *repeater = optionsRepeater();
-            QQuickItem *button = nullptr;
-            if (!repeater ||
-                !QMetaObject::invokeMethod(repeater, "itemAt", Q_RETURN_ARG(QQuickItem *, button),
-                                           Q_ARG(int, index)))
-                return nullptr;
-            return button;
-        }
-    };
-    } // namespace
-
-    // Открытая карточка: вопрос, нумерованные варианты, поле и обе кнопки,
-    // а в шапке — пауза хода и остаток времени из модели.
-    void TestPromptCard::pendingShowsQuestionOptionsAndCountdown()
-    {
-        Card card;
-        QVERIFY(card.open(
-            {{QStringLiteral("question"), QStringLiteral("Править?")},
-             {QStringLiteral("options"), QStringList{QStringLiteral("да"), QStringLiteral("нет"),
-                                                     QStringLiteral("покажи план")}},
-             {QStringLiteral("countdown"), QStringLiteral("осталось 14:59")}}));
-
-        QCOMPARE(card.text("promptQuestion"), QStringLiteral("Править?"));
-        QCOMPARE(card.text("promptHeader"),
-                 QStringLiteral("вопрос агента · ждёт ответа · осталось 14:59"));
-
-        QCOMPARE(card.optionCount(), 3);
-        QObject *first = card.optionAt(0);
-        QObject *third = card.optionAt(2);
-        QVERIFY(first && third);
-        QCOMPARE(first->property("text").toString(), QStringLiteral("1. да"));
-        QCOMPARE(third->property("text").toString(), QStringLiteral("3. покажи план"));
-
-        // Свой ответ: поле и кнопки видны, подписи — как в карточке.
-        QVERIFY(card.visibleOf("promptOptionsFlow"));
-        QVERIFY(card.visibleOf("promptInputRow"));
-        QVERIFY(card.child("promptAnswer"));
-        QCOMPARE(card.text("promptSubmit"), QStringLiteral("Ответить"));
-        QCOMPARE(card.text("promptSkip"), QStringLiteral("Пропустить"));
-        // Подписи ответа у открытого вопроса нет.
-        QVERIFY(!card.visibleOf("promptAnswerLabel"));
-
-        // Без таймаута в шапке нет счётчика, но пауза названа.
-        Card noTimeout;
-        QVERIFY(noTimeout.open({{QStringLiteral("question"), QStringLiteral("Править?")}}));
-        QCOMPARE(noTimeout.text("promptHeader"), QStringLiteral("вопрос агента · ждёт ответа"));
-    }
-
-    // Закрытая карточка: кнопки и поле убраны, вместо них — что выбрали.
-    void TestPromptCard::answeredHidesControlsAndShowsAnswer()
-    {
-        Card card;
-        QVERIFY(card.open({{QStringLiteral("question"), QStringLiteral("Править?")},
-                           {QStringLiteral("options"), QStringList{QStringLiteral("да")}},
-                           {QStringLiteral("answered"), true},
-                           {QStringLiteral("answer"), QStringLiteral("нет")},
-                           {QStringLiteral("countdown"), QStringLiteral("осталось 14:59")}}));
-
-        QCOMPARE(card.text("promptHeader"), QStringLiteral("вопрос агента"));
-        QVERIFY(!card.visibleOf("promptOptionsFlow"));
-        QVERIFY(!card.visibleOf("promptInputRow"));
-        QVERIFY(card.visibleOf("promptAnswerLabel"));
-        QCOMPARE(card.text("promptAnswerLabel"), QStringLiteral("→ нет"));
-
-        // Пропуск без ответа так и подписан: карточка не врёт о решении.
-        Card skipped;
-        QVERIFY(skipped.open({{QStringLiteral("answered"), true}}));
-        QCOMPARE(skipped.text("promptAnswerLabel"), QStringLiteral("→ без ответа"));
-    }
-
-    // Решение уходит сигналами: пустое поле не отправляется, вариант и «Ответить»
-    // дают chosen, «Пропустить» — skipped. Сама карточка ничего не знает о модели.
-    void TestPromptCard::answerAndSkipGoBySignals()
-    {
-        Card card;
-        QVERIFY(card.open({{QStringLiteral("question"), QStringLiteral("Править?")},
-                           {QStringLiteral("options"),
-                            QStringList{QStringLiteral("да"), QStringLiteral("нет")}}}));
-        QSignalSpy chosen(card.object.get(), SIGNAL(chosen(QString)));
-        QSignalSpy skipped(card.object.get(), SIGNAL(skipped()));
-        QVERIFY(chosen.isValid());
-        QVERIFY(skipped.isValid());
-
-        // Пустое поле — не ответ: для него есть «Пропустить».
-        QMetaObject::invokeMethod(card.object.get(), "submit");
-        QCOMPARE(chosen.count(), 0);
-
-        card.child("promptAnswer")->setProperty("text", QStringLiteral("  свой ответ \n"));
-        QMetaObject::invokeMethod(card.object.get(), "submit");
-        QCOMPARE(chosen.count(), 1);
-        QCOMPARE(chosen.at(0).at(0).toString(), QStringLiteral("свой ответ"));
-        // Поле очищено: тот же текст не отправится дважды.
-        QCOMPARE(card.child("promptAnswer")->property("text").toString(), QString());
-
-        // Клик по варианту — тоже ответ, и уходит текстом варианта.
-        QObject *second = card.optionAt(1);
-        QVERIFY(second);
-        QMetaObject::invokeMethod(second, "clicked");
-        QCOMPARE(chosen.count(), 2);
-        QCOMPARE(chosen.at(1).at(0).toString(), QStringLiteral("нет"));
-
-        QMetaObject::invokeMethod(card.object.get(), "skip");
-        QCOMPARE(skipped.count(), 1);
-        QCOMPARE(chosen.count(), 2); // пропуск — не ответ
-    }
-
-    // ── пилюля композера: подпись, placeholder и доступность выбора ──────────────
-    // Пилюля — единственный контрол, который показывает состояние и раскрывает
-    // меню вариантов. Проверяем то, чего не видно на снимке: подпись
-    // «подпись: значение», placeholder вместо значения, когда выбирать нечего,
-    // и то, что без вариантов (или при selectable = false) меню не открывается.
-    class TestPill : public QObject
-    {
-        Q_OBJECT
-
-    private slots:
-        void labelShowsCaptionAndValue();
-        void noChoiceStaysLabel();
-        void iconComesFromOption();
-        void labelCanBeHidden();
-    };
-
-    namespace {
-    struct Pill
-    {
-        QQmlEngine engine;
-        std::unique_ptr<QObject> object;
-        QQuickItem *item = nullptr;
-
-        bool open(const QVariantMap &props = QVariantMap())
-        {
-            // Тип берётся из модуля ChuiIde — того же, что в приложении: копии файла нет.
-            QQmlComponent component(&engine);
-            component.setData(QByteArrayLiteral("import ChuiIde\nPill {}"), QUrl());
-            object.reset(component.create());
-            if (!object) {
-                qWarning("Pill: %s", qUtf8Printable(component.errorString()));
-                return false;
-            }
-            item = qobject_cast<QQuickItem *>(object.get());
-            if (!item) {
-                qWarning("Pill: корень не Item (QQuickItem)");
-                return false;
-            }
-            for (auto it = props.cbegin(); it != props.cend(); ++it)
-                object->setProperty(it.key().toUtf8().constData(), it.value());
-            return true;
-        }
-
-        QString stringOf(const char *name) const
-        {
-            return object ? object->property(name).toString() : QString();
-        }
-
-        bool boolOf(const char *name) const { return object && object->property(name).toBool(); }
-
-        QColor colorOf(const char *name) const
-        {
-            return object ? object->property(name).value<QColor>() : QColor();
-        }
-    };
-    } // namespace
-
-    // Подпись пилюли — «подпись: значение», а не голый ключ: в композере четыре
-    // пилюли подряд, и по одному «Авто» не понять, о чём оно.
-    void TestPill::labelShowsCaptionAndValue()
-    {
-        Pill pill;
-        QVERIFY(pill.open(
-            {// подпись и варианты — как в композере
-             {QStringLiteral("caption"), QStringLiteral("Размышления")},
-             {QStringLiteral("currentKey"), QStringLiteral("high")},
-             {QStringLiteral("options"),
-              QVariantList{QVariantMap{{QStringLiteral("key"), QStringLiteral("auto")},
-                                       {QStringLiteral("title"), QStringLiteral("Авто")}},
-                           QVariantMap{{QStringLiteral("key"), QStringLiteral("high")},
-                                       {QStringLiteral("title"), QStringLiteral("Высокая")}}}}}));
-        QCOMPARE(pill.stringOf("label"), QStringLiteral("Размышления: Высокая"));
-        QVERIFY(pill.boolOf("clickable"));
-
-        // Ключа нет среди вариантов (модель пропала из /models) — показываем сам
-        // ключ, а не прочерк: человек должен видеть, что именно выбрано.
-        Pill unknown;
-        QVERIFY(unknown.open({{QStringLiteral("currentKey"), QStringLiteral("test-model")}}));
-        QCOMPARE(unknown.stringOf("label"), QStringLiteral("test-model"));
-        QVERIFY(!unknown.boolOf("clickable"));
-    }
-
-    // У провайдера нет думающей модели — выбирать нечего: пилюля остаётся
-    // подписью с placeholder, а меню не открывается.
-    void TestPill::noChoiceStaysLabel()
-    {
-        Pill pill;
-        QVERIFY(pill.open({{QStringLiteral("caption"), QStringLiteral("Размышления")},
-                           {QStringLiteral("currentKey"), QStringLiteral("auto")},
-                           {QStringLiteral("selectable"), false},
-                           {QStringLiteral("placeholder"), QStringLiteral("нет модели")}}));
-        QCOMPARE(pill.stringOf("label"), QStringLiteral("Размышления: нет модели"));
-        QVERIFY(!pill.boolOf("clickable"));
-    }
-
-    // Значок берётся из выбранного варианта: у «Размышлений» лампочка одна, а цвет
-    // по уровню разный, поэтому рисунок и краска живут в options, а не в пилюле.
-    void TestPill::iconComesFromOption()
-    {
-        auto option = [](const QString &key, const QString &title, const QString &tint) {
-            return QVariantMap{{QStringLiteral("key"), key},
-                               {QStringLiteral("title"), title},
-                               {QStringLiteral("icon"), QStringLiteral("bulb")},
-                               {QStringLiteral("tint"), tint}};
-        };
-        Pill pill;
-        QVERIFY(pill.open({{QStringLiteral("caption"), QStringLiteral("Размышления")},
-                           {QStringLiteral("currentKey"), QStringLiteral("high")},
-                           {QStringLiteral("options"),
-                            QVariantList{option(QStringLiteral("auto"), QStringLiteral("Авто"),
-                                                QStringLiteral("#8a8a8a")),
-                                         option(QStringLiteral("high"), QStringLiteral("Высокая"),
-                                                QStringLiteral("#db34f2"))}}}));
-        QCOMPARE(pill.stringOf("iconKind"), QStringLiteral("bulb"));
-        QCOMPARE(pill.colorOf("iconColor"), QColor(QStringLiteral("#db34f2")));
-
-        // Выбора нет — остаётся значок самой пилюли, но тусклый: подпись
-        // «нет модели» без картинки выпадала бы из ряда соседних пилюль.
-        Pill dead;
-        QVERIFY(dead.open({{QStringLiteral("icon"), QStringLiteral("bulb")},
-                           {QStringLiteral("selectable"), false},
-                           {QStringLiteral("currentKey"), QStringLiteral("auto")}}));
-        QCOMPARE(dead.stringOf("iconKind"), QStringLiteral("bulb"));
-        QVERIFY(dead.colorOf("iconColor").alpha() > 0);
-        QVERIFY(dead.colorOf("iconColor").alpha() < 255);
-    }
-
-    // Пилюля доступа живёт без подписи — только замок: «Спрашивать» и «Полный
-    // доступ» длиной с три соседние пилюли, а состояние читается по дужке.
-    // Значок и меню вариантов при этом никуда не деваются, а если значка нет,
-    // подпись остаётся: пустое пятно вместо пилюли ничего не сказало бы.
-    void TestPill::labelCanBeHidden()
-    {
-        const QVariantList locks{
-            QVariantMap{{QStringLiteral("key"), QStringLiteral("ask")},
-                        {QStringLiteral("title"), QStringLiteral("Спрашивать")},
-                        {QStringLiteral("icon"), QStringLiteral("lock")}},
-            QVariantMap{{QStringLiteral("key"), QStringLiteral("full")},
-                        {QStringLiteral("title"), QStringLiteral("Полный доступ")},
-                        {QStringLiteral("icon"), QStringLiteral("lockOpen")}}};
-
-        Pill pill;
-        QVERIFY(pill.open({{QStringLiteral("currentKey"), QStringLiteral("full")},
-                           {QStringLiteral("options"), locks}}));
-        QVERIFY(pill.boolOf("labelVisible"));
-
-        Pill iconOnly;
-        QVERIFY(iconOnly.open({{QStringLiteral("currentKey"), QStringLiteral("full")},
-                               {QStringLiteral("options"), locks},
-                               {QStringLiteral("showLabel"), false}}));
-        QVERIFY(!iconOnly.boolOf("labelVisible"));
-        QCOMPARE(iconOnly.stringOf("iconKind"), QStringLiteral("lockOpen"));
-        QVERIFY(iconOnly.boolOf("clickable")); // меню вариантов остаётся
-
-        // Значка нет — прятать нечего: подпись остаётся, пилюля не пустеет.
-        Pill bare;
-        QVERIFY(bare.open({{QStringLiteral("currentKey"), QStringLiteral("full")},
+    Pill iconOnly;
+    QVERIFY(iconOnly.open({{QStringLiteral("currentKey"), QStringLiteral("full")},
+                           {QStringLiteral("options"), locks},
                            {QStringLiteral("showLabel"), false}}));
-        QVERIFY(bare.boolOf("labelVisible"));
-        QCOMPARE(bare.stringOf("label"), QStringLiteral("full"));
+    QVERIFY(!iconOnly.boolOf("labelVisible"));
+    QCOMPARE(iconOnly.stringOf("iconKind"), QStringLiteral("lockOpen"));
+    QVERIFY(iconOnly.boolOf("clickable")); // меню вариантов остаётся
+
+    // Значка нет — прятать нечего: подпись остаётся, пилюля не пустеет.
+    Pill bare;
+    QVERIFY(bare.open({{QStringLiteral("currentKey"), QStringLiteral("full")},
+                       {QStringLiteral("showLabel"), false}}));
+    QVERIFY(bare.boolOf("labelVisible"));
+    QCOMPARE(bare.stringOf("label"), QStringLiteral("full"));
+}
+
+// ---------------------------------------------------------------------------
+// Терминал: разбор потока байт и сетка экрана
+// ---------------------------------------------------------------------------
+
+namespace {
+
+QString screenLine(const VtScreen &screen, int row)
+{
+    QString text;
+    for (int column = 0; column < screen.columns(); ++column) {
+        const VtScreen::Cell cell = screen.cellAt(row, column);
+        if (cell.wide == 2)
+            continue;
+        const char32_t codepoint = cell.ch;
+        text += QString::fromUcs4(&codepoint, 1);
     }
+    while (text.endsWith(QLatin1Char(' ')))
+        text.chop(1);
+    return text;
+}
 
-    // ---------------------------------------------------------------------------
-    // Терминал: разбор потока байт и сетка экрана
-    // ---------------------------------------------------------------------------
-
-    namespace {
-
-    QString screenLine(const VtScreen &screen, int row)
-    {
-        QString text;
-        for (int column = 0; column < screen.columns(); ++column) {
-            const VtScreen::Cell cell = screen.cellAt(row, column);
-            if (cell.wide == 2)
-                continue;
-            const char32_t codepoint = cell.ch;
-            text += QString::fromUcs4(&codepoint, 1);
-        }
-        while (text.endsWith(QLatin1Char(' ')))
-            text.chop(1);
-        return text;
+bool screenContains(const VtScreen &screen, const QString &needle)
+{
+    for (int row = 0; row < screen.rows(); ++row) {
+        if (screenLine(screen, row).contains(needle))
+            return true;
     }
+    return false;
+}
 
-    bool screenContains(const VtScreen &screen, const QString &needle)
-    {
-        for (int row = 0; row < screen.rows(); ++row) {
-            if (screenLine(screen, row).contains(needle))
-                return true;
-        }
-        return false;
-    }
+} // namespace
 
-    } // namespace
+class TestVtScreen : public QObject
+{
+    Q_OBJECT
 
-    class TestVtScreen : public QObject
-    {
-        Q_OBJECT
+private slots:
+    void plainTextAndWrap();
+    void utf8SplitAcrossChunks();
+    void sgrAttributesAndColors();
+    void truecolorAndExtendedColors();
+    void cursorMovementAndErase();
+    void scrollbackKeepsHistory();
+    void alternateScreenRestoresMain();
+    void decGraphicsForBoxDrawing();
+    void deviceStatusReportReplies();
+    void oscSetsTitle();
+    void wideCharsOccupyTwoCells();
+    void eraseAndInsertShiftText();
+    void resizeKeepsScrollbackWidth();
+    void tabStopsMoveCursor();
+    void writeAfterLastColumnWaitsForWrap();
+};
 
-    private slots:
-        void plainTextAndWrap();
-        void utf8SplitAcrossChunks();
-        void sgrAttributesAndColors();
-        void truecolorAndExtendedColors();
-        void cursorMovementAndErase();
-        void scrollbackKeepsHistory();
-        void alternateScreenRestoresMain();
-        void decGraphicsForBoxDrawing();
-        void deviceStatusReportReplies();
-        void oscSetsTitle();
-        void wideCharsOccupyTwoCells();
-        void eraseAndInsertShiftText();
-        void resizeKeepsScrollbackWidth();
-        void tabStopsMoveCursor();
-        void writeAfterLastColumnWaitsForWrap();
-    };
+// Обычный текст переносится по границе последней колонки: на конце строки
+// курсор остаётся с флагом «перенос отложен», иначе перенос срабатывал бы
+// раньше времени и последняя колонка простаивала.
+void TestVtScreen::writeAfterLastColumnWaitsForWrap()
+{
+    VtScreen screen(3, 2);
+    screen.feedText(QStringLiteral("abc"));
+    QCOMPARE(screen.cursorRow(), 0);
+    QCOMPARE(screen.cursorColumn(), 2);
 
-    // Обычный текст переносится по границе последней колонки: на конце строки
-    // курсор остаётся с флагом «перенос отложен», иначе перенос срабатывал бы
-    // раньше времени и последняя колонка простаивала.
-    void TestVtScreen::writeAfterLastColumnWaitsForWrap()
-    {
-        VtScreen screen(3, 2);
-        screen.feedText(QStringLiteral("abc"));
-        QCOMPARE(screen.cursorRow(), 0);
-        QCOMPARE(screen.cursorColumn(), 2);
+    screen.feedText(QStringLiteral("d"));
+    QCOMPARE(screen.cursorRow(), 1);
+    QCOMPARE(screen.cursorColumn(), 1);
+    QCOMPARE(screenLine(screen, 0), QStringLiteral("abc"));
+    QCOMPARE(screenLine(screen, 1), QStringLiteral("d"));
+}
 
-        screen.feedText(QStringLiteral("d"));
-        QCOMPARE(screen.cursorRow(), 1);
-        QCOMPARE(screen.cursorColumn(), 1);
-        QCOMPARE(screenLine(screen, 0), QStringLiteral("abc"));
-        QCOMPARE(screenLine(screen, 1), QStringLiteral("d"));
-    }
+void TestVtScreen::plainTextAndWrap()
+{
+    VtScreen screen(5, 2);
+    screen.feedText(QStringLiteral("abcdefg"));
+    QCOMPARE(screenLine(screen, 0), QStringLiteral("abcde"));
+    QCOMPARE(screenLine(screen, 1), QStringLiteral("fg"));
+}
 
-    void TestVtScreen::plainTextAndWrap()
-    {
-        VtScreen screen(5, 2);
-        screen.feedText(QStringLiteral("abcdefg"));
-        QCOMPARE(screenLine(screen, 0), QStringLiteral("abcde"));
-        QCOMPARE(screenLine(screen, 1), QStringLiteral("fg"));
-    }
+// UTF-8 может разрезаться между двумя read(): парсер обязан помнить
+// недописанный кодпоинт, иначе кириллица в выводе превратится в мусор.
+void TestVtScreen::utf8SplitAcrossChunks()
+{
+    VtScreen screen(10, 2);
+    const QByteArray encoded = QStringLiteral("ж").toUtf8();
+    QCOMPARE(encoded.size(), 2);
+    screen.feed(encoded.left(1));
+    QCOMPARE(screenLine(screen, 0), QString());
+    screen.feed(encoded.mid(1));
+    QCOMPARE(screenLine(screen, 0), QStringLiteral("ж"));
 
-    // UTF-8 может разрезаться между двумя read(): парсер обязан помнить
-    // недописанный кодпоинт, иначе кириллица в выводе превратится в мусор.
-    void TestVtScreen::utf8SplitAcrossChunks()
-    {
-        VtScreen screen(10, 2);
-        const QByteArray encoded = QStringLiteral("ж").toUtf8();
-        QCOMPARE(encoded.size(), 2);
-        screen.feed(encoded.left(1));
-        QCOMPARE(screenLine(screen, 0), QString());
-        screen.feed(encoded.mid(1));
-        QCOMPARE(screenLine(screen, 0), QStringLiteral("ж"));
+    // А ещё ESC внутри недописанной последовательности не должен ломать парсер.
+    screen.feed(QByteArray::fromHex("d0"));
+    screen.feedText(QStringLiteral("ok"));
+    QCOMPARE(screenLine(screen, 0), QStringLiteral("жok"));
+}
 
-        // А ещё ESC внутри недописанной последовательности не должен ломать парсер.
-        screen.feed(QByteArray::fromHex("d0"));
-        screen.feedText(QStringLiteral("ok"));
-        QCOMPARE(screenLine(screen, 0), QStringLiteral("жok"));
-    }
+void TestVtScreen::sgrAttributesAndColors()
+{
+    VtScreen screen(10, 2);
+    screen.feedText(QStringLiteral("\x1b[1;31mX\x1b[0mY"));
 
-    void TestVtScreen::sgrAttributesAndColors()
-    {
-        VtScreen screen(10, 2);
-        screen.feedText(QStringLiteral("\x1b[1;31mX\x1b[0mY"));
+    const VtScreen::Cell bold = screen.cellAt(0, 0);
+    QVERIFY(bold.ch == U'X');
+    QVERIFY(bold.attrs & VtScreen::AttrBold);
+    QCOMPARE(int(bold.fg.kind), int(VtScreen::Color::Indexed));
+    QCOMPARE(int(bold.fg.index), 1);
 
-        const VtScreen::Cell bold = screen.cellAt(0, 0);
-        QVERIFY(bold.ch == U'X');
-        QVERIFY(bold.attrs & VtScreen::AttrBold);
-        QCOMPARE(int(bold.fg.kind), int(VtScreen::Color::Indexed));
-        QCOMPARE(int(bold.fg.index), 1);
+    const VtScreen::Cell plain = screen.cellAt(0, 1);
+    QVERIFY(plain.ch == U'Y');
+    QCOMPARE(int(plain.attrs), 0);
+    QCOMPARE(int(plain.fg.kind), int(VtScreen::Color::Default));
+}
 
-        const VtScreen::Cell plain = screen.cellAt(0, 1);
-        QVERIFY(plain.ch == U'Y');
-        QCOMPARE(int(plain.attrs), 0);
-        QCOMPARE(int(plain.fg.kind), int(VtScreen::Color::Default));
-    }
+void TestVtScreen::truecolorAndExtendedColors()
+{
+    VtScreen screen(10, 2);
+    screen.feedText(QStringLiteral("\x1b[38;2;10;20;30mA\x1b[48;5;200mB"));
 
-    void TestVtScreen::truecolorAndExtendedColors()
-    {
-        VtScreen screen(10, 2);
-        screen.feedText(QStringLiteral("\x1b[38;2;10;20;30mA\x1b[48;5;200mB"));
+    const VtScreen::Cell a = screen.cellAt(0, 0);
+    QCOMPARE(int(a.fg.kind), int(VtScreen::Color::Rgb));
+    QCOMPARE(int(a.fg.red), 10);
+    QCOMPARE(int(a.fg.green), 20);
+    QCOMPARE(int(a.fg.blue), 30);
 
-        const VtScreen::Cell a = screen.cellAt(0, 0);
-        QCOMPARE(int(a.fg.kind), int(VtScreen::Color::Rgb));
-        QCOMPARE(int(a.fg.red), 10);
-        QCOMPARE(int(a.fg.green), 20);
-        QCOMPARE(int(a.fg.blue), 30);
+    const VtScreen::Cell b = screen.cellAt(0, 1);
+    QCOMPARE(int(b.bg.kind), int(VtScreen::Color::Indexed));
+    QCOMPARE(int(b.bg.index), 200);
+}
 
-        const VtScreen::Cell b = screen.cellAt(0, 1);
-        QCOMPARE(int(b.bg.kind), int(VtScreen::Color::Indexed));
-        QCOMPARE(int(b.bg.index), 200);
-    }
+void TestVtScreen::cursorMovementAndErase()
+{
+    VtScreen screen(10, 3);
+    screen.feedText(QStringLiteral("hello"));
+    screen.feedText(QStringLiteral("\x1b[2;3H")); // CUP: строка 2, колонка 3
+    QCOMPARE(screen.cursorRow(), 1);
+    QCOMPARE(screen.cursorColumn(), 2);
 
-    void TestVtScreen::cursorMovementAndErase()
-    {
-        VtScreen screen(10, 3);
-        screen.feedText(QStringLiteral("hello"));
-        screen.feedText(QStringLiteral("\x1b[2;3H")); // CUP: строка 2, колонка 3
-        QCOMPARE(screen.cursorRow(), 1);
-        QCOMPARE(screen.cursorColumn(), 2);
+    screen.feedText(QStringLiteral("\x1b[H\x1b[2J")); // домой + весь экран
+    QCOMPARE(screen.cursorRow(), 0);
+    QCOMPARE(screen.cursorColumn(), 0);
+    QCOMPARE(screenLine(screen, 0), QString());
+}
 
-        screen.feedText(QStringLiteral("\x1b[H\x1b[2J")); // домой + весь экран
-        QCOMPARE(screen.cursorRow(), 0);
-        QCOMPARE(screen.cursorColumn(), 0);
-        QCOMPARE(screenLine(screen, 0), QString());
-    }
+void TestVtScreen::scrollbackKeepsHistory()
+{
+    VtScreen screen(5, 2);
+    screen.feedText(QStringLiteral("a\r\nb\r\nc"));
+    QCOMPARE(screen.scrollbackCount(), 1);
+    QCOMPARE(screenLine(screen, -1), QStringLiteral("a"));
+    QCOMPARE(screenLine(screen, 0), QStringLiteral("b"));
+    QCOMPARE(screenLine(screen, 1), QStringLiteral("c"));
 
-    void TestVtScreen::scrollbackKeepsHistory()
-    {
-        VtScreen screen(5, 2);
-        screen.feedText(QStringLiteral("a\r\nb\r\nc"));
-        QCOMPARE(screen.scrollbackCount(), 1);
-        QCOMPARE(screenLine(screen, -1), QStringLiteral("a"));
-        QCOMPARE(screenLine(screen, 0), QStringLiteral("b"));
-        QCOMPARE(screenLine(screen, 1), QStringLiteral("c"));
+    screen.scrollBy(1);
+    QCOMPARE(screen.scrollOffset(), 1);
+    screen.scrollToBottom();
+    QCOMPARE(screen.scrollOffset(), 0);
+}
 
-        screen.scrollBy(1);
-        QCOMPARE(screen.scrollOffset(), 1);
-        screen.scrollToBottom();
-        QCOMPARE(screen.scrollOffset(), 0);
-    }
+void TestVtScreen::alternateScreenRestoresMain()
+{
+    VtScreen screen(10, 2);
+    screen.feedText(QStringLiteral("main"));
+    screen.feedText(QStringLiteral("\x1b[?1049h"));
+    QVERIFY(screen.alternateScreen());
+    QCOMPARE(screenLine(screen, 0), QString());
 
-    void TestVtScreen::alternateScreenRestoresMain()
-    {
-        VtScreen screen(10, 2);
-        screen.feedText(QStringLiteral("main"));
-        screen.feedText(QStringLiteral("\x1b[?1049h"));
-        QVERIFY(screen.alternateScreen());
-        QCOMPARE(screenLine(screen, 0), QString());
+    // Курсор при входе в альтернативный экран сохраняется (как в xterm):
+    // приложения сами делают clear+home, здесь повторяем этот шаг.
+    screen.feedText(QStringLiteral("\x1b[Halt"));
+    QCOMPARE(screenLine(screen, 0), QStringLiteral("alt"));
 
-        // Курсор при входе в альтернативный экран сохраняется (как в xterm):
-        // приложения сами делают clear+home, здесь повторяем этот шаг.
-        screen.feedText(QStringLiteral("\x1b[Halt"));
-        QCOMPARE(screenLine(screen, 0), QStringLiteral("alt"));
+    screen.feedText(QStringLiteral("\x1b[?1049l"));
+    QVERIFY(!screen.alternateScreen());
+    QCOMPARE(screenLine(screen, 0), QStringLiteral("main"));
+    QCOMPARE(screen.cursorColumn(), 4);
+}
 
-        screen.feedText(QStringLiteral("\x1b[?1049l"));
-        QVERIFY(!screen.alternateScreen());
-        QCOMPARE(screenLine(screen, 0), QStringLiteral("main"));
-        QCOMPARE(screen.cursorColumn(), 4);
-    }
+// htop/ncurses рисуют рамки через DEC special graphics — без этой таблицы
+// на экране получаются буквы q, x, l вместо линий.
+void TestVtScreen::decGraphicsForBoxDrawing()
+{
+    VtScreen screen(10, 2);
+    screen.feedText(QStringLiteral("\x1b(0q\x1b(Bq"));
+    QVERIFY(screen.cellAt(0, 0).ch == 0x2500); // ─
+    QVERIFY(screen.cellAt(0, 1).ch == U'q');
+}
 
-    // htop/ncurses рисуют рамки через DEC special graphics — без этой таблицы
-    // на экране получаются буквы q, x, l вместо линий.
-    void TestVtScreen::decGraphicsForBoxDrawing()
-    {
-        VtScreen screen(10, 2);
-        screen.feedText(QStringLiteral("\x1b(0q\x1b(Bq"));
-        QVERIFY(screen.cellAt(0, 0).ch == 0x2500); // ─
-        QVERIFY(screen.cellAt(0, 1).ch == U'q');
-    }
+void TestVtScreen::deviceStatusReportReplies()
+{
+    VtScreen screen(10, 2);
+    screen.feedText(QStringLiteral("ab"));
+    screen.feedText(QStringLiteral("\x1b[6n"));
+    QCOMPARE(screen.takeReply(), QByteArrayLiteral("\x1b[1;3R"));
+    QCOMPARE(screen.takeReply(), QByteArray());
 
-    void TestVtScreen::deviceStatusReportReplies()
-    {
-        VtScreen screen(10, 2);
-        screen.feedText(QStringLiteral("ab"));
-        screen.feedText(QStringLiteral("\x1b[6n"));
-        QCOMPARE(screen.takeReply(), QByteArrayLiteral("\x1b[1;3R"));
-        QCOMPARE(screen.takeReply(), QByteArray());
+    screen.feedText(QStringLiteral("\x1b[5n"));
+    QCOMPARE(screen.takeReply(), QByteArrayLiteral("\x1b[0n"));
+}
 
-        screen.feedText(QStringLiteral("\x1b[5n"));
-        QCOMPARE(screen.takeReply(), QByteArrayLiteral("\x1b[0n"));
-    }
+void TestVtScreen::oscSetsTitle()
+{
+    VtScreen screen(10, 2);
+    screen.feedText(QStringLiteral("\x1b]0;hello\x07"));
+    QCOMPARE(screen.title(), QStringLiteral("hello"));
 
-    void TestVtScreen::oscSetsTitle()
-    {
-        VtScreen screen(10, 2);
-        screen.feedText(QStringLiteral("\x1b]0;hello\x07"));
-        QCOMPARE(screen.title(), QStringLiteral("hello"));
+    screen.feedText(QStringLiteral("\x1b]2;мир\x1b\\"));
+    QCOMPARE(screen.title(), QStringLiteral("мир"));
+}
 
-        screen.feedText(QStringLiteral("\x1b]2;мир\x1b\\"));
-        QCOMPARE(screen.title(), QStringLiteral("мир"));
-    }
+void TestVtScreen::wideCharsOccupyTwoCells()
+{
+    VtScreen screen(10, 2);
+    screen.feedText(QStringLiteral("中a"));
+    QCOMPARE(int(screen.cellAt(0, 0).wide), 1);
+    QCOMPARE(int(screen.cellAt(0, 1).wide), 2);
+    QVERIFY(screen.cellAt(0, 0).ch == 0x4E2D);
+    QVERIFY(screen.cellAt(0, 2).ch == U'a');
+    QCOMPARE(screen.cursorColumn(), 3);
+}
 
-    void TestVtScreen::wideCharsOccupyTwoCells()
-    {
-        VtScreen screen(10, 2);
-        screen.feedText(QStringLiteral("中a"));
-        QCOMPARE(int(screen.cellAt(0, 0).wide), 1);
-        QCOMPARE(int(screen.cellAt(0, 1).wide), 2);
-        QVERIFY(screen.cellAt(0, 0).ch == 0x4E2D);
-        QVERIFY(screen.cellAt(0, 2).ch == U'a');
-        QCOMPARE(screen.cursorColumn(), 3);
-    }
+void TestVtScreen::eraseAndInsertShiftText()
+{
+    VtScreen screen(6, 2);
+    screen.feedText(QStringLiteral("abcdef\x1b[H"));
+    screen.feedText(QStringLiteral("\x1b[2@")); // вставить две пустые ячейки
+    QCOMPARE(screenLine(screen, 0), QStringLiteral("  abcd"));
+    screen.feedText(QStringLiteral("\x1b[2P")); // удалить две ячейки
+    QCOMPARE(screenLine(screen, 0), QStringLiteral("abcd"));
+}
 
-    void TestVtScreen::eraseAndInsertShiftText()
-    {
-        VtScreen screen(6, 2);
-        screen.feedText(QStringLiteral("abcdef\x1b[H"));
-        screen.feedText(QStringLiteral("\x1b[2@")); // вставить две пустые ячейки
-        QCOMPARE(screenLine(screen, 0), QStringLiteral("  abcd"));
-        screen.feedText(QStringLiteral("\x1b[2P")); // удалить две ячейки
-        QCOMPARE(screenLine(screen, 0), QStringLiteral("abcd"));
-    }
+void TestVtScreen::resizeKeepsScrollbackWidth()
+{
+    VtScreen screen(5, 2);
+    screen.feedText(QStringLiteral("a\r\nb\r\nc"));
+    QCOMPARE(screen.scrollbackCount(), 1);
 
-    void TestVtScreen::resizeKeepsScrollbackWidth()
-    {
-        VtScreen screen(5, 2);
-        screen.feedText(QStringLiteral("a\r\nb\r\nc"));
-        QCOMPARE(screen.scrollbackCount(), 1);
+    screen.resize(8, 3);
+    QCOMPARE(screen.columns(), 8);
+    QCOMPARE(screen.rows(), 3);
+    QVERIFY(screen.cellAt(-1, 7).ch == U' ');
 
-        screen.resize(8, 3);
-        QCOMPARE(screen.columns(), 8);
-        QCOMPARE(screen.rows(), 3);
-        QVERIFY(screen.cellAt(-1, 7).ch == U' ');
+    screen.resize(3, 2);
+    QCOMPARE(screen.columns(), 3);
+    QVERIFY(screen.cellAt(-1, 2).ch == U' ');
+    QVERIFY(screen.cellAt(-1, 3).ch == U' ');
+}
 
-        screen.resize(3, 2);
-        QCOMPARE(screen.columns(), 3);
-        QVERIFY(screen.cellAt(-1, 2).ch == U' ');
-        QVERIFY(screen.cellAt(-1, 3).ch == U' ');
-    }
+void TestVtScreen::tabStopsMoveCursor()
+{
+    VtScreen screen(20, 1);
+    screen.feedText(QStringLiteral("\tX"));
+    QCOMPARE(screen.cursorColumn(), 9);
+    QVERIFY(screen.cellAt(0, 8).ch == U'X');
+}
 
-    void TestVtScreen::tabStopsMoveCursor()
-    {
-        VtScreen screen(20, 1);
-        screen.feedText(QStringLiteral("\tX"));
-        QCOMPARE(screen.cursorColumn(), 9);
-        QVERIFY(screen.cellAt(0, 8).ch == U'X');
-    }
+// ---------------------------------------------------------------------------
+// История команд терминала: накопитель строки ввода (байты — без PTY),
+// список по проектам (файл — во временном каталоге) и вкладки панели.
+// ---------------------------------------------------------------------------
 
-    // ---------------------------------------------------------------------------
-    // История команд терминала: накопитель строки ввода (байты — без PTY),
-    // список по проектам (файл — во временном каталоге) и вкладки панели.
-    // ---------------------------------------------------------------------------
+class TestTerminalHistory : public QObject
+{
+    Q_OBJECT
 
-    class TestTerminalHistory : public QObject
-    {
-        Q_OBJECT
+private slots:
+    void trackerCollectsTypedLine();
+    void trackerBackspaceKeepsUtf8();
+    void trackerForgetsEditedLine();
+    void trackerAcceptsBracketedPaste();
+    void trackerCtrlCClearsLine();
+    void historyDedupesAndCaps();
+    void historyIsPerProject();
+    void historyRoundTripsThroughFile();
+    void historyForgetsAndClears();
+};
 
-    private slots:
-        void trackerCollectsTypedLine();
-        void trackerBackspaceKeepsUtf8();
-        void trackerForgetsEditedLine();
-        void trackerAcceptsBracketedPaste();
-        void trackerCtrlCClearsLine();
-        void historyDedupesAndCaps();
-        void historyIsPerProject();
-        void historyRoundTripsThroughFile();
-        void historyForgetsAndClears();
-    };
+void TestTerminalHistory::trackerCollectsTypedLine()
+{
+    CommandLineTracker tracker;
+    QCOMPARE(tracker.feed(QByteArrayLiteral("cmake --build build\r")),
+             QStringList{QStringLiteral("cmake --build build")});
+    QCOMPARE(tracker.buffer(), QString());
+    // Пустой Enter (и вторая половина CRLF) команду не рождает.
+    QVERIFY(tracker.feed(QByteArrayLiteral("\r\n")).isEmpty());
+}
 
-    void TestTerminalHistory::trackerCollectsTypedLine()
-    {
-        CommandLineTracker tracker;
-        QCOMPARE(tracker.feed(QByteArrayLiteral("cmake --build build\r")),
-                 QStringList{QStringLiteral("cmake --build build")});
-        QCOMPARE(tracker.buffer(), QString());
-        // Пустой Enter (и вторая половина CRLF) команду не рождает.
-        QVERIFY(tracker.feed(QByteArrayLiteral("\r\n")).isEmpty());
-    }
+void TestTerminalHistory::trackerBackspaceKeepsUtf8()
+{
+    CommandLineTracker tracker;
+    // Две кириллические буквы подряд: Backspace должен снять их целиком,
+    // а не по байту, иначе в истории окажется обрывок UTF-8.
+    tracker.feed(QStringLiteral("сборка").toUtf8());
+    const QStringList commands = tracker.feed(QByteArrayLiteral("\x7f\x7f\r"));
+    QCOMPARE(commands, QStringList{QStringLiteral("сбор")});
+}
 
-    void TestTerminalHistory::trackerBackspaceKeepsUtf8()
-    {
-        CommandLineTracker tracker;
-        // Две кириллические буквы подряд: Backspace должен снять их целиком,
-        // а не по байту, иначе в истории окажется обрывок UTF-8.
-        tracker.feed(QStringLiteral("сборка").toUtf8());
-        const QStringList commands = tracker.feed(QByteArrayLiteral("\x7f\x7f\r"));
-        QCOMPARE(commands, QStringList{QStringLiteral("сбор")});
-    }
+void TestTerminalHistory::trackerForgetsEditedLine()
+{
+    CommandLineTracker tracker;
+    tracker.feed(QByteArrayLiteral("git st"));
+    // Стрелка вверх подменила строку историей оболочки: что в ней было,
+    // накопитель не знает, поэтому команда не записывается вовсе.
+    QCOMPARE(tracker.feed(QByteArrayLiteral("\x1b[A\r")), QStringList());
+    QVERIFY(tracker.feed(QByteArrayLiteral("\r")).isEmpty());
 
-    void TestTerminalHistory::trackerForgetsEditedLine()
-    {
-        CommandLineTracker tracker;
-        tracker.feed(QByteArrayLiteral("git st"));
-        // Стрелка вверх подменила строку историей оболочки: что в ней было,
-        // накопитель не знает, поэтому команда не записывается вовсе.
-        QCOMPARE(tracker.feed(QByteArrayLiteral("\x1b[A\r")), QStringList());
-        QVERIFY(tracker.feed(QByteArrayLiteral("\r")).isEmpty());
+    // Следующая набранная строка снова попадает в историю: порча относится
+    // только к одной строке.
+    QCOMPARE(tracker.feed(QByteArrayLiteral("ls\r")), QStringList{QStringLiteral("ls")});
+}
 
-        // Следующая набранная строка снова попадает в историю: порча относится
-        // только к одной строке.
-        QCOMPARE(tracker.feed(QByteArrayLiteral("ls\r")), QStringList{QStringLiteral("ls")});
-    }
+void TestTerminalHistory::trackerAcceptsBracketedPaste()
+{
+    CommandLineTracker tracker;
+    // Вставка двух команд: маркеры bracketed paste строку не портят.
+    const QStringList commands =
+        tracker.feed(QByteArrayLiteral("\x1b[200~ls -la\rgit status\r\x1b[201~"));
+    QCOMPARE(commands, QStringList({QStringLiteral("ls -la"), QStringLiteral("git status")}));
+    // После вставки набор продолжается с чистой строки.
+    QCOMPARE(tracker.feed(QByteArrayLiteral("make\r")), QStringList{QStringLiteral("make")});
+}
 
-    void TestTerminalHistory::trackerAcceptsBracketedPaste()
-    {
-        CommandLineTracker tracker;
-        // Вставка двух команд: маркеры bracketed paste строку не портят.
-        const QStringList commands =
-            tracker.feed(QByteArrayLiteral("\x1b[200~ls -la\rgit status\r\x1b[201~"));
-        QCOMPARE(commands, QStringList({QStringLiteral("ls -la"), QStringLiteral("git status")}));
-        // После вставки набор продолжается с чистой строки.
-        QCOMPARE(tracker.feed(QByteArrayLiteral("make\r")), QStringList{QStringLiteral("make")});
-    }
+void TestTerminalHistory::trackerCtrlCClearsLine()
+{
+    CommandLineTracker tracker;
+    QCOMPARE(tracker.feed(QByteArrayLiteral("rm -rf \x03ls\r")), QStringList{QStringLiteral("ls")});
+}
 
-    void TestTerminalHistory::trackerCtrlCClearsLine()
-    {
-        CommandLineTracker tracker;
-        QCOMPARE(tracker.feed(QByteArrayLiteral("rm -rf \x03ls\r")),
-                 QStringList{QStringLiteral("ls")});
-    }
+void TestTerminalHistory::historyDedupesAndCaps()
+{
+    TerminalHistory history;
+    QVERIFY(history.add(QStringLiteral("/p"), QStringLiteral("ls")));
+    QVERIFY(history.add(QStringLiteral("/p"), QStringLiteral("make")));
+    // Повтор последней команды историю не меняет.
+    QVERIFY(!history.add(QStringLiteral("/p"), QStringLiteral("make")));
+    // А повтор не последней — переезжает в конец, как в оболочке.
+    QVERIFY(history.add(QStringLiteral("/p"), QStringLiteral("ls")));
+    QCOMPARE(history.commands(QStringLiteral("/p")),
+             QStringList({QStringLiteral("make"), QStringLiteral("ls")}));
+    // recent() — новые сначала: так список показывается в панели.
+    QCOMPARE(history.recent(QStringLiteral("/p")),
+             QStringList({QStringLiteral("ls"), QStringLiteral("make")}));
 
-    void TestTerminalHistory::historyDedupesAndCaps()
+    for (int i = 0; i < TerminalHistory::kMaxCommands + 5; ++i)
+        history.add(QStringLiteral("/p"), QStringLiteral("cmd%1").arg(i));
+    QCOMPARE(history.commands(QStringLiteral("/p")).size(), TerminalHistory::kMaxCommands);
+    QCOMPARE(history.commands(QStringLiteral("/p")).last(),
+             QStringLiteral("cmd%1").arg(TerminalHistory::kMaxCommands + 4));
+}
+
+void TestTerminalHistory::historyIsPerProject()
+{
+    TerminalHistory history;
+    history.add(QStringLiteral("/one"), QStringLiteral("make"));
+    history.add(QStringLiteral("/two"), QStringLiteral("ctest"));
+    QCOMPARE(history.commands(QStringLiteral("/one")), QStringList{QStringLiteral("make")});
+    QCOMPARE(history.commands(QStringLiteral("/two")), QStringList{QStringLiteral("ctest")});
+    QVERIFY(history.commands(QStringLiteral("/three")).isEmpty());
+}
+
+void TestTerminalHistory::historyRoundTripsThroughFile()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    qputenv("CHUI_TERMINAL_INI", QFile::encodeName(dir.filePath(QStringLiteral("terminal.ini"))));
+
+    // Ключ проекта — путь с пробелом и кириллицей: в ini он живёт hex-ом,
+    // иначе QSettings заведёт группы по «/».
+    const QString project = dir.filePath(QStringLiteral("проект с пробелом"));
     {
         TerminalHistory history;
-        QVERIFY(history.add(QStringLiteral("/p"), QStringLiteral("ls")));
-        QVERIFY(history.add(QStringLiteral("/p"), QStringLiteral("make")));
-        // Повтор последней команды историю не меняет.
-        QVERIFY(!history.add(QStringLiteral("/p"), QStringLiteral("make")));
-        // А повтор не последней — переезжает в конец, как в оболочке.
-        QVERIFY(history.add(QStringLiteral("/p"), QStringLiteral("ls")));
-        QCOMPARE(history.commands(QStringLiteral("/p")),
-                 QStringList({QStringLiteral("make"), QStringLiteral("ls")}));
-        // recent() — новые сначала: так список показывается в панели.
-        QCOMPARE(history.recent(QStringLiteral("/p")),
-                 QStringList({QStringLiteral("ls"), QStringLiteral("make")}));
-
-        for (int i = 0; i < TerminalHistory::kMaxCommands + 5; ++i)
-            history.add(QStringLiteral("/p"), QStringLiteral("cmd%1").arg(i));
-        QCOMPARE(history.commands(QStringLiteral("/p")).size(), TerminalHistory::kMaxCommands);
-        QCOMPARE(history.commands(QStringLiteral("/p")).last(),
-                 QStringLiteral("cmd%1").arg(TerminalHistory::kMaxCommands + 4));
-    }
-
-    void TestTerminalHistory::historyIsPerProject()
-    {
-        TerminalHistory history;
-        history.add(QStringLiteral("/one"), QStringLiteral("make"));
-        history.add(QStringLiteral("/two"), QStringLiteral("ctest"));
-        QCOMPARE(history.commands(QStringLiteral("/one")), QStringList{QStringLiteral("make")});
-        QCOMPARE(history.commands(QStringLiteral("/two")), QStringList{QStringLiteral("ctest")});
-        QVERIFY(history.commands(QStringLiteral("/three")).isEmpty());
-    }
-
-    void TestTerminalHistory::historyRoundTripsThroughFile()
-    {
-        QTemporaryDir dir;
-        QVERIFY(dir.isValid());
-        qputenv("CHUI_TERMINAL_INI",
-                QFile::encodeName(dir.filePath(QStringLiteral("terminal.ini"))));
-
-        // Ключ проекта — путь с пробелом и кириллицей: в ini он живёт hex-ом,
-        // иначе QSettings заведёт группы по «/».
-        const QString project = dir.filePath(QStringLiteral("проект с пробелом"));
-        {
-            TerminalHistory history;
-            QVERIFY(history.add(project, QStringLiteral("cmake --build build")));
-            QVERIFY(history.add(project, QStringLiteral("echo \"a, b\"")));
-            QString error;
-            QVERIFY2(history.save(&error), qPrintable(error));
-        }
-
-        QVERIFY(QFile::exists(TerminalHistory::filePath()));
-        TerminalHistory loaded;
+        QVERIFY(history.add(project, QStringLiteral("cmake --build build")));
+        QVERIFY(history.add(project, QStringLiteral("echo \"a, b\"")));
         QString error;
-        QVERIFY2(loaded.load(&error), qPrintable(error));
-        // Запятая и кавычки в команде переживают ini: значения — JSON-массив.
-        QCOMPARE(loaded.commands(project), QStringList({QStringLiteral("cmake --build build"),
-                                                        QStringLiteral("echo \"a, b\"")}));
-
-        qunsetenv("CHUI_TERMINAL_INI");
+        QVERIFY2(history.save(&error), qPrintable(error));
     }
 
-    void TestTerminalHistory::historyForgetsAndClears()
-    {
-        TerminalHistory history;
-        history.add(QStringLiteral("/p"), QStringLiteral("ls"));
-        history.add(QStringLiteral("/p"), QStringLiteral("make"));
-        QVERIFY(history.remove(QStringLiteral("/p"), QStringLiteral("ls")));
-        QVERIFY(!history.remove(QStringLiteral("/p"), QStringLiteral("ls")));
-        QCOMPARE(history.commands(QStringLiteral("/p")), QStringList{QStringLiteral("make")});
-        history.clear(QStringLiteral("/p"));
-        QVERIFY(history.commands(QStringLiteral("/p")).isEmpty());
-    }
+    QVERIFY(QFile::exists(TerminalHistory::filePath()));
+    TerminalHistory loaded;
+    QString error;
+    QVERIFY2(loaded.load(&error), qPrintable(error));
+    // Запятая и кавычки в команде переживают ini: значения — JSON-массив.
+    QCOMPARE(loaded.commands(project),
+             QStringList({QStringLiteral("cmake --build build"), QStringLiteral("echo \"a, b\"")}));
 
-    // Вкладки панели: сессии создаются без запуска оболочки, история команд
-    // складывается в файл (CHUI_TERMINAL_INI — во временном каталоге).
-    class TestTerminalTabs : public QObject
-    {
-        Q_OBJECT
+    qunsetenv("CHUI_TERMINAL_INI");
+}
 
-    private slots:
-        void addAndSwitch();
-        void closeKeepsCurrentValid();
-        void workingDirectoryReachesNewSessions();
-        void sessionIgnoresFullScreenApps();
-        void sessionCommandsReachHistory();
-        void inputReturnsToLiveBottom();
-    };
+void TestTerminalHistory::historyForgetsAndClears()
+{
+    TerminalHistory history;
+    history.add(QStringLiteral("/p"), QStringLiteral("ls"));
+    history.add(QStringLiteral("/p"), QStringLiteral("make"));
+    QVERIFY(history.remove(QStringLiteral("/p"), QStringLiteral("ls")));
+    QVERIFY(!history.remove(QStringLiteral("/p"), QStringLiteral("ls")));
+    QCOMPARE(history.commands(QStringLiteral("/p")), QStringList{QStringLiteral("make")});
+    history.clear(QStringLiteral("/p"));
+    QVERIFY(history.commands(QStringLiteral("/p")).isEmpty());
+}
 
-    void TestTerminalTabs::addAndSwitch()
+// Вкладки панели: сессии создаются без запуска оболочки, история команд
+// складывается в файл (CHUI_TERMINAL_INI — во временном каталоге).
+class TestTerminalTabs : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void addAndSwitch();
+    void closeKeepsCurrentValid();
+    void workingDirectoryReachesNewSessions();
+    void sessionIgnoresFullScreenApps();
+    void sessionCommandsReachHistory();
+    void inputReturnsToLiveBottom();
+};
+
+void TestTerminalTabs::addAndSwitch()
+{
+    TerminalTabs tabs;
+    QCOMPARE(tabs.count(), 0);
+    QVERIFY(tabs.current() == nullptr);
+
+    QCOMPARE(tabs.addTab(), 0);
+    QCOMPARE(tabs.addTab(), 1);
+    QCOMPARE(tabs.count(), 2);
+    QCOMPARE(tabs.currentIndex(), 1);
+    QVERIFY(tabs.current() == tabs.sessionAt(1));
+    // Заголовок без OSC-титула — имя оболочки с номером вкладки.
+    QCOMPARE(tabs.titles().size(), 2);
+    QVERIFY(tabs.titles().at(0) != tabs.titles().at(1));
+
+    tabs.setCurrentIndex(0);
+    QCOMPARE(tabs.currentIndex(), 0);
+    tabs.setCurrentIndex(99);
+    QCOMPARE(tabs.currentIndex(), 1);
+}
+
+void TestTerminalTabs::closeKeepsCurrentValid()
+{
+    TerminalTabs tabs;
+    tabs.addTab();
+    tabs.addTab();
+    tabs.addTab();
+    tabs.setCurrentIndex(1);
+    tabs.closeTab(1);
+    QCOMPARE(tabs.count(), 2);
+    // Текущей стала вкладка, вставшая на место закрытой.
+    QCOMPARE(tabs.currentIndex(), 1);
+    tabs.closeTab(0);
+    QCOMPARE(tabs.count(), 1);
+    QCOMPARE(tabs.currentIndex(), 0);
+    tabs.closeTab(0);
+    QCOMPARE(tabs.count(), 0);
+    QCOMPARE(tabs.currentIndex(), -1);
+    QVERIFY(tabs.current() == nullptr);
+}
+
+void TestTerminalTabs::workingDirectoryReachesNewSessions()
+{
+    TerminalTabs tabs;
+    tabs.setWorkingDirectory(QStringLiteral("/tmp/project"));
+    tabs.addTab();
+    QCOMPARE(tabs.current()->workingDirectory(), QStringLiteral("/tmp/project"));
+    // Уже запущенную сессию каталог не меняем, у незапущенной — меняем.
+    tabs.setWorkingDirectory(QStringLiteral("/tmp/other"));
+    QCOMPARE(tabs.current()->workingDirectory(), QStringLiteral("/tmp/other"));
+    tabs.addTab();
+    QCOMPARE(tabs.current()->workingDirectory(), QStringLiteral("/tmp/other"));
+}
+
+void TestTerminalTabs::sessionIgnoresFullScreenApps()
+{
+    // На альтернативном экране (vim, htop, less) клавиши — команды приложения,
+    // а не оболочки: в историю они не попадают.
+    TerminalSession session;
+    session.screen()->feedText(QStringLiteral("\x1b[?1049h"));
+    QVERIFY(session.screen()->alternateScreen());
+    QSignalSpy spy(&session, &TerminalSession::commandSubmitted);
+    session.write(QByteArrayLiteral("ihello\x1b:wq\r"));
+    QCOMPARE(spy.count(), 0);
+
+    session.screen()->feedText(QStringLiteral("\x1b[?1049l"));
+    QVERIFY(!session.screen()->alternateScreen());
+    session.write(QByteArrayLiteral("ls\r"));
+    QCOMPARE(spy.count(), 1);
+    QCOMPARE(spy.at(0).at(0).toString(), QStringLiteral("ls"));
+}
+
+void TestTerminalTabs::sessionCommandsReachHistory()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    qputenv("CHUI_TERMINAL_INI", QFile::encodeName(dir.filePath(QStringLiteral("terminal.ini"))));
+
+    const QString project = dir.filePath(QStringLiteral("project"));
     {
         TerminalTabs tabs;
-        QCOMPARE(tabs.count(), 0);
-        QVERIFY(tabs.current() == nullptr);
-
-        QCOMPARE(tabs.addTab(), 0);
-        QCOMPARE(tabs.addTab(), 1);
-        QCOMPARE(tabs.count(), 2);
-        QCOMPARE(tabs.currentIndex(), 1);
-        QVERIFY(tabs.current() == tabs.sessionAt(1));
-        // Заголовок без OSC-титула — имя оболочки с номером вкладки.
-        QCOMPARE(tabs.titles().size(), 2);
-        QVERIFY(tabs.titles().at(0) != tabs.titles().at(1));
-
-        tabs.setCurrentIndex(0);
-        QCOMPARE(tabs.currentIndex(), 0);
-        tabs.setCurrentIndex(99);
-        QCOMPARE(tabs.currentIndex(), 1);
-    }
-
-    void TestTerminalTabs::closeKeepsCurrentValid()
-    {
-        TerminalTabs tabs;
+        tabs.setWorkingDirectory(project);
         tabs.addTab();
-        tabs.addTab();
-        tabs.addTab();
-        tabs.setCurrentIndex(1);
-        tabs.closeTab(1);
-        QCOMPARE(tabs.count(), 2);
-        // Текущей стала вкладка, вставшая на место закрытой.
-        QCOMPARE(tabs.currentIndex(), 1);
-        tabs.closeTab(0);
-        QCOMPARE(tabs.count(), 1);
-        QCOMPARE(tabs.currentIndex(), 0);
-        tabs.closeTab(0);
-        QCOMPARE(tabs.count(), 0);
-        QCOMPARE(tabs.currentIndex(), -1);
-        QVERIFY(tabs.current() == nullptr);
+        QSignalSpy historySpy(&tabs, &TerminalTabs::historyChanged);
+        tabs.current()->write(QByteArrayLiteral("cmake --build build\r"));
+        QCOMPARE(historySpy.count(), 1);
+        QCOMPARE(tabs.history(), QStringList{QStringLiteral("cmake --build build")});
+
+        // Забыть команду можно из панели — история и файл обновляются.
+        tabs.forgetCommand(QStringLiteral("cmake --build build"));
+        QVERIFY(tabs.history().isEmpty());
+        tabs.current()->write(QByteArrayLiteral("ctest\r"));
     }
 
-    void TestTerminalTabs::workingDirectoryReachesNewSessions()
-    {
-        TerminalTabs tabs;
-        tabs.setWorkingDirectory(QStringLiteral("/tmp/project"));
-        tabs.addTab();
-        QCOMPARE(tabs.current()->workingDirectory(), QStringLiteral("/tmp/project"));
-        // Уже запущенную сессию каталог не меняем, у незапущенной — меняем.
-        tabs.setWorkingDirectory(QStringLiteral("/tmp/other"));
-        QCOMPARE(tabs.current()->workingDirectory(), QStringLiteral("/tmp/other"));
-        tabs.addTab();
-        QCOMPARE(tabs.current()->workingDirectory(), QStringLiteral("/tmp/other"));
-    }
+    // История пережила закрытие панели: следующий TerminalTabs читает файл.
+    TerminalTabs reopened;
+    reopened.setWorkingDirectory(project);
+    QCOMPARE(reopened.history(), QStringList{QStringLiteral("ctest")});
 
-    void TestTerminalTabs::sessionIgnoresFullScreenApps()
-    {
-        // На альтернативном экране (vim, htop, less) клавиши — команды приложения,
-        // а не оболочки: в историю они не попадают.
-        TerminalSession session;
-        session.screen()->feedText(QStringLiteral("\x1b[?1049h"));
-        QVERIFY(session.screen()->alternateScreen());
-        QSignalSpy spy(&session, &TerminalSession::commandSubmitted);
-        session.write(QByteArrayLiteral("ihello\x1b:wq\r"));
-        QCOMPARE(spy.count(), 0);
+    qunsetenv("CHUI_TERMINAL_INI");
+}
 
-        session.screen()->feedText(QStringLiteral("\x1b[?1049l"));
-        QVERIFY(!session.screen()->alternateScreen());
-        session.write(QByteArrayLiteral("ls\r"));
-        QCOMPARE(spy.count(), 1);
-        QCOMPARE(spy.at(0).at(0).toString(), QStringLiteral("ls"));
-    }
+void TestTerminalTabs::inputReturnsToLiveBottom()
+{
+    TerminalSession session;
+    VtScreen *screen = session.screen();
+    // Экран в две строки, а вывод — в четыре: лишнее уходит в историю.
+    screen->resize(10, 2);
+    screen->feedText(QStringLiteral("one\r\ntwo\r\nthree\r\nfour\r\n"));
+    screen->scrollBy(5);
+    QVERIFY(screen->scrollOffset() > 0);
 
-    void TestTerminalTabs::sessionCommandsReachHistory()
-    {
-        QTemporaryDir dir;
-        QVERIFY(dir.isValid());
-        qputenv("CHUI_TERMINAL_INI",
-                QFile::encodeName(dir.filePath(QStringLiteral("terminal.ini"))));
+    // Ввод с клавиатуры возвращает экран к живому низу: без этого набранное
+    // уходит оболочке, а видно по-прежнему прошлое.
+    session.write(QByteArrayLiteral("a"));
+    QCOMPARE(screen->scrollOffset(), 0);
 
-        const QString project = dir.filePath(QStringLiteral("project"));
-        {
-            TerminalTabs tabs;
-            tabs.setWorkingDirectory(project);
-            tabs.addTab();
-            QSignalSpy historySpy(&tabs, &TerminalTabs::historyChanged);
-            tabs.current()->write(QByteArrayLiteral("cmake --build build\r"));
-            QCOMPARE(historySpy.count(), 1);
-            QCOMPARE(tabs.history(), QStringList{QStringLiteral("cmake --build build")});
-
-            // Забыть команду можно из панели — история и файл обновляются.
-            tabs.forgetCommand(QStringLiteral("cmake --build build"));
-            QVERIFY(tabs.history().isEmpty());
-            tabs.current()->write(QByteArrayLiteral("ctest\r"));
-        }
-
-        // История пережила закрытие панели: следующий TerminalTabs читает файл.
-        TerminalTabs reopened;
-        reopened.setWorkingDirectory(project);
-        QCOMPARE(reopened.history(), QStringList{QStringLiteral("ctest")});
-
-        qunsetenv("CHUI_TERMINAL_INI");
-    }
-
-    void TestTerminalTabs::inputReturnsToLiveBottom()
-    {
-        TerminalSession session;
-        VtScreen *screen = session.screen();
-        // Экран в две строки, а вывод — в четыре: лишнее уходит в историю.
-        screen->resize(10, 2);
-        screen->feedText(QStringLiteral("one\r\ntwo\r\nthree\r\nfour\r\n"));
-        screen->scrollBy(5);
-        QVERIFY(screen->scrollOffset() > 0);
-
-        // Ввод с клавиатуры возвращает экран к живому низу: без этого набранное
-        // уходит оболочке, а видно по-прежнему прошлое.
-        session.write(QByteArrayLiteral("a"));
-        QCOMPARE(screen->scrollOffset(), 0);
-
-        // Само колесо экран назад не возвращает: читать историю можно, пока
-        // не начал печатать.
-        screen->scrollBy(5);
-        QVERIFY(screen->scrollOffset() > 0);
-    }
+    // Само колесо экран назад не возвращает: читать историю можно, пока
+    // не начал печатать.
+    screen->scrollBy(5);
+    QVERIFY(screen->scrollOffset() > 0);
+}
 
 #if defined(Q_OS_UNIX)
 
@@ -9137,12 +9214,11 @@ int runStubLspServer()
                 for (const QJsonValue &value : changes) {
                     const QJsonObject change = value.toObject();
                     const QString name =
-                        QFileInfo(QUrl(change.value(QStringLiteral("uri")).toString())
-                                      .toLocalFile())
+                        QFileInfo(
+                            QUrl(change.value(QStringLiteral("uri")).toString()).toLocalFile())
                             .fileName();
-                    parts.append(QStringLiteral("%1=%2")
-                                     .arg(name)
-                                     .arg(change.value(QStringLiteral("type")).toInt()));
+                    parts.append(QStringLiteral("%1=%2").arg(name).arg(
+                        change.value(QStringLiteral("type")).toInt()));
                 }
                 publish(first.value(QStringLiteral("uri")).toString(),
                         QStringLiteral("watched %1").arg(parts.join(QLatin1Char(','))));
@@ -9306,9 +9382,8 @@ int runStubLspServer()
                                       .value(QStringLiteral("query"))
                                       .toString();
             QJsonObject range;
-            range.insert(QStringLiteral("start"),
-                         QJsonObject{{QStringLiteral("line"), 2},
-                                     {QStringLiteral("character"), 4}});
+            range.insert(QStringLiteral("start"), QJsonObject{{QStringLiteral("line"), 2},
+                                                              {QStringLiteral("character"), 4}});
             range.insert(QStringLiteral("end"),
                          QJsonObject{{QStringLiteral("line"), 2},
                                      {QStringLiteral("character"), 4 + query.size()}});
@@ -9316,9 +9391,9 @@ int runStubLspServer()
             withRange.insert(QStringLiteral("name"), query);
             withRange.insert(QStringLiteral("kind"), 6);
             withRange.insert(QStringLiteral("containerName"), QStringLiteral("Chat"));
-            withRange.insert(QStringLiteral("location"),
-                             QJsonObject{{QStringLiteral("uri"), pendingUri},
-                                         {QStringLiteral("range"), range}});
+            withRange.insert(
+                QStringLiteral("location"),
+                QJsonObject{{QStringLiteral("uri"), pendingUri}, {QStringLiteral("range"), range}});
             QJsonObject uriOnly;
             uriOnly.insert(QStringLiteral("name"), query + QStringLiteral("Impl"));
             uriOnly.insert(QStringLiteral("kind"), 12);
@@ -9360,7 +9435,8 @@ int runStubLspServer()
             QJsonObject sendSymbol;
             sendSymbol.insert(QStringLiteral("name"), QStringLiteral("send"));
             sendSymbol.insert(QStringLiteral("kind"), 6);
-            sendSymbol.insert(QStringLiteral("detail"), QStringLiteral("void send(const QString &)"));
+            sendSymbol.insert(QStringLiteral("detail"),
+                              QStringLiteral("void send(const QString &)"));
             sendSymbol.insert(QStringLiteral("range"), rangeOf(1, 0, 20));
             sendSymbol.insert(QStringLiteral("selectionRange"), rangeOf(1, 4, 8));
 
@@ -9376,8 +9452,7 @@ int runStubLspServer()
             chatSymbol.insert(QStringLiteral("kind"), 5);
             chatSymbol.insert(QStringLiteral("range"), rangeOf(0, 0, 40));
             chatSymbol.insert(QStringLiteral("selectionRange"), rangeOf(0, 6, 10));
-            chatSymbol.insert(QStringLiteral("children"),
-                              QJsonArray{sendSymbol, countSymbol});
+            chatSymbol.insert(QStringLiteral("children"), QJsonArray{sendSymbol, countSymbol});
 
             QJsonObject flat;
             flat.insert(QStringLiteral("name"), QStringLiteral("kLimit"));
@@ -9640,8 +9715,8 @@ int runStubLspServer()
             // пустым списком (проверено живьём). Пустой контекст — другое дело:
             // так спрашивает агент про место без диагностики, и заглушка, как и
             // clangd без контекста, отвечает списком.
-            const bool pointRange = requestRange.value(QStringLiteral("start"))
-                                    == requestRange.value(QStringLiteral("end"));
+            const bool pointRange = requestRange.value(QStringLiteral("start")) ==
+                                    requestRange.value(QStringLiteral("end"));
             QJsonArray actions;
             if (given.isEmpty() || !pointRange) {
                 // Два действия: первое с готовым edit (вставка строки в начало
@@ -9724,19 +9799,16 @@ int runStubLspServer()
                                     .toObject()
                                     .value(QStringLiteral("tabSize"))
                                     .toInt();
-            const QJsonObject origin{
-                {QStringLiteral("line"), 0}, {QStringLiteral("character"), 0}};
+            const QJsonObject origin{{QStringLiteral("line"), 0}, {QStringLiteral("character"), 0}};
             QJsonObject indent;
-            indent.insert(QStringLiteral("range"),
-                          QJsonObject{{QStringLiteral("start"), origin},
-                                      {QStringLiteral("end"), origin}});
+            indent.insert(QStringLiteral("range"), QJsonObject{{QStringLiteral("start"), origin},
+                                                               {QStringLiteral("end"), origin}});
             indent.insert(QStringLiteral("newText"), QString(tabSize, QLatin1Char(' ')));
-            const QJsonObject secondLine{
-                {QStringLiteral("line"), 1}, {QStringLiteral("character"), 0}};
+            const QJsonObject secondLine{{QStringLiteral("line"), 1},
+                                         {QStringLiteral("character"), 0}};
             QJsonObject tail;
-            tail.insert(QStringLiteral("range"),
-                        QJsonObject{{QStringLiteral("start"), secondLine},
-                                    {QStringLiteral("end"), secondLine}});
+            tail.insert(QStringLiteral("range"), QJsonObject{{QStringLiteral("start"), secondLine},
+                                                             {QStringLiteral("end"), secondLine}});
             tail.insert(QStringLiteral("newText"), QStringLiteral("-- formatted\n"));
             QJsonObject response;
             response.insert(QStringLiteral("jsonrpc"), QStringLiteral("2.0"));
@@ -9835,8 +9907,8 @@ QString liveQmllsSkipReason()
 {
     if (!qEnvironmentVariableIsSet("CHUI_LSP_LIVE"))
         return QStringLiteral("живой прогон выключен: нужен CHUI_LSP_LIVE=1");
-    if (QStandardPaths::findExecutable(QStringLiteral("qmlls6")).isEmpty()
-        && QStandardPaths::findExecutable(QStringLiteral("qmlls")).isEmpty()) {
+    if (QStandardPaths::findExecutable(QStringLiteral("qmlls6")).isEmpty() &&
+        QStandardPaths::findExecutable(QStringLiteral("qmlls")).isEmpty()) {
         return QStringLiteral("qmlls не найден в PATH");
     }
     return QString();
@@ -9962,6 +10034,51 @@ QString liveTypescriptSkipReason()
     return QString();
 }
 
+// Семейство vscode-*-language-server (json, css, html из пакета
+// vscode-langservers-extracted) — единственные живые серверы этой среды,
+// объявляющие diagnosticProvider. Оговорка, снятая зондом: обработчик
+// textDocument/diagnostic у них включается только у клиента, объявившего
+// textDocument.diagnostic в clientCapabilities; без согласия провайдер в
+// initialize объявлен, а на запрос приходит -32601 «Unhandled method». Наш
+// клиент его объявляет (sendInitialize), иначе ответа не было бы вовсе.
+// Программа сервера лежит в node_modules дерева и в PATH не попадает,
+// поэтому ищется от каталога сборки вверх (так же — CHUI_LSP_CPP="clangd" —
+// подставляют программу другие тесты).
+QString lspLiveProgram(const QString &program)
+{
+    QDir dir(QCoreApplication::applicationDirPath());
+    for (int depth = 0; depth < 4; ++depth) {
+        const QString candidate =
+            dir.absoluteFilePath(QStringLiteral("node_modules/.bin/%1").arg(program));
+        if (QFileInfo(candidate).isExecutable())
+            return candidate;
+        if (!dir.cdUp())
+            break;
+    }
+    return QString();
+}
+
+QString liveLangServerSkipReason(const QString &program)
+{
+    if (!qEnvironmentVariableIsSet("CHUI_LSP_LIVE"))
+        return QStringLiteral("живой прогон выключен: нужен CHUI_LSP_LIVE=1");
+    if (lspLiveProgram(program).isEmpty()) {
+        return QStringLiteral("%1 не установлен: npm i -D vscode-langservers-extracted")
+            .arg(program);
+    }
+    return QString();
+}
+
+QString jsonLiveProgram()
+{
+    return lspLiveProgram(QStringLiteral("vscode-json-language-server"));
+}
+
+QString liveJsonSkipReason()
+{
+    return liveLangServerSkipReason(QStringLiteral("vscode-json-language-server"));
+}
+
 // Файл и строки — те же, что у clangd-фикстуры: два направления
 // call_hierarchy сравниваются на одном и том же коде двух языков.
 struct TypescriptLiveFixture
@@ -10062,6 +10179,10 @@ private slots:
     void liveTypescriptCallHierarchy();
     void liveTypescriptDiagnostics();
     void liveTypescriptCodeActions();
+    void liveJsonPullDiagnostics();
+    void liveCssPullDiagnostics();
+    void liveHtmlPullDiagnostics();
+    void liveCssReferences();
 };
 
 void TestLsp::handshakeAnswersServerRequests()
@@ -11799,6 +11920,260 @@ void TestLsp::liveTypescriptCodeActions()
              qPrintable(titles.join(QStringLiteral(" | "))));
 }
 
+// Этап 2 живьём: pull-диагностика против сервера, который её объявляет. Из
+// четырёх серверов среды её не умеет ни один (clangd 18.1.3, qmlls 6.12,
+// typescript-language-server), поэтому ветка держалась на заглушке — здесь она
+// проверена настоящим ответом на textDocument/diagnostic. Проверяется то, ради
+// чего этап: ошибки приходят своим ответом (pullDiagnostics), поля разобраны
+// тем же путём, что у push, а после правки мимо сервера ответ уже про новый
+// текст — push приходит когда захочет сервер, а шаг агента должен видеть то,
+// что сам только что записал.
+void TestLsp::liveJsonPullDiagnostics()
+{
+    const QString reason = liveJsonSkipReason();
+    if (!reason.isEmpty())
+        QSKIP(qPrintable(reason));
+
+    QTemporaryDir project;
+    QVERIFY(project.isValid());
+    // Висячая запятая: ошибка самого json, без схем и настроек.
+    const QString broken = QStringLiteral("{\n  \"a\": 1,\n  \"b\": 2,\n}\n");
+    const QString path = writeFile(project, QStringLiteral("a.json"), broken.toUtf8());
+    QVERIFY(!path.isEmpty());
+
+    LspClient client;
+    LspClient::ServerConfig config;
+    config.program = jsonLiveProgram();
+    config.arguments = QStringList{QStringLiteral("--stdio")};
+    config.languageId = QStringLiteral("json");
+
+    QSignalSpy readySpy(&client, &LspClient::ready);
+    QSignalSpy pullSpy(&client, &LspClient::pullDiagnostics);
+    QVERIFY2(client.start(config, project.path()), qPrintable(client.statusText()));
+    QTRY_COMPARE_WITH_TIMEOUT(readySpy.count(), 1, 60000);
+    QVERIFY2(client.supportsPullDiagnostics(), "сервер не объявил diagnosticProvider");
+
+    client.openDocument(path, broken);
+    client.requestDiagnostics(path);
+    QTRY_VERIFY_WITH_TIMEOUT(pullSpy.count() >= 1, 60000);
+    const QVariantList items = pullSpy.last().at(1).toList();
+    QStringList messages;
+    for (const QVariant &value : items)
+        messages << value.toMap().value(QStringLiteral("message")).toString();
+    qInfo("[INFO] LSP live=json pull diagnostics=%d: %s", int(items.size()),
+          qPrintable(messages.join(QStringLiteral(" | "))));
+    QVERIFY2(!items.isEmpty(), "сервер ответил пустым списком на висячую запятую");
+    // Координаты — LSP, с нуля: запятая в третьей строке (2), колонка 8;
+    // severity 1 — «ошибка», source — имя сервера в диагностике.
+    const QVariantMap item = items.first().toMap();
+    QCOMPARE(item.value(QStringLiteral("line")).toInt(), 2);
+    QCOMPARE(item.value(QStringLiteral("character")).toInt(), 8);
+    QCOMPARE(item.value(QStringLiteral("severity")).toInt(), 1);
+    QCOMPARE(item.value(QStringLiteral("source")).toString(), QStringLiteral("json"));
+
+    // Правка мимо сервера — так пишет агент: текст целиком, затем didSave.
+    // Push после этого может не прийти вовсе (объявившему textDocument.diagnostic
+    // сервер отвечает только на запросы), поэтому ждать его бессмысленно:
+    // свежий список должен принести наш же запрос.
+    client.changeDocument(path, QStringLiteral("{\n  \"a\": 1,\n  \"b\": 2\n}\n"));
+    client.saveDocument(path);
+    const int before = pullSpy.count();
+    client.requestDiagnostics(path);
+    QTRY_VERIFY_WITH_TIMEOUT(pullSpy.count() > before, 60000);
+    const QVariantList after = pullSpy.last().at(1).toList();
+    QStringList afterMessages;
+    for (const QVariant &value : after)
+        afterMessages << value.toMap().value(QStringLiteral("message")).toString();
+    qInfo("[INFO] LSP live=json pull after edit=%d: %s", int(after.size()),
+          qPrintable(afterMessages.join(QStringLiteral(" | "))));
+    QVERIFY2(after.isEmpty(), qPrintable(afterMessages.join(QStringLiteral(" | "))));
+
+    client.stop();
+}
+
+// CSS — второй язык реестра с pull-диагностикой, из того же пакета
+// vscode-langservers-extracted. Проверяется то, чего не было: сервер объявляет
+// diagnosticProvider и отвечает на textDocument/diagnostic, но только когда
+// клиент ответил на workspace/configuration (с null на `a { color: ; }`
+// приходит пустой список — снято зондом до configurationFor). Push этот
+// сервер не шлёт вовсе, так что свежий список приносит только запрос.
+void TestLsp::liveCssPullDiagnostics()
+{
+    const QString reason = liveLangServerSkipReason(QStringLiteral("vscode-css-language-server"));
+    if (!reason.isEmpty())
+        QSKIP(qPrintable(reason));
+
+    QTemporaryDir project;
+    QVERIFY(project.isValid());
+    // Пустое значение свойства — ошибка самого css: ни схем, ни файла настроек.
+    const QString broken = QStringLiteral("a { color: ; }\n");
+    const QString path = writeFile(project, QStringLiteral("a.css"), broken.toUtf8());
+    QVERIFY(!path.isEmpty());
+
+    LspClient client;
+    LspClient::ServerConfig config;
+    config.program = lspLiveProgram(QStringLiteral("vscode-css-language-server"));
+    config.arguments = QStringList{QStringLiteral("--stdio")};
+    config.languageId = QStringLiteral("css");
+
+    QSignalSpy readySpy(&client, &LspClient::ready);
+    QSignalSpy pullSpy(&client, &LspClient::pullDiagnostics);
+    QVERIFY2(client.start(config, project.path()), qPrintable(client.statusText()));
+    QTRY_COMPARE_WITH_TIMEOUT(readySpy.count(), 1, 60000);
+    QVERIFY2(client.supportsPullDiagnostics(), "сервер не объявил diagnosticProvider");
+
+    client.openDocument(path, broken);
+    client.requestDiagnostics(path);
+    QTRY_VERIFY_WITH_TIMEOUT(pullSpy.count() >= 1, 60000);
+    const QVariantList items = pullSpy.last().at(1).toList();
+    QStringList messages;
+    for (const QVariant &value : items)
+        messages << value.toMap().value(QStringLiteral("message")).toString();
+    qInfo("[INFO] LSP live=css pull diagnostics=%d: %s", int(items.size()),
+          qPrintable(messages.join(QStringLiteral(" | "))));
+    QVERIFY2(!items.isEmpty(), "сервер ответил пустым списком на пустое значение свойства");
+    // Координаты — LSP, с нуля: точка с запятой в первой строке (0), колонка 11;
+    // severity 1 — «ошибка», source — имя сервера в диагностике.
+    const QVariantMap item = items.first().toMap();
+    QCOMPARE(item.value(QStringLiteral("line")).toInt(), 0);
+    QCOMPARE(item.value(QStringLiteral("character")).toInt(), 11);
+    QCOMPARE(item.value(QStringLiteral("severity")).toInt(), 1);
+    QCOMPARE(item.value(QStringLiteral("source")).toString(), QStringLiteral("css"));
+
+    // Правка мимо сервера — так пишет агент: текст целиком и didSave.
+    client.changeDocument(path, QStringLiteral("a { color: red; }\n"));
+    client.saveDocument(path);
+    const int before = pullSpy.count();
+    client.requestDiagnostics(path);
+    QTRY_VERIFY_WITH_TIMEOUT(pullSpy.count() > before, 60000);
+    const QVariantList after = pullSpy.last().at(1).toList();
+    QStringList afterMessages;
+    for (const QVariant &value : after)
+        afterMessages << value.toMap().value(QStringLiteral("message")).toString();
+    qInfo("[INFO] LSP live=css pull after edit=%d: %s", int(after.size()),
+          qPrintable(afterMessages.join(QStringLiteral(" | "))));
+    QVERIFY2(after.isEmpty(), qPrintable(afterMessages.join(QStringLiteral(" | "))));
+
+    client.stop();
+}
+
+// HTML — третий pull-сервер пакета. Самой разметки он не проверяет (снято
+// зондом: ни незакрытый <div>, ни дубль id не дают ничего), диагностика у него
+// про вложенные <style>/<script> — с source css или javascript. Валидация при
+// этом по умолчанию выключена, так что этот тест держит и ответ клиента на
+// workspace/configuration (configurationFor в LspClient.cpp).
+void TestLsp::liveHtmlPullDiagnostics()
+{
+    const QString reason = liveLangServerSkipReason(QStringLiteral("vscode-html-language-server"));
+    if (!reason.isEmpty())
+        QSKIP(qPrintable(reason));
+
+    QTemporaryDir project;
+    QVERIFY(project.isValid());
+    const QString broken = QStringLiteral("<style>a { color: ; }</style>\n");
+    const QString path = writeFile(project, QStringLiteral("a.html"), broken.toUtf8());
+    QVERIFY(!path.isEmpty());
+
+    LspClient client;
+    LspClient::ServerConfig config;
+    config.program = lspLiveProgram(QStringLiteral("vscode-html-language-server"));
+    config.arguments = QStringList{QStringLiteral("--stdio")};
+    config.languageId = QStringLiteral("html");
+
+    QSignalSpy readySpy(&client, &LspClient::ready);
+    QSignalSpy pullSpy(&client, &LspClient::pullDiagnostics);
+    QVERIFY2(client.start(config, project.path()), qPrintable(client.statusText()));
+    QTRY_COMPARE_WITH_TIMEOUT(readySpy.count(), 1, 60000);
+    QVERIFY2(client.supportsPullDiagnostics(), "сервер не объявил diagnosticProvider");
+
+    client.openDocument(path, broken);
+    client.requestDiagnostics(path);
+    QTRY_VERIFY_WITH_TIMEOUT(pullSpy.count() >= 1, 60000);
+    const QVariantList items = pullSpy.last().at(1).toList();
+    QStringList messages;
+    for (const QVariant &value : items)
+        messages << value.toMap().value(QStringLiteral("message")).toString();
+    qInfo("[INFO] LSP live=html pull diagnostics=%d: %s", int(items.size()),
+          qPrintable(messages.join(QStringLiteral(" | "))));
+    QVERIFY2(!items.isEmpty(), "html-сервер не проверил вложенный style");
+    // Диагностику вложенного css отдаёт css-сервис — source css, а не html.
+    const QVariantMap item = items.first().toMap();
+    QCOMPARE(item.value(QStringLiteral("line")).toInt(), 0);
+    QCOMPARE(item.value(QStringLiteral("character")).toInt(), 18);
+    QCOMPARE(item.value(QStringLiteral("severity")).toInt(), 1);
+    QCOMPARE(item.value(QStringLiteral("source")).toString(), QStringLiteral("css"));
+
+    client.changeDocument(path, QStringLiteral("<style>a { color: red; }</style>\n"));
+    client.saveDocument(path);
+    const int before = pullSpy.count();
+    client.requestDiagnostics(path);
+    QTRY_VERIFY_WITH_TIMEOUT(pullSpy.count() > before, 60000);
+    const QVariantList after = pullSpy.last().at(1).toList();
+    QStringList afterMessages;
+    for (const QVariant &value : after)
+        afterMessages << value.toMap().value(QStringLiteral("message")).toString();
+    qInfo("[INFO] LSP live=html pull after edit=%d: %s", int(after.size()),
+          qPrintable(afterMessages.join(QStringLiteral(" | "))));
+    QVERIFY2(after.isEmpty(), qPrintable(afterMessages.join(QStringLiteral(" | "))));
+
+    client.stop();
+}
+
+// CSS в реестре — не только ради диагностики: сервер объявляет и references
+// (refs=1 в логе initialize), поэтому find_references работает на .css так
+// же, как на cpp. Проверяется через менеджер — то есть заодно и то, что .css
+// получил сервер из реестра, а не из теста.
+void TestLsp::liveCssReferences()
+{
+    const QString reason = liveLangServerSkipReason(QStringLiteral("vscode-css-language-server"));
+    if (!reason.isEmpty())
+        QSKIP(qPrintable(reason));
+
+    QTemporaryDir project;
+    QVERIFY(project.isValid());
+    // Класс .cls объявлен в первом правиле и использован во втором.
+    const QString css = QStringLiteral(".cls { color: red; }\ndiv.cls { color: blue; }\n");
+    const QString path = writeFile(project, QStringLiteral("a.css"), css.toUtf8());
+    QVERIFY(!path.isEmpty());
+
+    QTemporaryDir lspDir;
+    QVERIFY(lspDir.isValid());
+    useTempLspSettings(lspDir);
+    qunsetenv("CHUI_LSP_STUB");
+    qputenv("CHUI_LSP_CSS", (lspLiveProgram(QStringLiteral("vscode-css-language-server")) +
+                             QStringLiteral(" --stdio"))
+                                .toUtf8());
+
+    LspManager manager;
+    manager.setProjectRoot(project.path());
+    QCOMPARE(manager.languageForPath(path), QStringLiteral("css"));
+    QVERIFY(manager.prepareDocument(path));
+    QTRY_VERIFY_WITH_TIMEOUT(manager.supportsReferences(path), 60000);
+
+    QSignalSpy spy(&manager, &LspManager::references);
+    // Позиция — на самом .cls в объявлении; координаты менеджера — с нуля.
+    manager.requestReferences(path, 0, 1);
+    QVERIFY2(spy.wait(60000), "css-сервер не ответил на references за минуту");
+
+    const QVariantList locations = spy.last().at(3).toList();
+    QStringList places;
+    for (const QVariant &value : locations) {
+        const QVariantMap location = value.toMap();
+        places << QStringLiteral("%1:%2").arg(
+            QFileInfo(location.value(QStringLiteral("path")).toString()).fileName(),
+            QString::number(location.value(QStringLiteral("line")).toInt() + 1));
+    }
+    const QString seen = places.join(QLatin1Char(','));
+    qInfo("[INFO] LSP live=css references=%d: %s", int(places.size()), qPrintable(seen));
+    // Объявление в первой строке и использование во второй — оба в одном файле.
+    QVERIFY2(places.contains(QStringLiteral("a.css:1")), qPrintable(seen));
+    QVERIFY2(places.contains(QStringLiteral("a.css:2")), qPrintable(seen));
+
+    manager.stopAll();
+    qunsetenv("CHUI_LSP_CSS");
+    qunsetenv("CHUI_LSP_INI");
+}
+
 // Настройки серверов: реестр языков и файл lsp.ini — без процессов и сети.
 class TestLspSettings : public QObject
 {
@@ -11822,9 +12197,9 @@ void TestLspSettings::registryCoversLanguages()
     useTempLspSettings(dir);
 
     const QVector<LspLanguageDefaults> &languages = lspDefaultLanguages();
-    // Реестр: C/C++, QML, Python и четыре JS/TS-диалекта — диалект это
-    // languageId протокола, сервер у всех четырёх один.
-    QCOMPARE(languages.size(), 7);
+    // Реестр: C/C++, QML, Python, четыре JS/TS-диалекта, JSON, CSS и HTML —
+    // диалект это languageId протокола, сервер у всех четырёх один.
+    QCOMPARE(languages.size(), 10);
     QCOMPARE(lspLanguageForPath(QStringLiteral("a.cpp")), QStringLiteral("cpp"));
     QCOMPARE(lspLanguageForPath(QStringLiteral("Main.qml")), QStringLiteral("qml"));
     QCOMPARE(lspLanguageForPath(QStringLiteral("tool.py")), QStringLiteral("python"));
@@ -11835,6 +12210,17 @@ void TestLspSettings::registryCoversLanguages()
     QCOMPARE(lspLanguageForPath(QStringLiteral("view.ts")), QStringLiteral("typescript"));
     QCOMPARE(lspLanguageForPath(QStringLiteral("view.jsx")), QStringLiteral("javascriptreact"));
     QCOMPARE(lspLanguageForPath(QStringLiteral("view.tsx")), QStringLiteral("typescriptreact"));
+    // JSON — ради pull-диагностики: сервер объявляет diagnosticProvider
+    // (единственный такой в среде), и запись в реестре делает его языком
+    // редактора, а не гостем теста.
+    QCOMPARE(lspLanguageForPath(QStringLiteral("a.json")), QStringLiteral("json"));
+    QCOMPARE(lspLanguageForPath(QStringLiteral("settings.jsonc")), QStringLiteral("json"));
+    // CSS и HTML — из того же пакета, что и json: второй и третий сервер с
+    // pull-диагностикой (TestLsp::liveCssPullDiagnostics,
+    // liveHtmlPullDiagnostics). .htm — тот же html.
+    QCOMPARE(lspLanguageForPath(QStringLiteral("style.css")), QStringLiteral("css"));
+    QCOMPARE(lspLanguageForPath(QStringLiteral("index.html")), QStringLiteral("html"));
+    QCOMPARE(lspLanguageForPath(QStringLiteral("old.htm")), QStringLiteral("html"));
     // Языков без сервера в реестре нет: расширение не получает язык.
     QCOMPARE(lspLanguageForPath(QStringLiteral("main.rs")), QString());
     QCOMPARE(lspLanguageForPath(QStringLiteral("notes.md")), QString());
@@ -11986,6 +12372,10 @@ void TestLspSettings::installHints()
         QCOMPARE(lspInstallHint(language), npm);
     QCOMPARE(lspInstallHint(QStringLiteral("python")),
              QStringLiteral("pip install python-lsp-server"));
+    // json, css и html — один пакет vscode-langservers-extracted, команда одна.
+    for (const QString &language :
+         {QStringLiteral("json"), QStringLiteral("css"), QStringLiteral("html")})
+        QCOMPARE(lspInstallHint(language), QStringLiteral("npm i -D vscode-langservers-extracted"));
     QVERIFY(lspInstallHint(QStringLiteral("cpp")).isEmpty());
     QVERIFY(lspInstallHint(QStringLiteral("qml")).isEmpty());
     QVERIFY(lspInstallHint(QString()).isEmpty());

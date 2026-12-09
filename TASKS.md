@@ -4,9 +4,10 @@
 маркеров `TODO`/`FIXME`/`HACK` в `src/`, `qml/` и `tests/` нет, диагностик нет,
 тестовых классов 37. В схеме 19 инструментов; живой ключ DeepSeek есть (35 симв.,
 `api.ini` в каталоге конфига): `/models` с ключом — 200, без — 401. Языковые
-серверы в среде есть все четыре: `clangd` 18.1.3, `pylsp`, `qmlls` 6.12.0
-(`/usr/bin/qmlls6`) и `typescript-language-server` 6.1 (поставлен в `node_modules`
-дерева, в `.gitignore`). Живой прогон (`CHUI_LSP_LIVE=1`) проходит целиком на
+серверы в среде есть все пять: `clangd` 18.1.3, `pylsp`, `qmlls` 6.12.0
+(`/usr/bin/qmlls6`), `typescript-language-server` 6.1 и `vscode-json-language-server`
+(оба — из `node_modules` дерева, в `.gitignore`; второй — пакет
+`vscode-langservers-extracted`). Живой прогон (`CHUI_LSP_LIVE=1`) проходит целиком на
 всех. `pylsp` в нём — из `build/lsp-venv`: диагностику там даёт pyflakes, а в
 системный питон без root его не поставить (PEP 668). Интерпретатор называется
 окружением: `CHUI_LSP_PYTHON="build/lsp-venv/bin/python -m pylsp"` (команда
@@ -122,11 +123,14 @@ run_command` и только потом сказала «готово»; `run_co
 Заимствования из JetBrains IDEA (разбор по коду): IDEA здесь — источник приёмов, а
 не кода. Этапы 0–4 закрыты и проверены (возможности сервера, общий разбор
 `Location`, `find_references`, `signatureHelp`, `rename`, `rangeFormatting`,
-`formatting`, `codeAction`, `call_hierarchy`, `find_symbol`); проверка идёт
-заглушкой сервера (`CHUI_LSP_STUB`, `tests/chui_tests.cpp`) и живым прогоном
-(`CHUI_LSP_LIVE=1`, `TestLsp::liveClangd*`, `TestLsp::liveQmlls*`,
-`TestLsp::livePylspDiagnostics`, `TestLsp::liveTypescript*`) — без второго
-«сделано» остаётся словом. `didChangeWatchedFiles` снят живьём: оба сервера
+`formatting`, `codeAction`, `call_hierarchy`, `find_symbol`,
+`textDocument/diagnostic`); проверка идёт заглушкой сервера (`CHUI_LSP_STUB`,
+`tests/chui_tests.cpp`) и живым прогоном (`CHUI_LSP_LIVE=1`,
+`TestLsp::liveClangd*`, `TestLsp::liveQmlls*`, `TestLsp::livePylspDiagnostics`,
+`TestLsp::liveTypescript*`, `TestLsp::liveJsonPullDiagnostics`,
+`TestLsp::liveCss*`, `TestLsp::liveHtmlPullDiagnostics`,
+`TestChatController::liveDiagnosticsPullFromServer`) — без второго «сделано»
+остаётся словом. `didChangeWatchedFiles` снят живьём: оба сервера
 события игнорируют, а правка агента до открытого документа доходит через
 `didChange` (текст перечитан с диска) и `didSave`, без которого clangd не
 пересчитывает зависимые файлы.
@@ -140,17 +144,61 @@ run_command` и только потом сказала «готово»; `run_co
 пустым списком и по диапазону, и по точке; `pylsp` так же молчит на диагнозах
 pyflakes. Факты держат `TestLsp::liveQmllsDiagnosticsWithoutFixes` и
 `TestLsp::livePylspDiagnostics`: начнёт сервер предлагать правки — скажут они.
+Чего проверка не дала: правок от css-сервера (`codeAction=1` в логе
+`initialize`, но что он предлагает — не спрашивали) и от html (`codeAction=0`).
 
-- [ ] Этап 2. Pull-диагностика (`textDocument/diagnostic`): ошибки как вывод
-      шага, а не только push в панель «Проблемы».
-  - Осталось: дело не в коде, а в сервере — `clangd` 18.1.3 (проверено живьём)
-    `diagnosticProvider` не объявляет и шлёт только push, как и `qmlls` 6.12, и
-    `typescript-language-server` (на `textDocument/diagnostic` отвечает
-    «Unhandled method», `TestLsp::liveTypescriptCapabilities`). Пункт сторожевой:
-    двигать ветку нечем, пока сервер не объявит провайдера.
-  - Основание — сделано: ветка проверена заглушкой —
-    `TestLsp::pullDiagnosticsRoundTrip`,
-    `TestChatController::diagnosticsPullsFromServer`.
+`textDocument/diagnostic` (этап 2, pull-диагностика) снят живьём не на языке
+проекта: из серверов проекта её не объявляет ни один (`clangd` 18.1.3,
+`qmlls` 6.12, `typescript-language-server`), зато объявляет и отвечает
+`vscode-json-language-server` (пакет `vscode-langservers-extracted`) — и только
+клиенту, который сам объявил `textDocument.diagnostic` в `clientCapabilities`:
+без согласия провайдер в `initialize` есть, а на запрос приходит `-32601
+Unhandled method` (снято зондом). Наш клиент согласие объявляет, поэтому
+`TestLsp::liveJsonPullDiagnostics` видит `kind: full` на висячую запятую в
+`a.json` (`source: json`, `severity: 1`, строка 2 с нуля) и пустой список после
+правки мимо сервера (`didChange` целым текстом и `didSave`) — push такие
+серверы после согласия не шлют вовсе, и свежий список приносит только свой
+запрос.
+
+Pull-диагностика как вывод шага на живом сервере закрыта записью json в реестр
+языков: pull-сервера на cpp, qml, python или js/ts в среде нет (три сервера
+провайдера не объявляют, `pylsp` шлёт только push), поэтому язык, у которого
+pull есть, стал языком редактора, а не гостем теста. Реестр теперь из десяти
+записей: cpp, qml, python, четыре JS/TS-диалекта, `json` (`.json`/`.jsonc`),
+`css` (`.css`) и `html` (`.html`/`.htm`); последние три — один пакет, программы
+`vscode-json-language-server` / `vscode-css-language-server` /
+`vscode-html-language-server --stdio`, установка —
+`npm i -D vscode-langservers-extracted`, подсказка в листе настроек есть.
+Проверено живьём, а не заглушкой: `TestChatController::liveDiagnosticsPullFromServer`
+— висячая запятая в `a.json`, сервер поднят по реестру (`languageForPath` →
+`json`), а шаг агента `diagnostics` закончился карточкой
+`a.json:3: ошибка: Trailing comma (json)`, `ошибок 1`, 10 мс. Push у этого
+сервера нет вовсе, так что другого пути в карточку у ошибки не было.
+
+Основание — сделано: css и html в реестре и сняты живьём
+(`TestLsp::liveCssPullDiagnostics`, `TestLsp::liveHtmlPullDiagnostics`). Оба
+объявляют `diagnosticProvider`, но, в отличие от json, спрашивают
+`workspace/configuration` и с `null` в ответе не проверяют ничего: на
+`a { color: ; }` приходит пустой список (снято зондом) — поэтому клиент отвечает
+им дефолтами VS Code, `{validate: true}` для css/javascript и
+`{validate: {styles, scripts}}` для html (`configurationFor` в `LspClient.cpp`),
+а чужим разделам (clangd, pylsp, qmlls) по-прежнему `null`. Снято: css — ошибка
+`css-propertyvalueexpected` на `a { color: ; }` (`source: css`, `severity: 1`,
+строка 0, колонка 11) и пустой список после правки мимо сервера; html — та же
+ошибка вложенного `<style>` (`source: css`, колонка 18) и пусто после правки.
+Заодно у css объявлен `references` (`refs=1` в логе): `find_references` через
+менеджер находит объявление и использование класса `.cls`
+(`TestLsp::liveCssReferences`), а у html тот же `refs=1` по `class` возвращает
+пустой список — его случай не закрыт.
+
+Заглушечные стороны остались как были: `TestLsp::pullDiagnosticsRoundTrip`,
+`TestChatController::diagnosticsPullsFromServer`; ветка клиента — живьём
+`TestLsp::liveJsonPullDiagnostics`. Чего проверка не дала: у json
+`TextDocumentSyncKind` — incremental, и клиент шлёт диапазоны правок
+(`m_syncKind`, `TestLsp::incrementalChangeSentAsRanges`), но на самом json это
+не снято — дельта проверена заглушкой; `sig=0` и `refs=0` в логе json — его
+возможности, а не клиента: `signatureHelp` и `find_references` на `.json` не
+будет, пока сервер их не объявит.
 
 ## P4: ждёт большого дерева (замеры)
 

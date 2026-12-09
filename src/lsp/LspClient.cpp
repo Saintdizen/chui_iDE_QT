@@ -62,6 +62,29 @@ bool providerEnabled(const QJsonValue &value)
     return value.isObject() || value.isArray();
 }
 
+// Ответ на workspace/configuration по разделам, о которых у клиента есть
+// мнение. Своих настроек у нас нет, но null — это не «дефолты»: серверы
+// vscode-langservers-extracted берут из ответа и validate, и lint, и с null
+// на `a { color: ; }` css-сервер отдаёт пустой список (снято зондом).
+// Значения — дефолты VS Code, чей это сервер; чужие разделы (clangd, pylsp,
+// qmlls) по-прежнему получают null.
+QJsonValue configurationFor(const QString &section)
+{
+    if (section == QLatin1String("css") || section == QLatin1String("javascript"))
+        return QJsonObject{{QStringLiteral("validate"), true}};
+    if (section == QLatin1String("html")) {
+        // Диагностика html-сервера — только про вложенные <style>/<script>,
+        // и оба вида валидации у него по умолчанию выключены.
+        QJsonObject validate;
+        validate.insert(QStringLiteral("styles"), true);
+        validate.insert(QStringLiteral("scripts"), true);
+        QJsonObject settings;
+        settings.insert(QStringLiteral("validate"), validate);
+        return settings;
+    }
+    return QJsonValue(QJsonValue::Null);
+}
+
 // definition и references отдают Location, Location[] или LocationLink[]
 // (а могут и null). Всё сводим к {path, line, character, endLine, endCharacter}:
 // начало — куда перейти, конец — что именно выделено (references/rename).
@@ -114,14 +137,14 @@ QVariantList locationsFrom(const QJsonValue &value)
 QString completionKindName(int kind)
 {
     switch (kind) {
-    case 2:  return QStringLiteral("method");
-    case 3:  return QStringLiteral("function");
-    case 4:  return QStringLiteral("constructor");
-    case 5:  return QStringLiteral("field");
-    case 6:  return QStringLiteral("variable");
-    case 7:  return QStringLiteral("class");
-    case 8:  return QStringLiteral("interface");
-    case 9:  return QStringLiteral("module");
+    case 2: return QStringLiteral("method");
+    case 3: return QStringLiteral("function");
+    case 4: return QStringLiteral("constructor");
+    case 5: return QStringLiteral("field");
+    case 6: return QStringLiteral("variable");
+    case 7: return QStringLiteral("class");
+    case 8: return QStringLiteral("interface");
+    case 9: return QStringLiteral("module");
     case 10: return QStringLiteral("property");
     case 11: return QStringLiteral("unit");
     case 12: return QStringLiteral("value");
@@ -148,15 +171,15 @@ QString completionKindName(int kind)
 QString symbolKindName(int kind)
 {
     switch (kind) {
-    case 1:  return QStringLiteral("file");
-    case 2:  return QStringLiteral("module");
-    case 3:  return QStringLiteral("namespace");
-    case 4:  return QStringLiteral("package");
-    case 5:  return QStringLiteral("class");
-    case 6:  return QStringLiteral("method");
-    case 7:  return QStringLiteral("property");
-    case 8:  return QStringLiteral("field");
-    case 9:  return QStringLiteral("constructor");
+    case 1: return QStringLiteral("file");
+    case 2: return QStringLiteral("module");
+    case 3: return QStringLiteral("namespace");
+    case 4: return QStringLiteral("package");
+    case 5: return QStringLiteral("class");
+    case 6: return QStringLiteral("method");
+    case 7: return QStringLiteral("property");
+    case 8: return QStringLiteral("field");
+    case 9: return QStringLiteral("constructor");
     case 10: return QStringLiteral("enum");
     case 11: return QStringLiteral("interface");
     case 12: return QStringLiteral("function");
@@ -317,7 +340,8 @@ QString plainTextFromSnippet(const QString &snippet)
             ++j;
             while (j < snippet.size() && snippet.at(j).isDigit())
                 ++j;
-            if (j < snippet.size() && (snippet.at(j) == QLatin1Char(':') || snippet.at(j) == QLatin1Char('|'))) {
+            if (j < snippet.size() &&
+                (snippet.at(j) == QLatin1Char(':') || snippet.at(j) == QLatin1Char('|'))) {
                 const bool choose = snippet.at(j) == QLatin1Char('|');
                 const QChar stop = choose ? QChar(QLatin1Char('|')) : QChar(QLatin1Char('}'));
                 int k = j + 1;
@@ -392,9 +416,8 @@ QVariantList additionalEditsFrom(const QJsonObject &item)
     const QJsonArray array = item.value(QStringLiteral("additionalTextEdits")).toArray();
     for (const QJsonValue &value : array) {
         const QJsonObject object = value.toObject();
-        const QVariantMap edit =
-            editFromRange(object.value(QStringLiteral("range")),
-                          object.value(QStringLiteral("newText")).toString());
+        const QVariantMap edit = editFromRange(object.value(QStringLiteral("range")),
+                                               object.value(QStringLiteral("newText")).toString());
         if (!edit.isEmpty())
             edits.append(edit);
     }
@@ -433,8 +456,10 @@ QVariantList completionItemsFrom(const QJsonValue &value)
         result.insert(QStringLiteral("detail"), item.value(QStringLiteral("detail")).toString());
         result.insert(QStringLiteral("kind"), kind);
         result.insert(QStringLiteral("kindName"), completionKindName(kind));
-        result.insert(QStringLiteral("sortText"), item.value(QStringLiteral("sortText")).toString());
-        result.insert(QStringLiteral("filterText"), item.value(QStringLiteral("filterText")).toString());
+        result.insert(QStringLiteral("sortText"),
+                      item.value(QStringLiteral("sortText")).toString());
+        result.insert(QStringLiteral("filterText"),
+                      item.value(QStringLiteral("filterText")).toString());
         result.insert(QStringLiteral("newText"), newText);
         result.insert(QStringLiteral("edit"), itemEditFrom(item, newText));
         result.insert(QStringLiteral("additionalEdits"), additionalEditsFrom(item));
@@ -453,9 +478,9 @@ QVariantList completionItemsFrom(const QJsonValue &value)
                 return true;
             return ls < rs;
         }
-        return l.value(QStringLiteral("label")).toString().localeAwareCompare(
-                   r.value(QStringLiteral("label")).toString())
-               < 0;
+        return l.value(QStringLiteral("label"))
+                   .toString()
+                   .localeAwareCompare(r.value(QStringLiteral("label")).toString()) < 0;
     });
     return out;
 }
@@ -510,8 +535,7 @@ QVariantMap signatureHelpFrom(const QJsonValue &value)
         const QJsonObject signature = signatures.at(i).toObject();
         const QString label = signature.value(QStringLiteral("label")).toString();
         QVariantList parameters;
-        const QJsonArray rawParameters =
-            signature.value(QStringLiteral("parameters")).toArray();
+        const QJsonArray rawParameters = signature.value(QStringLiteral("parameters")).toArray();
         parameters.reserve(rawParameters.size());
         for (const QJsonValue &entry : rawParameters) {
             const QJsonObject parameter = entry.toObject();
@@ -531,8 +555,8 @@ QVariantMap signatureHelpFrom(const QJsonValue &value)
         // activeParameter бывает и на уровне подписи: значение активной
         // подписи главнее общего, иначе выбор остался бы от другой функции.
         if (i == activeSignature)
-            activeParameter = signature.value(QStringLiteral("activeParameter")).toInt(
-                activeParameter);
+            activeParameter =
+                signature.value(QStringLiteral("activeParameter")).toInt(activeParameter);
     }
     help.insert(QStringLiteral("signatures"), items);
     help.insert(QStringLiteral("activeSignature"),
@@ -567,15 +591,13 @@ QVariantList inlayHintsFrom(const QJsonValue &value)
         const int kind = hint.value(QStringLiteral("kind")).toInt(0);
         out.append(QVariantMap{
             {QStringLiteral("line"), position.value(QStringLiteral("line")).toInt()},
-            {QStringLiteral("character"),
-             position.value(QStringLiteral("character")).toInt()},
+            {QStringLiteral("character"), position.value(QStringLiteral("character")).toInt()},
             {QStringLiteral("label"), label},
             // 1 — тип, 2 — параметр; 0 — сервер не сказал, читаем как тип.
             {QStringLiteral("kindName"),
              kind == 2 ? QStringLiteral("parameter") : QStringLiteral("type")},
             {QStringLiteral("paddingLeft"), hint.value(QStringLiteral("paddingLeft")).toBool()},
-            {QStringLiteral("paddingRight"),
-             hint.value(QStringLiteral("paddingRight")).toBool()},
+            {QStringLiteral("paddingRight"), hint.value(QStringLiteral("paddingRight")).toBool()},
         });
     }
     return out;
@@ -597,11 +619,9 @@ QVariantList textEditsFrom(const QJsonArray &edits)
             continue;
         out.append(QVariantMap{
             {QStringLiteral("line"), start.value(QStringLiteral("line")).toInt()},
-            {QStringLiteral("character"),
-             start.value(QStringLiteral("character")).toInt()},
+            {QStringLiteral("character"), start.value(QStringLiteral("character")).toInt()},
             {QStringLiteral("endLine"), end.value(QStringLiteral("line")).toInt()},
-            {QStringLiteral("endCharacter"),
-             end.value(QStringLiteral("character")).toInt()},
+            {QStringLiteral("endCharacter"), end.value(QStringLiteral("character")).toInt()},
             {QStringLiteral("newText"), textEdit.value(QStringLiteral("newText")).toString()},
         });
     }
@@ -629,8 +649,7 @@ QVariantMap prepareRenameFrom(const QJsonValue &value)
     wrapper.insert(QStringLiteral("range"), range);
     const QVariantList edits = textEditsFrom(QJsonArray{wrapper});
     if (edits.isEmpty()) {
-        info.insert(QStringLiteral("message"),
-                    QStringLiteral("сервер не назвал диапазон имени"));
+        info.insert(QStringLiteral("message"), QStringLiteral("сервер не назвал диапазон имени"));
         return info;
     }
     const QVariantMap bounds = edits.first().toMap();
@@ -672,12 +691,11 @@ QVariantMap workspaceEditFrom(const QJsonValue &value)
                                       "такие правки агент не применяет"));
             return out;
         }
-        const QString path =
-            QUrl(change.value(QStringLiteral("textDocument"))
-                     .toObject()
-                     .value(QStringLiteral("uri"))
-                     .toString())
-                .toLocalFile();
+        const QString path = QUrl(change.value(QStringLiteral("textDocument"))
+                                      .toObject()
+                                      .value(QStringLiteral("uri"))
+                                      .toString())
+                                 .toLocalFile();
         if (!path.isEmpty())
             byPath[path] += textEditsFrom(change.value(QStringLiteral("edits")).toArray());
     }
@@ -686,8 +704,8 @@ QVariantMap workspaceEditFrom(const QJsonValue &value)
     for (auto it = byPath.constBegin(); it != byPath.constEnd(); ++it) {
         if (it.value().isEmpty())
             continue;
-        files.append(QVariantMap{{QStringLiteral("path"), it.key()},
-                                 {QStringLiteral("edits"), it.value()}});
+        files.append(
+            QVariantMap{{QStringLiteral("path"), it.key()}, {QStringLiteral("edits"), it.value()}});
     }
     if (files.isEmpty()) {
         out.insert(QStringLiteral("message"), QStringLiteral("сервер вернул пустой набор правок"));
@@ -762,10 +780,7 @@ QVariantList codeActionsFrom(const QJsonArray &entries, QVector<QJsonObject> *ac
 
 } // namespace
 
-LspClient::LspClient(QObject *parent)
-    : QObject(parent)
-{
-}
+LspClient::LspClient(QObject *parent) : QObject(parent) {}
 
 LspClient::~LspClient()
 {
@@ -991,8 +1006,7 @@ void LspClient::sendInitialize()
     params.insert(QStringLiteral("workspaceFolders"), folders);
     // Настройки сервера из lsp.ini. Пустое значение — параметр не шлём: часть
     // серверов строго проверяет тип и отказывает на null.
-    if (!m_config.initializationOptions.isNull()
-        && !m_config.initializationOptions.isUndefined())
+    if (!m_config.initializationOptions.isNull() && !m_config.initializationOptions.isUndefined())
         params.insert(QStringLiteral("initializationOptions"), m_config.initializationOptions);
 
     const int id = m_nextId++;
@@ -1207,8 +1221,7 @@ void LspClient::requestAtPosition(const QString &method, const QString &path, in
     m_requests.insert(id, method);
     m_requestPaths.insert(id, path);
     m_requestVersions.insert(id, m_versions.value(path));
-    QVariantMap context{{QStringLiteral("line"), line},
-                        {QStringLiteral("character"), character}};
+    QVariantMap context{{QStringLiteral("line"), line}, {QStringLiteral("character"), character}};
     for (auto it = contextExtra.constBegin(); it != contextExtra.constEnd(); ++it)
         context.insert(it.key(), it.value());
     m_requestContexts.insert(id, context);
@@ -1284,8 +1297,7 @@ void LspClient::requestPrepareRename(const QString &path, int line, int characte
     requestAtPosition(QStringLiteral("textDocument/prepareRename"), path, line, character);
 }
 
-void LspClient::requestRename(const QString &path, int line, int character,
-                              const QString &newName)
+void LspClient::requestRename(const QString &path, int line, int character, const QString &newName)
 {
     const QJsonObject extra{{QStringLiteral("newName"), newName}};
     requestAtPosition(QStringLiteral("textDocument/rename"), path, line, character, extra);
@@ -1689,7 +1701,8 @@ void LspClient::handleResponse(const QJsonObject &response)
     if (response.contains(QStringLiteral("error"))) {
         const QJsonObject error = response.value(QStringLiteral("error")).toObject();
         qWarning("[WARN] LSP %s: %s → %s", qUtf8Printable(m_config.languageId),
-                 qUtf8Printable(method), qUtf8Printable(error.value(QStringLiteral("message")).toString()));
+                 qUtf8Printable(method),
+                 qUtf8Printable(error.value(QStringLiteral("message")).toString()));
         if (method == QLatin1String("initialize")) {
             fail(QStringLiteral("initialize отклонён: %1")
                      .arg(error.value(QStringLiteral("message")).toString()));
@@ -1782,8 +1795,8 @@ void LspClient::handleResponse(const QJsonObject &response)
         qInfo("[INFO] LSP %s ready tokens=%d", qUtf8Printable(m_config.languageId),
               int(m_tokenTypes.size()));
         emit ready();
-    } else if (method == QLatin1String("textDocument/semanticTokens/full")
-               || method == QLatin1String("textDocument/semanticTokens/full/delta")) {
+    } else if (method == QLatin1String("textDocument/semanticTokens/full") ||
+               method == QLatin1String("textDocument/semanticTokens/full/delta")) {
         handleSemanticTokensResponse(id, result);
     } else if (method == QLatin1String("textDocument/hover")) {
         handleHoverResponse(id, resultValue);
@@ -1840,7 +1853,8 @@ void LspClient::handleInitializeResult(const QJsonObject &result)
         qWarning("[WARN] LSP %s: positionEncoding=%s, ожидался utf-16",
                  qUtf8Printable(m_config.languageId), qUtf8Printable(encoding));
 
-    const QJsonObject semantic = capabilities.value(QStringLiteral("semanticTokensProvider")).toObject();
+    const QJsonObject semantic =
+        capabilities.value(QStringLiteral("semanticTokensProvider")).toObject();
     const QJsonObject legend = semantic.value(QStringLiteral("legend")).toObject();
     m_tokenTypes.clear();
     const QJsonArray types = legend.value(QStringLiteral("tokenTypes")).toArray();
@@ -1883,16 +1897,14 @@ void LspClient::handleInitializeResult(const QJsonObject &result)
     // Признак — только про запрос: push-диагностика приходит и без него
     // (живой qmlls 6.12 не объявляет diagnosticProvider, но присылает
     // publishDiagnostics).
-    m_pullDiagnostics =
-        providerEnabled(capabilities.value(QStringLiteral("diagnosticProvider")))
-        || providerEnabled(capabilities.value(QStringLiteral("diagnosticsProvider")));
+    m_pullDiagnostics = providerEnabled(capabilities.value(QStringLiteral("diagnosticProvider"))) ||
+                        providerEnabled(capabilities.value(QStringLiteral("diagnosticsProvider")));
     m_signatureHelpProvider =
         providerEnabled(capabilities.value(QStringLiteral("signatureHelpProvider")));
-    m_inlayHintProvider =
-        providerEnabled(capabilities.value(QStringLiteral("inlayHintProvider")));
+    m_inlayHintProvider = providerEnabled(capabilities.value(QStringLiteral("inlayHintProvider")));
     m_renameProvider = providerEnabled(capabilities.value(QStringLiteral("renameProvider")));
-    m_rangeFormattingProvider = providerEnabled(
-        capabilities.value(QStringLiteral("documentRangeFormattingProvider")));
+    m_rangeFormattingProvider =
+        providerEnabled(capabilities.value(QStringLiteral("documentRangeFormattingProvider")));
     // Форматирование всего файла: отдельный признак от диапазонного — сервер
     // вправе уметь одно и не уметь другого.
     m_formattingProvider =
@@ -1954,13 +1966,19 @@ void LspClient::handleServerRequest(const QJsonObject &request)
     reply.insert(QStringLiteral("id"), id);
 
     if (method == QLatin1String("workspace/configuration")) {
-        // По одному значению на каждый запрошенный раздел. Настроек у нас нет —
-        // null означает «провайдер не отвечает», сервер возьмёт дефолты.
-        const QJsonArray items = request.value(QStringLiteral("params")).toObject()
-                                     .value(QStringLiteral("items")).toArray();
+        // По одному значению на каждый запрошенный раздел. Для разделов, о
+        // которых у клиента есть мнение (validate у css/html/javascript),
+        // отдаём дефолты; остальным — null, то есть «провайдер не отвечает».
+        const QJsonArray items = request.value(QStringLiteral("params"))
+                                     .toObject()
+                                     .value(QStringLiteral("items"))
+                                     .toArray();
         QJsonArray values;
-        for (int i = 0; i < items.size(); ++i)
-            values.append(QJsonValue::Null);
+        for (int i = 0; i < items.size(); ++i) {
+            const QString section =
+                items.at(i).toObject().value(QStringLiteral("section")).toString();
+            values.append(configurationFor(section));
+        }
         reply.insert(QStringLiteral("result"), values);
     } else if (method == QLatin1String("workspace/workspaceFolders")) {
         QJsonObject folder;
@@ -1969,9 +1987,9 @@ void LspClient::handleServerRequest(const QJsonObject &request)
         QJsonArray folders;
         folders.append(folder);
         reply.insert(QStringLiteral("result"), folders);
-    } else if (method == QLatin1String("client/registerCapability")
-               || method == QLatin1String("client/unregisterCapability")
-               || method == QLatin1String("window/workDoneProgress/create")) {
+    } else if (method == QLatin1String("client/registerCapability") ||
+               method == QLatin1String("client/unregisterCapability") ||
+               method == QLatin1String("window/workDoneProgress/create")) {
         reply.insert(QStringLiteral("result"), QJsonValue::Null);
     } else {
         reply.insert(QStringLiteral("result"), QJsonValue::Null);
