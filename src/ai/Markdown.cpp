@@ -263,17 +263,6 @@ QString highlightCode(const QString &code, const QString &lang)
     return out;
 }
 
-QString joinLines(const QStringList &lines, QChar glue)
-{
-    QString out;
-    for (int i = 0; i < lines.size(); ++i) {
-        if (i > 0)
-            out += glue;
-        out += lines.at(i);
-    }
-    return out;
-}
-
 // ── таблицы ───────────────────────────────────────────────────────────────
 // Разделитель под шапкой: |---|:---:|---:|. Колонка — не меньше одного
 // дефиса, палки по краям необязательны, двоеточия задают выравнивание.

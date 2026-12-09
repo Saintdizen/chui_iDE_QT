@@ -1,0 +1,138 @@
+name: CI
+
+# Сборка и тесты на каждый push/PR. Два прогона:
+#   * обычный — с tree-sitter (FetchContent тянет исходники в build/_deps,
+#     каталог кэшируется между прогонами) и строгими предупреждениями, которые
+#     обязаны остаться пустыми;
+#   * быстрый — без tree-sitter: конфигурация без сети, скелет файла на
+#     эвристике. Ловит поломки, которые видит только сборка без AST.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  QT_VERSION: "6.8.1"
+
+jobs:
+  build-and-test:
+    name: Сборка и ctest (tree-sitter, строгие предупреждения)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      # Qt ставится не из apt: в ubuntu-24.04 это 6.4, а проекту нужно 6.5+
+      # (find_package(Qt6 6.5 REQUIRED ...)). aqt тянет официальную сборку.
+      - name: Системные библиотеки и ускорители сборки
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build ccache \
+            libgl1-mesa-dev libegl1-mesa-dev libxkbcommon-x11-0 \
+            libdbus-1-3 libfontconfig1
+
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ env.QT_VERSION }}
+          cache: true
+
+      # Исходники tree-sitter и грамматик скачиваются FetchContent при первой
+      # конфигурации. В git их нет, а качать восемь репозиториев на каждый
+      # прогон — минуты: каталог переживает прогоны, ключ — по CMakeLists.txt
+      # (там же версии коммитов).
+      - name: Кэш build/_deps (tree-sitter)
+        uses: actions/cache@v4
+        with:
+          path: build/_deps
+          key: deps-${{ runner.os }}-${{ hashFiles('CMakeLists.txt') }}
+          restore-keys: |
+            deps-${{ runner.os }}-
+
+      - name: Кэш ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ runner.os }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ runner.os }}-
+
+      - name: Configure
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCHUI_WITH_TREE_SITTER=ON \
+            -DCHUI_STRICT_WARNINGS=ON \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+
+      - name: Сборка
+        run: cmake --build build --parallel 2>&1 | tee build/build.log
+
+      # Строгий набор (-Wall -Wextra -Wpedantic …) не валит сборку сам по себе:
+      # предупреждение — это не ошибка компилятора, а долг. Здесь он ловится
+      # по логу, иначе «зелёный» прогон молча копил бы шум в src/ и tests/.
+      - name: Предупреждений быть не должно
+        run: |
+          if grep -nE '(^|: )(warning|предупреждение):' build/build.log; then
+            echo "::error::Сборка с предупреждениями — см. вывод выше"
+            exit 1
+          fi
+
+      - name: ctest
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Лог сборки при падении
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build/build.log
+          if-no-files-found: ignore
+
+  quick-no-tree-sitter:
+    name: Быстрая сборка без tree-sitter
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Системные библиотеки
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build libgl1-mesa-dev libegl1-mesa-dev libxkbcommon-x11-0 \
+            libdbus-1-3 libfontconfig1
+
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ env.QT_VERSION }}
+          cache: true
+
+      # Без сети на конфигурации: CHUI_WITH_TREE_SITTER=OFF оставляет скелет
+      # файла на прежней эвристике (см. src/ai/Skeleton.*) — этот режим тоже
+      # обязан собираться и проходить тесты.
+      - name: Configure
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCHUI_WITH_TREE_SITTER=OFF \
+            -DCHUI_STRICT_WARNINGS=ON
+
+      # Без AST мёртвые функции видны иначе: здесь когда-то стояли jsLike
+      # (Skeleton.cpp) и joinLines (Markdown.cpp) — жили только в ветке
+      # tree-sitter. Проверка та же, что в первом прогоне.
+      - name: Сборка
+        run: cmake --build build --parallel 2>&1 | tee build/build.log
+
+      - name: Предупреждений быть не должно
+        run: |
+          if grep -nE '(^|: )(warning|предупреждение):' build/build.log; then
+            echo "::error::Сборка с предупреждениями — см. вывод выше"
+            exit 1
+          fi
+
+      - name: ctest
+        run: ctest --test-dir build --output-on-failure

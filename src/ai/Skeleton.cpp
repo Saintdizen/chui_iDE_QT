@@ -25,13 +25,6 @@ namespace {
 
 enum class Lang { None, Cpp, C, Qml, Js, Ts, Tsx, Py };
 
-// JS-подобные языки: у них нет деклараторов и одинаковые имена узлов объявлений
-// (function_declaration, lexical_declaration, export_statement).
-bool jsLike(Lang lang)
-{
-    return lang == Lang::Js || lang == Lang::Ts || lang == Lang::Tsx;
-}
-
 Lang langForExt(const QString &ext)
 {
     // .h в проекте на C++ (Qt/QML) — разбираем грамматикой C++: она понимает
@@ -60,6 +53,15 @@ Lang langForExt(const QString &ext)
 }
 
 #if defined(CHUI_HAVE_TREE_SITTER)
+// JS-подобные языки: у них нет деклараторов и одинаковые имена узлов объявлений
+// (function_declaration, lexical_declaration, export_statement). Только для AST:
+// без tree-sitter по этой ветке не ходят, и функция стояла бы мёртвой (а
+// CHUI_STRICT_WARNINGS за мёртвую функцию ругается).
+bool jsLike(Lang lang)
+{
+    return lang == Lang::Js || lang == Lang::Ts || lang == Lang::Tsx;
+}
+
 const TSLanguage *languageFor(Lang lang)
 {
     switch (lang) {
