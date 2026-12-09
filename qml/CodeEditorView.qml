@@ -539,12 +539,18 @@ CodeEditorItem {
 
     // ── Редактирование ──────────────────────────────────────────────────
     // Табуляция: при выделении — по строкам, без выделения — четыре пробела.
+    // Шаг отступа — строкой из свойства indentWidth (C++): одна ширина на
+    // Enter, на сдвиг выделения и на рисование таба (tabStopDistance).
+    // Раньше «4» стояло здесь четырьмя копиями, а таб в файле рисовался
+    // шириной Qt по умолчанию, то есть не по отступу проекта.
+    readonly property string indentStep: " ".repeat(indentWidth)
+
     function indentSelection(outdent) {
         syncSelection()
         const from = Math.min(view.selectionStart, view.selectionEnd)
         const to = Math.max(view.selectionStart, view.selectionEnd)
         if (!outdent && from === to) {
-            insertPlainText("    ")
+            insertPlainText(indentStep)
             return
         }
         if (outdent)
@@ -559,7 +565,7 @@ CodeEditorItem {
     function indentLines(from, to) {
         const starts = lineStartsIn(from, to)
         for (let i = starts.length - 1; i >= 0; --i)
-            insertAt(starts[i], "    ")
+            insertAt(starts[i], indentStep)
     }
 
     function outdentLines(from, to) {
@@ -567,7 +573,7 @@ CodeEditorItem {
         for (let i = starts.length - 1; i >= 0; --i) {
             const start = starts[i]
             let strip = 0
-            while (strip < 4 && view.text.charAt(start + strip) === " ")
+            while (strip < indentWidth && view.text.charAt(start + strip) === " ")
                 ++strip
             // Табуляция снимается целиком — иначе один Shift+Tab съедал бы
             // её лоскутками.
@@ -618,14 +624,14 @@ CodeEditorItem {
         if (before !== "{" && before !== "(" && before !== "[")
             return false
         // Вставляем утроенный отступ и ставим каретку перед вставленными
-        // символами: это "надевание" пустого блока {\n    \n}.
+        // символами: это "надевание" пустого блока {\n \n}.
         const lineStart = view.text.lastIndexOf("\n", pos - 1) + 1
         const base = view.text.substring(lineStart, pos).match(/^[ \t]*/)[0]
         const nl = view.text.charAt(pos)
         if (nl !== "\n")
             return false
         const closing = view.text.substring(pos + 1).match(/^[ \t]*/)[0]
-        const inner = base + "    "
+        const inner = base + indentStep
         insertPlainText("\n" + inner + "\n" + base)
         // Каретка теперь в конце вставки — вернуть её на строку inner.
         setSelection(pos + 1 + inner.length, pos + 1 + inner.length)
@@ -718,6 +724,11 @@ CodeEditorItem {
             selectedTextColor: Theme.surface
             font.family: Theme.monoFont
             font.pixelSize: Theme.fontSize
+            // Ширина таба — в шагах отступа (indentPixels считает C++ по шрифту
+            // редактора), а не по умолчанию Qt: иначе строка, отступленная
+            // табами (чужой файл), встаёт не по той колонке, что в .clang-format
+            // и в счётчике колонки статусбара.
+            tabStopDistance: root.indentPixels
             wrapMode: TextEdit.NoWrap
             persistentSelection: true
             focus: true
@@ -763,7 +774,7 @@ CodeEditorItem {
                 acceptedButtons: Qt.LeftButton
                 enabled: (hover.point.modifiers & Qt.ControlModifier) !== 0
                 onSingleTapped: (eventPoint) => root.requestDefinitionAt(
-                    view.positionAt(eventPoint.position.x, eventPoint.position.y))
+                                                    view.positionAt(eventPoint.position.x, eventPoint.position.y))
             }
 
             // Tab по умолчанию уводит фокус на следующий элемент: редактор
@@ -895,25 +906,6 @@ CodeEditorItem {
                     i = nl + 1
                 }
                 return starts.reverse()
-            }
-
-            function indentSelection(outdent) {
-                const from = Math.min(selectionStart, selectionEnd)
-                const to = Math.max(selectionStart, selectionEnd)
-                const starts = lineStartsIn(from, to)
-                if (!outdent && starts.length <= 1) {
-                    view.typeText("    ")
-                    return
-                }
-                for (const s of starts) {
-                    if (!outdent) {
-                        insert(s, "    ")
-                    } else if (text.charAt(s) === "\t") {
-                        remove(s, s + 1)
-                    } else if (text.substring(s, s + 4) === "    ") {
-                        remove(s, s + 4)
-                    }
-                }
             }
 
             // Показ «3 из 17» и подсветка вхождений — в CodeEditorView.search*.

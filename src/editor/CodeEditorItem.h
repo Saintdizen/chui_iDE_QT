@@ -32,6 +32,17 @@ class CodeEditorItem : public QQuickItem
     // contentWidth зависит от его же width, отсюда binding loop.
     Q_PROPERTY(int contentWidth READ contentWidth NOTIFY contentWidthChanged)
     Q_PROPERTY(int contentHeight READ contentHeight NOTIFY contentHeightChanged)
+    // Ширина шага отступа (в пробелах) — одна на всё, что отступает: Enter
+    // в C++ (insertNewline), сдвиг выделения в QML и ширина таба при
+    // рисовании (TextEdit.tabStopDistance). Отдельной копии в QML нет:
+    // раньше «4» стояло в четырёх местах, и таб в файле рисовался шириной
+    // Qt по умолчанию, а не по отступу проекта (он же TabWidth в .clang-format).
+    Q_PROPERTY(int indentWidth READ indentWidth WRITE setIndentWidth NOTIFY indentChanged)
+    // Тот же шаг в пикселях — для TextEdit.tabStopDistance: ему нужна ширина,
+    // а не число пробелов. Считается по шрифту редактора в C++, а не TextMetrics
+    // в QML: без окна метрика отдаёт 0 до первой раскладки, и таб до неё
+    // рисуется шириной Qt (80 px) — ровно тот дефект, который здесь и лечится.
+    Q_PROPERTY(qreal indentPixels READ indentPixels NOTIFY indentChanged)
 
 public:
     explicit CodeEditorItem(QQuickItem *parent = nullptr);
@@ -43,6 +54,14 @@ public:
     int lineCount() const;
     int contentWidth() const;
     int contentHeight() const;
+
+    // Шаг отступа в пробелах. Значение по умолчанию — kDefaultIndentWidth
+    // (4 — как TabWidth в .clang-format проекта). Меньше 1 и больше 8 не
+    // бывает: такой отступ нечитаем, и это уже не отступ.
+    static constexpr int kDefaultIndentWidth = 4;
+    int indentWidth() const { return m_indentWidth; }
+    void setIndentWidth(int width);
+    qreal indentPixels() const;
 
     // Позиция каретки для статусбара (строка и столбец — с единицы) и начало
     // строки для перехода из панели поиска по проекту. Считает документ:
@@ -105,6 +124,8 @@ signals:
     void lineCountChanged();
     void contentWidthChanged();
     void contentHeightChanged();
+    // Один сигнал на оба свойства: они меняются вместе — шаг или шрифт.
+    void indentChanged();
     // Курсор сдвинулся после правки через документ — QML должен вернуть
     // каретку TextEdit на место, иначе она откатится на старую позицию.
     void cursorMoved();
@@ -126,6 +147,7 @@ private:
     // QTextDocument, который сейчас удалят (см. applyDocument).
     QTextDocument *m_park = nullptr;
     QFont m_editorFont;
+    int m_indentWidth = kDefaultIndentWidth;
 
     // Зеркало выделения TextEdit на стороне C++. Ставится setSelection().
     int m_selStart = 0;

@@ -2,6 +2,7 @@
 
 #include "document/CodeDocument.h"
 
+#include <QFontMetricsF>
 #include <QQuickTextDocument>
 #include <QTextBlock>
 #include <QTextCursor>
@@ -37,6 +38,24 @@ int CodeEditorItem::contentHeight() const
     if (!document)
         return 0;
     return qCeil(document->size().height());
+}
+
+void CodeEditorItem::setIndentWidth(int width)
+{
+    // Шире 8 или уже 1 пробела отступ не бывает: это уже не шаг, а случайное
+    // число из настройки, и Enter начал бы уводить текст вкось.
+    width = qBound(1, width, 8);
+    if (width == m_indentWidth)
+        return;
+    m_indentWidth = width;
+    emit indentChanged();
+}
+
+qreal CodeEditorItem::indentPixels() const
+{
+    // Ширина пробела в шрифте редактора, а не средняя ширина символа: отступ
+    // и ширина таба опираются только на неё — шрифт редактора моноширинный.
+    return m_indentWidth * QFontMetricsF(m_editorFont).horizontalAdvance(QLatin1Char(' '));
 }
 
 // Позиция в документе, приведённая к допустимой: QML-каретка может оказаться
@@ -175,6 +194,8 @@ void CodeEditorItem::setEditorFont(const QFont &font)
     applyDocumentFont();
     emit contentWidthChanged();
     emit contentHeightChanged();
+    // Ширина шага в пикселях считается по шрифту: сменился шрифт — сменилась и она.
+    emit indentChanged();
 }
 
 void CodeEditorItem::applyDocumentFont()
@@ -285,14 +306,18 @@ void CodeEditorItem::insertNewline()
     }
     // Строка до каретки — это только отступ и закрывающая скобка: новая строка
     // выходит на уровень наружу (но не из отступа короче шага).
-    bool closesLine = indent >= 4 && !before.isEmpty() && isClosingBracket(before.at(0));
+    bool closesLine =
+        indent >= m_indentWidth && !before.isEmpty() && isClosingBracket(before.at(0));
     for (int i = 1; closesLine && i < before.size(); ++i) {
         if (before.at(i) != QLatin1Char(' ') && before.at(i) != QLatin1Char('\t'))
             closesLine = false;
     }
 
-    const QString inner = (opens || closesAhead) ? base + QStringLiteral("    ")
-                          : (closesLine          ? base.mid(4)
+    // Шаг отступа — один на всё: свойство indentWidth, из которого считается
+    // и ширина таба при рисовании (tabStopDistance в QML).
+    const QString step(m_indentWidth, QLatin1Char(' '));
+    const QString inner = (opens || closesAhead) ? base + step
+                          : (closesLine          ? base.mid(m_indentWidth)
                                                  : base);
 
     QString text = QLatin1Char('\n') + inner;

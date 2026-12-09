@@ -54,6 +54,10 @@ add_executable(chui_tests
     # Документ целиком: пауза перед разбором AST и выбор языка по расширению
     # проверяются на настоящем файле во временном каталоге.
     ${CMAKE_SOURCE_DIR}/src/document/CodeDocument.cpp
+    # Шаг отступа редактора: один на Enter в C++, сдвиг выделения в QML и ширину
+    # таба при рисовании. Раньше «4» стояло четырьмя копиями, а таб в файле
+    # рисовался шириной Qt по умолчанию — проверяется без окна.
+    ${CMAKE_SOURCE_DIR}/src/editor/CodeEditorItem.cpp
     ${CMAKE_SOURCE_DIR}/src/ai/PromptOptions.cpp
     # Схема инструментов и правила к ней: цена в токенах замеряется тестом.
     ${CMAKE_SOURCE_DIR}/src/ai/ToolSchema.cpp
@@ -138,6 +142,9 @@ set(CHUI_TEST_QML_FILES
     # Иконка строки проводника: правила «расширение → значок» проверяются
     # экземпляром компонента (TestFileIcons), а не снимком дерева.
     ${CMAKE_SOURCE_DIR}/qml/FileIcon.qml
+    # Редактор кода: ширина таба и шаг отступа меряются у настоящего TextEdit
+    # (TestCodeEditor) — ошибиться в них иначе видно только глазами.
+    ${CMAKE_SOURCE_DIR}/qml/CodeEditorView.qml
 )
 foreach(_chui_qml IN LISTS CHUI_TEST_QML_FILES)
     get_filename_component(_chui_qml_name ${_chui_qml} NAME)

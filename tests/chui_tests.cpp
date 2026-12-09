@@ -28,6 +28,7 @@
 #include "app/ClipboardHelper.h"
 #include "ast/AstTokens.h"
 #include "document/CodeDocument.h"
+#include "editor/CodeEditorItem.h"
 #include "editor/CppHighlighter.h"
 #include "lsp/DiagnosticsModel.h"
 #include "lsp/LspClient.h"
@@ -13737,6 +13738,85 @@ void TestDocumentIO::refusesHugeFile()
     QVERIFY2(error.contains(QStringLiteral("потолк")), qPrintable(error));
 }
 
+// Шаг отступа редактора: одно свойство (CodeEditorItem::indentWidth) и три
+// потребителя — Enter в C++, сдвиг выделения в QML и ширина таба при рисовании
+// (TextEdit.tabStopDistance). До этого «4» стояло четырьмя копиями, а таб из
+// чужого файла рисовался шириной Qt по умолчанию, то есть не по отступу проекта.
+class TestCodeEditor : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void enterUsesIndentWidth();
+    void tabStopFollowsIndentWidth();
+};
+
+void TestCodeEditor::enterUsesIndentWidth()
+{
+    // Четыре по умолчанию — как TabWidth в .clang-format проекта: цифра одна
+    // на C++, QML и стиль форматирования, поэтому она и держится здесь.
+    QCOMPARE(CodeEditorItem::kDefaultIndentWidth, 4);
+
+    CodeDocument document;
+    document.setFileContent(QStringLiteral("/tmp/chui-indent.cpp"),
+                            QStringLiteral("void f() {}"));
+    CodeEditorItem editor;
+    editor.setDocument(&document);
+    QCOMPARE(editor.indentWidth(), CodeEditorItem::kDefaultIndentWidth);
+
+    // Шаг 2: Enter после '{' углубляется на два пробела, а не на «4».
+    editor.setIndentWidth(2);
+    const int brace = document.contents().indexOf(QLatin1Char('{'));
+    QVERIFY(brace > 0);
+    editor.setSelection(brace + 1, brace + 1);
+    editor.insertNewline();
+    QCOMPARE(document.contents(), QStringLiteral("void f() {\n  \n}"));
+
+    // Вне разумного — не отступ: 0 и 99 обрезаются до 1 и 8.
+    editor.setIndentWidth(0);
+    QCOMPARE(editor.indentWidth(), 1);
+    editor.setIndentWidth(99);
+    QCOMPARE(editor.indentWidth(), 8);
+}
+
+void TestCodeEditor::tabStopFollowsIndentWidth()
+{
+    QQmlEngine engine;
+    QQmlComponent component(&engine);
+    component.setData(QByteArrayLiteral("import ChuiIde\nCodeEditorView {}"), QUrl());
+    std::unique_ptr<QObject> view(component.create());
+    QVERIFY2(view, qUtf8Printable(component.errorString()));
+    QQuickItem *item = qobject_cast<QQuickItem *>(view.get());
+    QVERIFY(item);
+
+    // Поле редактора ищется по свойству, а не по приватному типу: tabStopDistance
+    // и wrapMode вместе есть только у TextEdit.
+    QObject *text = nullptr;
+    for (QObject *child : item->findChildren<QObject *>()) {
+        if (child->property("tabStopDistance").isValid()
+            && child->property("wrapMode").isValid()) {
+            text = child;
+            break;
+        }
+    }
+    QVERIFY2(text, "в редакторе нет TextEdit");
+
+    // Ширина таба — ровно шаг отступа в пикселях, а не дефолт Qt (80 px):
+    // до правки «4» стояло четырьмя копиями, а таб рисовался по-своему.
+    const qreal four = text->property("tabStopDistance").toReal();
+    QVERIFY2(four > 0, "ширина таба не задана: Qt рисует его по-своему");
+    // Допуск в пиксель: TextEdit держит ширину таба целыми пикселями
+    // (31 против 31.1875) — дроби в раскладке таба всё равно нет.
+    const qreal step = item->property("indentPixels").toReal();
+    QVERIFY2(qAbs(four - step) < 1.0,
+             qPrintable(QStringLiteral("таб %1 против шага %2").arg(four).arg(step)));
+    item->setProperty("indentWidth", 8);
+    const qreal eight = text->property("tabStopDistance").toReal();
+    // Ширина — в шагах отступа: удвоили шаг — удвоилась и ширина таба.
+    QVERIFY2(qAbs(eight - four * 2) < 1.0,
+             qPrintable(QStringLiteral("шаг 8: таб %1 вместо %2").arg(eight).arg(four * 2)));
+}
+
 // Python-инструменты: откуда берётся интерпретатор и что в выводе pytest
 // считается упавшим тестом. Оба — без запуска pytest и без окна.
 class TestPython : public QObject
@@ -14269,6 +14349,10 @@ int main(int argc, char **argv)
     {
         TestDocumentIO documents;
         failed += QTest::qExec(&documents, argc, argv);
+    }
+    {
+        TestCodeEditor codeEditor;
+        failed += QTest::qExec(&codeEditor, argc, argv);
     }
     {
         TestPython python;
