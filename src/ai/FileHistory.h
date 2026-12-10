@@ -47,4 +47,11 @@ QString saveMove(const QString &root, const QString &fromPath, const QString &to
 QString restore(const QString &root, const QString &relativePath, const QString &snapshotId,
                 const QString &writtenSha1, QString *absolute = nullptr,
                 QString *sha1 = nullptr, QStringList *alsoChanged = nullptr);
+
+// Содержимое снимка без отката — для панели «правки хода»: там нужен дифф
+// «что на диске» против снимка, а не сама запись. absent — файла до правки не
+// было (в диффе это «создан»), error — сравнивать не с чем (снимка нет или он
+// устарел: файл правился ещё раз после того вызова).
+QString preview(const QString &root, const QString &relativePath, const QString &snapshotId,
+                bool *absent = nullptr, QString *error = nullptr);
 } // namespace FileHistory

@@ -55,6 +55,12 @@ find_package(Qt6 6.5 REQUIRED COMPONENTS
 # Только для отладочной проверки кликов (CHUI_DEBUG_CLICK).
 find_package(Qt6 6.5 QUIET COMPONENTS Test)
 
+# Уведомления ОС: на Linux QSystemTrayIcon молчит без трея (GNOME), а
+# org.freedesktop.Notifications есть почти всегда — поэтому спрашиваем его
+# через D-Bus. Модуль необязательный: без него остаётся трей (Windows, macOS,
+# Linux с треем), и поведение то же, только другим путём.
+find_package(Qt6 6.5 QUIET COMPONENTS DBus)
+
 qt_standard_project_setup()
 
 # file_skeleton: разбор через tree-sitter вместо эвристики по отступам.
@@ -220,6 +226,9 @@ qt_add_executable(chui_ide
     src/app/ClipboardHelper.cpp
     src/app/SystemIcons.h
     src/app/SystemIcons.cpp
+    # Системное уведомление о конце хода и о вопросе ask_user (см. TASKS.md).
+    src/app/Notifier.h
+    src/app/Notifier.cpp
     src/document/CodeDocument.h
     src/document/CodeDocument.cpp
     src/document/DocumentModel.h
@@ -276,6 +285,12 @@ qt_add_executable(chui_ide
     src/ai/ProjectIndex.cpp
     src/ai/PromptOptions.h
     src/ai/PromptOptions.cpp
+    # Правила проекта (AGENTS.md) и файлы разговоров: текст правил уходит в
+    # system, а разговор живёт в своём файле в каталоге истории.
+    src/ai/ProjectRules.h
+    src/ai/ProjectRules.cpp
+    src/ai/ChatThreads.h
+    src/ai/ChatThreads.cpp
     src/ai/Markdown.h
     src/ai/Markdown.cpp
     src/ai/ToolSchema.h
@@ -337,6 +352,11 @@ if(TARGET Qt6::Test)
     target_compile_definitions(chui_ide PRIVATE CHUI_HAVE_QTTEST=1)
 endif()
 
+if(TARGET Qt6::DBus)
+    target_link_libraries(chui_ide PRIVATE Qt6::DBus)
+    target_compile_definitions(chui_ide PRIVATE CHUI_HAVE_DBUS=1)
+endif()
+
 set_source_files_properties(qml/Theme.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
 
 qt_add_qml_module(chui_ide
@@ -358,6 +378,8 @@ qt_add_qml_module(chui_ide
         qml/SettingsEditorPage.qml
         qml/RunPanel.qml
         qml/SessionInfoSheet.qml
+        qml/ChatThreadsSheet.qml
+        qml/TurnWritesSheet.qml
         qml/PromptCard.qml
         qml/ChatTable.qml
         qml/Island.qml
@@ -374,6 +396,7 @@ qt_add_qml_module(chui_ide
         qml/AppMenuItem.qml
         qml/AppMenuSeparator.qml
         qml/AppTextContextMenu.qml
+        qml/MenuList.qml
         qml/Pill.qml
         qml/PillIcon.qml
         qml/Theme.qml

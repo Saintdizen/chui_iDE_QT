@@ -181,43 +181,50 @@ ApplicationWindow {
                 property bool hovered: false
                 readonly property bool active: hovered || menuPopup.visible
 
-                // Структура меню: header — заголовок группы, sep — разделитель,
-                // a — действие, которое выполняет пункт при клике.
-                readonly property var entries: [
-                    { header: true, t: qsTr("Файл") },
-                    { t: qsTr("Новый файл"), k: "Ctrl+N", a: "new" },
-                    { t: qsTr("Сохранить"), k: "Ctrl+S", a: "save" },
-                    { t: qsTr("Сохранить как…"), k: "Ctrl+Shift+S", a: "saveAs" },
-                    { sep: true },
-                    { t: qsTr("Выход"), k: "", a: "quit" },
-                    { sep: true },
-                    { header: true, t: qsTr("Вид") },
-                    { t: qsTr("AI-чат"), k: "Ctrl+Shift+A", a: "chat" },
-                    { t: qsTr("Терминал"), k: "Ctrl+`", a: "terminal" },
-                    { t: qsTr("Поиск по проекту"), k: "Ctrl+Shift+F", a: "projectSearch" },
-                    { t: qsTr("Проблемы"), k: "Ctrl+Shift+M", a: "problems" },
-                    { t: qsTr("Вывод"), k: "", a: "runPanel" },
-                    { t: qsTr("Развернуть"), k: "", a: "maximize" },
-                    { sep: true },
+                // Структура меню: раздел верхнего уровня (t) со своими пунктами
+                // (items). Пункт — { t: текст, k: сочетание клавиш, a: ключ
+                // действия для root.runMenuAction }; разделитель — { sep: true }.
+                // На верхнем уровне видны только разделы, их пункты — в подменю
+                // справа (menuPopup → submenuPopup).
+                readonly property var sections: [
+                    { t: qsTr("Файл"), items: [
+                            { t: qsTr("Новый файл"), k: "Ctrl+N", a: "new" },
+                            { t: qsTr("Сохранить"), k: "Ctrl+S", a: "save" },
+                            { t: qsTr("Сохранить как…"), k: "Ctrl+Shift+S", a: "saveAs" },
+                            { sep: true },
+                            { t: qsTr("Выход"), k: "", a: "quit" }
+                        ] },
+                    { t: qsTr("Вид"), items: [
+                            { t: qsTr("AI-чат"), k: "Ctrl+Shift+A", a: "chat" },
+                            { t: qsTr("Терминал"), k: "Ctrl+`", a: "terminal" },
+                            { t: qsTr("Поиск по проекту"), k: "Ctrl+Shift+F", a: "projectSearch" },
+                            { t: qsTr("Проблемы"), k: "Ctrl+Shift+M", a: "problems" },
+                            { t: qsTr("Вывод"), k: "", a: "runPanel" },
+                            { sep: true },
+                            { t: qsTr("Развернуть"), k: "", a: "maximize" }
+                        ] },
                     // Форматирование — для любого языка: .py идёт через ruff,
                     // остальным зовётся форматирование языкового сервера.
-                    { header: true, t: qsTr("Правка") },
-                    { t: qsTr("Форматировать файл"), k: "Shift+Alt+F", a: "format" },
-                    { sep: true },
-                    { header: true, t: qsTr("Python") },
-                    { t: qsTr("Запустить файл"), k: "F5", a: "runFile" },
-                    { t: qsTr("Тесты (pytest)"), k: "Ctrl+Shift+T", a: "runTests" },
-                    { t: qsTr("Линт (ruff check)"), k: "", a: "lint" },
-                    { sep: true },
-                    { header: true, t: qsTr("NodeJS") },
-                    { t: qsTr("Запустить файл (node)"), k: "", a: "runNodeFile" },
-                    { t: qsTr("Остановить"), k: "", a: "stopRun" },
-                    { sep: true },
-                    { header: true, t: qsTr("AI") },
-                    { t: qsTr("Очистить переписку"), k: "", a: "aiClear" },
-                    { sep: true },
-                    { header: true, t: qsTr("Настройки") },
-                    { t: qsTr("Настройки…"), k: "Ctrl+,", a: "settings" }
+                    { t: qsTr("Правка"), items: [
+                            { t: qsTr("Форматировать файл"), k: "Shift+Alt+F", a: "format" }
+                        ] },
+                    { t: qsTr("Python"), items: [
+                            { t: qsTr("Запустить файл"), k: "F5", a: "runFile" },
+                            { t: qsTr("Тесты (pytest)"), k: "Ctrl+Shift+T", a: "runTests" },
+                            { t: qsTr("Линт (ruff check)"), k: "", a: "lint" }
+                        ] },
+                    { t: qsTr("NodeJS"), items: [
+                            { t: qsTr("Запустить файл (node)"), k: "", a: "runNodeFile" },
+                            { t: qsTr("Остановить"), k: "", a: "stopRun" }
+                        ] },
+                    { t: qsTr("AI"), items: [
+                            { t: qsTr("Очистить переписку"), k: "", a: "aiClear" },
+                            { t: qsTr("Разговоры…"), k: "", a: "aiThreads" },
+                            { t: qsTr("Правки хода…"), k: "", a: "aiWrites" }
+                        ] },
+                    { t: qsTr("Настройки"), items: [
+                            { t: qsTr("Настройки…"), k: "Ctrl+,", a: "settings" }
+                        ] }
                 ]
 
                 Rectangle {
@@ -255,10 +262,12 @@ ApplicationWindow {
                         menuPopup.close()
                         return
                     }
-                    menuPopup.items = entries
-                    var p = menuButton.mapToItem(menuPopup.parent, 0, menuButton.height)
-                    menuPopup.x = p.x
-                    menuPopup.y = p.y
+                    // Верхний уровень — только разделы: их пункты раскроются в
+                    // подменю при наведении (submenuPopup).
+                    menuPopup.items = sections
+                    const p = menuButton.mapToItem(menuPopup.parent, 0, menuButton.height)
+                    menuPopup.x = Math.round(p.x)
+                    menuPopup.y = Math.round(p.y)
                     menuPopup.open()
                 }
             }
@@ -283,106 +292,135 @@ ApplicationWindow {
         menuButton.openMenu()
     }
 
-    // Всплывающее меню шапки (общий объект)
+    // Всплывающее меню шапки: верхний уровень — разделы (Файл, Вид, …),
+    // пункты раздела живут в подменю справа (submenuPopup). Строки рисует
+    // MenuList — тот же компонент, что и в подменю.
     Popup {
         id: menuPopup
         property var items: []
-        width: 240
+        width: 200
         padding: 6
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
         background: Rectangle {
             color: Theme.surfacePopup
             radius: Theme.islandRadius
             border.width: 1
             border.color: Theme.border
         }
-        contentItem: Column {
+        contentItem: MenuList {
             width: menuPopup.availableWidth
-            spacing: 1
-            Repeater {
-                model: menuPopup.items
-                delegate: Item {
-                    // Строка меню-гамбургера: модель — список записей, и
-                    // потомки берут поле через id (qmllint: modelData —
-                    // свойство родителя, а не своё).
-                    id: menuRow
-                    required property var modelData
-                    width: parent.width
-                    // header — заголовок группы меню, sep — разделитель
-                    height: menuRow.modelData.sep ? 9
-                                                  : (menuRow.modelData.header ? 24 : 28)
-                    Rectangle {
-                        visible: !!menuRow.modelData.sep
-                        anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter
-                            leftMargin: 2; rightMargin: 2 }
-                        height: 1
-                        color: Theme.border
-                    }
-                    Item {
-                        visible: !menuRow.modelData.sep
-                        anchors.fill: parent
-                        // Подсветка пункта — та же «таблетка», что у кнопок шапки
-                        Rectangle {
-                            anchors.fill: parent
-                            radius: Theme.radius
-                            color: !menuRow.modelData.header && mh.hovered ? Theme.control : "transparent"
-                        }
-                        // Заголовок группы: мелкий тусклый текст
-                        Text {
-                            visible: !!menuRow.modelData.header
-                            anchors { left: parent.left; verticalCenter: parent.verticalCenter; leftMargin: 10 }
-                            text: menuRow.modelData.header ? menuRow.modelData.t : ""
-                            color: Theme.textDim
-                            font.pixelSize: Theme.fontSize - 2
-                            font.bold: true
-                            font.letterSpacing: 0.5
-                        }
-                        // Обычный пункт меню
-                        Text {
-                            visible: !menuRow.modelData.header && !menuRow.modelData.sep
-                            anchors { left: parent.left; verticalCenter: parent.verticalCenter; leftMargin: 10 }
-                            text: (menuRow.modelData.header || menuRow.modelData.sep) ? "" : menuRow.modelData.t
-                            color: menuRow.modelData.enabled === false ? Theme.textDisabled : Theme.text
-                            font.pixelSize: Theme.fontSize - 1
-                        }
-                        // Сочетание клавиш справа — те же, что в Shortcut ниже
-                        Text {
-                            visible: !!menuRow.modelData.k
-                            anchors { right: parent.right; verticalCenter: parent.verticalCenter; rightMargin: 10 }
-                            text: menuRow.modelData.k ? menuRow.modelData.k : ""
-                            color: Theme.textDim
-                            font.pixelSize: Theme.fontSize - 2
-                        }
-                        HoverHandler { id: mh }
-                        TapHandler {
-                            acceptedButtons: Qt.LeftButton
-                            enabled: !menuRow.modelData.sep && !menuRow.modelData.header
-                            onTapped: {
-                                menuPopup.close();
-                                switch (menuRow.modelData.a) {
-                                case "new": if (root.ctrl) root.ctrl.newUntitled(); break;
-                                case "save": root.saveActive(); break;
-                                case "saveAs": saveDialog.open(); break;
-                                case "quit": root.requestQuit(); break;
-                                case "maximize": root.toggleMaximize(); break;
-                                case "chat": root.chatVisible = !root.chatVisible; break;
-                                case "terminal": root.toggleTerminal(); break;
-                                case "projectSearch": root.toggleProjectSearch(); break;
-                                case "problems": root.toggleProblems(); break;
-                                case "runPanel": root.runVisible = !root.runVisible; break;
-                                case "runFile": root.runFile(); break;
-                                case "runTests": root.runTests(); break;
-                                case "lint": root.lintFile(); break;
-                                case "format": root.formatFile(); break;
-                                case "runNodeFile": root.runNodeFile(); break;
-                                case "stopRun": root.stopRun(); break;
-                                case "settings": settingsDialog.open(); break;
-                                case "aiClear": chatIsland.clearChat(); break;
-                                }
-                            }
-                        }
-                    }
-                }
+            items: menuPopup.items
+            onActivated: (action) => root.runMenuAction(action)
+            onSubmenuRequested: (entry, row) => submenuPopup.showFor(entry, row)
+
+            HoverHandler {
+                id: menuHover
+                onHoveredChanged: menuHover.hovered ? submenuIdle.stop() : submenuIdle.restart()
             }
+        }
+        // Меню закрылось — подменю без него не живёт.
+        onClosed: submenuPopup.close()
+    }
+
+    // Подменю раздела: раскрывается справа от строки верхнего уровня — и по
+    // наведению, и по клику (MenuList шлёт один сигнал на оба случая).
+    Popup {
+        id: submenuPopup
+        property var items: []
+        // Строка, у которой сейчас раскрыто подменю: наведение на неё приходит
+        // на каждый пиксель, переоткрывать попап на это не нужно.
+        property Item sourceRow: null
+        width: 280
+        padding: 6
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        background: Rectangle {
+            color: Theme.surfacePopup
+            radius: Theme.islandRadius
+            border.width: 1
+            border.color: Theme.border
+        }
+        contentItem: MenuList {
+            width: submenuPopup.availableWidth
+            items: submenuPopup.items
+            onActivated: (action) => {
+                // Сначала закрываем меню: действие может открыть диалог или
+                // сменить видимость панели — попап поверх него не нужен.
+                menuPopup.close()
+                submenuPopup.close()
+                root.runMenuAction(action)
+            }
+
+            HoverHandler {
+                id: subHover
+                onHoveredChanged: subHover.hovered ? submenuIdle.stop() : submenuIdle.restart()
+            }
+        }
+
+        // Показать пункты раздела entry справа от строки row. Высоту считаем
+        // по записям до открытия: попап с новым списком ещё не разложен, а за
+        // нижний край окна он вылезать не должен.
+        function showFor(entry, row) {
+            if (sourceRow === row && visible)
+                return
+            items = entry.items
+            sourceRow = row
+            const p = row.mapToItem(submenuPopup.parent, row.width + 2, 0)
+            x = Math.round(p.x)
+            let top = Math.round(p.y) - submenuPopup.padding
+            const limit = submenuPopup.parent.height - 8
+            const needed = submenuPopup.listHeight(entry.items)
+            if (top + needed > limit)
+                top = Math.max(8, limit - needed)
+            y = top
+            open()
+        }
+
+        // Высота попапа по записям списка: строка 28, разделитель 9, зазор
+        // между строками 1, padding по 6 сверху и снизу (см. MenuList).
+        function listHeight(list) {
+            let h = 0
+            for (let i = 0; i < list.length; ++i)
+                h += (list[i].sep ? 9 : 28) + (i > 0 ? 1 : 0)
+            return h + 12
+        }
+    }
+
+    // Подменю гаснет, когда курсор ушёл и из меню, и из него самого: иначе оно
+    // висело бы поверх окна до следующего щелчка.
+    Timer {
+        id: submenuIdle
+        interval: 350
+        onTriggered: {
+            if (!menuHover.hovered && !subHover.hovered)
+                submenuPopup.close()
+        }
+    }
+
+    // Действие пункта меню. Ключ a приходит из списка разделов
+    // (menuButton.sections) — список остаётся данными, а не разметкой: тем же
+    // списком объявит свои команды палитра (Ctrl+Shift+P, TASKS.md).
+    function runMenuAction(a) {
+        switch (a) {
+        case "new": if (root.ctrl) root.ctrl.newUntitled(); break;
+        case "save": root.saveActive(); break;
+        case "saveAs": saveDialog.open(); break;
+        case "quit": root.requestQuit(); break;
+        case "maximize": root.toggleMaximize(); break;
+        case "chat": root.chatVisible = !root.chatVisible; break;
+        case "terminal": root.toggleTerminal(); break;
+        case "projectSearch": root.toggleProjectSearch(); break;
+        case "problems": root.toggleProblems(); break;
+        case "runPanel": root.runVisible = !root.runVisible; break;
+        case "runFile": root.runFile(); break;
+        case "runTests": root.runTests(); break;
+        case "lint": root.lintFile(); break;
+        case "format": root.formatFile(); break;
+        case "runNodeFile": root.runNodeFile(); break;
+        case "stopRun": root.stopRun(); break;
+        case "settings": settingsDialog.open(); break;
+        case "aiClear": chatIsland.clearChat(); break;
+        case "aiThreads": threadsSheet.open(); break;
+        case "aiWrites": writesSheet.open(); break;
         }
     }
 
@@ -422,6 +460,16 @@ ApplicationWindow {
     // функцией — чтобы открыть его из смоук-теста (CHUI_DEBUG_SESSION).
     function openSessionInfo() {
         sessionSheet.open()
+    }
+
+    // Хуки скриншот-тестов (main.cpp): окна «Разговоры» и «Правки хода» —
+    // в offscreen пункт гамбургер-меню не нажать, а вёрстку списков надо видеть.
+    function openThreadsSheet() {
+        threadsSheet.open()
+    }
+
+    function openTurnWritesSheet() {
+        writesSheet.open()
     }
 
     // Хук для скриншот-тестов (main.cpp, CHUI_DEBUG_SEARCH): открыть панель
@@ -562,6 +610,20 @@ ApplicationWindow {
     // на счёте провайдера. Остаток спрашивается при открытии окна.
     SessionInfoSheet {
         id: sessionSheet
+        chat: ChatController
+    }
+
+    // Разговоры с агентом: список тредов, переключение и удаление. Разговор —
+    // файл в каталоге истории (ai/ChatThreads), а не память контроллера.
+    ChatThreadsSheet {
+        id: threadsSheet
+        chat: ChatController
+    }
+
+    // Ревизия правок последнего хода: что тронул агент, дифф против снимка
+    // FileHistory и «вернуть весь ход» — по одному файлу, в обратном порядке.
+    TurnWritesSheet {
+        id: writesSheet
         chat: ChatController
     }
 

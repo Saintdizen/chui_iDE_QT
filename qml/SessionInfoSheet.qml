@@ -66,8 +66,13 @@ AppDialog {
                                                                      : qsTr("не открыт") },
             { label: qsTr("Токены хода"), value: c.turnUsageText.length > 0
                                                ? c.turnUsageText
-                                               : qsTr("хода ещё не было") }
-        ]
+                                               : qsTr("хода ещё не было") },
+                    // Итог по всему разговору, а не по ходу: считается по строкам ленты,
+                    // поэтому виден и после переключения треда (см. ai/ChatThreads).
+                    { label: qsTr("Токены треда"), value: c.threadUsageText.length > 0
+                                                          ? c.threadUsageText
+                                                          : qsTr("разговор пуст") }
+                ]
     }
 
     ColumnLayout {

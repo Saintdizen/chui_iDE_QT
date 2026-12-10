@@ -308,4 +308,55 @@ QString restore(const QString &root, const QString &relativePath, const QString 
     return {};
 }
 
+QString preview(const QString &root, const QString &relativePath, const QString &snapshotId,
+                bool *absent, QString *error)
+{
+    if (absent)
+        *absent = false;
+    const QString cleanRoot = ProjectPath::canonical(QDir(root).absolutePath());
+    const QString path = ProjectPath::canonical(QDir(cleanRoot).absoluteFilePath(relativePath));
+    if (!ProjectPath::insideCanonical(cleanRoot, path)) {
+        if (error)
+            *error = QStringLiteral("путь вне проекта: %1").arg(relativePath);
+        return {};
+    }
+
+    QByteArray raw;
+    const QString snap = snapPath(cleanRoot, relativePath);
+    if (!QFile::exists(snap)) {
+        if (error) {
+            *error = QStringLiteral("снимка %1 нет: файл не правился агентом").arg(relativePath);
+        }
+        return {};
+    }
+    if (!readAll(snap, &raw)) {
+        if (error)
+            *error = QStringLiteral("снимок %1 не читается").arg(relativePath);
+        return {};
+    }
+
+    Snapshot snapshot;
+    QString decodeError;
+    if (!decode(raw, &snapshot, &decodeError)) {
+        if (error)
+            *error = decodeError;
+        return {};
+    }
+    // Снимок один на файл: если id не совпал, сравнение показало бы чужую
+    // версию — честнее сказать, что сравнивать не с чем.
+    if (snapshot.id != snapshotId) {
+        if (error) {
+            *error = QStringLiteral("%1 правился ещё раз после этого вызова: снимок "
+                                    "перезаписан, диффа против него нет")
+                         .arg(relativePath);
+        }
+        return {};
+    }
+    if (absent)
+        *absent = snapshot.absent;
+    if (snapshot.absent)
+        return {};
+    return QString::fromUtf8(snapshot.bytes);
+}
+
 } // namespace FileHistory

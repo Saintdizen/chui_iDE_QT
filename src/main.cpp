@@ -15,6 +15,7 @@
 #include "ai/AiSettings.h"
 #include "ai/ChatController.h"
 #include "app/ApplicationController.h"
+#include "app/Notifier.h"
 #include "app/SystemIcons.h"
 
 #include <cstdio>
@@ -69,16 +70,16 @@ int main(int argc, char *argv[])
 
     ApplicationController controller;
 
-    const QFileInfo startInfo((argc > 1) ? QString::fromLocal8Bit(argv[1])
-                                         : QDir::currentPath());
-    const QString projectPath = startInfo.isFile() ? startInfo.absolutePath()
-                                                   : startInfo.absoluteFilePath();
+    const QFileInfo startInfo((argc > 1) ? QString::fromLocal8Bit(argv[1]) : QDir::currentPath());
+    const QString projectPath =
+        startInfo.isFile() ? startInfo.absolutePath() : startInfo.absoluteFilePath();
     controller.setProjectPath(projectPath);
 
     // Смоук настроек: чтобы тестовые ключ/база не перетёрли боевой
     // ~/.config/Saintdizen/chui_iDE/ai.ini, пишем в отдельный файл.
     // Ставим до engine.load: ChatController читает путь при создании.
-    if (qEnvironmentVariableIsSet("CHUI_DEBUG_AI_APPLY") && !qEnvironmentVariableIsSet("CHUI_AI_INI"))
+    if (qEnvironmentVariableIsSet("CHUI_DEBUG_AI_APPLY") &&
+        !qEnvironmentVariableIsSet("CHUI_AI_INI"))
         qputenv("CHUI_AI_INI", "/tmp/chui_ide_debug/ai.ini");
 
     QQmlApplicationEngine engine;
@@ -88,8 +89,7 @@ int main(int argc, char *argv[])
     // Так qmllint разрешает тип (контекстное свойство для него — «неквалифици-
     // рованный доступ» на каждом использовании), а экземпляр остаётся один:
     // QML-синглтон создал бы второй, со своей моделью дерева и своими вкладками.
-    engine.setInitialProperties(
-        { { QStringLiteral("controller"), QVariant::fromValue(&controller) } });
+    engine.setInitialProperties({{QStringLiteral("controller"), QVariant::fromValue(&controller)}});
 
     // Значки кнопок окна — из темы иконок системы (image://themeicon/…).
     SystemIcons::install(&engine);
@@ -104,8 +104,8 @@ int main(int argc, char *argv[])
             window->setColor(Qt::transparent);
         }
     };
-    QObject::connect(&engine, &QQmlApplicationEngine::objectCreated,
-                     &app, setupWindow, Qt::QueuedConnection);
+    QObject::connect(&engine, &QQmlApplicationEngine::objectCreated, &app, setupWindow,
+                     Qt::QueuedConnection);
 
     engine.loadFromModule(QStringLiteral("ChuiIde"), QStringLiteral("Main"));
 
@@ -117,7 +117,7 @@ int main(int argc, char *argv[])
     // читает ту же модель, что и панель «Проблемы». Синглтон создан при
     // загрузке QML (ChatPanel), тут только пробрасываются оба.
     if (auto *chat = engine.singletonInstance<ChatController *>(QStringLiteral("ChuiIde"),
-                                                              QStringLiteral("ChatController"))) {
+                                                                QStringLiteral("ChatController"))) {
         chat->setLsp(controller.lsp());
         chat->setDiagnostics(controller.diagnostics());
         // Что сервер говорит о модели сам (глубина, окно, модальности) — до
@@ -134,6 +134,23 @@ int main(int argc, char *argv[])
                                      setupWindow(window);
                              });
     }
+
+    // Уведомления о ходе агента: тихий сигнал, когда окно не в фокусе, клик по
+    // уведомлению поднимает окно. Выключатель — в настройках AI (раздел AI),
+    // правило «когда звонить» — в Notifier::attach.
+    Notifier notifier;
+    if (auto *root = engine.rootObjects().constFirst()) {
+        if (auto *window = qobject_cast<QQuickWindow *>(root))
+            QObject::connect(&notifier, &Notifier::clicked, window, [window] {
+                if (window->visibility() == QWindow::Minimized)
+                    window->showNormal();
+                window->raise();
+                window->requestActivate();
+            });
+    }
+    if (auto *chat = engine.singletonInstance<ChatController *>(QStringLiteral("ChuiIde"),
+                                                                QStringLiteral("ChatController")))
+        notifier.attach(chat);
 
     if (startInfo.isFile())
         controller.openPath(startInfo.absoluteFilePath());
@@ -473,6 +490,28 @@ int main(int argc, char *argv[])
                 return;
             }
             qWarning("AI settings: root hook openAiSettings() not found");
+        });
+    }
+
+    // CHUI_DEBUG_AI_THREADS=1 / CHUI_DEBUG_AI_WRITES=1 — окна «Разговоры» и
+    // «Правки хода» перед снимком: в offscreen пункт гамбургер-меню не нажать,
+    // а вёрстку списков надо видеть глазами. Хуки — в Main.qml.
+    for (const auto &hook : {std::pair{"CHUI_DEBUG_AI_THREADS", "openThreadsSheet"},
+                             std::pair{"CHUI_DEBUG_AI_WRITES", "openTurnWritesSheet"}}) {
+        if (!qEnvironmentVariableIsSet(hook.first))
+            continue;
+        const QString name = QLatin1String(hook.second);
+        QTimer::singleShot(700, &app, [&engine, name]() {
+            // Сигнатура QML-метода без аргументов — «имя()».
+            const QByteArray signature = name.toUtf8() + "()";
+            for (QObject *root : engine.rootObjects()) {
+                if (root->metaObject()->indexOfMethod(signature.constData()) < 0)
+                    continue;
+                if (!QMetaObject::invokeMethod(root, name.toUtf8().constData()))
+                    qWarning("%s: invoke failed", qUtf8Printable(name));
+                return;
+            }
+            qWarning("%s: root hook not found", qUtf8Printable(name));
         });
     }
 

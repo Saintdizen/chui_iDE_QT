@@ -22,6 +22,10 @@ Item {
     // Тумблер трогали руками. Нетронутый не сохраняется: иначе «Сохранить»
     // затирало бы флаг, выставленный по ответу /models.
     property bool draftVisionTouched: false
+    // Системные уведомления о ходе агента — такая же настройка, как остальные:
+    // черновик уходит в ChatController (а тот — в ai.ini) по «Сохранить».
+    property bool draftNotify: true
+    property bool draftNotifyTouched: false
 
     // Список моделей меняется: живой /models отдаёт deepseek-flash и
     // deepseek-v4-pro — эти два запасных, настоящие
@@ -49,7 +53,7 @@ Item {
     // Признак режима тот же, что у reasoner, — проверка из C++.
     function reasoningCandidate() {
         const all = ChatController.availableModels.length > 0
-                    ? ChatController.availableModels : modelPresets;
+              ? ChatController.availableModels : modelPresets;
         for (let i = 0; i < all.length; ++i) {
             if (ChatController.isReasoningModel(String(all[i])))
                 return all[i];
@@ -78,6 +82,8 @@ Item {
         draftTemperature = ChatController.temperature;
         draftVision = ChatController.vision;
         draftVisionTouched = false;
+        draftNotify = ChatController.notify;
+        draftNotifyTouched = false;
         ChatController.setSettingsNote("");
 
         // Список моделей ещё не знаем — спрашиваем /models, чтобы не показывать
@@ -95,6 +101,9 @@ Item {
         // Нетронутый тумблер не переписываем — см. draftVisionTouched.
         if (draftVisionTouched)
             ChatController.vision = draftVision;
+        // Уведомления не переписываем, если тумблер не трогали.
+        if (draftNotifyTouched)
+            ChatController.notify = draftNotify;
     }
 
     // Раздел длиннее окна: поля прокручиваются, как в листе, только с полосой.
@@ -207,7 +216,7 @@ Item {
                     color: Theme.surface
                     border.width: 1
                     border.color: modelBox.activeFocus ? Theme.accent
-                                : modelBox.hovered ? Theme.borderHover : Theme.border
+                                                       : modelBox.hovered ? Theme.borderHover : Theme.border
                 }
 
                 contentItem: TextInput {
@@ -373,8 +382,8 @@ Item {
                         Layout.fillWidth: true
                         text: {
                             const state = page.draftVision
-                                        ? "Картинки из композера уходят в запрос отдельными частями vision."
-                                        : "Картинки из композера в запрос не уходят — модель без vision ответит 400.";
+                                  ? "Картинки из композера уходят в запрос отдельными частями vision."
+                                  : "Картинки из композера в запрос не уходят — модель без vision ответит 400.";
                             // Флаг мог прийти из /models: сервер сам сообщил возможности
                             // модели. Ручное переключение его перекрывает.
                             if (ChatController.visionAuto
@@ -394,6 +403,44 @@ Item {
                     onToggled: {
                         page.draftVision = checked;
                         page.draftVisionTouched = true;
+                    }
+                }
+            }
+
+            // —— Уведомления ОС ——
+            // Конец хода и вопрос ask_user — тихий системный сигнал, только
+            // когда окно не в фокусе; клик по нему поднимает окно. Выключатель
+            // здесь, чтобы не звонило на каждый ход (TASKS.md).
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 2
+
+                    Label {
+                        text: "Уведомлять о конце хода"
+                        color: Theme.text
+                        font.pixelSize: 12
+                    }
+
+                    Label {
+                        Layout.fillWidth: true
+                        text: "Сигнал приходит, только когда окно не в фокусе: конец хода "
+                              + "или вопрос агента ask_user. Клик по уведомлению поднимает окно."
+                        color: Theme.textTertiary
+                        font.pixelSize: 10
+                        wrapMode: Text.Wrap
+                    }
+                }
+
+                CheckBox {
+                    text: page.draftNotify ? "включено" : "выключено"
+                    checked: page.draftNotify
+                    onToggled: {
+                        page.draftNotify = checked;
+                        page.draftNotifyTouched = true;
                     }
                 }
             }
@@ -627,11 +674,140 @@ Item {
                 }
             }
 
+            // —— Пресеты хода ——
+            // Набор mode|access|model|effort|density (TASKS.md): в композере
+            // вместо четырёх пилюль — одна, она переключает набор целиком.
+            // Режим и доступ, как и плотность, сохраняются сразу; модель и
+            // уровень — по «Сохранить» вместе с остальными полями.
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                ColumnLayout {
+                    spacing: 2
+                    Label {
+                        text: "Режим и доступ"
+                        color: Theme.textTertiary
+                        font.pixelSize: 11
+                    }
+                    Label {
+                        text: "доступ работает только в режиме «Агент»"
+                        color: Theme.textTertiary
+                        font.pixelSize: 10
+                    }
+                }
+
+                Item { Layout.fillWidth: true }
+
+                RowLayout {
+                    spacing: 5
+                    Pill {
+                        options: [
+                            { key: "ask", title: "Вопрос" },
+                            { key: "agent", title: "Агент" },
+                            { key: "plan", title: "План" }
+                        ]
+                        currentKey: ChatController.mode
+                        onPicked: function (key) { ChatController.mode = key; }
+                    }
+                    Pill {
+                        options: [
+                            { key: "ask", title: "Спрашивать" },
+                            { key: "full", title: "Полный доступ" }
+                        ]
+                        currentKey: ChatController.access
+                        onPicked: function (key) { ChatController.access = key; }
+                    }
+                }
+            }
+
+            Label {
+                Layout.fillWidth: true
+                text: "Текущий набор: " + (ChatController.preset.length > 0
+                                           ? ChatController.preset + " · " : "")
+                      + ChatController.mode + " · " + ChatController.access + " · "
+                      + ChatController.modelName + " · " + ChatController.effort + " · "
+                      + ChatController.density
+                color: Theme.textTertiary
+                font.pixelSize: 10
+                wrapMode: Text.Wrap
+            }
+
+            // Сохранённые наборы: первый пункт presetOptions — «свой набор»,
+            // это не пресет, поэтому строка скрыта (в Layout невидимая строка
+            // места не занимает).
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 2
+
+                Repeater {
+                    model: ChatController.presetOptions
+
+                    delegate: RowLayout {
+                        id: presetRow
+                        required property var modelData
+                        required property int index
+
+                        visible: presetRow.index > 0
+                        Layout.fillWidth: true
+                        spacing: 8
+
+                        Label {
+                            text: String(presetRow.modelData.title)
+                            color: ChatController.preset === String(presetRow.modelData.key)
+                                   ? Theme.accent : Theme.text
+                            font.pixelSize: 12
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            text: String(presetRow.modelData.hint)
+                            color: Theme.textTertiary
+                            font.pixelSize: 10
+                            elide: Text.ElideRight
+                        }
+                        AppButton {
+                            text: "Применить"
+                            enabled: ChatController.preset !== String(presetRow.modelData.key)
+                            onClicked: ChatController.preset = String(presetRow.modelData.key)
+                        }
+                        AppButton {
+                            text: "Удалить"
+                            onClicked: ChatController.removePreset(String(presetRow.modelData.key))
+                        }
+                    }
+                }
+            }
+
+            // Сохранить текущий набор под именем. Перезапись по имени: пресет
+            // должен обновляться, а не копиться одинаковыми пунктами в меню.
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                AppTextField {
+                    id: presetName
+                    Layout.fillWidth: true
+                    placeholderText: "имя набора"
+                }
+
+                AppButton {
+                    text: "Сохранить набор"
+                    enabled: presetName.text.trim().length > 0
+                    onClicked: {
+                        ChatController.savePreset(presetName.text);
+                        presetName.text = "";
+                    }
+                }
+            }
+
             // —— Проверка связи и результат ——
             RowLayout {
                 Layout.fillWidth: true
                 Layout.topMargin: 4
                 spacing: 8
+
+                // Пресеты хода живут выше (перед проверкой связи), сюда их
+                // кнопки не относятся: здесь только проверка и заметка.
 
                 AppButton {
                     text: "Проверить"

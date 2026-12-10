@@ -4,6 +4,9 @@
 add_executable(chui_tests
     chui_tests.cpp
     ${CMAKE_SOURCE_DIR}/src/app/ClipboardHelper.cpp
+    # Уведомления о ходе агента: правила «когда звонить» проверяются тестом,
+    # показ подменяется — трей и D-Bus в тесте не нужны.
+    ${CMAKE_SOURCE_DIR}/src/app/Notifier.cpp
     # Контроллер чата целиком: ask_user (карточка вопроса, ответ, таймаут)
     # проверяется на подменённом транспорте, без сети и без QML.
     ${CMAKE_SOURCE_DIR}/src/ai/ChatController.cpp
@@ -20,6 +23,10 @@ add_executable(chui_tests
     # Снимки прежней версии файла перед правкой (кнопка «вернуть как было»):
     # каталог истории подменяется CHUI_HISTORY_DIR — тесты не пишут в боевой.
     ${CMAKE_SOURCE_DIR}/src/ai/FileHistory.cpp
+    # Правила проекта (AGENTS.md) и файлы разговоров — тем же путём, что в
+    # приложении: проверяются без окна и без сети.
+    ${CMAKE_SOURCE_DIR}/src/ai/ProjectRules.cpp
+    ${CMAKE_SOURCE_DIR}/src/ai/ChatThreads.cpp
     ${CMAKE_SOURCE_DIR}/src/ai/ProjectIndex.cpp
     # Панель поиска по проекту: обёртка над индексом проверяется без QML —
     # роли строк, путь для перехода, победа последнего запроса.
@@ -98,6 +105,8 @@ target_link_libraries(chui_tests PRIVATE
     Qt6::Gui
     Qt6::Qml
     Qt6::Test
+    # Notifier: иконка трея и balloon-уведомление (запасной путь без D-Bus).
+    Qt6::Widgets
     # ChatController: HTTP к /chat/completions и пул агента для инструментов.
     Qt6::Network
     Qt6::Concurrent
@@ -151,6 +160,10 @@ set(CHUI_TEST_QML_FILES
     # Редактор кода: ширина таба и шаг отступа меряются у настоящего TextEdit
     # (TestCodeEditor) — ошибиться в них иначе видно только глазами.
     ${CMAKE_SOURCE_DIR}/qml/CodeEditorView.qml
+    # Выпадающее меню окна: строки рисует MenuList (TestMenuList) — он же
+    # второй уровень, подменю раздела. Угол подменю — общий Chevron.
+    ${CMAKE_SOURCE_DIR}/qml/Chevron.qml
+    ${CMAKE_SOURCE_DIR}/qml/MenuList.qml
 )
 foreach(_chui_qml IN LISTS CHUI_TEST_QML_FILES)
     get_filename_component(_chui_qml_name ${_chui_qml} NAME)

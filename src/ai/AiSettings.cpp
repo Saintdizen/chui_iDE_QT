@@ -75,6 +75,31 @@ AiSettings AiSettings::load()
     // Прежняя модель до включения размышлений: без неё «снял уровень» уводит
     // в первый не-reasoning id списка (см. setReasoning).
     settings.prevModel = ini.value(QStringLiteral("prevModel")).toString();
+    // Ключа notify в старых файлах нет — тогда уведомления включены: молчащий
+    // по умолчанию сигнал никто бы и не нашёл в настройках.
+    if (ini.contains(QStringLiteral("notify")))
+        settings.notify = ini.value(QStringLiteral("notify")).toBool();
+    // Пресеты хода — массив внутри той же группы: QSettings сам пишет индексы,
+    // а строка «mode|access|model|…» разбиралась бы вручную и ломалась бы на
+    // имени модели с чертой.
+    const int presetCount = ini.beginReadArray(QStringLiteral("presets"));
+    for (int i = 0; i < presetCount; ++i) {
+        ini.setArrayIndex(i);
+        Preset item;
+        item.name = ini.value(QStringLiteral("name")).toString().trimmed();
+        if (item.name.isEmpty())
+            continue;
+        item.mode = normalizeMode(ini.value(QStringLiteral("mode")).toString());
+        item.access = normalizeAccess(ini.value(QStringLiteral("access")).toString());
+        item.model = ini.value(QStringLiteral("model")).toString();
+        item.effort = normalizeEffort(ini.value(QStringLiteral("effort")).toString());
+        item.density = normalizeDensity(ini.value(QStringLiteral("density")).toString());
+        settings.presets.append(item);
+    }
+    ini.endArray();
+    // Имя выбранного пресета: если такого больше нет, набор считается своим.
+    const QString active = ini.value(QStringLiteral("preset")).toString();
+    settings.preset = settings.presetByName(active) ? active : QString();
     ini.endGroup();
 
     while (settings.baseUrl.endsWith(QLatin1Char('/')))
@@ -110,6 +135,22 @@ void AiSettings::save() const
     ini.setValue(QStringLiteral("vision"), vision);
     ini.setValue(QStringLiteral("visionManual"), visionManual);
     ini.setValue(QStringLiteral("prevModel"), prevModel);
+    ini.setValue(QStringLiteral("notify"), notify);
+    ini.remove(QStringLiteral("presets"));
+    if (!presets.isEmpty()) {
+        ini.beginWriteArray(QStringLiteral("presets"), int(presets.size()));
+        for (int i = 0; i < presets.size(); ++i) {
+            ini.setArrayIndex(i);
+            ini.setValue(QStringLiteral("name"), presets.at(i).name);
+            ini.setValue(QStringLiteral("mode"), normalizeMode(presets.at(i).mode));
+            ini.setValue(QStringLiteral("access"), normalizeAccess(presets.at(i).access));
+            ini.setValue(QStringLiteral("model"), presets.at(i).model);
+            ini.setValue(QStringLiteral("effort"), normalizeEffort(presets.at(i).effort));
+            ini.setValue(QStringLiteral("density"), normalizeDensity(presets.at(i).density));
+        }
+        ini.endArray();
+    }
+    ini.setValue(QStringLiteral("preset"), preset);
     ini.endGroup();
     ini.sync();
 
@@ -330,4 +371,28 @@ int AiSettings::effortTokensFor(const QString &effort)
 int AiSettings::effortTokens() const
 {
     return effortTokensFor(normalizeEffort(effort));
+}
+
+// Подпись пресета для меню и настроек: коды через «·». Человеческие названия
+// (modeOptions, densityOptions) живут в QML — их дублировать здесь незачем.
+QString AiSettings::Preset::summary() const
+{
+    QStringList parts{normalizeMode(mode), normalizeAccess(access)};
+    if (!model.isEmpty())
+        parts.append(model);
+    parts.append(normalizeEffort(effort));
+    parts.append(normalizeDensity(density));
+    return parts.join(QStringLiteral(" · "));
+}
+
+const AiSettings::Preset *AiSettings::presetByName(const QString &name) const
+{
+    const QString trimmed = name.trimmed();
+    if (trimmed.isEmpty())
+        return nullptr;
+    for (const Preset &item : presets) {
+        if (item.name.compare(trimmed, Qt::CaseInsensitive) == 0)
+            return &item;
+    }
+    return nullptr;
 }

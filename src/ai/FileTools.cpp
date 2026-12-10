@@ -683,6 +683,8 @@ QString applySplices(QString *text, QVector<Splice> splices)
 // Диф правки для модели и для карточки: один блок «- было / + стало». Считается
 // по общему префиксу и суффиксу (как changedLineRange): правка адресована,
 // значит изменено одно место, а полный юникс-диф пересказывал бы весь файл.
+} // namespace
+
 QString changedDiff(const QString &before, const QString &after)
 {
     const int limit = qMin(before.size(), after.size());
@@ -691,14 +693,11 @@ QString changedDiff(const QString &before, const QString &after)
         ++prefix;
     int suffix = 0;
     while (suffix < limit - prefix &&
-           before.at(before.size() - 1 - suffix) ==
-               after.at(after.size() - 1 - suffix)) {
+           before.at(before.size() - 1 - suffix) == after.at(after.size() - 1 - suffix)) {
         ++suffix;
     }
     auto lineStartOf = [](const QString &text, int offset) {
-        return offset <= 0
-                   ? 0
-                   : text.lastIndexOf(QLatin1Char('\n'), offset - 1) + 1;
+        return offset <= 0 ? 0 : text.lastIndexOf(QLatin1Char('\n'), offset - 1) + 1;
     };
     auto region = [&lineStartOf](const QString &text, int start, int end) {
         const int first = lineStartOf(text, start);
@@ -711,9 +710,7 @@ QString changedDiff(const QString &before, const QString &after)
     const QString added = region(after, prefix, after.size() - suffix);
     if (removed.isEmpty() && added.isEmpty())
         return QString();
-    const int line = int(after.left(lineStartOf(after, prefix))
-                             .count(QLatin1Char('\n'))) +
-                     1;
+    const int line = int(after.left(lineStartOf(after, prefix)).count(QLatin1Char('\n'))) + 1;
 
     QStringList out;
     out.append(QStringLiteral("@@ строки %1").arg(line));
@@ -723,8 +720,7 @@ QString changedDiff(const QString &before, const QString &after)
             lines.removeLast();
         for (int i = 0; i < lines.size(); ++i) {
             if (i >= kDiffLines) {
-                out.append(QStringLiteral("… ещё %1")
-                               .arg(lines.size() - kDiffLines));
+                out.append(QStringLiteral("… ещё %1").arg(lines.size() - kDiffLines));
                 return;
             }
             QString text = lines.at(i);
@@ -737,6 +733,8 @@ QString changedDiff(const QString &before, const QString &after)
     appendBlock(QLatin1Char('+'), added);
     return out.join(QLatin1Char('\n'));
 }
+
+namespace {
 
 Result failure(const QString &output)
 {

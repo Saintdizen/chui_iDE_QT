@@ -59,6 +59,49 @@ Island {
     property var suggestItems: []
     // Разовая подсказка композера: «не больше 8 файлов», «файл великоват»…
     property string composerNotice: ""
+    // Правка своего вопроса: строка ленты, которую правим (−1 — обычный ввод).
+    // Состояние панели, а не делегата: делегаты переиспользуются (reuseItems),
+    // и локальный флаг переехал бы на соседнее сообщение.
+    property int editRow: -1
+
+    // Правка вопроса начинается с его текста в поле ввода: отправка заменит
+    // строку в ленте и перезапустит ход с неё (ChatController::sendRequest,
+    // ключ rewindRow), а не добавит вторую пару «вопрос-ответ».
+    function beginEditQuestion(row) {
+        const text = ChatController.questionText(row)
+        if (text.length === 0)
+            return
+        editRow = row
+        input.text = text
+        input.cursorPosition = input.text.length
+        suggestOpen = false
+        input.forceActiveFocus()
+    }
+
+    function cancelEdit() {
+        editRow = -1
+        input.text = ""
+        suggestOpen = false
+    }
+
+    // Отложенный вопрос (набран в занятом ходе): строка композера, а не статус —
+    // статус занят ходом («edit_file · 1200 ток.»), а без строки набранный текст
+    // исчезал бы молча. Саму отправку делает ChatController::flushQueued.
+    readonly property string queuedHint: {
+        const text = String(ChatController.queuedText).replace(/\s+/g, " ").trim();
+        if (text.length === 0)
+            return "";
+        const short = text.length > 42 ? text.substring(0, 41) + "…" : text;
+        return "ждёт конца хода: «" + short + "»";
+    }
+
+    // Жёлтым — только то, что мешает отправке (настройки, vision): ожидание
+    // очереди — пояснение, а не тревога.
+    readonly property bool composerHintWarning: {
+        if (composerNotice.length > 0 || queuedHint.length > 0)
+            return false;
+        return !ChatController.configured || (hasImageAttachment && !ChatController.vision);
+    }
 
     // Есть ли среди вложений картинка: от этого зависит предупреждение
     // «модель не понимает изображения» — такие вложения в запрос не уходят.
@@ -76,6 +119,8 @@ Island {
     readonly property string composerHint: {
         if (composerNotice.length > 0)
             return composerNotice;
+        if (queuedHint.length > 0)
+            return queuedHint;
         if (!ChatController.configured)
             return "ключ не задан";
         if (hasImageAttachment && !ChatController.vision)
@@ -144,9 +189,9 @@ Island {
         // width/height/tokens нужны ChatImages: по ним считается бюджет хода
         // и не приходится ещё раз читать файл ради двух чисел.
         next.push({ name: info.name, path: info.path, type: info.type,
-                    previewUrl: info.previewUrl, sizeBytes: info.sizeBytes,
-                    width: info.width || 0, height: info.height || 0,
-                    tokens: info.tokens || 0 });
+                      previewUrl: info.previewUrl, sizeBytes: info.sizeBytes,
+                      width: info.width || 0, height: info.height || 0,
+                      tokens: info.tokens || 0 });
         attachments = next;
         return true;
     }
@@ -266,7 +311,7 @@ Island {
         if (match[2] === "/" && match.index !== 0)
             return null;
         return { trigger: match[2], query: match[3],
-                 start: match.index + match[1].length, end: pos };
+            start: match.index + match[1].length, end: pos };
     }
 
     function refreshSuggestions() {
@@ -312,8 +357,8 @@ Island {
             const files = controller.fileTree.listFiles(query, 8);
             for (let i = 0; i < files.length; ++i) {
                 items.push({ path: files[i].path, relPath: files[i].relPath,
-                             name: files[i].name, title: files[i].name,
-                             hint: files[i].relPath });
+                               name: files[i].name, title: files[i].name,
+                               hint: files[i].relPath });
             }
         }
         suggestItems = items;
@@ -334,7 +379,7 @@ Island {
             addMention(item);
         }
         input.text = input.text.substring(0, token.start) + insert
-                     + input.text.substring(token.end);
+                + input.text.substring(token.end);
         input.cursorPosition = token.start + insert.length;
         suggestOpen = false;
         input.forceActiveFocus();
@@ -364,7 +409,12 @@ Island {
             if (selection && selection.path)
                 payload.editor = selection;
         }
+        // Правка вопроса: та же отправка, но с точкой отката — контроллер
+        // снимет хвост ленты и заменит текст вопроса, а не добавит новый.
+        if (panel.editRow >= 0)
+            payload.rewindRow = panel.editRow;
         ChatController.sendRequest(payload);
+        panel.editRow = -1;
 
         input.text = "";
         attachments = [];
@@ -826,13 +876,13 @@ Island {
                     // «Плотная» прячет удачные вызовы инструментов: остаются
                     // ошибки и сам ответ. Ошибки не прячем никогда.
                     readonly property bool folded: (isTool && panel.density === "compact" && toolOk)
-                                                   // В «Плотной» прячем и цену шага:
-                                                   // остаются ошибки и сам ответ.
+                    // В «Плотной» прячем и цену шага:
+                    // остаются ошибки и сам ответ.
                                                    || (isUsage && panel.density === "compact")
                     // Гибридная вёрстка: пузырь — только у реплики пользователя,
                     // ответ агента — плоское полотно во всю ширину ленты.
                     readonly property bool plain: !mine && !notice && !isError && !isPrompt
-                                                   && !isUsage
+                                                  && !isUsage
                     readonly property bool showThinking: thinking.length > 0
                                                          && panel.density !== "compact"
 
@@ -841,7 +891,7 @@ Island {
                     // добавляем в начале новой «смысловой» реплики — итого 16
                     // между вопросом и ответом, но 12 внутри одной реплики.
                     readonly property int topGap: index === 0 ? 0
-                                                 : (mine || notice || isError || isPrompt) ? 4 : 0
+                                                              : (mine || notice || isError || isPrompt) ? 4 : 0
                     height: visible ? topGap + bubble.height : 0
                     visible: !folded
 
@@ -929,6 +979,53 @@ Island {
                             rightPadding: 0
                             spacing: 6
 
+                            // Правка своего вопроса и «ещё раз»: строка вопроса —
+                            // точка отката хода, поэтому кнопки есть у любого
+                            // вопроса (TASKS.md: «ещё раз» не должен плодить
+                            // вторую пару «вопрос-ответ» в ленте).
+                            Row {
+                                id: questionActions
+                                visible: messageRow.mine
+                                height: visible ? implicitHeight : 0
+                                spacing: 10
+
+                                Label {
+                                    objectName: "questionEdit"
+                                    text: "править"
+                                    color: editQuestionMouse.containsMouse ? Theme.accent
+                                                                           : Theme.textTertiary
+                                    font.family: Theme.uiFont
+                                    font.pixelSize: 10
+
+                                    MouseArea {
+                                        id: editQuestionMouse
+                                        anchors.fill: parent
+                                        anchors.margins: -3
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: panel.beginEditQuestion(messageRow.index)
+                                    }
+                                }
+
+                                Label {
+                                    objectName: "questionRetry"
+                                    text: "ещё раз"
+                                    color: retryQuestionMouse.containsMouse ? Theme.accent
+                                                                            : Theme.textTertiary
+                                    font.family: Theme.uiFont
+                                    font.pixelSize: 10
+
+                                    MouseArea {
+                                        id: retryQuestionMouse
+                                        anchors.fill: parent
+                                        anchors.margins: -3
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: ChatController.retryQuestion(messageRow.index)
+                                    }
+                                }
+                            }
+
                             // Размышления модели: свёрнутая полоска
                             // [▸] размышления · 4.2 с [показать], разворот —
                             // серый курсив 12 px. Состояние разворота живёт
@@ -973,7 +1070,7 @@ Island {
                                             Label {
                                                 text: messageRow.thinkingExpanded ? "▾" : "▸"
                                                 color: thinkingMouse.containsMouse ? Theme.accent
-                                                                                  : Theme.textTertiary
+                                                                                   : Theme.textTertiary
                                                 font.family: Theme.uiFont
                                                 font.pixelSize: 10
                                             }
@@ -981,7 +1078,7 @@ Island {
                                             Label {
                                                 text: "размышления"
                                                 color: thinkingMouse.containsMouse ? Theme.text
-                                                                                  : Theme.textSecondary
+                                                                                   : Theme.textSecondary
                                                 font.family: Theme.uiFont
                                                 font.pixelSize: Theme.chatMetaFontSize
                                             }
@@ -1000,7 +1097,7 @@ Island {
                                                 text: messageRow.thinkingExpanded ? "свернуть"
                                                                                   : "показать"
                                                 color: thinkingMouse.containsMouse ? Theme.accent
-                                                                                  : Theme.textTertiary
+                                                                                   : Theme.textTertiary
                                                 font.family: Theme.uiFont
                                                 font.pixelSize: Theme.chatMetaFontSize
                                             }
@@ -1121,7 +1218,7 @@ Island {
                                         visible: messageRow.toolUndo.length > 0
                                         text: "вернуть как было"
                                         color: undoMouse.containsMouse ? Theme.accent
-                                                                      : Theme.textTertiary
+                                                                       : Theme.textTertiary
                                         font.family: Theme.uiFont
                                         font.pixelSize: 10
 
@@ -1147,7 +1244,7 @@ Island {
                                         implicitHeight: 10
                                         expanded: messageRow.toolExpanded
                                         color: headerMouse.containsMouse ? Theme.accent
-                                                                        : Theme.textTertiary
+                                                                         : Theme.textTertiary
                                     }
                                 }
 
@@ -1236,9 +1333,9 @@ Island {
                                         // Заголовки расходятся по размеру: h1 > h2 > h3+,
                                         // но остаются не мельче основного текста чата.
                                         readonly property int fontSize: blockKind === "heading"
-                                            ? ([Theme.chatFontSize + 4, Theme.chatFontSize + 2,
-                                                Theme.chatFontSize][Math.min(level, 3) - 1])
-                                              : Theme.chatFontSize
+                                                                        ? ([Theme.chatFontSize + 4, Theme.chatFontSize + 2,
+                                                                            Theme.chatFontSize][Math.min(level, 3) - 1])
+                                                                        : Theme.chatFontSize
                                         readonly property color blockColor:
                                             blockKind === "quote" ? Theme.textSecondary
                                                                   : messageRow.isError ? Theme.textError
@@ -1255,9 +1352,9 @@ Island {
                                         readonly property int topPad:
                                             index === 0 ? 0
                                                         : blockKind === "heading" ? (level <= 2 ? 14 : 10)
-                                                                                   : (blockKind === "code" || blockKind === "quote"
-                                                                                      || blockKind === "table") ? 10
-                                                                                                                : blockKind === "item" ? 3 : 8
+                                                                                  : (blockKind === "code" || blockKind === "quote"
+                                                                                     || blockKind === "table") ? 10
+                                                                                                               : blockKind === "item" ? 3 : 8
 
                                         // Акцентная черта цитаты — фоном, не элементом:
                                         // Column не должна считать её отдельным блоком.
@@ -1584,10 +1681,10 @@ Island {
                 }
 
                 Label {
-                     width: parent.width
-                     text: ChatController.configured
-                           ? "Модель: " + ChatController.modelName
-                           : "Ключ не задан — откройте ⚙ в шапке чата"
+                    width: parent.width
+                    text: ChatController.configured
+                          ? "Модель: " + ChatController.modelName
+                          : "Ключ не задан — откройте ⚙ в шапке чата"
                     color: ChatController.configured ? Theme.textDim : Theme.warning
                     font.pixelSize: 11
                     wrapMode: Text.Wrap
@@ -1657,7 +1754,7 @@ Island {
                     Layout.fillWidth: true
                     spacing: 5
                     visible: panel.hasContextChip || panel.attachments.length > 0
-                             || panel.mentions.length > 0
+                             || panel.mentions.length > 0 || panel.editRow >= 0
 
                     // Активный файл — тоже участник контекста, поэтому живёт
                     // в общем ряду. Крестик выключает его для следующих
@@ -1670,7 +1767,14 @@ Island {
 
                     Repeater {
                         model: panel.attachments
+                        // required-свойства обязательны: ComposerChip — встроенный
+                        // компонент, а с pragma ComponentBehavior: Bound контекст
+                        // делегата ему не виден (modelData/index без объявления —
+                        // ReferenceError, и чип остаётся пустым крестиком).
                         delegate: ComposerChip {
+                            required property var modelData
+                            required property int index
+
                             label: modelData.name
                             previewUrl: modelData.previewUrl || ""
                             onRemoved: panel.removeAttachment(index)
@@ -1684,9 +1788,20 @@ Island {
                     Repeater {
                         model: panel.mentions
                         delegate: ComposerChip {
+                            required property var modelData
+                            required property int index
+
                             label: "@" + modelData.relPath
                             onRemoved: panel.removeMention(index)
                         }
+                    }
+
+                    // Правка вопроса: поле держит текст правимого вопроса, а не
+                    // новый. Крестик возвращает обычный ввод.
+                    ComposerChip {
+                        visible: panel.editRow >= 0
+                        label: "правка вопроса"
+                        onRemoved: panel.cancelEdit()
                     }
                 }
 
@@ -1698,7 +1813,7 @@ Island {
                     Layout.fillWidth: true
                     readonly property int lineHeight: Math.ceil(input.font.pixelSize * 1.45)
                     Layout.preferredHeight: Math.min(Math.max(input.contentHeight,
-                                                             lineHeight),
+                                                              lineHeight),
                                                      lineHeight * 10)
                     clip: true
                     ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
@@ -1732,7 +1847,7 @@ Island {
                             anchors.right: parent.right
                             anchors.top: parent.top
                             visible: input.text.length === 0
-                            text: "Спросите про код…  Enter — отправить, "
+                            text: "Спросите про код… Enter — отправить, "
                                   + "Shift+Enter — новая строка"
                             color: Theme.placeholderText
                             font.family: Theme.uiFont
@@ -1823,8 +1938,7 @@ Island {
                     visible: text.length > 0
                     text: panel.composerHint
                     elide: Text.ElideRight
-                    color: panel.composerNotice.length > 0 ? Theme.textTertiary
-                                                           : Theme.warning
+                    color: panel.composerHintWarning ? Theme.warning : Theme.textTertiary
                     font.family: Theme.uiFont
                     font.pixelSize: 11
                 }

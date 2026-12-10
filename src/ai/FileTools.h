@@ -183,6 +183,12 @@ QString testCommand(const QString &root, const QString &suite = QString(),
 // (Skeleton), Markdown и сборка без CHUI_WITH_TREE_SITTER — эвристика ниже.
 QString skeleton(const QString &path, const QString &text);
 
+// Дифф правки для модели, карточки замены и панели «правки хода»: один блок
+// «- было / + стало» по общему префиксу и суффиксу. Пустая строка — тексты
+// совпадают. Полный юникс-дифф пересказывал бы весь файл там, где изменилось
+// одно место.
+QString changedDiff(const QString &before, const QString &after);
+
 // Правки языкового сервера — общий путь для переименования и форматирования.
 // files — [{path, edits:[{line, character, endLine, endCharacter, newText}]}],
 // координаты LSP: строки и колонки с нуля, character — в единицах UTF-16.

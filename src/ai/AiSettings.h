@@ -5,21 +5,38 @@
 // репозитории: ключ доступа — секрет, поэтому файл пишется с правами 0600.
 // Окружение остаётся запасным путём: env важнее файла только если файл пуст.
 #include <QHash>
+#include <QList>
 #include <QString>
 #include <QStringList>
 
 struct AiSettings
 {
+    // Именованный набор хода (TASKS.md: «Пресеты хода»): одна пилюля композера
+    // переключает режим, доступ, модель, уровень и плотность сразу. Модель
+    // входит в набор — решено так: пресет «агент на глубокой модели» иначе
+    // пришлось бы собирать из двух мест, а именно это он и экономит.
+    struct Preset
+    {
+        QString name;
+        QString mode;
+        QString access;
+        QString model;
+        QString effort;
+        QString density;
+        // Готовая подпись для меню и настроек: «agent · full · deepseek-v4-pro · high».
+        QString summary() const;
+    };
+
     QString apiKey;
     QString baseUrl;
     QString model;
-    int maxTokens = 0;       // 0 — не отправлять, действует дефолт сервиса
-    double temperature = -1;  // <0 — не отправлять (размышляющая модель параметр игнорирует)
+    int maxTokens = 0; // 0 — не отправлять, действует дефолт сервиса
+    double temperature = -1; // <0 — не отправлять (размышляющая модель параметр игнорирует)
 
     // Пилюли композера. Канонические значения, всё прочее подменяется дефолтом.
-    QString mode = QStringLiteral("ask");     // ask | agent | plan
-    QString access = QStringLiteral("ask");   // ask | full
-    QString effort = QStringLiteral("auto");  // auto | low | medium | high
+    QString mode = QStringLiteral("ask");    // ask | agent | plan
+    QString access = QStringLiteral("ask");  // ask | full
+    QString effort = QStringLiteral("auto"); // auto | low | medium | high
     // Плотность ленты чата: compact | balanced | detailed. Живёт в модели,
     // а не в QML: от неё зависят и делегаты, и то, как раскрываются карточки.
     QString density = QStringLiteral("balanced");
@@ -30,10 +47,22 @@ struct AiSettings
     // главнее: visionManual = true — и сервер флаг больше не перекрывает.
     bool vision = false;
     bool visionManual = false;
+    // Системное уведомление о конце хода и о вопросе ask_user (тихий сигнал,
+    // когда окно не в фокусе). Включено по умолчанию: без этого о длинном ходе
+    // в другом окне не узнать вовсе (TASKS.md).
+    bool notify = true;
     // Модель, с которой человек включил размышления: «снял размышления» должен
     // вести туда, откуда пришёл, а не в первый не-reasoning id из списка
     // (раньше была именно эта потеря — с qwen2.5-coder:32b на deepseek-flash).
     QString prevModel;
+    // Пресеты хода и имя выбранного (пусто — набор собран руками). Живут
+    // в ai.ini рядом с остальными настройками: пресет — это не состояние
+    // хода, а привычка человека.
+    QList<Preset> presets;
+    QString preset;
+
+    // Пресет по имени (nullptr — нет такого).
+    const Preset *presetByName(const QString &name) const;
 
     static QString normalizeMode(const QString &value);
     static QString normalizeAccess(const QString &value);
