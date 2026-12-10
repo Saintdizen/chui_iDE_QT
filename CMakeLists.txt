@@ -229,6 +229,10 @@ qt_add_executable(chui_ide
     # Системное уведомление о конце хода и о вопросе ask_user (см. TASKS.md).
     src/app/Notifier.h
     src/app/Notifier.cpp
+    # «Глаза» без дисплея: обход сцены и проверка геометрии по objectName
+    # (CHUI_DEBUG_UI, см. README).
+    src/app/UiProbe.h
+    src/app/UiProbe.cpp
     src/document/CodeDocument.h
     src/document/CodeDocument.cpp
     src/document/DocumentModel.h

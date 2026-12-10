@@ -1843,6 +1843,15 @@ void ChatController::debugSeedFeed()
                   QStringLiteral("HTTP 401 · Unauthorized — проверьте ключ в настройках AI."));
 }
 
+// Отладочная карточка инструмента (CHUI_DEBUG_UI=chat-tools): шапка с длинной
+// сводкой и текст под ней — то, что живой web_fetch приносит с сети. Путь тот
+// же, что у шага агента (appendToolResult), поэтому и вёрстка та же.
+int ChatController::debugToolResult(const QString &name, const QString &output, int elapsedMs,
+                                    bool ok)
+{
+    return appendToolResult(name, output, elapsedMs, ok);
+}
+
 // Порядок ленты текстом: проверяется машинно, потому что глазами видно только
 // то, что попало в видимую область.
 QString ChatController::debugDumpFeed() const

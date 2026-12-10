@@ -6,17 +6,23 @@
 #ifdef CHUI_HAVE_QTTEST
 #include <QtTest/QTest>
 #endif
+#include <QDateTime>
 #include <QFile>
 #include <QFileInfo>
 #include <QFontDatabase>
 #include <QIcon>
+#include <QJsonArray>
+#include <QJsonObject>
 #include <QTimer>
 
 #include "ai/AiSettings.h"
 #include "ai/ChatController.h"
+#include "ai/ChatThreads.h"
+#include "ai/FileHistory.h"
 #include "app/ApplicationController.h"
 #include "app/Notifier.h"
 #include "app/SystemIcons.h"
+#include "app/UiProbe.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -81,6 +87,13 @@ int main(int argc, char *argv[])
     if (qEnvironmentVariableIsSet("CHUI_DEBUG_AI_APPLY") &&
         !qEnvironmentVariableIsSet("CHUI_AI_INI"))
         qputenv("CHUI_AI_INI", "/tmp/chui_ide_debug/ai.ini");
+
+    // Смоук вёрстки (CHUI_DEBUG_UI) пишет свои разговоры и снимки правок:
+    // боевая история не должна мешаться с проверкой, а проверка — с ней.
+    // Ставится до engine.load: ChatController читает каталог при создании.
+    if (qEnvironmentVariableIsSet("CHUI_DEBUG_UI")
+        && !qEnvironmentVariableIsSet("CHUI_HISTORY_DIR"))
+        qputenv("CHUI_HISTORY_DIR", "/tmp/chui_ide_debug/ui-history");
 
     QQmlApplicationEngine engine;
     // Контроллер уходит в QML начальным свойством корневого объекта, а не
@@ -512,6 +525,254 @@ int main(int argc, char *argv[])
                 return;
             }
             qWarning("%s: root hook not found", qUtf8Printable(name));
+        });
+    }
+
+    // CHUI_DEBUG_UI=<сценарий> — «глаза» без дисплея: смоук сам готовит данные,
+    // открывает окно/панель, ждёт раскладку и проверяет геометрию по objectName
+    // (app/UiProbe). Ловится то, что иначе видно только глазом: элемент не
+    // появился, получил нулевой размер, вылез за окно или за родителя, текст не
+    // влезает без elide и переноса, контент списка шире вьюпорта, кнопки
+    // наехали друг на друга. Сценарии:
+    //   chat-edit    — кнопки «править»/«ещё раз» под вопросом, чип правки;
+    //   chat-tools   — карточка web_fetch: шапка со сводкой длинного адреса,
+    //                  текст под ней и пометка об обрезке;
+    //   chat-writes  — окно «Правки хода»: колонка файлов, дифф, длинный путь;
+    //   chat-threads — окно «Разговоры»: заголовок, дата, токены, кнопки;
+    //   chat         — все четыре подряд.
+    // CHUI_DEBUG_UI_NAMES="a,b" — свой список имён вместо сценарного.
+    const QString debugUi = qEnvironmentVariable("CHUI_DEBUG_UI");
+    if (!debugUi.isEmpty()) {
+        QTimer::singleShot(900, &app, [&engine, &app, &controller, debugUi]() {
+            QObject *root = engine.rootObjects().value(0);
+            auto *win = qobject_cast<QQuickWindow *>(root);
+            auto *chat = engine.singletonInstance<ChatController *>(
+                QStringLiteral("ChuiIde"), QStringLiteral("ChatController"));
+            if (!root || !win || !chat) {
+                qWarning("UI нет окна или контроллера чата");
+                app.quit();
+                return;
+            }
+
+            QStringList customNames = qEnvironmentVariable("CHUI_DEBUG_UI_NAMES")
+                                          .split(QLatin1Char(','), Qt::SkipEmptyParts);
+            // «*» — обзор: все элементы сцены, у которых есть objectName.
+            const bool allNames = customNames == QStringList{QStringLiteral("*")};
+            int defects = 0;
+            auto inspect = [&](const char *tag, const QStringList &fallback) {
+                // Делегаты ListView рождаются на кадре: без отрисовки в offscreen
+                // их нет, и findChild по objectName промахивается. grabWindow()
+                // прогоняет кадр, ничего не сохраняя.
+                win->grabWindow();
+                QTest::qWait(150);
+                const QStringList names =
+                    allNames ? QStringList{}
+                             : (customNames.isEmpty() ? fallback : customNames);
+                defects += UiProbe::inspect(win, names, tag);
+            };
+            auto openHook = [&](const char *name) {
+                if (!QMetaObject::invokeMethod(root, name))
+                    qWarning("UI хук %s не найден", name);
+                // Попап строит contentItem и делегаты списка не в том же кадре,
+                // что open(): ждём раскладку, а не один тик.
+                QTest::qWait(900);
+            };
+            auto closeSheet = [&](const char *name) {
+                // Popup уходит свойством visible: у AppDialog нет Q_INVOKABLE
+                // close(), а проверке нужен только уход с экрана.
+                if (QObject *sheet = root->findChild<QObject *>(QString::fromLatin1(name))) {
+                    sheet->setProperty("visible", false);
+                    QTest::qWait(150);
+                }
+            };
+
+            // Правка вопроса: кнопки под пузырём и чип в композере.
+            auto runChatEdit = [&]() {
+                chat->debugSeedFeed();
+                QTest::qWait(400);
+                // Вопрос — первая строка ленты, а лента прилипла к низу: без
+                // возврата наверх её делегат не создан, и кнопок не найти.
+                if (QObject *log = root->findChild<QObject *>(QStringLiteral("chatLog"))) {
+                    log->setProperty("contentY", 0);
+                    QTest::qWait(400);
+                }
+                QObject *panel = root->findChild<QObject *>(QStringLiteral("chatPanel"));
+                if (!panel) {
+                    qWarning("UI панель chatPanel не найдена");
+                } else if (!QMetaObject::invokeMethod(panel, "beginEditQuestion",
+                                                     Q_ARG(QVariant, QVariant(0)))) {
+                    qWarning("UI beginEditQuestion не позвался");
+                }
+                QTest::qWait(400);
+                inspect("UI-EDIT", {QStringLiteral("questionEdit"),
+                                    QStringLiteral("questionRetry"),
+                                    QStringLiteral("composerEditChip"),
+                                    QStringLiteral("chatInput")});
+            };
+
+            // «Правки хода»: список файлов слева, readonly-дифф справа.
+            auto runChatWrites = [&]() {
+                const QString projectRoot = controller.projectPath();
+                QString error;
+                // Снимок настоящего файла: дифф получается живой, а сам файл
+                // смоук не трогает — пишется только снимок в каталог истории.
+                const QString realPath = QStringLiteral("src/main.cpp");
+                QByteArray realBefore;
+                if (QFile file(QDir(projectRoot).absoluteFilePath(realPath));
+                    file.open(QIODevice::ReadOnly)) {
+                    realBefore = file.read(600);
+                }
+                const QString realSnap = FileHistory::save(
+                    projectRoot, QDir(projectRoot).absoluteFilePath(realPath), realBefore, false,
+                    &error);
+                if (realSnap.isEmpty())
+                    qWarning("UI снимок правки не записался: %s", qUtf8Printable(error));
+
+                // Длинный путь файла, которого на диске нет: проверяется, что
+                // строка списка обрезает путь, а не растягивает колонку.
+                const QString longPath = QStringLiteral(
+                    "src/ai/very/deeply/nested/directory/structure/with/a/rather/long/"
+                    "file_name_that_should_not_stretch_the_list.cpp");
+                const QString longSnap = FileHistory::save(
+                    projectRoot, QDir(projectRoot).absoluteFilePath(longPath),
+                    QByteArrayLiteral("// файла до правки не было\n"), true, &error);
+                if (longSnap.isEmpty())
+                    qWarning("UI снимок длинного пути не записался: %s", qUtf8Printable(error));
+
+                const QJsonObject meta{
+                    {QStringLiteral("title"), QStringLiteral("Смоук вёрстки правок хода")},
+                    {QStringLiteral("updated"),
+                     QDateTime::currentDateTimeUtc().toString(Qt::ISODate)},
+                    {QStringLiteral("tokens"), 1234},
+                };
+                const QJsonArray feed{
+                    QJsonObject{{QStringLiteral("kind"), QStringLiteral("user")},
+                                {QStringLiteral("text"), QStringLiteral("поправь разметку панели")}},
+                    QJsonObject{{QStringLiteral("kind"), QStringLiteral("tool")},
+                                {QStringLiteral("text"), QString()},
+                                {QStringLiteral("tool"), QStringLiteral("edit_file")},
+                                {QStringLiteral("toolMs"), 120},
+                                {QStringLiteral("toolOk"), true},
+                                {QStringLiteral("toolSummary"), QStringLiteral("1 правка")},
+                                {QStringLiteral("undo"),
+                                 QJsonObject{{QStringLiteral("path"), realPath},
+                                             {QStringLiteral("snapshot"), realSnap},
+                                             {QStringLiteral("stamp"), QStringLiteral("12:00")}}}},
+                    QJsonObject{{QStringLiteral("kind"), QStringLiteral("tool")},
+                                {QStringLiteral("text"), QString()},
+                                {QStringLiteral("tool"), QStringLiteral("write_file")},
+                                {QStringLiteral("toolMs"), 90},
+                                {QStringLiteral("toolOk"), true},
+                                {QStringLiteral("toolSummary"), QStringLiteral("создан")},
+                                {QStringLiteral("undo"),
+                                 QJsonObject{{QStringLiteral("path"), longPath},
+                                             {QStringLiteral("snapshot"), longSnap},
+                                             {QStringLiteral("stamp"), QStringLiteral("12:01")}}}},
+                    QJsonObject{{QStringLiteral("kind"), QStringLiteral("assistant")},
+                                {QStringLiteral("text"), QStringLiteral("готово")}},
+                };
+                const QString id = QStringLiteral("ui-probe-writes");
+                if (!ChatThreads::write(id,
+                                        QJsonObject{{QStringLiteral("meta"), meta},
+                                                    {QStringLiteral("messages"), feed}},
+                                        &error))
+                    qWarning("UI разговор правок не записался: %s", qUtf8Printable(error));
+                if (!chat->openThread(id))
+                    qWarning("UI разговор правок не открылся");
+                QTest::qWait(300);
+                openHook("openTurnWritesSheet");
+                inspect("UI-WRITES", {QStringLiteral("turnWritesSheet"),
+                                      QStringLiteral("turnWritesList"),
+                                      QStringLiteral("turnWritesPathLabel"),
+                                      QStringLiteral("turnWritesDiffPane"),
+                                      QStringLiteral("turnWritesDiff"),
+                                      QStringLiteral("turnWritesRevert")});
+                closeSheet("turnWritesSheet");
+            };
+
+            // «Разговоры»: строки с заголовком, датой, токенами и кнопками.
+            auto runChatThreads = [&]() {
+                QString error;
+                for (int i = 0; i < 4; ++i) {
+                    const QString id = QStringLiteral("ui-probe-thread-%1").arg(i);
+                    const QJsonObject meta{
+                        // Первый заголовок длинный: он и проверяет обрезку.
+                        {QStringLiteral("title"),
+                         i == 0 ? QStringLiteral("Очень длинный заголовок разговора, который "
+                                                 "не должен растягивать узкую колонку окна")
+                                : QStringLiteral("Разговор %1").arg(i + 1)},
+                        {QStringLiteral("updated"),
+                         QDateTime::currentDateTimeUtc().addDays(-i).toString(Qt::ISODate)},
+                        // Нулевой итог у второго: строка «ток.» не должна висеть.
+                        {QStringLiteral("tokens"), i == 1 ? 0 : 900 * (i + 1)},
+                    };
+                    const QJsonArray feed{
+                        QJsonObject{{QStringLiteral("kind"), QStringLiteral("user")},
+                                    {QStringLiteral("text"), QStringLiteral("вопрос %1").arg(i + 1)}},
+                    };
+                    if (!ChatThreads::write(id,
+                                            QJsonObject{{QStringLiteral("meta"), meta},
+                                                        {QStringLiteral("messages"), feed}},
+                                            &error))
+                        qWarning("UI разговор %s не записался: %s", qUtf8Printable(id),
+                                 qUtf8Printable(error));
+                }
+                openHook("openThreadsSheet");
+                inspect("UI-THREADS", {QStringLiteral("threadsSheet"),
+                                       QStringLiteral("threadsList"),
+                                       QStringLiteral("threadTitleLabel"),
+                                       QStringLiteral("threadTokensLabel"),
+                                       QStringLiteral("threadUpdatedLabel"),
+                                       QStringLiteral("threadOpen"),
+                                       QStringLiteral("threadRemove"),
+                                       QStringLiteral("threadNew")});
+                closeSheet("threadsSheet");
+            };
+
+            // Карточка сетевого инструмента: шапка с длинной сводкой, текст
+            // под ней и пометка об обрезке — тем же путём, что шаг агента, но
+            // без сети.
+            auto runChatTools = [&]() {
+                chat->debugSeedFeed();
+                const QString url = QStringLiteral(
+                    "https://example.com/very/long/path/to/an/article/that/keeps/going/and/"
+                    "going/with?a=query&b=more#fragment");
+                const int row = chat->debugToolResult(
+                    QStringLiteral("web_fetch"),
+                    QStringLiteral("url: %1\nhttp/2 · text/html · 336 КБ\n\n"
+                                   "…(тело обрезано по потолку)\n")
+                        .arg(url),
+                    627, true);
+                if (row < 0)
+                    qWarning("UI карточка web_fetch не добавилась");
+                QTest::qWait(300);
+                // Развёрнутая карточка: текст под шапкой виден только так.
+                chat->toggleTool(row);
+                QTest::qWait(300);
+                if (QObject *log = root->findChild<QObject *>(QStringLiteral("chatLog"))) {
+                    // Карточка — последняя строка: без низа ленты её делегат
+                    // останется в кэше и проверять будет нечего.
+                    QMetaObject::invokeMethod(log, "positionViewAtEnd");
+                    QTest::qWait(400);
+                }
+                inspect("UI-TOOLS", {QStringLiteral("toolCardHeader"),
+                                      QStringLiteral("toolCardName"),
+                                      QStringLiteral("toolCardSummary"),
+                                      QStringLiteral("toolCardBody")});
+            };
+
+            if (debugUi == QLatin1String("chat") || debugUi == QLatin1String("chat-edit"))
+                runChatEdit();
+            if (debugUi == QLatin1String("chat") || debugUi == QLatin1String("chat-tools"))
+                runChatTools();
+            if (debugUi == QLatin1String("chat") || debugUi == QLatin1String("chat-writes"))
+                runChatWrites();
+            if (debugUi == QLatin1String("chat") || debugUi == QLatin1String("chat-threads"))
+                runChatThreads();
+            qInfo("UI вердикт сценария «%s»: дефектов %d", qUtf8Printable(debugUi), defects);
+            // Ненулевой код возврата — проверку можно звать из скрипта и CI,
+            // а не читать лог глазами.
+            app.exit(defects > 0 ? 1 : 0);
         });
     }
 

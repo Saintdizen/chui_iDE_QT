@@ -14,6 +14,9 @@ import ChuiIde
 // одному файлу, а не обещание исходного состояния всего дерева.
 AppDialog {
     id: sheet
+    // Имя для «глаз» без дисплея (CHUI_DEBUG_UI): по нему смоук находит окно,
+    // чтобы закрыть его и перейти к следующему шагу.
+    objectName: "turnWritesSheet"
 
     title: qsTr("Правки хода")
     acceptText: qsTr("Закрыть")
@@ -103,6 +106,7 @@ AppDialog {
                                                                                            : "transparent"
 
                         Label {
+                            objectName: "turnWritesPathLabel"
                             anchors.fill: parent
                             anchors.leftMargin: 8
                             anchors.rightMargin: 8
@@ -132,6 +136,7 @@ AppDialog {
             // Дифф — readonly: это просмотр, а не правка. Формат собирает
             // FileTools::changedDiff и отдаёт строкой, как карточке замены.
             Rectangle {
+                objectName: "turnWritesDiffPane"
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 radius: Theme.radius

@@ -371,6 +371,11 @@ public:
     // Нужен, чтобы проверять машинно то, что глазами видно только по скроллу:
     // финальный ответ обязан идти ПОСЛЕ карточек инструментов своего хода.
     Q_INVOKABLE QString debugDumpFeed() const;
+    // Отладочная карточка инструмента без сети (CHUI_DEBUG_UI=chat-tools):
+    // нужны шапка со сводкой длинного адреса и текст под ней — то, что иначе
+    // видно только на живом web_fetch. Возвращает строку ленты.
+    Q_INVOKABLE int debugToolResult(const QString &name, const QString &output, int elapsedMs,
+                                    bool ok);
 
     Q_INVOKABLE void clear();
     Q_INVOKABLE void cancel();

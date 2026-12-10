@@ -11,6 +11,9 @@ import QtQuick.Layouts
 // в ChatController: QML только показывает и отправляет.
 Island {
     id: panel
+    // Имя для «глаз» без дисплея (CHUI_DEBUG_UI): по нему инспектор находит
+    // панель, чтобы позвать beginEditQuestion из смоука.
+    objectName: "chatPanel"
 
     // Контроллер приложения — обычным свойством от Main: из него берутся
     // список файлов проекта и путь проекта для подсказок композера.
@@ -659,25 +662,25 @@ Island {
     function modelTint(name) {
         var icon = panel.modelIcon(name);
         return icon === "bolt" ? Theme.yellow
-             : icon === "sparkle" ? Theme.purple
-                                  : Theme.accent;
+                               : icon === "sparkle" ? Theme.purple
+                                                    : Theme.accent;
     }
     readonly property var modelOptions: {
         var list = ChatController.availableModels
         var out = []
         for (var i = 0; i < list.length; ++i)
             out.push({ key: list[i], title: list[i],
-                       icon: panel.modelIcon(list[i]), tint: panel.modelTint(list[i]) })
+                         icon: panel.modelIcon(list[i]), tint: panel.modelTint(list[i]) })
         if (out.length === 0)
             out.push({ key: ChatController.modelName, title: ChatController.modelName,
-                       icon: panel.modelIcon(ChatController.modelName),
-                       tint: panel.modelTint(ChatController.modelName) })
+                         icon: panel.modelIcon(ChatController.modelName),
+                         tint: panel.modelTint(ChatController.modelName) })
         return out
     }
     // Думающая модель у провайдера есть? Без неё уровни размышлений
     // нечего включать: пилюля остаётся подписью (см. Pill.selectable).
     readonly property bool reasoningAvailable: ChatController.reasoningAvailable
-                                              || ChatController.reasoning
+                                               || ChatController.reasoning
     // Уровень — это не отдельный параметр API: он включает reasoning-модель
     // и задаёт бюджет её ответа (AiSettings::effortTokens). Сами цифры в
     // подсказку приходят из C++ (ChatController.effortBudgetText): зашитые здесь
@@ -686,11 +689,11 @@ Island {
     // Лампочка одна, а цвет — по уровню: серый у «Авто» (бюджет из настроек),
     // темнее к «Низкой», фирменный фиолетовый у «Высокой».
     readonly property var effortOptions: panel.reasoningAvailable ? [
-        { key: "auto", title: "Авто", icon: "bulb", tint: Theme.textSecondary },
-        { key: "low", title: "Низкая", icon: "bulb", tint: Qt.darker(Theme.purple, 1.5) },
-        { key: "medium", title: "Средняя", icon: "bulb", tint: Qt.darker(Theme.purple, 1.2) },
-        { key: "high", title: "Высокая", icon: "bulb", tint: Theme.purple }
-    ] : []
+                                                                        { key: "auto", title: "Авто", icon: "bulb", tint: Theme.textSecondary },
+                                                                        { key: "low", title: "Низкая", icon: "bulb", tint: Qt.darker(Theme.purple, 1.5) },
+                                                                        { key: "medium", title: "Средняя", icon: "bulb", tint: Qt.darker(Theme.purple, 1.2) },
+                                                                        { key: "high", title: "Высокая", icon: "bulb", tint: Theme.purple }
+                                                                    ] : []
     // Плотность ленты. Выбор живёт в ChatController (переживает перезапуск)
     // и настраивается в окне настроек (раздел AI): здесь — только правила
     // показа, что свёрнуто, а что раскрыто.
@@ -1164,6 +1167,9 @@ Island {
 
                                 RowLayout {
                                     id: toolHeaderRow
+                                    // Имена для «глаз» (CHUI_DEBUG_UI=chat-tools):
+                                    // шапка карточки и её части.
+                                    objectName: "toolCardHeader"
                                     // Шапка выше хитбокса карточки (headerMouse
                                     // лежит поверх неё): иначе клик по кнопке
                                     // отката разворачивал бы карточку.
@@ -1185,6 +1191,7 @@ Island {
                                     }
 
                                     Label {
+                                        objectName: "toolCardName"
                                         text: messageRow.toolName.length > 0 ? messageRow.toolName
                                                                              : "инструмент"
                                         color: Theme.textSecondary
@@ -1193,6 +1200,7 @@ Island {
                                     }
 
                                     Label {
+                                        objectName: "toolCardSummary"
                                         Layout.fillWidth: true
                                         visible: messageRow.toolSummary.length > 0
                                         text: messageRow.toolSummary
@@ -1284,6 +1292,7 @@ Island {
                             // показываем блоки как есть, без обрезки по строкам.
                             Column {
                                 id: messageBody
+                                objectName: "toolCardBody"
                                 // Анкоры, а не `parent.width`: у плоского полотна
                                 // ширина колонки не задана, и messageBody
                                 // схлопывался в нулевую ширину — текст ответа
@@ -1799,6 +1808,7 @@ Island {
                     // Правка вопроса: поле держит текст правимого вопроса, а не
                     // новый. Крестик возвращает обычный ввод.
                     ComposerChip {
+                        objectName: "composerEditChip"
                         visible: panel.editRow >= 0
                         label: "правка вопроса"
                         onRemoved: panel.cancelEdit()

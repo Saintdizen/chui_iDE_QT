@@ -11,6 +11,9 @@ import ChuiIde
 // и перечитывает список.
 AppDialog {
     id: sheet
+    // Имя для «глаз» без дисплея (CHUI_DEBUG_UI): смоук находит окно, чтобы
+    // закрыть его и перейти к следующему шагу.
+    objectName: "threadsSheet"
 
     title: qsTr("Разговоры")
     acceptText: qsTr("Закрыть")
@@ -100,6 +103,7 @@ AppDialog {
                         spacing: 8
 
                         Label {
+                            objectName: "threadTitleLabel"
                             Layout.fillWidth: true
                             text: threadRow.modelData.title
                             color: Theme.text
@@ -109,6 +113,7 @@ AppDialog {
 
                         // Итог токенов по разговору — сумма по всем его ходам.
                         Label {
+                            objectName: "threadTokensLabel"
                             visible: threadRow.modelData.tokens > 0
                             text: threadRow.modelData.tokens + qsTr(" ток.")
                             color: Theme.textTertiary
@@ -116,6 +121,7 @@ AppDialog {
                         }
 
                         Label {
+                            objectName: "threadUpdatedLabel"
                             text: threadRow.modelData.updated
                             color: Theme.textTertiary
                             font.pixelSize: 10
