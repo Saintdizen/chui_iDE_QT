@@ -42,6 +42,19 @@ CodeEditorItem {
     // документом приходит чуть позже — ждём привязки.
     property int pendingLine: -1
 
+    // ── Контекстное меню ───────────────────────────────────────────────
+    // «Спросить об этом» — единственное действие меню, которое знает не только
+    // редактор: что именно выделено, собирает EditorPane (ему виден документ
+    // и путь файла), поэтому наружу уходит только сигнал.
+    signal askRequested()
+    readonly property bool hasSelection: view.selectionStart !== view.selectionEnd
+
+    // Открыть меню у мыши: правый клик в offscreen не сделать — отсюда же
+    // зовёт отладочный хук.
+    function openContextMenu() {
+        editMenu.popup()
+    }
+
     // ── Наведение и переход к определению ───────────────────────────────
     // Контроллер приложения: через него уходят вопросы языковому серверу.
     property var controller: null
@@ -74,6 +87,61 @@ CodeEditorItem {
     function requestDefinitionAt(position) {
         if (controller && position >= 0)
             controller.requestDefinition(position)
+    }
+
+    // Меню редактора: отмена/повтор и буфер обмена — через документ и через
+    // сам TextEdit (как у Ctrl+C/Ctrl+V), плюс «Спросить об этом» — то, ради
+    // чего меню и появилось.
+    AppMenu {
+        id: editMenu
+        objectName: "editorContextMenu"
+
+        AppMenuItem {
+            objectName: "editorMenuUndo"
+            text: qsTr("Отменить")
+            enabled: root.isUndoAvailable()
+            onTriggered: root.undo()
+        }
+        AppMenuItem {
+            text: qsTr("Повторить")
+            enabled: root.isRedoAvailable()
+            onTriggered: root.redo()
+        }
+        AppMenuSeparator {}
+        AppMenuItem {
+            text: qsTr("Вырезать")
+            enabled: root.hasSelection
+            onTriggered: view.cut()
+        }
+        AppMenuItem {
+            text: qsTr("Копировать")
+            enabled: root.hasSelection
+            onTriggered: view.copy()
+        }
+        AppMenuItem {
+            text: qsTr("Вставить")
+            enabled: view.canPaste
+            onTriggered: view.paste()
+        }
+        AppMenuItem {
+            text: qsTr("Удалить")
+            enabled: root.hasSelection
+            onTriggered: view.remove(view.selectionStart, view.selectionEnd)
+        }
+        AppMenuSeparator {}
+        AppMenuItem {
+            objectName: "editorMenuAsk"
+            // Спрашивать о выделенном без выделения нельзя: «об этом» тогда
+            // ничего не значит. О файле спрашивает чип контекста в композере.
+            text: qsTr("Спросить об этом")
+            enabled: root.hasSelection
+            onTriggered: root.askRequested()
+        }
+        AppMenuItem {
+            text: qsTr("Выделить всё")
+            enabled: view.length > 0
+            onTriggered: view.selectAll()
+        }
     }
 
     // ── Подсказка параметров ─────────────────────────────────────────────
@@ -188,9 +256,9 @@ CodeEditorItem {
     // Варианты приходят от языкового сервера: по Ctrl+Space и сама собой после
     // набора буквы. Попап — отдельный Rectangle поверх текста: внутри Flickable
     // его не положить, там всё содержимое — TextEdit.
-    property var completionItems: []     // всё, что ответил сервер (по sortText)
-    property var completionShown: []     // то же после фильтра по префиксу
-    property int completionAnchor: -1    // начало слова, от которого считаем префикс
+    property var completionItems: [] // всё, что ответил сервер (по sortText)
+    property var completionShown: [] // то же после фильтра по префиксу
+    property int completionAnchor: -1 // начало слова, от которого считаем префикс
     property int completionIndex: 0
     readonly property bool completionOpen: completionPopup.visible
 
@@ -213,7 +281,7 @@ CodeEditorItem {
     // Каретка всё ещё в том же слове, про которое спрашивали?
     function completionFits() {
         return completionAnchor >= 0 && view.cursorPosition >= completionAnchor
-            && isPrefixText(view.text.substring(completionAnchor, view.cursorPosition))
+                && isPrefixText(view.text.substring(completionAnchor, view.cursorPosition))
     }
 
     function requestCompletionNow() {
@@ -342,7 +410,7 @@ CodeEditorItem {
     // едут вместе с вариантом и попадают в тот же шаг undo.
     function applyCompletion(item) {
         const mainText = item.newText !== undefined && item.newText !== null
-                         ? item.newText : item.label
+              ? item.newText : item.label
         let mainFrom = completionAnchor
         let mainTo = view.cursorPosition
         if (item.edit && item.edit.newText !== undefined) {
@@ -356,10 +424,10 @@ CodeEditorItem {
         for (let i = 0; i < extra.length; ++i) {
             const e = extra[i]
             edits.push({
-                from: offsetAt(e.line, e.character),
-                to: offsetAt(e.endLine, e.endCharacter),
-                text: e.newText || ""
-            })
+                           from: offsetAt(e.line, e.character),
+                           to: offsetAt(e.endLine, e.endCharacter),
+                           text: e.newText || ""
+                       })
         }
         // С конца: правка в начале сдвинула бы смещения всех следующих.
         edits.sort((a, b) => b.from - a.from)
@@ -797,6 +865,17 @@ CodeEditorItem {
                 enabled: (hover.point.modifiers & Qt.ControlModifier) !== 0
                 onSingleTapped: (eventPoint) => root.requestDefinitionAt(
                                                     view.positionAt(eventPoint.position.x, eventPoint.position.y))
+            }
+
+            // Правый клик — меню редактора. Штатного меню у TextEdit нет (оно
+            // есть только у полей QtQuick.Controls), поэтому набор действий
+            // свой, в стиле окна — как AppTextContextMenu у полей.
+            TapHandler {
+                acceptedButtons: Qt.RightButton
+                onSingleTapped: {
+                    view.forceActiveFocus();
+                    root.openContextMenu();
+                }
             }
 
             // Tab по умолчанию уводит фокус на следующий элемент: редактор

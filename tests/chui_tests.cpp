@@ -14,6 +14,7 @@
 #include "ai/ChatController.h"
 #include "ai/AiBalance.h"
 #include "ai/ChatImages.h"
+#include "ai/ChatThreads.h"
 #include "ai/ChatUsage.h"
 #include "ai/Markdown.h"
 #include "ai/ContextBudget.h"
@@ -5135,6 +5136,9 @@ struct FakeReplySpec
     // Ответ, который не завершается никогда: так проверяется таймаут вызова без
     // двадцати секунд ожидания.
     bool hang = false;
+    // Куски SSE: тело приходит по readyRead по кусочку, как у настоящего
+    // потока. По умолчанию пусто — ответ приходит целиком (как раньше).
+    QStringList chunks;
 };
 
 class FakeReply : public QNetworkReply
@@ -5159,8 +5163,17 @@ public:
             setError(spec.error, spec.errorText);
             setErrorString(spec.errorText);
         }
+        m_chunks = spec.chunks;
+        m_hang = spec.hang;
+        // Поток кусками: каждый кусок — отдельный readyRead, как у настоящего
+        // SSE. Иначе стриминг было бы нечем проверить. Зависший поток отдаёт
+        // куски и не закрывается: так видно текст до конца ответа.
+        if (!m_chunks.isEmpty()) {
+            QMetaObject::invokeMethod(this, [this] { emitNextChunk(); }, Qt::QueuedConnection);
+            return;
+        }
         // Зависший ответ: finished не придёт вовсе — вызов закроет таймаут.
-        if (spec.hang)
+        if (m_hang)
             return;
         // finished — отложенно: контроллер успевает подключиться к сигналу.
         QMetaObject::invokeMethod(
@@ -5175,14 +5188,50 @@ public:
     void abort() override {}
     qint64 bytesAvailable() const override
     {
+        if (!m_chunks.isEmpty())
+            return m_stream.size() - m_pos + QNetworkReply::bytesAvailable();
         return m_body.bytesAvailable() + QNetworkReply::bytesAvailable();
     }
 
 protected:
-    qint64 readData(char *data, qint64 maxSize) override { return m_body.read(data, maxSize); }
+    qint64 readData(char *data, qint64 maxSize) override
+    {
+        if (m_chunks.isEmpty())
+            return m_body.read(data, maxSize);
+        // Отдаём только то, что уже пришло потоком: иначе readAll вернул бы и
+        // будущие куски.
+        const qint64 left = m_stream.size() - m_pos;
+        const qint64 take = qMin(maxSize, left);
+        if (take > 0) {
+            memcpy(data, m_stream.constData() + m_pos, size_t(take));
+            m_pos += take;
+        }
+        return take;
+    }
 
 private:
+    // Следующий кусок потока: дописываем байты и шлём readyRead. Кончились
+    // куски — закрываем ответ, как настоящий сервер после [DONE].
+    void emitNextChunk()
+    {
+        if (m_chunkIndex >= m_chunks.size()) {
+            if (m_hang)
+                return; // поток остаётся открытым: finished не придёт
+            setFinished(true);
+            emit finished();
+            return;
+        }
+        m_stream += m_chunks.at(m_chunkIndex++).toUtf8();
+        emit readyRead();
+        QMetaObject::invokeMethod(this, [this] { emitNextChunk(); }, Qt::QueuedConnection);
+    }
+
     QBuffer m_body;
+    QStringList m_chunks;
+    bool m_hang = false;
+    QByteArray m_stream;
+    qint64 m_pos = 0;
+    int m_chunkIndex = 0;
 };
 
 class FakeNetwork : public QNetworkAccessManager
@@ -5658,6 +5707,14 @@ void TestToolSchema::schemaAndRulesFitBudget()
     const int askTokens = schemaTokens(ToolSchema::definitions(QStringLiteral("ask")));
     QVERIFY(askTokens < tokens);
     QVERIFY(!ToolSchema::rules(QStringLiteral("ask")).isEmpty());
+
+    // Режим подтверждения объявляет ту же схему, что полный доступ: разрешение
+    // на вызов спрашивает контроллер, а не схема (TASKS.md, P2.6). Правила у
+    // него длиннее ровно на одну фразу — про паузу и отказ.
+    QCOMPARE(toolNames(ToolSchema::definitions(QStringLiteral("confirm"))), toolNames(full));
+    const QString confirmRules = ToolSchema::rules(QStringLiteral("confirm"));
+    QVERIFY2(confirmRules.contains(QStringLiteral("подтверждени")), qPrintable(confirmRules));
+    QVERIFY(!ToolSchema::rules(QStringLiteral("full")).contains(QStringLiteral("подтверждени")));
 }
 
 // Род задачи, названный человеком командой композера, режет и схему, и правила:
@@ -5955,9 +6012,26 @@ private slots:
     void notifierSignalsTurnEnd();
     // Пресет хода: именованный набор mode|access|model|effort|density.
     void presetSwitchesWholeTurn();
+    // Профиль провайдера: ключ, база и модель вместе — «DeepSeek ↔ Ollama»
+    // одним пунктом, а ключ в подсказке меню не виден.
+    void profileSwitchesProvider();
     void promptCountdownTicks();
     void answerContinuesTurn();
     void emptyAnswerIsSkipped();
+    // Стриминг ответа (SSE): текст дописывается в ленту по ходу потока, а
+    // готовый ответ собирается из дельт — вызовы инструментов тоже (аргументы
+    // приходят кусками и склеиваются по index).
+    void streamingTextArrivesBeforeFinish();
+    void streamingReplyCompletesTurn();
+    void streamingCallArgumentsJoin();
+    // Повтор при 429/5xx и обрыве сети: шаг повторяется сам, «стоп» снимает паузу.
+    void retriesAfterServerError();
+    // Сервер без stream_options: поле снимается, шаг повторяется сразу.
+    void usageOptOutAfterUnknownField();
+    // Обрезка по max_tokens: finish_reason=length виден человеку и даёт «продолжить».
+    void truncatedAnswerOffersContinue();
+    // Окно истории — по отправляемым сообщениям, а не по строкам ленты.
+    void historyWindowCountsOnlySentMessages();
     void timeoutSkipsQuestion();
     void staleTimeoutDoesNotCloseQuestion();
     void toolCallsAfterQuestionWaitTheirTurn();
@@ -5983,13 +6057,25 @@ private slots:
     // второй пары «вопрос-ответ» в истории (rewindToQuestion).
     void editQuestionRewindsTurn();
     void retryQuestionKeepsOneRow();
+    // Вложения вопроса живут в строке и в файле треда: «ещё раз» и правка
+    // собирают картинки заново — в том числе из перечитанного разговора.
+    void attachmentsSurviveRestart();
+    // Незавершённый ход: рабочий диалог шага в файле треда и «продолжить»
+    // после перезапуска — без повтора уже сделанных вызовов.
+    void resumeTurnContinuesInterruptedTurn();
     // Ревизия правок хода: список файлов, дифф против снимка и «вернуть весь ход».
     void turnWritesListAndRevert();
+    // Дифф у самой карточки шага и «оставить как есть».
+    void toolDiffOpensAndAccepts();
+    // Поиск по переписке: строки ленты, сниппет с окном и подсветкой.
+    void searchFindsMessagesInFeed();
     // Правила проекта (AGENTS.md) едут в system — и оговоркой о том, что режим
     // и доступ главнее при расхождении.
     void agentsRulesTravelInSystem();
     // Треды: файл на разговор, переключение, заголовок и итог токенов по треду.
     void threadsSwitchAndPersist();
+    // Поиск по разговорам: заголовок и текст строк, со строкой совпадения.
+    void searchThreadsByText();
     void diagnosticsReachModel();
     void diagnosticsPullsFromServer();
     void webAnswerReachesModel();
@@ -6006,6 +6092,10 @@ private slots:
     void webFetchSpendsTimeBudget();
     void webAnswerReportsBrokenJson();
     void webNeedsFullAccess();
+    void confirmModeAsksBeforeWrite();
+    void confirmModeSkipsReadOnlyCalls();
+    void confirmModeRefusalGoesBackToModel();
+    void confirmModeTimeoutDeniesCall();
     void autoCompactsOverBudget();
     void compactNowSummarizesHistory();
     void toolRulesTravelInSystem();
@@ -6235,6 +6325,93 @@ void TestChatController::presetSwitchesWholeTurn()
     QVERIFY(!f.chat->removePreset(QStringLiteral("быстрый")));
 }
 
+// Профиль провайдера — ключ, база и модель вместе (TASKS.md, P2.6): пресет
+// хода помнит режим и глубину, но не сервер, поэтому «DeepSeek ↔ Ollama» был
+// правкой базы руками. Здесь: переключение одним пунктом, подсказка без ключа,
+// имя снимается ручной правкой и всё это живёт в том же ai.ini.
+void TestChatController::profileSwitchesProvider()
+{
+    ChatFixture f;
+    QVERIFY(f.chat->profile().isEmpty());
+    QCOMPARE(f.chat->profileOptions().size(), 1);
+
+    // Первый профиль — как есть: ключ, база (с хвостовой косой — она должна
+    // уйти) и модель.
+    f.chat->applySettings(QStringLiteral("deepseek-key"),
+                          QStringLiteral("https://api.deepseek.com/"),
+                          QStringLiteral("deepseek-flash"), 0, -1);
+    QCOMPARE(f.chat->baseUrl(), QStringLiteral("https://api.deepseek.com"));
+    f.chat->saveProfile(QStringLiteral("DeepSeek"));
+    QCOMPARE(f.chat->profile(), QStringLiteral("DeepSeek"));
+
+    // Второй — своя база без ключа: локальный сервер.
+    f.chat->applySettings(QString(), QStringLiteral("http://127.0.0.1:11434"),
+                          QStringLiteral("qwen3:8b"), 0, -1);
+    QVERIFY(f.chat->profile().isEmpty()); // ручная правка снимает имя
+    f.chat->saveProfile(QStringLiteral("Ollama"));
+    QCOMPARE(f.chat->profile(), QStringLiteral("Ollama"));
+
+    // Меню: «свои настройки» плюс два профиля. Подсказка — хост и модель;
+    // ключа в ней нет ни у одного пункта.
+    const QVariantList options = f.chat->profileOptions();
+    QCOMPARE(options.size(), 3);
+    QCOMPARE(options.at(0).toMap().value(QStringLiteral("key")).toString(), QString());
+    QCOMPARE(options.at(1).toMap().value(QStringLiteral("title")).toString(),
+             QStringLiteral("DeepSeek"));
+    QCOMPARE(options.at(1).toMap().value(QStringLiteral("hint")).toString(),
+             QStringLiteral("api.deepseek.com · deepseek-flash"));
+    QCOMPARE(options.at(2).toMap().value(QStringLiteral("hint")).toString(),
+             QStringLiteral("127.0.0.1:11434 · qwen3:8b"));
+    for (const QVariant &item : options)
+        QVERIFY(!item.toMap().value(QStringLiteral("hint")).toString().contains(
+            QStringLiteral("deepseek-key")));
+
+    // Переключение — сразу всё три значения.
+    f.chat->setProfile(QStringLiteral("deepseek")); // имя без регистра
+    QCOMPARE(f.chat->profile(), QStringLiteral("DeepSeek"));
+    QCOMPARE(f.chat->apiKey(), QStringLiteral("deepseek-key"));
+    QCOMPARE(f.chat->baseUrl(), QStringLiteral("https://api.deepseek.com"));
+    QCOMPARE(f.chat->modelName(), QStringLiteral("deepseek-flash"));
+
+    // Профиль живёт в ai.ini: новый контроллер (тот же файл) его видит.
+    {
+        ChatController again;
+        QCOMPARE(again.profile(), QStringLiteral("DeepSeek"));
+        QCOMPARE(again.apiKey(), QStringLiteral("deepseek-key"));
+        QCOMPARE(again.profileOptions().size(), 3);
+    }
+
+    // «Свои настройки» — имя только снимается, значения остаются.
+    f.chat->setProfile(QString());
+    QVERIFY(f.chat->profile().isEmpty());
+    QCOMPARE(f.chat->baseUrl(), QStringLiteral("https://api.deepseek.com"));
+
+    // Переключение туда-обратно возвращает ту же базу без ключа.
+    f.chat->setProfile(QStringLiteral("Ollama"));
+    QCOMPARE(f.chat->baseUrl(), QStringLiteral("http://127.0.0.1:11434"));
+    QVERIFY(f.chat->apiKey().isEmpty());
+
+    // Во время хода профиль не переключается: tool_call из ответа одного сервера
+    // другому не отправить (у него свои id вызовов) — отказ словами, а не 400.
+    f.network.replies = {
+        chatReply("", {askUserCall(QStringLiteral("Какой файл править?"),
+                                   {QStringLiteral("a.cpp")})})};
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("привет")}});
+    QTRY_VERIFY(f.chat->promptPending());
+    f.chat->setProfile(QStringLiteral("DeepSeek"));
+    QCOMPARE(f.chat->baseUrl(), QStringLiteral("http://127.0.0.1:11434"));
+    QCOMPARE(f.chat->profile(), QStringLiteral("Ollama"));
+    QVERIFY2(f.chat->settingsNote().contains(QStringLiteral("идёт ход")),
+             qPrintable(f.chat->settingsNote()));
+    f.chat->cancel();
+
+    // Удаление: пункт исчезает из меню, активный — снимает и имя.
+    QVERIFY(f.chat->removeProfile(QStringLiteral("Ollama")));
+    QVERIFY(f.chat->profile().isEmpty());
+    QCOMPARE(f.chat->profileOptions().size(), 2);
+    QVERIFY(!f.chat->removeProfile(QStringLiteral("Ollama")));
+}
+
 // Остаток времени на карточке: его тикает модель (а не QML-таймер в делегате
 // с reuseItems), строка та же, что в statusText, а после ответа счётчик
 // гаснет вместе с вопросом.
@@ -6322,6 +6499,275 @@ void TestChatController::emptyAnswerIsSkipped()
     QVERIFY(
         tool.value(QStringLiteral("content")).toString().contains(QStringLiteral("без ответа")));
     QTRY_VERIFY(!f.chat->busy());
+}
+
+// Стриминг — ради ожидания человека: текст виден до конца ответа. Поток здесь
+// не закрывается вовсе (hang), поэтому проверка не зависит от того, успел ли
+// цикл событий дойти до finished.
+void TestChatController::streamingTextArrivesBeforeFinish()
+{
+    ChatFixture f;
+    FakeReplySpec spec;
+    spec.chunks = {QStringLiteral("data: {\"choices\":[{\"delta\":{\"content\":\"При\"}}]}\n\n"),
+                   QStringLiteral("data: {\"choices\":[{\"delta\":{\"content\":\"вет\"}}]}\n\n")};
+    spec.hang = true;
+    f.network.replies = {spec};
+
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("здорово")}});
+
+    // Строка ещё «думает» (pending), а текст уже в ней и виден в ленте.
+    QTRY_VERIFY(f.chat->debugDumpFeed().contains(QStringLiteral("Привет")));
+    QVERIFY(f.chat->busy());
+    const int row = f.chat->rowCount() - 1;
+    QCOMPARE(f.role(row, ChatController::KindRole).toString(), QStringLiteral("assistant"));
+    QCOMPARE(f.role(row, ChatController::TextRole).toString(), QStringLiteral("Привет"));
+    QCOMPARE(f.role(row, ChatController::PendingRole).toBool(), true);
+    // Блоки markdown до конца ответа не считаются: делегат показывает сырой текст.
+    QCOMPARE(f.role(row, ChatController::BlocksRole).toList().size(), 0);
+
+    // «Стоп» оставляет уже полученное в ленте и закрывает строку.
+    f.chat->cancel();
+    QTRY_VERIFY(!f.chat->busy());
+    QCOMPARE(f.role(row, ChatController::PendingRole).toBool(), false);
+    QVERIFY(f.chat->debugDumpFeed().contains(QStringLiteral("Привет")));
+}
+
+// Полный поток: текст собирается из дельт, usage последнего чанка доходит до
+// счётчика хода, а строка закрывается обычным путём — с разбором markdown.
+void TestChatController::streamingReplyCompletesTurn()
+{
+    ChatFixture f;
+    FakeReplySpec spec;
+    spec.chunks = {
+        QStringLiteral("data: {\"choices\":[{\"delta\":{\"content\":\"гото\"}}]}\n\n"),
+        QStringLiteral("data: {\"choices\":[{\"delta\":{\"content\":\"во\"}}]}\n\n"),
+        QStringLiteral("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"),
+        QStringLiteral("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,"
+                       "\"completion_tokens\":5}}\n\n"),
+        QStringLiteral("data: [DONE]\n\n")};
+    f.network.replies = {spec};
+
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("привет")}});
+    QTRY_VERIFY(!f.chat->busy());
+
+    const int row = f.chat->rowCount() - 1;
+    QCOMPARE(f.role(row, ChatController::KindRole).toString(), QStringLiteral("assistant"));
+    QCOMPARE(f.role(row, ChatController::TextRole).toString(), QStringLiteral("готово"));
+    QCOMPARE(f.role(row, ChatController::TruncatedRole).toBool(), false);
+    // usage пришёл последним чанком — счётчик хода его увидел.
+    QCOMPARE(f.chat->turnTokens(), 105);
+    // Запрос просит поток и usage вместе с ним.
+    const QJsonObject request = f.lastRequest();
+    QCOMPARE(request.value(QStringLiteral("stream")).toBool(), true);
+    QCOMPARE(request.value(QStringLiteral("stream_options"))
+                 .toObject()
+                 .value(QStringLiteral("include_usage"))
+                 .toBool(),
+             true);
+}
+
+// Аргументы вызова в потоке приходят кусками: без склейки по index инструмент
+// получил бы половину JSON.
+void TestChatController::streamingCallArgumentsJoin()
+{
+    ChatFixture f;
+    QFile file(f.project.filePath(QStringLiteral("a.cpp")));
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    file.write("int main() {}\n");
+    file.close();
+
+    const auto deltaLine = [](const QJsonObject &delta) {
+        const QJsonObject chunk{
+            {QStringLiteral("choices"),
+             QJsonArray{QJsonObject{{QStringLiteral("delta"), delta}}}}};
+        return QStringLiteral("data: ")
+               + QString::fromUtf8(QJsonDocument(chunk).toJson(QJsonDocument::Compact))
+               + QStringLiteral("\n\n");
+    };
+    const auto callFragment = [](const QJsonObject &function, const QString &id) {
+        QJsonObject call{{QStringLiteral("index"), 0},
+                         {QStringLiteral("function"), function}};
+        if (!id.isEmpty()) {
+            call.insert(QStringLiteral("id"), id);
+            call.insert(QStringLiteral("type"), QStringLiteral("function"));
+        }
+        return QJsonObject{{QStringLiteral("tool_calls"), QJsonArray{call}}};
+    };
+    FakeReplySpec spec;
+    spec.chunks = {
+        deltaLine(callFragment(QJsonObject{{QStringLiteral("name"), QStringLiteral("read_file")},
+                                           {QStringLiteral("arguments"),
+                                            QStringLiteral("{\"path\":\"a")}},
+                                QStringLiteral("call_read"))),
+        deltaLine(callFragment(QJsonObject{{QStringLiteral("arguments"),
+                                            QStringLiteral(".cpp\"}")}},
+                                QString())),
+        QStringLiteral("data: {\"choices\":[{\"delta\":{},\"finish_reason\":"
+                       "\"tool_calls\"}]}\n\n")};
+    f.network.replies = {spec, chatReply(QStringLiteral("прочитал"))};
+
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("посмотри a.cpp")}});
+    QTRY_COMPARE(f.network.requests.size(), 2);
+    QTRY_VERIFY(!f.chat->busy());
+
+    // Второй запрос несёт вызов дословно и с полными аргументами.
+    QJsonArray calls;
+    const QJsonArray messages = f.lastMessages();
+    for (const QJsonValue &value : messages) {
+        const QJsonArray found = value.toObject().value(QStringLiteral("tool_calls")).toArray();
+        if (!found.isEmpty())
+            calls = found;
+    }
+    QCOMPARE(calls.size(), 1);
+    const QJsonObject call = calls.first().toObject();
+    QCOMPARE(call.value(QStringLiteral("id")).toString(), QStringLiteral("call_read"));
+    const QJsonObject function = call.value(QStringLiteral("function")).toObject();
+    QCOMPARE(function.value(QStringLiteral("name")).toString(), QStringLiteral("read_file"));
+    const QJsonObject arguments =
+        QJsonDocument::fromJson(function.value(QStringLiteral("arguments")).toString().toUtf8())
+            .object();
+    QCOMPARE(arguments.value(QStringLiteral("path")).toString(), QStringLiteral("a.cpp"));
+
+    // И вызов действительно отработал: текст файла ушёл модели ответом.
+    const int toolRow = lastToolRow(*f.chat);
+    QVERIFY(toolRow >= 0);
+    QVERIFY(f.role(toolRow, ChatController::TextRole)
+                .toString()
+                .contains(QStringLiteral("int main")));
+}
+
+// 503 — не «ответа нет», а «попробуем ещё»: шаг повторяется сам, а в ленте
+// видно, какой это повтор. Ошибки в ленте при этом нет.
+void TestChatController::retriesAfterServerError()
+{
+    ChatFixture f;
+    FakeReplySpec busy;
+    busy.status = 503;
+    busy.error = QNetworkReply::ServiceUnavailableError;
+    busy.body = QStringLiteral("{\"error\":{\"message\":\"перегрузка\"}}");
+    f.network.replies = {busy, chatReply(QStringLiteral("готово"))};
+
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("привет")}});
+    QTRY_COMPARE_WITH_TIMEOUT(f.network.requests.size(), 2, 5000);
+    QTRY_VERIFY_WITH_TIMEOUT(!f.chat->busy(), 5000);
+    QVERIFY(f.chat->debugDumpFeed().contains(QStringLiteral("повтор 2 из 3")));
+    // Текст ответа появляется чуть позже busy: блоки markdown считает пул агента.
+    QTRY_VERIFY_WITH_TIMEOUT(f.chat->debugDumpFeed().contains(QStringLiteral("готово")), 5000);
+    for (int row = 0; row < f.chat->rowCount(); ++row) {
+        QVERIFY2(f.role(row, ChatController::KindRole).toString() != QLatin1String("error"),
+                 qPrintable(f.chat->debugDumpFeed()));
+    }
+}
+
+// `stream_options` есть не у всех: сервер, который его не знает (400/422),
+// получает запрос второй раз без поля — и уже с текстом, только без счётчика.
+void TestChatController::usageOptOutAfterUnknownField()
+{
+    ChatFixture f;
+    FakeReplySpec bad;
+    bad.status = 400;
+    bad.error = QNetworkReply::ProtocolInvalidOperationError;
+    bad.body = QStringLiteral("{\"error\":{\"message\":\"unknown field: stream_options\"}}");
+    f.network.replies = {bad, chatReply(QStringLiteral("готово"))};
+
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("привет")}});
+    QTRY_COMPARE_WITH_TIMEOUT(f.network.requests.size(), 2, 5000);
+    QTRY_VERIFY_WITH_TIMEOUT(!f.chat->busy(), 5000);
+
+    // Первый запрос просил usage, второй — уже нет.
+    QVERIFY(f.network.requests.first().contains("stream_options"));
+    QVERIFY(!f.network.requests.last().contains("stream_options"));
+    // Поток при этом остаётся включённым, а причина названа в ленте.
+    QCOMPARE(f.lastRequest().value(QStringLiteral("stream")).toBool(), true);
+    QVERIFY(f.chat->debugDumpFeed().contains(QStringLiteral("stream_options")));
+    QTRY_VERIFY_WITH_TIMEOUT(f.chat->debugDumpFeed().contains(QStringLiteral("готово")), 5000);
+}
+
+// Потолок ответа режет текст посередине: человек это видит, а «продолжить»
+// дошлёт ответ без повтора вопроса — оборванная строка уже есть в истории.
+void TestChatController::truncatedAnswerOffersContinue()
+{
+    ChatFixture f;
+    const QJsonObject root{
+        {QStringLiteral("choices"),
+         QJsonArray{QJsonObject{
+             {QStringLiteral("message"),
+              QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")},
+                          {QStringLiteral("content"), QStringLiteral("начало ответа")}}},
+             {QStringLiteral("finish_reason"), QStringLiteral("length")}}}},
+        {QStringLiteral("usage"),
+         QJsonObject{{QStringLiteral("prompt_tokens"), 100},
+                     {QStringLiteral("completion_tokens"), 10}}}};
+    f.network.replies = {QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact)),
+                         chatReply(QStringLiteral("продолжение"))};
+
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("напиши длинно")}});
+    QTRY_VERIFY(!f.chat->busy());
+
+    int row = -1;
+    for (int i = f.chat->rowCount() - 1; i >= 0; --i) {
+        if (f.role(i, ChatController::KindRole).toString() == QLatin1String("assistant")) {
+            row = i;
+            break;
+        }
+    }
+    QVERIFY(row >= 0);
+    QCOMPARE(f.role(row, ChatController::TruncatedRole).toBool(), true);
+    QVERIFY(f.chat->debugDumpFeed().contains(QStringLiteral("оборван")));
+    // Блоки (и текст вместе с ними) пишет пул агента: досылу нужен уже
+    // готовый текст строки, иначе в истории запроса была бы пустота.
+    QTRY_COMPARE(f.role(row, ChatController::TextRole).toString(),
+                 QStringLiteral("начало ответа"));
+
+    QVERIFY(f.chat->continueAnswer(row));
+    QTRY_COMPARE(f.network.requests.size(), 2);
+    QTRY_VERIFY(!f.chat->busy());
+
+    bool sawPartial = false;
+    bool sawContinuation = false;
+    const QJsonArray messages = f.lastMessages();
+    for (const QJsonValue &value : messages) {
+        const QJsonObject message = value.toObject();
+        const QString content = message.value(QStringLiteral("content")).toString();
+        if (message.value(QStringLiteral("role")).toString() == QLatin1String("assistant")
+            && content.contains(QStringLiteral("начало ответа")))
+            sawPartial = true;
+        if (message.value(QStringLiteral("role")).toString() == QLatin1String("user")
+            && content.contains(QStringLiteral("продолжи")))
+            sawContinuation = true;
+    }
+    QVERIFY(sawPartial);
+    QVERIFY(sawContinuation);
+    // Кнопка снята: эта строка больше не обещает «продолжить».
+    QCOMPARE(f.role(row, ChatController::TruncatedRole).toBool(), false);
+}
+
+// Окно истории считается по сообщениям, которые реально уходят модели:
+// служебные строки ленты (цена шага, карточки) в него не входят.
+void TestChatController::historyWindowCountsOnlySentMessages()
+{
+    ChatFixture f;
+    f.network.replies = {chatReply(QStringLiteral("первый")), chatReply(QStringLiteral("второй"))};
+
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("самый первый вопрос")}});
+    QTRY_VERIFY(!f.chat->busy());
+    // Агентский ход оставляет в ленте десятки служебных строк — ровно они и
+    // съедали окно истории.
+    for (int i = 0; i < 30; ++i)
+        f.chat->debugAppend(QStringLiteral("usage"), QStringLiteral("шаг %1 · 100 ток.").arg(i));
+
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("второй вопрос")}});
+    QTRY_COMPARE(f.network.requests.size(), 2);
+    QTRY_VERIFY(!f.chat->busy());
+
+    bool sawFirstQuestion = false;
+    const QJsonArray messages = f.lastMessages();
+    for (const QJsonValue &value : messages) {
+        if (value.toObject().value(QStringLiteral("content")).toString().contains(
+                QStringLiteral("самый первый вопрос")))
+            sawFirstQuestion = true;
+    }
+    QVERIFY(sawFirstQuestion);
 }
 
 // Вопрос без таймаута замораживал бы ход навсегда: по таймауту он закрывается
@@ -7023,6 +7469,198 @@ void TestChatController::retryQuestionKeepsOneRow()
     QVERIFY(!f.chat->retryQuestion(afterFirst - 1));
 }
 
+// Вложения переживают перезапуск (TASKS.md, P2.6): в строке и в файле треда
+// лежат пути и размеры, а не байты, поэтому картинка читается с диска заново.
+// Проверяется три входа: ход с вложением, «ещё раз» не у последнего вопроса и
+// «ещё раз» после переоткрытия разговора.
+void TestChatController::attachmentsSurviveRestart()
+{
+    QTemporaryDir history;
+    QVERIFY(history.isValid());
+    const QByteArray savedDir = qgetenv("CHUI_HISTORY_DIR");
+    qputenv("CHUI_HISTORY_DIR", QFile::encodeName(history.path()));
+
+    ChatFixture f;
+    const QString imagePath = f.project.filePath(QStringLiteral("shot.png"));
+    QVERIFY(testImage(64, 64).save(imagePath, "PNG"));
+    f.chat->setVision(true);
+
+    // Сколько раз картинка реально уехала частями content.
+    const auto imageParts = [](const QJsonArray &messages) {
+        int count = 0;
+        for (const QJsonValue &value : messages) {
+            const QJsonArray parts =
+                value.toObject().value(QStringLiteral("content")).toArray();
+            for (const QJsonValue &part : parts) {
+                if (part.toObject().value(QStringLiteral("type")).toString() ==
+                    QLatin1String("image_url"))
+                    ++count;
+            }
+        }
+        return count;
+    };
+
+    f.network.replies = {chatReply(QStringLiteral("первый ответ")),
+                         chatReply(QStringLiteral("второй ответ")),
+                         chatReply(QStringLiteral("третий ответ")),
+                         chatReply(QStringLiteral("четвёртый ответ"))};
+    const QVariantMap attachment{{QStringLiteral("name"), QStringLiteral("shot.png")},
+                                 {QStringLiteral("path"), imagePath},
+                                 {QStringLiteral("type"), QStringLiteral("image")},
+                                 {QStringLiteral("width"), 64},
+                                 {QStringLiteral("height"), 64},
+                                 {QStringLiteral("tokens"), 1200}};
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("что на картинке")},
+                                    {QStringLiteral("attachments"),
+                                     QVariantList{attachment}}});
+    QTRY_VERIFY(!f.chat->busy());
+    QCOMPARE(imageParts(f.lastMessages()), 1);
+
+    // Второй вопрос без вложений: строка первого вопроса перестала быть последней.
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("а теперь без картинки")}});
+    QTRY_VERIFY(!f.chat->busy());
+    QCOMPARE(imageParts(f.lastMessages()), 0);
+
+    // «Ещё раз» не у последнего вопроса: картинки берутся из самой строки.
+    QVERIFY(f.chat->retryQuestion(0));
+    QTRY_VERIFY(!f.chat->busy());
+    QCOMPARE(imageParts(f.lastMessages()), 1);
+
+    // В файле треда — путь, а не байты: иначе разговор с картинкой весил бы
+    // мегабайты, а откат первого вопроса стал бы невозможен после перезапуска.
+    QVERIFY(f.chat->saveThread());
+    const QString id = f.chat->threadId();
+    bool foundThread = false;
+    for (QDirIterator walk(history.path(), {QStringLiteral("*.json")}, QDir::Files,
+                           QDirIterator::Subdirectories);
+         walk.hasNext();) {
+        QFile file(walk.next());
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        const QByteArray json = file.readAll();
+        if (!json.contains("shot.png"))
+            continue;
+        foundThread = true;
+        QVERIFY(!json.contains("base64"));
+    }
+    QVERIFY(foundThread);
+
+    // Перезапуск: тот же файл, пустая лента в памяти — «ещё раз» из треда.
+    f.chat->newThread();
+    QVERIFY(f.chat->openThread(id));
+    // Чипы в пузыре вопроса: роль отдаёт вложения строки, а не композера —
+    // у картинки есть превью, у файла оно пустое (чип покажет имя).
+    const QVariantList chips = f.role(0, ChatController::AttachmentsRole).toList();
+    QCOMPARE(chips.size(), 1);
+    const QVariantMap chip = chips.first().toMap();
+    QCOMPARE(chip.value(QStringLiteral("name")).toString(), QStringLiteral("shot.png"));
+    QVERIFY(chip.value(QStringLiteral("image")).toBool());
+    QVERIFY(chip.value(QStringLiteral("previewUrl")).toString().startsWith(
+        QStringLiteral("file://")));
+    QVERIFY(f.chat->retryQuestion(0));
+    QTRY_VERIFY(!f.chat->busy());
+    QCOMPARE(imageParts(f.lastMessages()), 1);
+    // Индикатор хода знает цену вложений до ответа сервера — оценка из строки.
+    QVERIFY(f.chat->turnUsageText().contains(QStringLiteral("1200")));
+
+    if (savedDir.isEmpty())
+        qunsetenv("CHUI_HISTORY_DIR");
+    else
+        qputenv("CHUI_HISTORY_DIR", savedDir);
+}
+
+// Ход, оборванный перезапуском (TASKS.md, P2.6): в файле треда остаётся рабочий
+// диалог шага, поэтому продолжение идёт с того же места — сделанный вызов не
+// повторяется и второго вопроса в ленте не появляется.
+void TestChatController::resumeTurnContinuesInterruptedTurn()
+{
+    QTemporaryDir history;
+    QVERIFY(history.isValid());
+    const QByteArray savedDir = qgetenv("CHUI_HISTORY_DIR");
+    qputenv("CHUI_HISTORY_DIR", QFile::encodeName(history.path()));
+
+    QString threadId;
+    {
+        ChatFixture f;
+        QVERIFY(!writeFile(f.project, QStringLiteral("a.txt"), QByteArrayLiteral("hello\n"))
+                     .isEmpty());
+        // Первый шаг — вызов инструмента, второй запрос висит: так выглядит
+        // оборванный ход (аналог падения — процесса-владельца больше нет).
+        FakeReplySpec hang;
+        hang.hang = true;
+        f.network.replies = {chatReply(QString(),
+                                       {toolCall(QStringLiteral("call_read"),
+                                                 QStringLiteral("read_file"),
+                                                 QJsonObject{{QStringLiteral("path"),
+                                                              QStringLiteral("a.txt")}})}),
+                             hang};
+        f.chat->sendRequest(QVariantMap{{QStringLiteral("text"),
+                                         QStringLiteral("прочитай a.txt")}});
+        // Второй запрос ушёл — первый шаг закрыт целиком (вызов и ответ на него).
+        QTRY_COMPARE(f.network.requests.size(), 2);
+        QVERIFY(lastToolRow(*f.chat) > 0);
+        QVERIFY(f.chat->busy());
+        // Именно так ход и попадает на диск в бою: на границе шага (postStep).
+        QVERIFY(f.chat->saveThread());
+        threadId = f.chat->threadId();
+    }
+
+    // Перезапуск: другой контроллер, тот же файл треда и тот же каталог истории.
+    ChatFixture g;
+    QVERIFY(g.chat->openThread(threadId));
+    QVERIFY(g.chat->resumeAvailable());
+    QVERIFY2(g.chat->resumeHint().contains(QStringLiteral("1")), qPrintable(g.chat->resumeHint()));
+    // Идущий ход продолжать нельзя — только оборванный.
+    QVERIFY(!g.chat->busy());
+
+    g.network.replies = {chatReply(QStringLiteral("готово"))};
+    QVERIFY(g.chat->resumeTurn());
+    QVERIFY(!g.chat->resumeAvailable());
+    QTRY_VERIFY(!g.chat->busy());
+
+    // Модели ушёл тот же рабочий диалог: её вызов и ответ инструмента — без
+    // второго вопроса и без повторного чтения файла.
+    const QJsonArray sent = g.lastMessages();
+    const QJsonObject tool = findMessage(sent, QStringLiteral("tool"),
+                                         QStringLiteral("call_read"));
+    QVERIFY(!tool.isEmpty());
+    QVERIFY(tool.value(QStringLiteral("content")).toString().contains(QStringLiteral("hello")));
+    bool callBack = false;
+    for (const QJsonValue &value : sent) {
+        const QJsonObject message = value.toObject();
+        if (message.value(QStringLiteral("role")).toString() != QLatin1String("assistant"))
+            continue;
+        if (!message.value(QStringLiteral("tool_calls")).toArray().isEmpty())
+            callBack = true;
+    }
+    QVERIFY(callBack);
+    QCOMPARE(findMessage(sent, QStringLiteral("user"), QString())
+                 .value(QStringLiteral("content"))
+                 .toString(),
+             QStringLiteral("прочитай a.txt"));
+    QTRY_VERIFY(g.chat->debugDumpFeed().contains(QStringLiteral("готово")));
+
+    // Ход дошёл до ответа — продолжать в нём больше нечего, и в файл он тоже
+    // больше не пишется.
+    QTRY_VERIFY(g.chat->rowCount() > 0);
+    QVERIFY(g.chat->saveThread());
+    QVERIFY(!g.chat->resumeAvailable());
+    bool turnInFile = false;
+    for (QDirIterator walk(history.path(), {QStringLiteral("*.json")}, QDir::Files,
+                           QDirIterator::Subdirectories);
+         walk.hasNext();) {
+        QFile file(walk.next());
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        if (file.readAll().contains("\"turn\""))
+            turnInFile = true;
+    }
+    QVERIFY(!turnInFile);
+
+    if (savedDir.isEmpty())
+        qunsetenv("CHUI_HISTORY_DIR");
+    else
+        qputenv("CHUI_HISTORY_DIR", savedDir);
+}
+
 // Ревизия правок хода: список того, что тронул ход, дифф «на диске» против
 // снимка и откат всего хода. Честная граница проверяется отдельно: снимок один
 // на файл, поэтому после отката список пуст.
@@ -7069,6 +7707,111 @@ void TestChatController::turnWritesListAndRevert()
         qunsetenv("CHUI_HISTORY_DIR");
     else
         qputenv("CHUI_HISTORY_DIR", savedDir);
+}
+
+// Дифф прямо в ленте (TASKS.md, «Чат»): та же строка, что у панели «Правки
+// хода», но у самой карточки шага — и «оставить как есть» без правки файла.
+void TestChatController::toolDiffOpensAndAccepts()
+{
+    QTemporaryDir history;
+    QVERIFY(history.isValid());
+    const QByteArray savedDir = qgetenv("CHUI_HISTORY_DIR");
+    qputenv("CHUI_HISTORY_DIR", QFile::encodeName(history.path()));
+
+    ChatFixture f;
+    const QString path = f.project.filePath(QStringLiteral("t.txt"));
+    QVERIFY(writeFile(f.project, QStringLiteral("t.txt"), QByteArrayLiteral("old\n")) == path);
+
+    f.network.replies = {
+        chatReply(QString(),
+                  {toolCall(QStringLiteral("call_edit"), QStringLiteral("edit_file"),
+                            QJsonObject{{QStringLiteral("path"), QStringLiteral("t.txt")},
+                                        {QStringLiteral("find"), QStringLiteral("old")},
+                                        {QStringLiteral("replace"), QStringLiteral("new")}})}),
+        chatReply(QStringLiteral("готово"))};
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("замени")}});
+    QTRY_VERIFY_WITH_TIMEOUT(!f.chat->busy(), 20000);
+
+    const int row = lastToolRow(*f.chat);
+    QVERIFY(row >= 0);
+    // По умолчанию блок спрятан: дифф читает файл с диска, а не бесплатен.
+    QCOMPARE(f.role(row, ChatController::ToolDiffRole).toString(), QString());
+
+    // Первый клик — открыть, второй — закрыть: состояние живёт в модели.
+    const QString diff = f.chat->toggleToolDiff(row);
+    QVERIFY2(diff.contains(QStringLiteral("new")), qPrintable(diff));
+    QVERIFY2(diff.contains(QStringLiteral("old")), qPrintable(diff));
+    QCOMPARE(f.role(row, ChatController::ToolDiffRole).toString(), diff);
+    QCOMPARE(f.chat->toggleToolDiff(row), QString());
+    QCOMPARE(f.role(row, ChatController::ToolDiffRole).toString(), QString());
+
+    // «Оставить как есть» — решение человека, а не правка файла: снимок
+    // забывается, откат по этой карточке больше не предлагается.
+    f.chat->toggleToolDiff(row);
+    QVERIFY2(f.chat->acceptToolWrite(row).contains(QStringLiteral("оставил")), "нет итога");
+    QCOMPARE(f.role(row, ChatController::ToolUndoRole).toString(), QString());
+    QCOMPARE(f.role(row, ChatController::ToolDiffRole).toString(), QString());
+    QVERIFY(f.role(row, ChatController::ToolSummaryRole).toString()
+                .contains(QStringLiteral("оставлено")));
+    QCOMPARE(readFileText(path), QStringLiteral("new\n"));
+    QVERIFY(f.chat->turnWrites().isEmpty());
+    // И диффа, и откатa больше нет: снимок израсходован решением, а не правкой.
+    QCOMPARE(f.chat->toggleToolDiff(row), QString());
+    QVERIFY(f.chat->revertToolWrite(row).isEmpty());
+
+    if (savedDir.isEmpty())
+        qunsetenv("CHUI_HISTORY_DIR");
+    else
+        qputenv("CHUI_HISTORY_DIR", savedDir);
+}
+
+// Поиск по переписке: по строке на совпадение, с окном вокруг него и
+// подсветкой. Пустой запрос — пустой список: «искать всё» — это не поиск.
+void TestChatController::searchFindsMessagesInFeed()
+{
+    ChatFixture f;
+    f.chat->debugAppend(QStringLiteral("user"), QStringLiteral("где чинится падение?"));
+    f.chat->debugAppend(QStringLiteral("tool"),
+                        QStringLiteral("строка без совпадения\n"
+                                       "  int Broken(void) { return 1; }  \n"));
+    f.chat->debugAppend(QStringLiteral("assistant"), QStringLiteral("в функции <Broken>"));
+
+    QVERIFY(f.chat->searchMessages(QString()).isEmpty());
+    QVERIFY(f.chat->searchMessages(QStringLiteral("   ")).isEmpty());
+    QVERIFY(f.chat->searchMessages(QStringLiteral("нет-такого")).isEmpty());
+
+    const QVariantList hits = f.chat->searchMessages(QStringLiteral("broken"));
+    QCOMPARE(hits.size(), 2);
+    const QVariantMap first = hits.at(0).toMap();
+    // Номер строки — как у ленты: по нему QML прокручивает к найденному.
+    QCOMPARE(first.value(QStringLiteral("row")).toInt(), 1);
+    QCOMPARE(first.value(QStringLiteral("kind")).toString(), QStringLiteral("tool"));
+    // Отступы срезаны, совпадение — внутри строки, а не в её начале.
+    QCOMPARE(first.value(QStringLiteral("snippet")).toString(),
+             QStringLiteral("int Broken(void) { return 1; }"));
+    QVERIFY(first.value(QStringLiteral("html")).toString()
+                .contains(QStringLiteral("<b>Broken</b>")));
+
+    // «<» в тексте экранируется: подсветка не должна превращаться в разметку
+    // из чужого ответа.
+    const QVariantMap second = hits.at(1).toMap();
+    QCOMPARE(second.value(QStringLiteral("row")).toInt(), 2);
+    const QString html = second.value(QStringLiteral("html")).toString();
+    QVERIFY2(html.contains(QStringLiteral("&lt;")), qPrintable(html));
+    QVERIFY2(!html.contains(QStringLiteral("<Broken>")), qPrintable(html));
+
+    // Длинная строка обрезается окном вокруг совпадения: в минифицированном
+    // коде начало строки совпадения не показывает.
+    f.chat->debugAppend(QStringLiteral("tool"),
+                        QString(200, QLatin1Char('a')) + QStringLiteral("Needle")
+                            + QString(200, QLatin1Char('b')));
+    const QVariantList longHits = f.chat->searchMessages(QStringLiteral("needle"));
+    QCOMPARE(longHits.size(), 1);
+    const QString snippet = longHits.first().toMap().value(QStringLiteral("snippet")).toString();
+    QVERIFY2(snippet.size() <= 122, qPrintable(snippet));
+    QVERIFY2(snippet.contains(QStringLiteral("Needle")), qPrintable(snippet));
+    QVERIFY2(snippet.startsWith(QStringLiteral("…")), qPrintable(snippet));
+    QVERIFY2(snippet.endsWith(QStringLiteral("…")), qPrintable(snippet));
 }
 
 // Правила проекта: AGENTS.md в корне едет в system, а не в историю, и стоит
@@ -7163,6 +7906,80 @@ void TestChatController::threadsSwitchAndPersist()
     else
         qputenv("CHUI_HISTORY_DIR", savedDir);
 }
+// Поиск по разговорам: заголовок и текст строк одного файла — поэтому ищет
+// контроллер, а список разговоров остаётся тем же списком.
+void TestChatController::searchThreadsByText()
+{
+    QTemporaryDir history;
+    QVERIFY(history.isValid());
+    const QByteArray savedDir = qgetenv("CHUI_HISTORY_DIR");
+    qputenv("CHUI_HISTORY_DIR", QFile::encodeName(history.path()));
+
+    ChatFixture f;
+    f.network.replies = {chatReply(QStringLiteral("про полимеры")),
+                         chatReply(QStringLiteral("про другое")),
+                         chatReply(QStringLiteral("про третье"))};
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("первый вопрос")}});
+    QTRY_VERIFY(!f.chat->busy());
+    // Текст ответа пишется после разбора markdown в пуле агента: к моменту
+    // «ход кончился» строка уже есть, а текст в ней ещё пуст — ждём его, иначе
+    // на диск уйдёт пустой ответ.
+    QTRY_VERIFY(f.chat->rowCount() > 1);
+    QTRY_VERIFY(!f.role(1, ChatController::TextRole).toString().isEmpty());
+    QVERIFY(f.chat->saveThread());
+    const QString firstId = f.chat->threadId();
+    f.chat->newThread();
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("второй вопрос")}});
+    QTRY_VERIFY(!f.chat->busy());
+    QTRY_VERIFY(f.chat->rowCount() > 1);
+    QTRY_VERIFY(!f.role(1, ChatController::TextRole).toString().isEmpty());
+    QVERIFY(f.chat->saveThread());
+    const QString secondId = f.chat->threadId();
+
+    // Пустой запрос — не поиск: список остаётся списком.
+    QCOMPARE(f.chat->searchThreads(QStringLiteral("  ")).size(), 2);
+    QVERIFY(f.chat->searchThreads(QStringLiteral("нет-такого")).isEmpty());
+
+    // Совпадение в тексте ответа: разговор найден вместе со строкой ленты,
+    // на которой его открывать.
+    const QVariantList byText = f.chat->searchThreads(QStringLiteral("полимер"));
+    QCOMPARE(byText.size(), 1);
+    const QVariantMap textHit = byText.first().toMap();
+    QCOMPARE(textHit.value(QStringLiteral("id")).toString(), firstId);
+    QCOMPARE(textHit.value(QStringLiteral("row")).toInt(), 1);
+    QVERIFY(textHit.value(QStringLiteral("snippet")).toString()
+                .contains(QStringLiteral("полимер")));
+
+    // Совпадение в тексте первого вопроса второго разговора — тоже строка 0.
+    const QVariantList byPrompt = f.chat->searchThreads(QStringLiteral("второй"));
+    QCOMPARE(byPrompt.size(), 1);
+    QCOMPARE(byPrompt.first().toMap().value(QStringLiteral("id")).toString(), secondId);
+    QCOMPARE(byPrompt.first().toMap().value(QStringLiteral("row")).toInt(), 0);
+
+    // Заголовок и текст расходятся после «правки вопроса»: заголовок остаётся
+    // от первого вопроса, а строка уже другая. Тогда разговор находится по
+    // заголовку, и строки для перехода нет (−1) — открывается начало.
+    QVERIFY(f.chat->openThread(firstId));
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"),
+                                     QStringLiteral("совсем другой вопрос")},
+                                    {QStringLiteral("rewindRow"), 0}});
+    QTRY_VERIFY(!f.chat->busy());
+    QTRY_VERIFY(!f.role(1, ChatController::TextRole).toString().isEmpty());
+    QVERIFY(f.chat->saveThread());
+    const QVariantList byTitle = f.chat->searchThreads(QStringLiteral("первый"));
+    QCOMPARE(byTitle.size(), 1);
+    const QVariantMap titleHit = byTitle.first().toMap();
+    QCOMPARE(titleHit.value(QStringLiteral("id")).toString(), firstId);
+    QCOMPARE(titleHit.value(QStringLiteral("row")).toInt(), -1);
+    QVERIFY(titleHit.value(QStringLiteral("snippet")).toString()
+                .contains(QStringLiteral("заголовке")));
+
+    if (savedDir.isEmpty())
+        qunsetenv("CHUI_HISTORY_DIR");
+    else
+        qputenv("CHUI_HISTORY_DIR", savedDir);
+}
+
 // rename_symbol — три шага: подготовка, правки у сервера, запись на диск.
 // Проверяется и то, что правки легли именно в файл, а не только в карточку:
 // модель после ответа работает с диском как с источником истины.
@@ -7974,6 +8791,166 @@ void TestChatController::webNeedsFullAccess()
         qPrintable(f.role(row, ChatController::TextRole).toString()));
     // Наружу ушли только запросы к модели (шаг и его продолжение) — GET не было.
     QCOMPARE(f.network.urls.size(), 2);
+}
+
+// Доступ «Спрашивать по одному вызову» (TASKS.md, P2.6): инструменты правки
+// объявлены, но каждый такой вызов сначала спрашивает человека. Схема у него
+// та же, что при полном доступе, — иначе модель не знала бы, что правка вообще
+// возможна, и подтверждать было бы нечего.
+void TestChatController::confirmModeAsksBeforeWrite()
+{
+    ChatFixture f;
+    f.chat->setAccess(QStringLiteral("confirm"));
+    const QString path = f.project.filePath(QStringLiteral("n.txt"));
+    QVERIFY(!QFile::exists(path));
+
+    f.network.replies = {
+        chatReply(QString(),
+                  {toolCall(QStringLiteral("call_write"), QStringLiteral("write_file"),
+                            QJsonObject{{QStringLiteral("path"), QStringLiteral("n.txt")},
+                                        {QStringLiteral("content"), QStringLiteral("привет\n")}})}),
+        chatReply(QStringLiteral("готово"))};
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("создай файл")}});
+
+    // Пауза: карточка ждёт решения, а файла ещё нет.
+    QTRY_VERIFY(f.chat->promptPending());
+    QVERIFY(!f.chat->busy());
+    QVERIFY(!QFile::exists(path));
+    QCOMPARE(f.network.requests.size(), 1);
+
+    QStringList schemaNames;
+    for (const QJsonValue &value :
+         QJsonDocument::fromJson(f.network.requests.first())
+             .object()
+             .value(QStringLiteral("tools"))
+             .toArray())
+        schemaNames.append(value.toObject()
+                               .value(QStringLiteral("function"))
+                               .toObject()
+                               .value(QStringLiteral("name"))
+                               .toString());
+    QVERIFY(schemaNames.contains(QStringLiteral("write_file")));
+    QVERIFY(schemaNames.contains(QStringLiteral("run_command")));
+
+    const int row = f.promptRow();
+    QVERIFY(row >= 0);
+    QCOMPARE(f.role(row, ChatController::PromptApprovalRole).toBool(), true);
+    // Форма та же, что у ask_user: варианты кнопками.
+    QCOMPARE(f.role(row, ChatController::PromptOptionsRole).toStringList(),
+             (QStringList{QStringLiteral("Разрешить"), QStringLiteral("Отклонить")}));
+    // В шапке видно, что именно разрешают: инструмент и путь.
+    const QString question = f.role(row, ChatController::TextRole).toString();
+    QVERIFY2(question.contains(QStringLiteral("write_file")), qPrintable(question));
+    QVERIFY2(question.contains(QStringLiteral("n.txt")), qPrintable(question));
+
+    // Разрешение — вызов идёт ровно тем же путём, что и при полном доступе.
+    f.chat->answerPrompt(row, QStringLiteral("Разрешить"));
+    QTRY_VERIFY_WITH_TIMEOUT(!f.chat->busy(), 20000);
+    QCOMPARE(readFileText(path), QStringLiteral("привет\n"));
+    const int toolRow = lastToolRow(*f.chat);
+    QVERIFY(toolRow >= 0);
+    QCOMPARE(f.role(toolRow, ChatController::ToolNameRole).toString(), QStringLiteral("write_file"));
+    QCOMPARE(f.role(toolRow, ChatController::ToolOkRole).toBool(), true);
+    // Карточка закрыта ответом, а шаг продолжился: модель получила вывод вызова.
+    QCOMPARE(f.role(f.promptRow(), ChatController::PromptAnsweredRole).toBool(), true);
+    QCOMPARE(f.role(f.promptRow(), ChatController::PromptAnswerRole).toString(),
+             QStringLiteral("Разрешить"));
+    QCOMPARE(f.network.requests.size(), 2);
+}
+
+// Чтение, поиск и диагностика ничего не меняют: в режиме подтверждения они идут
+// без карточек. Иначе ход в двадцать чтений дал бы двадцать вопросов подряд, и
+// подтверждение перестало бы быть контролем.
+void TestChatController::confirmModeSkipsReadOnlyCalls()
+{
+    ChatFixture f;
+    f.chat->setAccess(QStringLiteral("confirm"));
+    const QString path = f.project.filePath(QStringLiteral("r.txt"));
+    QVERIFY(writeFile(f.project, QStringLiteral("r.txt"), QByteArrayLiteral("строка\n")) == path);
+
+    f.network.replies = {
+        chatReply(QString(),
+                  {toolCall(QStringLiteral("call_read"), QStringLiteral("read_file"),
+                            QJsonObject{{QStringLiteral("path"), QStringLiteral("r.txt")}})}),
+        chatReply(QStringLiteral("прочитал"))};
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("посмотри файл")}});
+    QTRY_VERIFY_WITH_TIMEOUT(!f.chat->busy(), 20000);
+
+    QVERIFY(!f.chat->promptPending());
+    QCOMPARE(f.promptRow(), -1);
+    const int toolRow = lastToolRow(*f.chat);
+    QVERIFY(toolRow >= 0);
+    QCOMPARE(f.role(toolRow, ChatController::ToolNameRole).toString(), QStringLiteral("read_file"));
+    QCOMPARE(f.role(toolRow, ChatController::ToolOkRole).toBool(), true);
+    QCOMPARE(f.network.requests.size(), 2);
+}
+
+// Отказ — это решение человека, а не ошибка инструмента: модели уходит текст
+// «человек отклонил» с пояснением (если его написали), карточка в ленте не
+// красная, а вызов не выполняется. Ход при этом продолжается.
+void TestChatController::confirmModeRefusalGoesBackToModel()
+{
+    ChatFixture f;
+    f.chat->setAccess(QStringLiteral("confirm"));
+    const QString path = f.project.filePath(QStringLiteral("n.txt"));
+
+    f.network.replies = {
+        chatReply(QString(),
+                  {toolCall(QStringLiteral("call_write"), QStringLiteral("write_file"),
+                            QJsonObject{{QStringLiteral("path"), QStringLiteral("n.txt")},
+                                        {QStringLiteral("content"), QStringLiteral("привет\n")}})}),
+        chatReply(QStringLiteral("ладно, объясню текстом"))};
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("создай файл")}});
+    QTRY_VERIFY(f.chat->promptPending());
+    const int row = f.promptRow();
+    QVERIFY(row >= 0);
+
+    // Свой ответ вместо кнопки: пояснение к отказу не теряется.
+    f.chat->answerPrompt(row, QStringLiteral("не надо, объясни"));
+    QTRY_VERIFY_WITH_TIMEOUT(!f.chat->busy(), 20000);
+
+    QVERIFY(!QFile::exists(path));
+    const int toolRow = lastToolRow(*f.chat);
+    QVERIFY(toolRow >= 0);
+    // ok = true: отказ — не сбой инструмента.
+    QCOMPARE(f.role(toolRow, ChatController::ToolOkRole).toBool(), true);
+    const QString card = f.role(toolRow, ChatController::TextRole).toString();
+    QVERIFY2(card.contains(QStringLiteral("отклонён")), qPrintable(card));
+    QVERIFY2(card.contains(QStringLiteral("объясни")), qPrintable(card));
+    // Шаг продолжился с отказом в истории вызовов.
+    QCOMPARE(f.network.requests.size(), 2);
+    const QJsonObject tool =
+        findMessage(f.lastMessages(), QStringLiteral("tool"), QStringLiteral("call_write"));
+    QVERIFY2(tool.value(QStringLiteral("content")).toString().contains(QStringLiteral("отклонён")),
+             qPrintable(tool.value(QStringLiteral("content")).toString()));
+}
+
+// Молчание не бывает согласием: по таймауту подтверждение закрывается отказом,
+// файл не пишется, а ход идёт дальше (см. startApproval).
+void TestChatController::confirmModeTimeoutDeniesCall()
+{
+    ChatFixture f;
+    f.chat->setAccess(QStringLiteral("confirm"));
+    const QString path = f.project.filePath(QStringLiteral("n.txt"));
+
+    f.network.replies = {
+        chatReply(QString(),
+                  {toolCall(QStringLiteral("call_write"), QStringLiteral("write_file"),
+                            QJsonObject{{QStringLiteral("path"), QStringLiteral("n.txt")},
+                                        {QStringLiteral("content"), QStringLiteral("привет\n")}})}),
+        chatReply(QStringLiteral("не буду"))};
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("создай файл")}});
+    QTRY_VERIFY(f.chat->promptPending());
+    QVERIFY(f.chat->debugFirePromptTimeout(false));
+    QTRY_VERIFY_WITH_TIMEOUT(!f.chat->busy(), 20000);
+
+    QVERIFY(!QFile::exists(path));
+    const int toolRow = lastToolRow(*f.chat);
+    QVERIFY(toolRow >= 0);
+    QVERIFY2(f.role(toolRow, ChatController::TextRole)
+                 .toString()
+                 .contains(QStringLiteral("отклонён")),
+             qPrintable(f.role(toolRow, ChatController::TextRole).toString()));
 }
 
 // Таймаут закрывает вызов, а не шаг: ответа нет вовсе, а ход доходит до ответа
@@ -15108,6 +16085,24 @@ private slots:
     void tabStopFollowsIndentWidth();
     void findMatchesWithoutTextCopy();
     void highlightMarksOnlyHits();
+    // Контекстное меню редактора: «Спросить об этом» — только по выделению,
+    // и выделение уходит сигналом наружу (в чат), а не в файл.
+    void contextMenuAsksAboutSelection();
+};
+
+// Поиск по переписке и чип выделения живут в панели чата: проверяются без
+// окна, как карточка вопроса (PromptCard) и таблица (ChatTable).
+class TestChatFind : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void searchBarOpensAndCloses();
+    void pinnedSelectionBecomesChip();
+    // «Спросить об этом» из панели «Проблемы»: путь, строка и текст
+    // диагностики становятся контекстом шага (чип + подставленный вопрос).
+    void diagnosticBecomesPinnedSelection();
+    void diagnosticsPanelAsksAboutRow();
 };
 
 void TestCodeEditor::enterUsesIndentWidth()
@@ -15249,6 +16244,195 @@ void TestCodeEditor::highlightMarksOnlyHits()
     first.setPosition(0);
     first.setPosition(5, QTextCursor::KeepAnchor);
     QCOMPARE(first.charFormat().background().style(), Qt::NoBrush);
+}
+
+// Меню редактора: правый клик в offscreen мыши не делает, поэтому меню
+// проверяется по пунктам, а выделение ставится теми же свойствами, что у
+// TextEdit после Shift+стрелок. Наружу уходит сигнал, а не правка: что именно
+// выделено, собирает EditorPane — путь файла знает только он.
+void TestCodeEditor::contextMenuAsksAboutSelection()
+{
+    QQmlEngine engine;
+    QQmlComponent component(&engine);
+    component.setData(QByteArrayLiteral("import QtQuick\n"
+                                        "import ChuiIde\n"
+                                        "EditorPane {\n"
+                                        "    id: pane\n"
+                                        "    property var doc: null\n"
+                                        "    controller: QtObject {\n"
+                                        "        property var activeDocument: pane.doc\n"
+                                        "        property int tabCount: 1\n"
+                                        "    }\n"
+                                        "}\n"),
+                      QUrl());
+    std::unique_ptr<QObject> pane(component.create());
+    QVERIFY2(pane, qUtf8Printable(component.errorString()));
+
+    CodeDocument document(QStringLiteral("/tmp/chui-ask.cpp"));
+    document.setFileContent(QStringLiteral("/tmp/chui-ask.cpp"),
+                            QStringLiteral("int a = 1;\nint b = 2;\n"));
+    pane->setProperty("doc", QVariant::fromValue(static_cast<QObject *>(&document)));
+
+    auto *ask = pane->findChild<QObject *>(QStringLiteral("editorMenuAsk"));
+    QVERIFY2(ask, "в меню редактора нет пункта «спросить об этом»");
+    QCOMPARE(ask->property("text").toString(), QStringLiteral("Спросить об этом"));
+    // Без выделения «об этом» ничего не значит — пункт выключен.
+    QCOMPARE(ask->property("enabled").toBool(), false);
+
+    // Выделение «a = 1»: те же свойства, что у TextEdit после Shift+стрелок.
+    QObject *text = nullptr;
+    for (QObject *child : pane->findChildren<QObject *>()) {
+        if (child->property("selectionStart").isValid()
+            && child->property("tabStopDistance").isValid()) {
+            text = child;
+            break;
+        }
+    }
+    QVERIFY2(text, "в редакторе нет TextEdit");
+    // Документ подсаживается в TextEdit после привязки — ждём его текст.
+    QTRY_COMPARE(text->property("text").toString(),
+                 QStringLiteral("int a = 1;\nint b = 2;\n"));
+    // selectionStart/selectionEnd у TextEdit — только чтение: выделение
+    // ставится его же функцией select(), как после Shift+стрелок.
+    QVERIFY(QMetaObject::invokeMethod(text, "select", Q_ARG(int, 4), Q_ARG(int, 9)));
+    QCOMPARE(ask->property("enabled").toBool(), true);
+
+    QSignalSpy asked(pane.get(), SIGNAL(askAboutSelection(QVariant)));
+    QVERIFY(asked.isValid());
+    // Пункт меню жмётся сигналом triggered — так же, как мышью.
+    QVERIFY(QMetaObject::invokeMethod(ask, "triggered"));
+    QCOMPARE(asked.count(), 1);
+    const QVariantMap selection = asked.first().first().toMap();
+    QCOMPARE(selection.value(QStringLiteral("path")).toString(),
+             QStringLiteral("/tmp/chui-ask.cpp"));
+    // Строки — с единицы, как в статусбаре: lineAt() уже так считает.
+    QCOMPARE(selection.value(QStringLiteral("from")).toInt(), 1);
+    QCOMPARE(selection.value(QStringLiteral("to")).toInt(), 1);
+    QCOMPARE(selection.value(QStringLiteral("empty")).toBool(), false);
+    // Текст выделения едет всегда: спрашивают именно про него. Выделение —
+    // «a = 1» (с 4-й по 9-ю позицию первого абзаца).
+    QCOMPARE(selection.value(QStringLiteral("text")).toString(), QStringLiteral("a = 1"));
+}
+
+// Поиск по переписке: полоска над лентой не занимает место, пока её не позвали,
+// а пустой запрос не считается найденным. Совпадения считает контроллер.
+void TestChatFind::searchBarOpensAndCloses()
+{
+    QQmlEngine engine;
+    QQmlComponent component(&engine);
+    component.setData(QByteArrayLiteral("import ChuiIde\nChatPanel {}\n"), QUrl());
+    std::unique_ptr<QObject> panel(component.create());
+    QVERIFY2(panel, qUtf8Printable(component.errorString()));
+
+    auto *bar = panel->findChild<QObject *>(QStringLiteral("chatSearchBar"));
+    QVERIFY2(bar, "в панели нет полоски поиска");
+    QCOMPARE(bar->property("visible").toBool(), false);
+    QCOMPARE(bar->property("height").toReal(), 0.0);
+
+    QVERIFY(QMetaObject::invokeMethod(panel.get(), "openSearch"));
+    QCOMPARE(bar->property("visible").toBool(), true);
+    // Пустое поле — не «найдено всё»: счётчика нет вовсе.
+    QCOMPARE(panel->property("searchCountText").toString(), QString());
+
+    QVERIFY(QMetaObject::invokeMethod(panel.get(), "closeSearch"));
+    QCOMPARE(bar->property("visible").toBool(), false);
+    QCOMPARE(panel->property("searchHitRow").toInt(), -1);
+}
+
+// Выделение из меню редактора (ChatPanel.askAboutSelection): чип показывает,
+// о чём спросят, и снимается крестиком.
+void TestChatFind::pinnedSelectionBecomesChip()
+{
+    QQmlEngine engine;
+    QQmlComponent component(&engine);
+    component.setData(QByteArrayLiteral("import ChuiIde\nChatPanel {}\n"), QUrl());
+    std::unique_ptr<QObject> panel(component.create());
+    QVERIFY2(panel, qUtf8Printable(component.errorString()));
+
+    const QVariantMap selection{{QStringLiteral("path"), QStringLiteral("/tmp/proj/a.cpp")},
+                                {QStringLiteral("from"), 12},
+                                {QStringLiteral("to"), 20},
+                                {QStringLiteral("empty"), false},
+                                {QStringLiteral("text"), QStringLiteral("int x;")}};
+    QVERIFY(QMetaObject::invokeMethod(panel.get(), "askAboutSelection",
+                                      Q_ARG(QVariant, QVariant::fromValue(selection))));
+    QCOMPARE(panel->property("selectionChipLabel").toString(),
+             QStringLiteral("выделено: a.cpp:12–20"));
+
+    auto *chip = panel->findChild<QObject *>(QStringLiteral("composerSelectionChip"));
+    QVERIFY2(chip, "в композере нет чипа выделения");
+    QCOMPARE(chip->property("visible").toBool(), true);
+
+    // Крестик чипа снимает выделение: «об этом» больше не про что.
+    QVERIFY(QMetaObject::invokeMethod(chip, "removed"));
+    QCOMPARE(chip->property("visible").toBool(), false);
+    QCOMPARE(panel->property("selectionChipLabel").toString(), QString());
+}
+
+// «Спросить об этом» из «Проблем»: вместо текста выделения едет сама
+// диагностика, а в композер подставляется вопрос про это место.
+void TestChatFind::diagnosticBecomesPinnedSelection()
+{
+    QQmlEngine engine;
+    QQmlComponent component(&engine);
+    component.setData(QByteArrayLiteral("import ChuiIde\nChatPanel {}\n"), QUrl());
+    std::unique_ptr<QObject> panel(component.create());
+    QVERIFY2(panel, qUtf8Printable(component.errorString()));
+
+    const QVariantMap info{
+        {QStringLiteral("path"), QStringLiteral("/tmp/proj/a.cpp")},
+        {QStringLiteral("line"), 7},
+        {QStringLiteral("diagnostic"), QStringLiteral("ошибка (clangd): expected ';'")}};
+    QVERIFY(QMetaObject::invokeMethod(panel.get(), "askAboutDiagnostic",
+                                      Q_ARG(QVariant, QVariant::fromValue(info))));
+
+    // Строка — с единицы: чип говорит то же, что и панель «Проблемы».
+    QCOMPARE(panel->property("selectionChipLabel").toString(),
+             QStringLiteral("выделено: a.cpp:7"));
+    const QVariantMap pinned = panel->property("pinnedSelection").toMap();
+    QCOMPARE(pinned.value(QStringLiteral("diagnostic")).toString(),
+             QStringLiteral("ошибка (clangd): expected ';'"));
+
+    // Вопрос уже в поле ввода: набирать его заново не надо.
+    auto *input = panel->findChild<QObject *>(QStringLiteral("chatInput"));
+    QVERIFY2(input, "в композере нет поля ввода");
+    QVERIFY(input->property("text").toString().contains(QStringLiteral("починить")));
+}
+
+// Панель «Проблемы» сама в чат не ходит: она отдаёт сигнал (его ловит Main),
+// а строку и тяжесть собирает её же функция.
+void TestChatFind::diagnosticsPanelAsksAboutRow()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = QFileInfo(dir.filePath(QStringLiteral("src/a.cpp"))).absoluteFilePath();
+
+    DiagnosticsModel model;
+    model.setRootPath(dir.path());
+    QVariantMap error;
+    error.insert(QStringLiteral("line"), 3);
+    error.insert(QStringLiteral("severity"), 1);
+    error.insert(QStringLiteral("message"), QStringLiteral("expected ';'"));
+    error.insert(QStringLiteral("source"), QStringLiteral("clangd"));
+    model.setFileDiagnostics(path, {error});
+
+    QQmlEngine engine;
+    QQmlComponent component(&engine);
+    component.setData(QByteArrayLiteral("import ChuiIde\nDiagnosticsPanel {}\n"), QUrl());
+    std::unique_ptr<QObject> panel(component.create());
+    QVERIFY2(panel, qUtf8Printable(component.errorString()));
+    panel->setProperty("model", QVariant::fromValue(static_cast<QObject *>(&model)));
+
+    QSignalSpy asked(panel.get(), SIGNAL(askRequested(QString, int, QString)));
+    QVERIFY(asked.isValid());
+    QVERIFY(QMetaObject::invokeMethod(panel.get(), "askRow", Q_ARG(QVariant, QVariant(0))));
+    QCOMPARE(asked.count(), 1);
+    const QList<QVariant> args = asked.at(0);
+    QCOMPARE(args.at(0).toString(), path);
+    // Строка — с единицы (LSP считает с нуля).
+    QCOMPARE(args.at(1).toInt(), 4);
+    QCOMPARE(args.at(2).toString(),
+             QStringLiteral("ошибка (clangd): expected ';'"));
 }
 
 // editor.ini: умолчания, запись-чтение и границы. Путь подменяется
@@ -16012,6 +17196,10 @@ int main(int argc, char **argv)
     {
         TestCodeEditor codeEditor;
         failed += QTest::qExec(&codeEditor, argc, argv);
+    }
+    {
+        TestChatFind chatFind;
+        failed += QTest::qExec(&chatFind, argc, argv);
     }
     {
         TestEditorSettings editorSettings;

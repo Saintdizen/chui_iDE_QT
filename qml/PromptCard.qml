@@ -26,6 +26,10 @@ Rectangle {
     // Считает его модель: QML-таймер на строке с reuseItems переехал бы
     // на чужой вопрос.
     property string countdown: ""
+    // Подпись шапки: у вопроса ask_user — «вопрос агента», у подтверждения
+    // вызова — своя (см. ChatController::startApproval). Формат строки
+    // один на оба случая: «… · ждёт ответа · 0:42».
+    property string kindText: "вопрос агента"
     // Фокус в поле ответа при появлении карточки: ответ пишется с клавиатуры.
     // В тесте без окна выключается — фокус там ставить некуда.
     property bool autoFocus: true
@@ -80,10 +84,10 @@ Rectangle {
             objectName: "promptHeader"
             Layout.fillWidth: true
             text: card.answered
-                  ? "вопрос агента"
+                  ? card.kindText
                   : (card.countdown.length > 0
-                     ? "вопрос агента · ждёт ответа · " + card.countdown
-                     : "вопрос агента · ждёт ответа")
+                     ? card.kindText + " · ждёт ответа · " + card.countdown
+                     : card.kindText + " · ждёт ответа")
             color: card.answered ? Theme.textTertiary : Theme.accent
             font.family: Theme.uiFont
             font.pixelSize: Theme.chatMetaFontSize

@@ -33,6 +33,17 @@ Item {
     readonly property var modelPresets: ["deepseek-flash", "deepseek-v4-pro"]
 
     readonly property bool deepSeek: draftBase.indexOf("deepseek.com") >= 0
+    // Подпись текущего профиля: имя и куда оно ведёт. Ключа здесь нет —
+    // подпись видно и на скриншоте. Считается от ChatController, а не от
+    // черновика: профиль — это то, что уже применено.
+    readonly property string profileSummary: {
+        const base = ChatController.baseUrl;
+        const host = base.replace(/^https?:\/\//, "");
+        const where = host.length > 0 ? host : "база не задана";
+        return (ChatController.profile.length > 0
+                ? ChatController.profile + " · " : "ключ и база вручную · ")
+                + where + " · " + ChatController.modelName
+    }
     // Режим размышлений = отдельный id модели. Признак спрашиваем у C++
     // (ChatController::isReasoningModel): главный источник — ответ /models,
     // имя — запасной путь. Своя регулярка расходилась с пилюлей композера
@@ -93,6 +104,18 @@ Item {
             ChatController.testConnection();
     }
 
+    // Черновик после переключения профиля: ключ, база и модель уходят в поля
+    // сразу, а заметка контроллера («профиль «X»: хост · модель») остаётся —
+    // она и есть подтверждение, что переключение случилось. reload() здесь не
+    // годится: он стирает заметку и повторно дёргает /models.
+    function syncDrafts() {
+        draftKey = ChatController.apiKey;
+        draftBase = ChatController.baseUrl;
+        draftModel = ChatController.modelName;
+        draftVision = ChatController.vision;
+        draftVisionTouched = false;
+    }
+
     function commit() {
         ChatController.applySettings(draftKey, draftBase, draftModel,
                                      draftMaxTokens, draftTemperature);
@@ -122,6 +145,121 @@ Item {
             // Место под полосу прокрутки: она ложится поверх содержимого.
             width: flick.width - 10
             spacing: 12
+
+            // —— Профиль провайдера ——
+            // Ключ, база и модель вместе (TASKS.md, P2.6): «DeepSeek ↔ Ollama» —
+            // один пункт, а не правка базы руками. Пресета хода это не касается:
+            // тот про режим и глубину, этот — про то, к какому серверу идти.
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 2
+
+                    Label {
+                        text: "Профиль провайдера"
+                        color: Theme.textTertiary
+                        font.pixelSize: 11
+                    }
+                    Label {
+                        objectName: "aiProfileSummary"
+                        Layout.fillWidth: true
+                        text: page.profileSummary
+                        color: Theme.textTertiary
+                        font.pixelSize: 10
+                        elide: Text.ElideRight
+                    }
+                }
+
+                Pill {
+                    objectName: "aiProfilePill"
+                    options: ChatController.profileOptions
+                    currentKey: ChatController.profile
+                    onPicked: function (key) {
+                        ChatController.profile = key;
+                        page.syncDrafts();
+                    }
+                }
+            }
+
+            // Сохранённые профили: первый пункт profileOptions — «свои настройки»,
+            // это не профиль, поэтому строка скрыта (в Layout невидимая строка
+            // места не занимает).
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 2
+
+                Repeater {
+                    model: ChatController.profileOptions
+
+                    delegate: RowLayout {
+                        id: profileRow
+                        required property var modelData
+                        required property int index
+
+                        objectName: "aiProfileRow"
+                        visible: profileRow.index > 0
+                        Layout.fillWidth: true
+                        spacing: 8
+
+                        Label {
+                            text: String(profileRow.modelData.title)
+                            color: ChatController.profile === String(profileRow.modelData.key)
+                                   ? Theme.accent : Theme.text
+                            font.pixelSize: 12
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            text: String(profileRow.modelData.hint)
+                            color: Theme.textTertiary
+                            font.pixelSize: 10
+                            elide: Text.ElideRight
+                        }
+                        AppButton {
+                            objectName: "aiProfileApply"
+                            text: "Переключить"
+                            enabled: ChatController.profile !== String(profileRow.modelData.key)
+                            onClicked: {
+                                ChatController.profile = String(profileRow.modelData.key);
+                                page.syncDrafts();
+                            }
+                        }
+                        AppButton {
+                            objectName: "aiProfileRemove"
+                            text: "Удалить"
+                            onClicked: ChatController.removeProfile(String(profileRow.modelData.key))
+                        }
+                    }
+                }
+            }
+
+            // Сохранить текущие ключ, базу и модель под именем. Сначала
+            // сохраняем черновик (профиль — это то, что видно в полях), потом
+            // запоминаем его: иначе в профиль ушли бы прошлые значения.
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                AppTextField {
+                    id: profileName
+                    objectName: "aiProfileName"
+                    Layout.fillWidth: true
+                    placeholderText: "имя профиля"
+                }
+
+                AppButton {
+                    objectName: "aiProfileSave"
+                    text: "Сохранить профиль"
+                    enabled: profileName.text.trim().length > 0
+                    onClicked: {
+                        page.commit();
+                        ChatController.saveProfile(profileName.text);
+                        profileName.text = "";
+                    }
+                }
+            }
 
             // —— Ключ ——
             Label {
@@ -711,8 +849,12 @@ Item {
                         onPicked: function (key) { ChatController.mode = key; }
                     }
                     Pill {
+                        // Те же три ступени, что и в композере: «Спрашивать»
+                        // (без правок), «По одному вызову» (каждый вызов ждёт
+                        // разрешения) и «Полный доступ» (TASKS.md, P2.6).
                         options: [
                             { key: "ask", title: "Спрашивать" },
+                            { key: "confirm", title: "По одному вызову" },
                             { key: "full", title: "Полный доступ" }
                         ]
                         currentKey: ChatController.access

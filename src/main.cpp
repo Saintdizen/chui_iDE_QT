@@ -11,6 +11,7 @@
 #include <QFileInfo>
 #include <QFontDatabase>
 #include <QIcon>
+#include <QImage>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QTimer>
@@ -94,6 +95,12 @@ int main(int argc, char *argv[])
     if (qEnvironmentVariableIsSet("CHUI_DEBUG_UI")
         && !qEnvironmentVariableIsSet("CHUI_HISTORY_DIR"))
         qputenv("CHUI_HISTORY_DIR", "/tmp/chui_ide_debug/ui-history");
+
+    // Сценарий профилей провайдеров пишет ai.ini (ключ, база и модель в
+    // профилях): боевой файл с настоящим ключом смоук трогать не должен.
+    if (qEnvironmentVariableIsSet("CHUI_DEBUG_UI")
+        && !qEnvironmentVariableIsSet("CHUI_AI_INI"))
+        qputenv("CHUI_AI_INI", "/tmp/chui_ide_debug/ai.ini");
 
     QQmlApplicationEngine engine;
     // Контроллер уходит в QML начальным свойством корневого объекта, а не
@@ -203,6 +210,13 @@ int main(int argc, char *argv[])
     // CHUI_DEBUG_PYTHON=1 — открыть окно настроек на разделе Python: строки
     // списка интерпретаторов строятся по venv проекта, в offscreen не проверить.
     const bool debugPython = qEnvironmentVariableIsSet("CHUI_DEBUG_PYTHON");
+    // CHUI_DEBUG_EDITORMENU=1 — контекстное меню редактора перед снимком:
+    // правый клик в offscreen мышью не сделать, а вид меню (пункты, «Спросить
+    // об этом») виден только глазами.
+    const bool debugEditorMenu = qEnvironmentVariableIsSet("CHUI_DEBUG_EDITORMENU");
+    // CHUI_DEBUG_CHATFIND="запрос" — поиск по переписке с готовым запросом:
+    // полоска над лентой и обводка найденной строки.
+    const QString debugChatFind = qEnvironmentVariable("CHUI_DEBUG_CHATFIND");
     // CHUI_DEBUG_SESSION=1 — открыть окно «Информация о сессии» перед снимком:
     // строки окна собираются из настроек и ответа /user/balance, а в offscreen
     // кнопку в статусбаре мышью не нажать. Кнопка та же (openSessionInfo).
@@ -212,7 +226,8 @@ int main(int argc, char *argv[])
     // пиксельных проверок верстки без ручного скриншота.
     if (qEnvironmentVariableIsSet("CHUI_DEBUG_SHOT") || debugMenu || debugCtx || debugQuit ||
         debugTerminal || !debugSearch.isEmpty() || !debugReplace.isEmpty() || debugProblems ||
-        debugLsp || debugSession || debugTextMenu || !debugRun.isEmpty() || debugPython) {
+        debugLsp || debugSession || debugTextMenu || !debugRun.isEmpty() || debugPython ||
+        debugEditorMenu || !debugChatFind.isEmpty()) {
         QString shotPath = qEnvironmentVariable("CHUI_DEBUG_SHOT");
         if (shotPath.isEmpty())
             shotPath = QStringLiteral("/tmp/chui_menu.png");
@@ -237,6 +252,23 @@ int main(int argc, char *argv[])
                 for (QObject *root : engine.rootObjects()) {
                     if (root->metaObject()->indexOfMethod("openInputMenu()") >= 0)
                         QMetaObject::invokeMethod(root, "openInputMenu");
+                }
+            });
+        }
+        if (debugEditorMenu) {
+            QTimer::singleShot(900, &app, [&engine]() {
+                for (QObject *root : engine.rootObjects()) {
+                    if (root->metaObject()->indexOfMethod("openEditorMenu()") >= 0)
+                        QMetaObject::invokeMethod(root, "openEditorMenu");
+                }
+            });
+        }
+        if (!debugChatFind.isEmpty()) {
+            QTimer::singleShot(900, &app, [&engine, debugChatFind]() {
+                for (QObject *root : engine.rootObjects()) {
+                    if (root->metaObject()->indexOfMethod("openChatSearchWith(QVariant)") >= 0)
+                        QMetaObject::invokeMethod(root, "openChatSearchWith",
+                                                  Q_ARG(QVariant, debugChatFind));
                 }
             });
         }
@@ -539,7 +571,12 @@ int main(int argc, char *argv[])
     //                  текст под ней и пометка об обрезке;
     //   chat-writes  — окно «Правки хода»: колонка файлов, дифф, длинный путь;
     //   chat-threads — окно «Разговоры»: заголовок, дата, токены, кнопки;
-    //   chat         — все четыре подряд.
+    //   chat-attach  — вложения в пузыре вопроса (миниатюра и имя файла) и
+    //                  полоска «продолжить ход» у незавершённого хода;
+    //   chat-approval — карточка «разрешить/отклонить» вызов агента (доступ
+    //                  «спрашивать по одному вызову»): шапка, две кнопки,
+    //                  поле своего ответа;
+    //   chat         — всё это подряд.
     // CHUI_DEBUG_UI_NAMES="a,b" — свой список имён вместо сценарного.
     const QString debugUi = qEnvironmentVariable("CHUI_DEBUG_UI");
     if (!debugUi.isEmpty()) {
@@ -729,6 +766,184 @@ int main(int argc, char *argv[])
                 closeSheet("threadsSheet");
             };
 
+            // Вложения в пузыре вопроса и полоска незавершённого хода: строка
+            // хранит пути (Message::attachments), а файл треда — рабочий диалог
+            // шага (meta.turn). Видно это только в ленте и композере, поэтому
+            // проверка здесь: миниатюра, обрезанное имя файла и две кнопки.
+            auto runChatAttach = [&]() {
+                QString error;
+                const QDir dir(qEnvironmentVariable("CHUI_HISTORY_DIR"));
+                // Каталога смоука могло ещё не быть: ChatThreads создаёт его при
+                // первой записи, а картинка пишется до неё.
+                QDir().mkpath(dir.path());
+                const QString shotPath = dir.absoluteFilePath(QStringLiteral("ui-probe-shot.png"));
+                QImage shot(64, 64, QImage::Format_RGB32);
+                shot.fill(QColor(40, 44, 52));
+                for (int y = 0; y < 64; y += 8) {
+                    for (int x = 0; x < 64; x += 8)
+                        shot.setPixel(x, y, qRgb(200, 190, 60));
+                }
+                if (!shot.save(shotPath, "PNG"))
+                    qWarning("UI картинка вложения не записалась: %s", qUtf8Printable(shotPath));
+                const QString notePath =
+                    dir.absoluteFilePath(QStringLiteral("ui-probe-notes.txt"));
+                if (QFile note(notePath); note.open(QIODevice::WriteOnly))
+                    note.write("// вложение-файл\n");
+
+                const QJsonArray attachments{
+                    QJsonObject{{QStringLiteral("name"), QStringLiteral("ui-probe-shot.png")},
+                                {QStringLiteral("path"), shotPath},
+                                {QStringLiteral("type"), QStringLiteral("image")},
+                                {QStringLiteral("width"), 64},
+                                {QStringLiteral("height"), 64},
+                                {QStringLiteral("tokens"), 1200}},
+                    QJsonObject{{QStringLiteral("name"),
+                                 QStringLiteral("very_long_attachment_name_that_should_"
+                                                "elide_in_the_bubble.txt")},
+                                {QStringLiteral("path"), notePath},
+                                {QStringLiteral("type"), QStringLiteral("file")}},
+                };
+                const QJsonObject meta{
+                    {QStringLiteral("title"), QStringLiteral("Смоук вложений и продолжения")},
+                    {QStringLiteral("updated"),
+                     QDateTime::currentDateTimeUtc().toString(Qt::ISODate)},
+                    {QStringLiteral("tokens"), 640},
+                    // Незавершённый ход: рабочий диалог шага уже есть (вызов и
+                    // ответ инструмента), а ответа модели ещё нет.
+                    {QStringLiteral("turn"),
+                     QJsonObject{
+                         {QStringLiteral("row"), 0},
+                         {QStringLiteral("steps"),
+                          QJsonArray{
+                              QJsonObject{
+                                  {QStringLiteral("role"), QStringLiteral("assistant")},
+                                  {QStringLiteral("content"), QString()},
+                                  {QStringLiteral("tool_calls"),
+                                   QJsonArray{QJsonObject{
+                                       {QStringLiteral("id"), QStringLiteral("call_smoke")},
+                                       {QStringLiteral("type"), QStringLiteral("function")},
+                                       {QStringLiteral("function"),
+                                        QJsonObject{{QStringLiteral("name"),
+                                                     QStringLiteral("read_file")},
+                                                    {QStringLiteral("arguments"),
+                                                     QStringLiteral("{\"path\":\"notes.txt\"}")}}}}}}},
+                              QJsonObject{{QStringLiteral("role"), QStringLiteral("tool")},
+                                          {QStringLiteral("tool_call_id"),
+                                           QStringLiteral("call_smoke")},
+                                          {QStringLiteral("content"),
+                                           QStringLiteral("// вложение-файл")}},
+                          }}},
+                    }};
+                const QJsonArray feed{
+                    QJsonObject{{QStringLiteral("kind"), QStringLiteral("user")},
+                                {QStringLiteral("text"),
+                                 QStringLiteral("что на картинке и в заметках?")},
+                                {QStringLiteral("attachments"), attachments}},
+                    QJsonObject{{QStringLiteral("kind"), QStringLiteral("tool")},
+                                {QStringLiteral("text"), QString()},
+                                {QStringLiteral("tool"), QStringLiteral("read_file")},
+                                {QStringLiteral("toolMs"), 12},
+                                {QStringLiteral("toolOk"), true},
+                                {QStringLiteral("toolSummary"), QStringLiteral("ui-probe-notes.txt")}},
+                };
+                const QString id = QStringLiteral("ui-probe-attach");
+                if (!ChatThreads::write(id,
+                                        QJsonObject{{QStringLiteral("meta"), meta},
+                                                    {QStringLiteral("messages"), feed}},
+                                        &error))
+                    qWarning("UI разговор вложений не записался: %s", qUtf8Printable(error));
+                if (!chat->openThread(id))
+                    qWarning("UI разговор вложений не открылся");
+                QTest::qWait(300);
+                // Вопрос — первая строка: лента прилипла к низу, и без возврата
+                // наверх её делегата (с чипами) просто нет.
+                if (QObject *log = root->findChild<QObject *>(QStringLiteral("chatLog"))) {
+                    log->setProperty("contentY", 0);
+                    QTest::qWait(400);
+                }
+                inspect("UI-ATTACH", {QStringLiteral("questionAttachments"),
+                                       QStringLiteral("chatResumeBanner"),
+                                       QStringLiteral("chatResumeTurn"),
+                                       QStringLiteral("chatDropResume"),
+                                       QStringLiteral("chatInput")});
+            };
+
+            // Подтверждение вызова (доступ «спрашивать по одному вызову»): та же
+            // карточка, что у вопроса, но с шапкой «подтверждение вызова».
+            // Открываем разговор из файла: форма и кнопки — настоящие, а
+            // живой агент для проверки вёрстки не нужен.
+            auto runChatApproval = [&]() {
+                QString error;
+                const QJsonObject meta{
+                    {QStringLiteral("title"), QStringLiteral("Смоук подтверждения вызова")},
+                    {QStringLiteral("updated"),
+                     QDateTime::currentDateTimeUtc().toString(Qt::ISODate)},
+                    {QStringLiteral("tokens"), 210},
+                };
+                const QJsonArray feed{
+                    QJsonObject{{QStringLiteral("kind"), QStringLiteral("user")},
+                                {QStringLiteral("text"),
+                                 QStringLiteral("поправь шапку панели")}},
+                    QJsonObject{{
+                                    {QStringLiteral("kind"), QStringLiteral("prompt")},
+                                    {QStringLiteral("text"),
+                                     QStringLiteral("Разрешить вызов? run_command · "
+                                                    "ctest --test-dir build -R TestChatController")},
+                                    {QStringLiteral("promptOptions"),
+                                     QJsonArray{QStringLiteral("Разрешить"),
+                                                QStringLiteral("Отклонить")}},
+                                    {QStringLiteral("promptApproval"), true},
+                                }},
+                };
+                const QString id = QStringLiteral("ui-probe-approval");
+                if (!ChatThreads::write(id,
+                                        QJsonObject{{QStringLiteral("meta"), meta},
+                                                    {QStringLiteral("messages"), feed}},
+                                        &error))
+                    qWarning("UI разговор подтверждения не записался: %s",
+                             qUtf8Printable(error));
+                if (!chat->openThread(id))
+                    qWarning("UI разговор подтверждения не открылся");
+                QTest::qWait(300);
+                // Карточка — последняя строка ленты, но проверяем с низу: она
+                // там же, где её увидит человек, когда вызов попросит разрешения.
+                // Варианты меряем по Flow (promptOptions — это Repeater: у него
+                // размера нет вовсе, и проверка геометрии дала бы 0x0).
+                inspect("UI-APPROVAL", {QStringLiteral("promptHeader"),
+                                         QStringLiteral("promptQuestion"),
+                                         QStringLiteral("promptOptionsFlow"),
+                                         QStringLiteral("promptAnswer"),
+                                         QStringLiteral("promptSubmit"),
+                                         QStringLiteral("promptSkip")});
+            };
+
+            // Профили провайдеров (TASKS.md, P2.6): ключ, база и модель вместе.
+            // Своя сцена, а не часть «chat»: проверяется другое окно — раздел AI
+            // в настройках, — и оба профиля должны быть уже сохранены.
+            auto runAiProfile = [&]() {
+                // Два разных сервера: у второго нет ключа (локальный Ollama) —
+                // именно этот случай раньше требовал правки базы руками.
+                chat->applySettings(QStringLiteral("smoke-deepseek-key"),
+                                    QStringLiteral("https://api.deepseek.com"),
+                                    QStringLiteral("deepseek-flash"), 0, -1);
+                chat->saveProfile(QStringLiteral("DeepSeek"));
+                chat->applySettings(QString(), QStringLiteral("http://127.0.0.1:11434"),
+                                    QStringLiteral("qwen3:8b"), 0, -1);
+                chat->saveProfile(QStringLiteral("Ollama"));
+                chat->setProfile(QStringLiteral("DeepSeek"));
+                openHook("openAiSettings");
+                // Переключатель, подпись «куда ведёт», список профилей с двумя
+                // кнопками и поле имени — то, что иначе видно только глазом.
+                inspect("UI-AIPROFILE", {QStringLiteral("aiProfilePill"),
+                                          QStringLiteral("aiProfileSummary"),
+                                          QStringLiteral("aiProfileRow"),
+                                          QStringLiteral("aiProfileApply"),
+                                          QStringLiteral("aiProfileRemove"),
+                                          QStringLiteral("aiProfileName"),
+                                          QStringLiteral("aiProfileSave")});
+                closeSheet("settingsDialog");
+            };
+
             // Карточка сетевого инструмента: шапка с длинной сводкой, текст
             // под ней и пометка об обрезке — тем же путём, что шаг агента, но
             // без сети.
@@ -769,6 +984,12 @@ int main(int argc, char *argv[])
                 runChatWrites();
             if (debugUi == QLatin1String("chat") || debugUi == QLatin1String("chat-threads"))
                 runChatThreads();
+            if (debugUi == QLatin1String("chat") || debugUi == QLatin1String("chat-attach"))
+                runChatAttach();
+            if (debugUi == QLatin1String("chat") || debugUi == QLatin1String("chat-approval"))
+                runChatApproval();
+            if (debugUi == QLatin1String("ai-profile"))
+                runAiProfile();
             qInfo("UI вердикт сценария «%s»: дефектов %d", qUtf8Printable(debugUi), defects);
             // Ненулевой код возврата — проверку можно звать из скрипта и CI,
             // а не читать лог глазами.

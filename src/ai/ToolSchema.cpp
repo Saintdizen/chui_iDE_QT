@@ -194,8 +194,11 @@ QJsonArray definitions(const QString &access, const QString &scope)
                   QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}}}}}},
         QJsonArray{QStringLiteral("question")}));
 
-    // Запись — только при доступе «Полный»: в режиме «Спрашивать» модель объясняет текстом.
-    if (access == QLatin1String("full")) {
+    // Запись, команды и сеть — при любом доступе, кроме «Спрашивать»: там
+    // модель объясняет текстом. Режим «спрашивать у каждого вызова» объявляет
+    // те же инструменты (иначе модель не знала бы, что правка вообще возможна),
+    // а разрешение спрашивает контроллер перед самым вызовом.
+    if (access != QLatin1String("ask")) {
         const QJsonObject shaProperty = stringProperty(QStringLiteral("sha1 из шапки read_file"));
         // Адрес правки: текст (find), символ (symbol — из file_skeleton) или
         // номера строк (start_line/end_line — из read_file). Символ и строки
@@ -332,7 +335,7 @@ QString rules(const QString &access, const QString &scope)
         "маске, полного текста не жди. «Кто использует» — find_references, "
         "«где объявлен» — find_symbol, «кто зовёт» — call_hierarchy (строка и колонка "
         "с 1), а не search_text.");
-    if (access == QLatin1String("full")) {
+    if (access != QLatin1String("ask")) {
         // Род задачи режет и правила: в /explain нет ни записи, ни сетевого
         // блока, и повторять их в system на каждом шаге — платить зря.
         const QStringList dropped = toolsNotForScope(scope);
@@ -360,7 +363,16 @@ QString rules(const QString &access, const QString &scope)
         }
         if (!dropped.contains(QStringLiteral("rename_symbol"))) {
             text += QStringLiteral("Переименование — rename_symbol (строка и колонка с 1), "
-                                   "не серия edit_file.");
+                                   "не серия edit_file. ");
+        }
+        // Отдельная фраза только у режима подтверждения: пауза перед вызовом
+        // для модели должна быть нормой, а отказ — решением человека, а не
+        // сбоем инструмента, который стоит повторить.
+        if (access == QLatin1String("confirm")) {
+            text += QStringLiteral("Доступ с подтверждением: каждый вызов, который пишет файл, "
+                                   "запускает команду или идёт в сеть, ждёт разрешения человека; "
+                                   "отказ приходит ответом инструмента «человек отклонил» — не "
+                                   "повторяй его, а предложи другой путь.");
         }
     }
     // Хвостовой пробел после склейки кусков убираем: правила едут в system

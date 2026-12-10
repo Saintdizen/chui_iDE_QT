@@ -24,13 +24,47 @@ AppDialog {
     // Контроллер чата (синглтон QML) — свойством, как у окна «Информация
     // о сессии»: так окно открывается и в отладочной сцене с подменой.
     property var chat: ChatController
+    // Лента чата: поиск по разговорам открывает найденное сразу на строке
+    // совпадения, а прокрутка и подсветка — дело ленты (ChatPanel::revealRow).
+    property var chatPanel: null
     property var rows: []
+    // Запрос поиска: пусто — просто список, иначе только совпавшие разговоры.
+    property string query: ""
 
     function refresh() {
-        rows = sheet.chat ? sheet.chat.threads() : []
+        if (!sheet.chat) {
+            rows = [];
+            return;
+        }
+        rows = sheet.query.trim().length > 0 ? sheet.chat.searchThreads(sheet.query)
+                                             : sheet.chat.threads();
+    }
+
+    // Открыть найденный разговор сразу на строке совпадения: без этого поиск
+    // по тексту приводил бы в начало разговора и искать там глазами было бы
+    // заново. Qt.callLater — потому что лента перезаполняется после открытия.
+    function openRow(model) {
+        if (!sheet.chat)
+            return;
+        const row = model.row === undefined ? -1 : model.row;
+        sheet.chat.openThread(model.id);
+        if (row >= 0) {
+            Qt.callLater(function() {
+                if (sheet.chatPanel)
+                    sheet.chatPanel.revealRow(row);
+            });
+        }
     }
 
     onOpened: refresh()
+
+    // Пауза перед поиском: на каждую букву читать все файлы разговоров —
+    // это весь диск на один набор.
+    Timer {
+        id: findDebounce
+        interval: 140
+        onTriggered: sheet.refresh()
+    }
 
     // Список — это чтение каталога, а не модель: файл разговора появляется и
     // от записи в этом окне, и от смены треда, поэтому перечитываем по сигналу.
@@ -45,6 +79,26 @@ AppDialog {
         anchors.fill: parent
         anchors.margins: 16
         spacing: 10
+
+        // Поиск по разговорам и по их тексту: заголовок и строки ленты
+        // лежат в одном файле, поэтому ищет контроллер (searchThreads), а не
+        // модель списка — модель знает только шапки.
+        AppTextField {
+            objectName: "threadsFindField"
+            Layout.fillWidth: true
+            placeholderText: qsTr("поиск по заголовку и по тексту разговоров")
+            // Обратной привязки к sheet.query нет намеренно: поле — источник,
+            // окно — приёмник, иначе Esc и ввод спорили бы за одно свойство.
+            onTextChanged: {
+                sheet.query = text;
+                findDebounce.restart();
+            }
+            Keys.onEscapePressed: {
+                sheet.query = "";
+                text = "";
+                sheet.refresh();
+            }
+        }
 
         RowLayout {
             Layout.fillWidth: true
@@ -90,7 +144,9 @@ AppDialog {
                     id: threadRow
                     required property var modelData
                     width: list.width
-                    height: 32
+                    // Сниппет — вторая строка: одна строка списка не влезла бы
+                    // вместе с путём и кнопками.
+                    height: threadRow.modelData.snippet ? 48 : 32
                     radius: Theme.radius
                     color: threadRow.modelData.current ? Theme.control
                                                        : rowHover.hovered ? Theme.hover
@@ -102,13 +158,33 @@ AppDialog {
                         anchors.rightMargin: 8
                         spacing: 8
 
-                        Label {
-                            objectName: "threadTitleLabel"
+                        ColumnLayout {
                             Layout.fillWidth: true
-                            text: threadRow.modelData.title
-                            color: Theme.text
-                            font.pixelSize: Theme.fontSize - 1
-                            elide: Text.ElideRight
+                            spacing: 1
+
+                            Label {
+                                objectName: "threadTitleLabel"
+                                Layout.fillWidth: true
+                                text: threadRow.modelData.title
+                                color: Theme.text
+                                font.pixelSize: Theme.fontSize - 1
+                                elide: Text.ElideRight
+                            }
+
+                            // Сниппет совпадения: html с <b> вокруг найденного —
+                            // экранирование и подсветка считаются в C++.
+                            Label {
+                                objectName: "threadSnippetLabel"
+                                Layout.fillWidth: true
+                                visible: !!threadRow.modelData.snippet
+                                text: threadRow.modelData.html
+                                      || threadRow.modelData.snippet
+                                textFormat: Text.StyledText
+                                color: Theme.textTertiary
+                                font.family: Theme.monoFont
+                                font.pixelSize: 10
+                                elide: Text.ElideRight
+                            }
                         }
 
                         // Итог токенов по разговору — сумма по всем его ходам.
@@ -132,10 +208,7 @@ AppDialog {
                             text: qsTr("Открыть")
                             implicitHeight: 22
                             enabled: !threadRow.modelData.current
-                            onClicked: {
-                                if (sheet.chat)
-                                    sheet.chat.openThread(threadRow.modelData.id)
-                            }
+                            onClicked: sheet.openRow(threadRow.modelData)
                         }
 
                         AppButton {

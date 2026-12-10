@@ -27,6 +27,24 @@ struct AiSettings
         QString summary() const;
     };
 
+    // Профиль провайдера (TASKS.md, P2.6): ключ, база и модель вместе. Пресет
+    // хода этого не решает — он про то, как модель работает, а профиль про то,
+    // к кому идти: «DeepSeek ↔ Ollama» переключается одним пунктом, а не
+    // правкой базы руками. Лежит в том же ai.ini и с теми же правами (0600):
+    // ключ остаётся секретом и в подписи профиля не появляется.
+    struct Profile
+    {
+        QString name;
+        QString baseUrl;
+        QString apiKey;
+        QString model;
+        // Хост для подписи: по полному адресу профили не отличить друг от
+        // друга, а ключ в подпись не идёт никогда — её видно на скриншоте.
+        QString host() const;
+        // «api.deepseek.com · deepseek-flash» — что переключит этот профиль.
+        QString summary() const;
+    };
+
     QString apiKey;
     QString baseUrl;
     QString model;
@@ -35,7 +53,11 @@ struct AiSettings
 
     // Пилюли композера. Канонические значения, всё прочее подменяется дефолтом.
     QString mode = QStringLiteral("ask");    // ask | agent | plan
-    QString access = QStringLiteral("ask");  // ask | full
+    // ask | confirm | full. ask — правки, команды и сеть недоступны вовсе;
+    // confirm — те же инструменты объявлены, но каждый вызов, который пишет
+    // файл, запускает команду или идёт в сеть, ждёт разрешения человека;
+    // full — выполняется сразу (TASKS.md, P2.6).
+    QString access = QStringLiteral("ask");
     QString effort = QStringLiteral("auto"); // auto | low | medium | high
     // Плотность ленты чата: compact | balanced | detailed. Живёт в модели,
     // а не в QML: от неё зависят и делегаты, и то, как раскрываются карточки.
@@ -60,9 +82,20 @@ struct AiSettings
     // хода, а привычка человека.
     QList<Preset> presets;
     QString preset;
+    // Профили провайдеров и имя выбранного (пусто — ключ, база и модель
+    // собраны руками). Пресет и профиль независимы: первый — про ход, второй —
+    // про сервер, поэтому оба имени живут в файле рядом.
+    QList<Profile> profiles;
+    QString profile;
 
     // Пресет по имени (nullptr — нет такого).
     const Preset *presetByName(const QString &name) const;
+    // Профиль по имени (nullptr — нет такого). Сравнение без учёта регистра:
+    // имя набирают руками, и «deepseek» вместо «DeepSeek» — не другой сервер.
+    const Profile *profileByName(const QString &name) const;
+    // Адрес базы без хвостовых пробелов и косой черты: «…/v1/» и «…/v1» —
+    // один сервер, а «//models» из второго — уже нет (эта же правка в load).
+    static QString normalizeBaseUrl(const QString &value);
 
     static QString normalizeMode(const QString &value);
     static QString normalizeAccess(const QString &value);

@@ -25,6 +25,7 @@
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QRandomGenerator>
+#include <QSet>
 #include <QThreadPool>
 #include <QRegularExpression>
 #include <QTimer>
@@ -48,6 +49,39 @@
 namespace {
 // Больше контекста модели всё равно не влезет в окно, а запрос станет дорогим.
 constexpr int kContextLimit = 20000;
+
+// Вложения вопроса, как их хранит строка ленты и файл треда: только то, по чему
+// запрос собирается заново — путь, имя, тип, размеры и оценка токенов. Байтов и
+// превью здесь нет: картинка читается с диска заново, а data URL в файле треда
+// дороже самого вопроса.
+QVariantList storedAttachments(const QVariantList &attachments)
+{
+    QVariantList kept;
+    for (const QVariant &value : attachments) {
+        const QVariantMap file = value.toMap();
+        const QString path = file.value(QStringLiteral("path")).toString();
+        if (path.isEmpty())
+            continue;
+        QVariantMap entry;
+        entry.insert(QStringLiteral("path"), path);
+        const QString name = file.value(QStringLiteral("name")).toString();
+        entry.insert(QStringLiteral("name"),
+                      name.isEmpty() ? QFileInfo(path).fileName() : name);
+        const QString type = file.value(QStringLiteral("type")).toString();
+        entry.insert(QStringLiteral("type"),
+                      type.isEmpty() ? QStringLiteral("file") : type);
+        // Числа нужны только ChatImages: без них бюджет хода пришлось бы
+        // считать повторным чтением файла.
+        for (const QString &key : {QStringLiteral("width"), QStringLiteral("height"),
+                                   QStringLiteral("tokens"), QStringLiteral("sizeBytes")}) {
+            const int number = file.value(key).toInt();
+            if (number > 0)
+                entry.insert(key, number);
+        }
+        kept.append(entry);
+    }
+    return kept;
+}
 
 // Почему уровня размышлений нет, хотя он записан в ai.ini или задан
 // CHUI_AI_EFFORT: быстрая модель думать не умеет, и молчать об этом нельзя —
@@ -77,7 +111,18 @@ QString plainHttpNote(const AiSettings &settings)
         .arg(url.host());
 }
 
+// Окно истории — по сообщениям, которые реально уходят модели (см.
+// composeMessages): служебные строки ленты и карточки инструментов в счёт
+// не идут, иначе ход с десятком карточек съедал окно и предыдущий вопрос
+// уже не ехал в запрос.
 constexpr int kHistoryLimit = 20;
+// Стриминг (см. readStream): как часто дописывать накопленный текст в ленту.
+// Мерка — пересборка вёрстки: на каждую дельту она дороже самого ответа.
+constexpr int kStreamPaintMs = 80;
+// Повтор шага при 429/5xx и обрыве сети (см. scheduleRetry): всего попыток
+// три — первая и две повторных, пауза удваивается с каждой.
+constexpr int kMaxTries = 3;
+constexpr int kRetryBaseMs = 1000;
 // Сжатие контекста (см. ChatController::compactContext). Сводка — не ответ
 // человеку: 800 токенов хватает на «что просили, что читали, что правили,
 // чем кончилось»; дамп входа и одна запись в нём тоже под потолком, иначе
@@ -91,6 +136,10 @@ constexpr qsizetype kContextFileLimit = 256 * 1024;
 // Потолок выделения в шапке шага: выделить можно и весь файл, а платим за это
 // на каждом шаге цикла. Путь и диапазон строк едут всегда — они короткие.
 constexpr qsizetype kSelectionLimit = 2000;
+// Потолки поиска по переписке: список в ленте — навигация, а не отчёт,
+// а каждый сниппет — строка целиком, поэтому и окно вокруг совпадения конечное.
+constexpr int kSearchLimit = 200;
+constexpr int kSnippetLimit = 120;
 // Содержимое файла контекста. Ошибки чтения не всплывают в ленту: файл мог
 // исчезнуть между выбором в композере и отправкой — тогда он просто не едет.
 QString readContextFile(const QString &path)
@@ -99,6 +148,62 @@ QString readContextFile(const QString &path)
     if (!file.open(QIODevice::ReadOnly))
         return QString();
     return QString::fromUtf8(file.read(kContextFileLimit));
+}
+
+// Строка с совпадением: сниппет для списка и границы совпадения в нём —
+// подсветку рисует QML по готовому html, а не ищет подстроку второй раз.
+struct LineHit
+{
+    QString line; // строка целиком, обрезанная по краям и длине
+    int from = 0; // начало совпадения в line
+    int to = 0;   // конец, не включая
+};
+
+// Совпадение без учёта регистра — в первой подходящей строке текста.
+// Строка обрезается окном вокруг совпадения: в выводе инструмента бывают
+// и минифицированные строки, где начало строки совпадения не показывает.
+bool findLineHit(const QString &text, const QString &needle, LineHit *hit)
+{
+    const int at = text.indexOf(needle, 0, Qt::CaseInsensitive);
+    if (at < 0)
+        return false;
+    const int lineStart = text.lastIndexOf(QLatin1Char('\n'), at) + 1;
+    int lineEnd = text.indexOf(QLatin1Char('\n'), at);
+    if (lineEnd < 0)
+        lineEnd = text.size();
+    QString line = text.mid(lineStart, lineEnd - lineStart);
+    const int local = at - lineStart;
+    if (line.size() > kSnippetLimit) {
+        int window = qMax(0, local - kSnippetLimit / 3);
+        if (window + kSnippetLimit > line.size())
+            window = qMax(0, line.size() - kSnippetLimit);
+        QString cut = line.mid(window, kSnippetLimit);
+        if (window > 0)
+            cut.prepend(QChar(0x2026));
+        if (window + kSnippetLimit < line.size())
+            cut.append(QChar(0x2026));
+        line = cut;
+    }
+    // Отступы строки в списке не нужны, а место совпадения пересчитывается
+    // после обрезки — иначе подсветка уедет влево.
+    line = line.trimmed();
+    int from = line.indexOf(needle, 0, Qt::CaseInsensitive);
+    if (from < 0)
+        from = qBound(0, local, line.size());
+    const int to = qMin(line.size(), from + needle.size());
+    hit->line = line;
+    hit->from = from;
+    hit->to = to;
+    return true;
+}
+
+// Сниппет с подсветкой совпадения: <b> по трём кускам, каждый — своим
+// toHtmlEscaped, иначе подстановка тега сдвинула бы позиции.
+QString hitHtml(const LineHit &hit)
+{
+    return hit.line.left(hit.from).toHtmlEscaped() + QStringLiteral("<b>")
+           + hit.line.mid(hit.from, hit.to - hit.from).toHtmlEscaped()
+           + QStringLiteral("</b>") + hit.line.mid(hit.to).toHtmlEscaped();
 }
 
 // Один и тот же файл? Имя активного документа композер присылает без каталога
@@ -221,6 +326,14 @@ constexpr int kPromptAnswerLimit = 2000;
 // стоит денег. 15 минут — с большим запасом: человек мог отойти, но и держать
 // вечный висяк незачем — по таймауту вопрос уходит как «пропущено».
 constexpr int kPromptTimeoutMs = 15 * 60 * 1000;
+// Карточка подтверждения вызова (доступ «у каждого вызова»): варианты и потолок
+// цели. Кнопки — те же слова, что читает approvalAllowed: по ним и решается,
+// разрешено или нет (свой ответ «разрешаю» тоже годится).
+const QString kApprovalAllow = QStringLiteral("Разрешить");
+const QString kApprovalDeny = QStringLiteral("Отклонить");
+// Сколько символов цели видно в шапке карточки: полная команда или адрес
+// бывают в абзац, а модели её аргументы и так известны.
+constexpr int kApprovalTargetLimit = 160;
 // Что уходит модели, если ответа нет (пустой ответ и таймаут). QStringLiteral,
 // а не const char*: в строке кириллица, и Latin-1 из UTF-8 её бы испортил.
 const QString kNoAnswerText = QStringLiteral("пользователь оставил вопрос без ответа — "
@@ -511,6 +624,26 @@ ChatController::ChatController(QObject *parent)
     m_skelTimer->setInterval(kSkeletonTimeoutMs);
     connect(m_skelTimer, &QTimer::timeout, this, &ChatController::timeoutSkeleton);
 
+    // Хвост стрима (см. flushStreamText): дописываем текст не чаще раза в
+    // kStreamPaintMs, но последнюю полученную дельту терять нельзя.
+    m_streamPaintTimer = new QTimer(this);
+    m_streamPaintTimer->setSingleShot(true);
+    m_streamPaintTimer->setInterval(kStreamPaintMs);
+    connect(m_streamPaintTimer, &QTimer::timeout, this, [this] {
+        if (m_busy)
+            flushStreamText(true);
+    });
+
+    // Пауза перед повтором шага (см. scheduleRetry): обычный таймер, чтобы
+    // «стоп» снимал её вместе с остальным ходом.
+    m_retryTimer = new QTimer(this);
+    m_retryTimer->setSingleShot(true);
+    connect(m_retryTimer, &QTimer::timeout, this, [this] {
+        if (!m_busy)
+            return;
+        postStep();
+    });
+
     m_statusText = defaultStatus();
 }
 
@@ -606,6 +739,33 @@ int ChatController::rowCount(const QModelIndex &parent) const
     return parent.isValid() ? 0 : m_messages.size();
 }
 
+// Вложения строки в виде чипов: имя, путь, тип и ссылка на превью для картинки.
+// Файлов здесь не читаем: миниатюру грузит Image (sourceSize), а роль
+// спрашивают на каждой пересборке вёрстки.
+QVariantList ChatController::attachmentChips(const Message &message) const
+{
+    QVariantList chips;
+    chips.reserve(message.attachments.size());
+    for (const QVariant &value : message.attachments) {
+        const QVariantMap file = value.toMap();
+        const QString path = file.value(QStringLiteral("path")).toString();
+        if (path.isEmpty())
+            continue;
+        const QString type = file.value(QStringLiteral("type")).toString();
+        const bool image = type == QLatin1String("image");
+        chips.append(QVariantMap{
+            {QStringLiteral("name"), file.value(QStringLiteral("name")).toString()},
+            {QStringLiteral("path"), path},
+            {QStringLiteral("type"), type},
+            {QStringLiteral("image"), image},
+            // Пустая строка у не-картинки: такой чип показывает имя файла.
+            {QStringLiteral("previewUrl"),
+             image ? QUrl::fromLocalFile(path).toString() : QString()},
+        });
+    }
+    return chips;
+}
+
 QVariant ChatController::data(const QModelIndex &index, int role) const
 {
     if (!index.isValid() || index.row() < 0 || index.row() >= m_messages.size())
@@ -624,17 +784,22 @@ QVariant ChatController::data(const QModelIndex &index, int role) const
     case ToolExpandedRole: return message.toolExpanded;
     case ToolSummaryRole: return message.toolSummary;
     case ToolUndoRole: return message.toolUndo;
+    case ToolDiffRole: return message.toolDiff;
     case ThinkingExpandedRole: return message.thinkingExpanded;
     case ThinkingMsRole: return message.thinkingMs;
     case PromptOptionsRole: return message.promptOptions;
     case PromptAnsweredRole: return message.promptAnswered;
     case PromptAnswerRole: return message.promptAnswer;
+    case PromptApprovalRole: return message.promptApproval;
     case PromptCountdownRole:
         // Остаток времени есть только у висящего вопроса: у закрытой карточки
         // и у старых строк счётчика нет.
         if (message.promptAnswered || index.row() != m_promptRow)
             return QString();
         return promptCountdownText();
+    case TruncatedRole: return message.truncated;
+    case ToolTargetsRole: return message.toolTargets;
+    case AttachmentsRole: return attachmentChips(message);
     default: return {};
     }
 }
@@ -653,12 +818,17 @@ QHash<int, QByteArray> ChatController::roleNames() const
         {ToolExpandedRole, QByteArrayLiteral("toolExpanded")},
         {ToolSummaryRole, QByteArrayLiteral("toolSummary")},
         {ToolUndoRole, QByteArrayLiteral("toolUndo")},
+        {ToolDiffRole, QByteArrayLiteral("toolDiff")},
         {ThinkingExpandedRole, QByteArrayLiteral("thinkingExpanded")},
         {ThinkingMsRole, QByteArrayLiteral("thinkingMs")},
         {PromptOptionsRole, QByteArrayLiteral("promptOptions")},
         {PromptAnsweredRole, QByteArrayLiteral("promptAnswered")},
         {PromptAnswerRole, QByteArrayLiteral("promptAnswer")},
+        {PromptApprovalRole, QByteArrayLiteral("promptApproval")},
         {PromptCountdownRole, QByteArrayLiteral("promptCountdown")},
+        {TruncatedRole, QByteArrayLiteral("truncated")},
+        {ToolTargetsRole, QByteArrayLiteral("toolTargets")},
+        {AttachmentsRole, QByteArrayLiteral("attachments")},
     };
 }
 
@@ -685,6 +855,8 @@ void ChatController::setModelName(const QString &model)
     m_settings.model = trimmed;
     // Смена модели руками разъехалась бы с сохранённым набором.
     m_settings.preset.clear();
+    // Вместе с набором — и с профилем провайдера: он помнит модель тоже.
+    syncProfileName();
     // Ручной выбор быстрой модели — это и есть та модель, в которую вернёт
     // снятие уровня: запоминаем её до того, как normalizeEffortForModel
     // погасит сам уровень (см. AiSettings::setReasoning).
@@ -1068,6 +1240,159 @@ bool ChatController::removePreset(const QString &name)
     return true;
 }
 
+// Меню профилей: «свои настройки» плюс сохранённые. Подсказка — хост и модель:
+// по имени профиля не видно, куда он ведёт, а ключ в подсказку не идёт никогда
+// (её видно и на скриншоте, и в журнале).
+QVariantList ChatController::profileOptions() const
+{
+    QVariantList options;
+    options.append(
+        QVariantMap{{QStringLiteral("key"), QString()},
+                    {QStringLiteral("title"), QStringLiteral("свои настройки")},
+                    {QStringLiteral("hint"), QStringLiteral("текущие ключ, база и модель")}});
+    for (const AiSettings::Profile &profile : m_settings.profiles) {
+        options.append(QVariantMap{{QStringLiteral("key"), profile.name},
+                                   {QStringLiteral("title"), profile.name},
+                                   {QStringLiteral("hint"), profile.summary()}});
+    }
+    return options;
+}
+
+// Переключение профиля — это смена сервера, а не только модели: кроме ключа,
+// базы и модели сбрасывается всё, что от этого сервера узнали (/models: id,
+// окна, модальности). Иначе пилюля уровня считала бы окно чужой модели.
+// Не через applySettings: тот пишет ещё и лимиты ответа, а они — про человека,
+// а не про сервер, и save() нужен один на всю смену.
+void ChatController::setProfile(const QString &name)
+{
+    const QString trimmed = name.trimmed();
+    if (trimmed.isEmpty()) {
+        // «Свои настройки»: сервер остаётся тот же, снимается только имя.
+        if (m_settings.profile.isEmpty())
+            return;
+        m_settings.profile.clear();
+        m_settings.save();
+        emit settingsChanged();
+        return;
+    }
+    const AiSettings::Profile *profile = m_settings.profileByName(trimmed);
+    if (!profile || profile->name == m_settings.profile)
+        return;
+    // Идёт ход (или висит вопрос): tool_call из ответа одного сервера другому
+    // не отправить — у него свои id вызовов, и шаг упадёт на 400. Честнее
+    // отказать словами, чем сломать ход.
+    if (busy() || promptPending()) {
+        setSettingsNote(QStringLiteral("идёт ход — профиль не переключён: "
+                                       "смените его после ответа"));
+        return;
+    }
+
+    const QString previousModel = m_settings.model;
+    m_settings.apiKey = profile->apiKey;
+    m_settings.baseUrl = AiSettings::normalizeBaseUrl(profile->baseUrl);
+    m_settings.model = profile->model;
+    m_settings.profile = profile->name;
+    // Профиль сменил модель — пресет хода (он тоже про модель) больше не про
+    // эти настройки: имя снимаем, значения остаются.
+    if (m_settings.model != previousModel)
+        m_settings.preset.clear();
+    // Быстрая модель запоминается как та, в которую вернёт снятие уровня
+    // размышлений (та же логика, что у ручного выбора).
+    if (!reasoning())
+        m_settings.prevModel = m_settings.model;
+    normalizeEffortForModel();
+    m_settings.save();
+
+    // Другой сервер — другие модели, окна и модальности: старые ответы /models
+    // к нему не относятся.
+    m_availableModels.clear();
+    m_modelCaps.clear();
+    m_thinkingCaps.clear();
+    m_effortCaps.clear();
+    m_windowCaps.clear();
+    m_contextWindow = resolveContextWindow(m_settings.model, m_windowCaps);
+
+    emit availableModelsChanged();
+    applyServerVision();
+    emit modelChanged();
+    emit contextChanged();
+    emit settingsChanged();
+    setStatus(defaultStatus());
+    // Запрос /models нового сервера — тихий: список моделей и окно нужны чату,
+    // а не отчёту о связи. В настройках «Проверить» сходит отдельно и скажет
+    // словами.
+    refreshModelCaps();
+    setSettingsNote(QStringLiteral("профиль «%1»: %2")
+                        .arg(profile->name, profile->summary()));
+}
+
+// «Сохранить профиль»: текущие ключ, база и модель под именем. Перезапись по
+// имени — профиль должен обновляться, а не копиться одинаковыми пунктами.
+void ChatController::saveProfile(const QString &name)
+{
+    const QString trimmed = name.trimmed();
+    if (trimmed.isEmpty())
+        return;
+    AiSettings::Profile profile;
+    profile.name = trimmed;
+    profile.baseUrl = AiSettings::normalizeBaseUrl(m_settings.baseUrl);
+    profile.apiKey = m_settings.apiKey;
+    profile.model = m_settings.model;
+
+    bool replaced = false;
+    for (AiSettings::Profile &item : m_settings.profiles) {
+        if (item.name.compare(trimmed, Qt::CaseInsensitive) == 0) {
+            // Имя берём из первого сохранения: «DeepSeek» не должен стать
+            // «deepseek» только потому, что его набрали с другой раскладкой.
+            profile.name = item.name;
+            item = profile;
+            replaced = true;
+            break;
+        }
+    }
+    if (!replaced)
+        m_settings.profiles.append(profile);
+    m_settings.profile = profile.name;
+    m_settings.save();
+    emit settingsChanged();
+}
+
+bool ChatController::removeProfile(const QString &name)
+{
+    const QString trimmed = name.trimmed();
+    if (trimmed.isEmpty())
+        return false;
+    bool removed = false;
+    for (int i = m_settings.profiles.size() - 1; i >= 0; --i) {
+        if (m_settings.profiles.at(i).name.compare(trimmed, Qt::CaseInsensitive) == 0) {
+            m_settings.profiles.removeAt(i);
+            removed = true;
+        }
+    }
+    if (!removed)
+        return false;
+    // Удалённый профиль был активным — ключ, база и модель остаются у человека
+    // в руках, снимается только имя.
+    if (m_settings.profile.compare(trimmed, Qt::CaseInsensitive) == 0)
+        m_settings.profile.clear();
+    m_settings.save();
+    emit settingsChanged();
+    return true;
+}
+
+// Ручная правка ключа, базы или модели разъезжается с выбранным профилем: имя
+// снимается, а подпись перестаёт обещать не тот сервер.
+void ChatController::syncProfileName()
+{
+    const AiSettings::Profile *active = m_settings.profileByName(m_settings.profile);
+    if (!active)
+        return;
+    if (active->baseUrl == AiSettings::normalizeBaseUrl(m_settings.baseUrl)
+        && active->apiKey == m_settings.apiKey && active->model == m_settings.model)
+        return;
+    m_settings.profile.clear();
+}
+
 void ChatController::toggleTool(int row)
 {
     if (row < 0 || row >= m_messages.size())
@@ -1099,8 +1424,10 @@ void ChatController::applySettings(const QString &apiKey, const QString &baseUrl
     // больше не про эти настройки: имя снимается, значения остаются.
     const bool otherModel = model.trimmed() != m_settings.model;
     m_settings.apiKey = apiKey.trimmed();
-    m_settings.baseUrl = baseUrl.trimmed();
+    m_settings.baseUrl = AiSettings::normalizeBaseUrl(baseUrl);
     m_settings.model = model.trimmed();
+    // Правка ключа, базы или модели руками — уже не выбранный профиль.
+    syncProfileName();
     m_settings.maxTokens = maxTokens;
     m_settings.temperature = temperature;
     if (otherModel)
@@ -1414,13 +1741,15 @@ void ChatController::sendRequest(const QVariantMap &payload)
     // не тогда. «Ещё раз» идёт другим входом (retryQuestion) и работает с
     // контекстом самой строки.
     m_contextBlock = contextBlock(payload);
-    m_contextImages = contextImageParts(payload);
+    // Вложения — в том виде, в каком они живут в строке вопроса: отсюда же
+    // берутся картинки запроса и оценка их цены.
+    m_contextAttachments =
+        storedAttachments(payload.value(QStringLiteral("attachments")).toList());
+    m_contextImages = contextImageParts(m_contextAttachments);
     // Оценка «сколько стоит картинка»: пока сервер не ответил usage, индикатор
     // хода показывает её. Тот же отбор, что и у contextImageParts.
     m_attachmentTokens =
-        m_settings.vision
-            ? ChatImages::estimateTokens(payload.value(QStringLiteral("attachments")).toList())
-            : 0;
+        m_settings.vision ? ChatImages::estimateTokens(m_contextAttachments) : 0;
     emit turnUsageChanged();
     beginTurn(prompt, rewind < 0);
 }
@@ -1466,6 +1795,9 @@ void ChatController::beginTurn(const QString &prompt, bool appendUser)
         // «ещё раз» соберут тот же запрос, даже если композер уже другой.
         m_messages[m_turnRow].contextBlock = m_contextBlock;
         m_messages[m_turnRow].command = m_commandHint;
+        // Вложения — тоже часть вопроса: без них «ещё раз» и правка после
+        // перезапуска ушли бы без картинок (TASKS.md, P2.6).
+        m_messages[m_turnRow].attachments = m_contextAttachments;
         // Заголовок разговора — из первого вопроса: в списке разговоров
         // человек ищет дело, а не «Новый разговор».
         if (m_threadTitle.isEmpty()) {
@@ -1493,6 +1825,13 @@ void ChatController::beginTurn(const QString &prompt, bool appendUser)
     m_stepMessages = QJsonArray();
     m_calls = QJsonArray();
     m_step = 0;
+    // Счётчик попыток шага: новый ход начинает с первой (см. scheduleRetry).
+    m_tryIndex = 1;
+    // Ход открыт, пока не дошёл до ответа: только у открытого хода есть что
+    // продолжать после перезапуска (см. threadJson).
+    m_turnOpen = true;
+    // Незавершённый ход из файла этот вопрос заменил: продолжать уже нечего.
+    dropResume();
     // Ожидание ссылок прошлого хода нового вопроса не касается: ответ старого
     // запроса в чужой шаг не пишется, поколение вызова сдвигается.
     m_refCall = QJsonObject();
@@ -1557,18 +1896,21 @@ QString ChatController::rewindToQuestion(int row)
     // вопрос снимаем, иначе он остался бы живым без своего шага.
     if (m_promptRow >= 0)
         closePrompt(QStringLiteral("вопрос снят: ход отменён"));
+    // Ход откатывается к вопросу — незавершённое продолжение к нему не относится.
+    m_turnOpen = false;
+    dropResume();
 
     const Message question = m_messages.at(row); // копия: ниже строки удаляются
     // Контекст хода берём из самой строки: активный файл и вложения — часть
     // вопроса, а не сегодняшнее состояние композера.
     m_contextBlock = question.contextBlock;
     m_commandHint = question.command;
-    // Картинки в строке не хранятся (это мегабайты base64): они остаются только
-    // у последнего заданного вопроса — у него они и были в запросе.
-    if (row != m_turnRow) {
-        m_contextImages = QJsonArray();
-        m_attachmentTokens = 0;
-    }
+    // Вложения — тоже из строки: в ней пути, а не байты base64, поэтому картинки
+    // собираются заново для любого вопроса, а не только для последнего.
+    m_contextAttachments = question.attachments;
+    m_contextImages = contextImageParts(m_contextAttachments);
+    m_attachmentTokens =
+        m_settings.vision ? ChatImages::estimateTokens(m_contextAttachments) : 0;
 
     if (m_messages.size() > row + 1) {
         beginRemoveRows(QModelIndex(), row + 1, m_messages.size() - 1);
@@ -1603,6 +1945,130 @@ bool ChatController::retryQuestion(int row)
     // Вопрос остаётся в ленте один раз: beginTurn с appendUser = false его не
     // добавляет, а ответ и карточки прошлой попытки уже убраны откатом.
     beginTurn(text, false);
+    return true;
+}
+
+// «Продолжить» у оборванного ответа: досыл без повтора вопроса. Текст ответа
+// уже лежит в ленте строкой assistant, значит он уже в истории запроса (см.
+// composeMessages) — модели хватает короткой просьбы дописать.
+bool ChatController::continueAnswer(int row)
+{
+    if (m_busy)
+        return false;
+    if (row < 0 || row >= m_messages.size())
+        return false;
+    Message &message = m_messages[row];
+    if (message.kind != QLatin1String("assistant") || !message.truncated)
+        return false;
+    // Флаг снимаем: следующий ответ — уже новая строка, а эта больше не
+    // обещает кнопку. Без этого она осталась бы и после досыла.
+    message.truncated = false;
+    const QModelIndex changed = index(row);
+    emit dataChanged(changed, changed, {TruncatedRole});
+    beginTurn(QStringLiteral("продолжи с места обрыва — вопрос повторять не нужно, "
+                             "допиши ответ с того места, где он оборвался"),
+              true);
+    return true;
+}
+
+// Ход оборван сбоем: рабочий диалог шага становится основанием для
+// «продолжить». Сделанные вызовы уже в m_stepMessages, а вопрос — в строке
+// m_turnRow, поэтому в памяти ход поднимается тем же путём, что и из файла
+// треда (см. resumeTurn).
+void ChatController::offerResume()
+{
+    if (m_stepMessages.isEmpty() || m_turnRow < 0 || m_turnRow >= m_messages.size())
+        return;
+    m_resumeSteps = m_stepMessages;
+    m_resumeRow = m_turnRow;
+    emit resumeChanged();
+}
+
+void ChatController::dropResume()
+{
+    if (m_resumeSteps.isEmpty() && m_resumeRow < 0)
+        return;
+    m_resumeSteps = QJsonArray();
+    m_resumeRow = -1;
+    emit resumeChanged();
+}
+
+QString ChatController::resumeHint() const
+{
+    int steps = 0;
+    for (const QJsonValue &step : m_resumeSteps) {
+        if (step.toObject().value(QStringLiteral("role")).toString()
+            == QLatin1String("assistant"))
+            ++steps;
+    }
+    return QStringLiteral("ход не доведён: шагов сделано %1").arg(steps);
+}
+
+// Продолжение оборванного хода: рабочий диалог шага уже есть (в памяти или
+// из файла треда), не хватает только следующего запроса. Вопрос, контекст и
+// вложения берутся из строки вопроса — той же, с которой ход начинался.
+bool ChatController::resumeTurn()
+{
+    if (!resumeAvailable() || m_busy)
+        return false;
+    const int row = m_resumeRow;
+    const bool rowOk = row >= 0 && row < m_messages.size()
+                       && m_messages.at(row).kind == QLatin1String("user");
+    const QJsonArray steps = m_resumeSteps;
+    // Строки нет (лента уже другая) — продолжать и обещать нечего.
+    dropResume();
+    if (!rowOk)
+        return false;
+    if (!isConfigured()) {
+        setStatus(QStringLiteral("продолжать нечем: чат не подключён"));
+        return false;
+    }
+    // Висящий ask_user — пауза брошенного хода: продолжение и есть ответ на
+    // него, поэтому вопрос снимаем, а не оставляем жить без своего шага.
+    if (m_promptRow >= 0)
+        closePrompt(QStringLiteral("вопрос снят: ход продолжен"));
+
+    const Message question = m_messages.at(row);
+    m_turnRow = row;
+    m_answerRow = -1;
+    m_contextBlock = question.contextBlock;
+    m_commandHint = question.command;
+    m_contextAttachments = question.attachments;
+    m_contextImages = contextImageParts(m_contextAttachments);
+    m_attachmentTokens =
+        m_settings.vision ? ChatImages::estimateTokens(m_contextAttachments) : 0;
+    // Сделанные вызовы — из файла: повторять их незачем, иначе модель снова
+    // читала бы те же файлы.
+    m_stepMessages = steps;
+    m_calls = QJsonArray();
+    m_callIndex = 0;
+    // Номер шага — по сохранённым вызовам: он виден в статусе и в карточках.
+    m_step = 0;
+    for (const QJsonValue &step : steps) {
+        if (step.toObject().value(QStringLiteral("role")).toString()
+            == QLatin1String("assistant"))
+            ++m_step;
+    }
+    m_tryIndex = 1;
+    // Счётчики хода начинаются заново: usage прошлых шагов в файл не пишется,
+    // а сумма по разговору и так берётся из строк (threadTokens).
+    m_turnUsage = ChatUsage::Usage();
+    m_stepUsage = ChatUsage::Usage();
+    m_webCalls = 0;
+    m_webSpentMs = 0;
+    m_budgetNoteShown = false;
+    m_prevPrompt = 0;
+    m_toolNames.clear();
+    m_toolOutBytes = 0;
+    m_toolOutTokens = 0;
+    m_turnOpen = true;
+    emit turnUsageChanged();
+    emit contextChanged();
+
+    m_answerRow = beginAnswerRow();
+    setBusy(true);
+    setStatus(QStringLiteral("продолжает ход…"));
+    postStep();
     return true;
 }
 
@@ -1658,6 +2124,12 @@ QString ChatController::contextBlock(const QVariantMap &payload) const
             selectionSent = true;
             block += QStringLiteral("Выделено:\n```\n%1\n```\n\n").arg(selection);
         }
+        // «Спросить об этом» из панели «Проблемы»: путь и строка уже в шапке,
+        // а без текста ошибки модель искала бы её сама — за свой счёт и не
+        // всегда там же.
+        const QString diagnostic = editor.value(QStringLiteral("diagnostic")).toString();
+        if (!diagnostic.isEmpty())
+            block += QStringLiteral("Диагностика в этом месте: %1\n\n").arg(diagnostic);
     }
 
     // Активный файл: текст приходит из документа, диск может отставать.
@@ -1722,11 +2194,11 @@ QString ChatController::contextBlock(const QVariantMap &payload) const
 // 400 — поэтому у модели есть флаг «понимает изображения» в настройках, и при
 // выключенном флаге картинки не отправляются вовсе (см. contextBlock).
 // Правила потолков (число картинок, байты, токены) — в ChatImages.
-QJsonArray ChatController::contextImageParts(const QVariantMap &payload) const
+QJsonArray ChatController::contextImageParts(const QVariantList &attachments) const
 {
     if (!m_settings.vision)
         return QJsonArray();
-    return ChatImages::parts(payload.value(QStringLiteral("attachments")).toList());
+    return ChatImages::parts(attachments);
 }
 
 int ChatController::debugAppend(const QString &kind, const QString &text)
@@ -1924,6 +2396,7 @@ void ChatController::dropFeed()
     m_answerRow = -1;
     m_promptRow = -1;
     m_contextBlock.clear();
+    m_contextAttachments.clear();
     m_contextImages = QJsonArray();
     emit turnUsageChanged();
     // Сжатие живёт по ленте: лента пустая — и сводки больше не нужны.
@@ -1992,6 +2465,7 @@ bool ChatController::openThread(const QString &id)
     m_promptRow = -1;
     m_compactBefore = 0;
     m_contextBlock.clear();
+    m_contextAttachments.clear();
     m_contextImages = QJsonArray();
     m_stepMessages = QJsonArray();
     m_calls = QJsonArray();
@@ -2021,6 +2495,24 @@ bool ChatController::removeThread(const QString &id)
 
 QVariantList ChatController::threads() const
 {
+    return threadRows(QString());
+}
+
+QVariantList ChatController::searchThreads(const QString &needle) const
+{
+    const QString query = needle.trimmed();
+    // Пустой запрос — не поиск: список остаётся списком, а не «найдено всё».
+    return query.isEmpty() ? threads() : threadRows(query);
+}
+
+// Один путь для списка и для поиска по разговорам: строка списка одна и та же,
+// иначе поиск показывал бы свой формат, а список — свой.
+// Поиск читает файлы целиком (шапка и лента лежат в одном JSON) — это дешевле,
+// чем держать индекс на десяток-другой разговоров, но дороже простого списка,
+// поэтому пустой запрос файлы не читает вовсе.
+QVariantList ChatController::threadRows(const QString &needle) const
+{
+    const bool searching = !needle.isEmpty();
     QVariantList list;
     for (const QString &id : ChatThreads::ids()) {
         const QJsonObject root = ChatThreads::read(id);
@@ -2029,16 +2521,73 @@ QVariantList ChatController::threads() const
             continue;
         const QJsonObject meta = root.value(QStringLiteral("meta")).toObject();
         const QString title = meta.value(QStringLiteral("title")).toString();
-        list.append(QVariantMap{
+        QVariantMap row{
             {QStringLiteral("id"), id},
             {QStringLiteral("title"), title.isEmpty() ? QStringLiteral("Новый разговор") : title},
             {QStringLiteral("tokens"), meta.value(QStringLiteral("tokens")).toInt()},
             {QStringLiteral("updated"),
              ChatThreads::formatStamp(meta.value(QStringLiteral("updated")).toString())},
             {QStringLiteral("current"), id == m_threadId},
-        });
+            // Строка первого совпадения (−1 — совпадение в заголовке): по ней
+            // открытый разговор прокручивается к найденному, а не к началу.
+            {QStringLiteral("row"), -1},
+            {QStringLiteral("snippet"), QString()},
+            {QStringLiteral("html"), QString()},
+        };
+        if (searching) {
+            LineHit hit;
+            int matchRow = -1;
+            const QJsonArray feed = root.value(QStringLiteral("messages")).toArray();
+            for (int i = 0; i < feed.size(); ++i) {
+                if (!findLineHit(feed.at(i).toObject().value(QStringLiteral("text")).toString(),
+                                 needle, &hit))
+                    continue;
+                matchRow = i;
+                break;
+            }
+            const bool inTitle = title.contains(needle, Qt::CaseInsensitive);
+            if (matchRow < 0 && !inTitle)
+                continue;
+            if (matchRow >= 0) {
+                row.insert(QStringLiteral("row"), matchRow);
+                row.insert(QStringLiteral("snippet"), hit.line);
+                row.insert(QStringLiteral("html"), hitHtml(hit));
+            } else {
+                row.insert(QStringLiteral("snippet"),
+                           QStringLiteral("совпадение в заголовке разговора"));
+            }
+        }
+        list.append(row);
     }
     return list;
+}
+
+// Поиск по переписке: строки ленты с совпадением. Размышления тоже ищем —
+// они лежат в том же тексте строки, что видит человек, когда разворачивает
+// карточку, и «где я это читал» относится к ним не меньше.
+QVariantList ChatController::searchMessages(const QString &needle) const
+{
+    QVariantList hits;
+    const QString query = needle.trimmed();
+    if (query.isEmpty())
+        return hits;
+    for (int row = 0; row < m_messages.size(); ++row) {
+        const Message &message = m_messages.at(row);
+        LineHit hit;
+        if (!findLineHit(message.text, query, &hit)
+            && !findLineHit(message.thinking, query, &hit))
+            continue;
+        hits.append(QVariantMap{
+            {QStringLiteral("row"), row},
+            {QStringLiteral("kind"), message.kind},
+            {QStringLiteral("tool"), message.toolName},
+            {QStringLiteral("snippet"), hit.line},
+            {QStringLiteral("html"), hitHtml(hit)},
+        });
+        if (hits.size() >= kSearchLimit)
+            break;
+    }
+    return hits;
 }
 
 int ChatController::threadTokens() const
@@ -2131,6 +2680,10 @@ QJsonObject ChatController::threadJson() const
                          QJsonArray::fromStringList(message.promptOptions));
             entry.insert(QStringLiteral("promptAnswered"), message.promptAnswered);
             entry.insert(QStringLiteral("promptAnswer"), message.promptAnswer);
+            // Подтверждение вызова в перечитанном разговоре должно остаться
+            // подтверждением, а не превратиться в «вопрос агента».
+            if (message.promptApproval)
+                entry.insert(QStringLiteral("promptApproval"), true);
         }
         if (message.preamble)
             entry.insert(QStringLiteral("preamble"), true);
@@ -2142,10 +2695,15 @@ QJsonObject ChatController::threadJson() const
             entry.insert(QStringLiteral("context"), message.contextBlock);
         if (!message.command.isEmpty())
             entry.insert(QStringLiteral("command"), message.command);
+        // Вложения: пути и размеры, без байтов. Без них «ещё раз» после
+        // перезапуска ушёл бы без картинок (TASKS.md, P2.6).
+        if (!message.attachments.isEmpty())
+            entry.insert(QStringLiteral("attachments"),
+                         QJsonArray::fromVariantList(message.attachments));
         feed.append(entry);
     }
 
-    const QJsonObject meta{
+    QJsonObject meta{
         {QStringLiteral("title"),
          m_threadTitle.isEmpty() ? QStringLiteral("Новый разговор") : m_threadTitle},
         {QStringLiteral("updated"), QDateTime::currentDateTimeUtc().toString(Qt::ISODate)},
@@ -2155,6 +2713,23 @@ QJsonObject ChatController::threadJson() const
         {QStringLiteral("historyStart"), m_historyStart},
         {QStringLiteral("summary"), m_contextSummary},
     };
+    // Незавершённый ход: рабочий диалог шага (assistant(tool_calls) и ответы
+    // инструментов). Пишется только на границе шага — очередь вызовов пуста,
+    // иначе в файл попал бы assistant(tool_calls) без ответов инструментов, а
+    // такой запрос сервер отвергает. По этому полю resumeTurn продолжает ход
+    // после перезапуска (TASKS.md, P2.6).
+    // Очередь вызовов должна быть отработана до конца (m_callIndex), а не просто
+    // пуста: массив шага живёт до следующего ответа сервера.
+    // Живая пауза (вопрос ask_user или подтверждение вызова) — та же дыра:
+    // вызов уже снят из очереди (m_callIndex), а ответа инструмента ещё нет.
+    // Такой диалог сервер отверг бы на «tool_calls missing», поэтому пауза
+    // пишется не как граница шага, а после неё (см. runNextCall).
+    if (m_turnOpen && m_promptRow < 0 && m_callIndex >= m_calls.size()
+        && !m_stepMessages.isEmpty() && m_turnRow >= 0) {
+        meta.insert(QStringLiteral("turn"),
+                    QJsonObject{{QStringLiteral("row"), m_turnRow},
+                                {QStringLiteral("steps"), m_stepMessages}});
+    }
     return QJsonObject{{QStringLiteral("v"), 1},
                        {QStringLiteral("meta"), meta},
                        {QStringLiteral("messages"), feed}};
@@ -2194,10 +2769,13 @@ bool ChatController::loadThreadJson(const QJsonObject &root)
             entry.value(QStringLiteral("promptOptions")).toVariant().toStringList();
         message.promptAnswered = entry.value(QStringLiteral("promptAnswered")).toBool();
         message.promptAnswer = entry.value(QStringLiteral("promptAnswer")).toString();
+        message.promptApproval = entry.value(QStringLiteral("promptApproval")).toBool();
         message.preamble = entry.value(QStringLiteral("preamble")).toBool();
         message.turnTokens = entry.value(QStringLiteral("turnTokens")).toInt();
         message.contextBlock = entry.value(QStringLiteral("context")).toString();
         message.command = entry.value(QStringLiteral("command")).toString();
+        message.attachments = storedAttachments(
+            entry.value(QStringLiteral("attachments")).toArray().toVariantList());
         // Развёрнутость — по плотности ленты, как у нового сообщения: свёрнутое
         // в файле не хранится, это состояние показа.
         message.toolExpanded = m_settings.density == QLatin1String("detailed");
@@ -2212,6 +2790,21 @@ bool ChatController::loadThreadJson(const QJsonObject &root)
     m_historyStart = meta.value(QStringLiteral("historyStart")).toInt();
     m_contextSummary = meta.value(QStringLiteral("summary")).toString();
     m_threadTitle = meta.value(QStringLiteral("title")).toString();
+    // Незавершённый ход из файла: его рабочий диалог — основание для
+    // «продолжить». Строка вопроса могла не дойти до файла (запись отложена) —
+    // тогда продолжать некуда: ход без своего вопроса не соберётся.
+    const QJsonObject turn = meta.value(QStringLiteral("turn")).toObject();
+    m_resumeSteps = turn.value(QStringLiteral("steps")).toArray();
+    m_resumeRow = turn.value(QStringLiteral("row")).toInt(-1);
+    const bool resumable =
+        !m_resumeSteps.isEmpty() && m_resumeRow >= 0 && m_resumeRow < m_messages.size()
+        && m_messages.at(m_resumeRow).kind == QLatin1String("user");
+    if (!resumable)
+        dropResume();
+    else
+        emit resumeChanged();
+    // Ведёт ход не этот процесс: загруженный разговор сам ничего не пишет.
+    m_turnOpen = false;
     // Длинные тексты разбираются в пуле агента, как у живого хода: лента уже на
     // экране, а блоки доезжают следом.
     for (int row : longRows)
@@ -2222,6 +2815,11 @@ bool ChatController::loadThreadJson(const QJsonObject &root)
 
 void ChatController::cancel()
 {
+    // Пауза перед повтором — часть хода: «стоп» снимает и её, а не только
+    // висящий запрос (см. scheduleRetry).
+    m_retryTimer->stop();
+    // Накопленный стрим отменённого шага в ленту больше не поедет.
+    resetStream();
     if (m_reply) {
         // Сначала обнуляем: лямбда ответа по этому признаку поймёт, что он устарел.
         QNetworkReply *reply = m_reply;
@@ -2269,7 +2867,13 @@ void ChatController::cancel()
     m_calls = QJsonArray();
     m_stepMessages = QJsonArray();
     // Картинки хода — это base64 на мегабайты: после отмены держать их незачем.
+    // Сами вложения остаются в строке вопроса, так что «ещё раз» их поднимет.
     m_contextImages = QJsonArray();
+    m_contextAttachments.clear();
+    // «Стоп» — это решение человека: продолжать отменённый ход не предлагаем,
+    // и в файл он больше не пишется.
+    m_turnOpen = false;
+    dropResume();
     // Отменённый ход ни на какой стадии не находится: селектор в покое.
     setTurnPhase(QStringLiteral("idle"));
     setBusy(false);
@@ -2378,6 +2982,11 @@ void ChatController::closePrompt(const QString &answer)
     const int row = m_promptRow;
     m_promptRow = -1;
     m_pendingCall = QJsonObject();
+    // Висящее подтверждение снимается вместе с карточкой: клик по закрытой
+    // карточке не должен выполнить вызов брошенного шага (см. finishApproval).
+    m_approvalCall = QJsonObject();
+    m_approvalName.clear();
+    m_approvalArguments = QJsonObject();
     // Остаток времени гаснет вместе с вопросом: тикать больше нечему, а
     // карточка не должна показывать чужой счётчик у закрытого вопроса.
     m_promptTick->stop();
@@ -2406,6 +3015,12 @@ void ChatController::answerPrompt(int row, const QString &answer)
         return;
 
     const QString value = answer.trimmed().left(kPromptAnswerLimit);
+    // Карточка подтверждения вызова: ответ читается не как текст для модели,
+    // а как решение — разрешено или нет (см. finishApproval).
+    if (!m_approvalCall.isEmpty()) {
+        finishApproval(value, value);
+        return;
+    }
     // Пустой ответ — это «пропустить»: модели уходит честное «не ответил».
     finishPrompt(value.isEmpty() ? kNoAnswerText : value, value);
 }
@@ -2428,6 +3043,135 @@ void ChatController::finishPrompt(const QString &toolContent, const QString &car
     setBusy(true);
     setStatus(QStringLiteral("продолжаю…"));
     runNextCall();
+}
+
+// Что в режиме «Спрашивать у каждого вызова» ждёт разрешения: ровно те
+// инструменты, которые доступ «Спрашивать» запрещает целиком. Чтение, поиск,
+// диагностика и git_diff идут без вопросов: карточка на каждый read_file —
+// это не контроль, а помеха (ход в двадцать чтений дал бы двадцать карточек),
+// и ничего в мире она не меняет.
+bool ChatController::approvalRequired(const QString &tool)
+{
+    static const QSet<QString> gated{
+        QStringLiteral("edit_file"),     QStringLiteral("write_file"),
+        QStringLiteral("delete_file"),   QStringLiteral("move_file"),
+        QStringLiteral("rename_symbol"), QStringLiteral("code_action"),
+        QStringLiteral("run_command"),   QStringLiteral("web_fetch"),
+        QStringLiteral("web_answer")};
+    return gated.contains(tool);
+}
+
+// Ответ человека = разрешение? Кнопка «Разрешить», «разрешаю»/«да»/«ок» своим
+// ответом — да. Пустое, «Отклонить» и любое пояснение — нет: пояснение уйдёт
+// модели причиной отказа.
+bool ChatController::approvalAllowed(const QString &answer)
+{
+    const QString value = answer.trimmed().toLower();
+    if (value.isEmpty())
+        return false;
+    return value == kApprovalAllow.toLower() || value.startsWith(QStringLiteral("разреш"))
+           || value == QStringLiteral("да") || value == QStringLiteral("ok")
+           || value == QStringLiteral("ок");
+}
+
+// Что именно разрешают, одной строкой. Без цели карточка «Разрешить вызов?»
+// ничего не говорит: разрешают не инструмент вообще, а правку конкретного
+// файла, конкретную команду или конкретный адрес.
+QString ChatController::approvalText(const QString &name, const QJsonObject &arguments)
+{
+    QString target;
+    if (name == QLatin1String("run_command")) {
+        target = arguments.value(QStringLiteral("command")).toString();
+    } else if (name == QLatin1String("web_fetch")) {
+        target = arguments.value(QStringLiteral("url")).toString();
+    } else if (name == QLatin1String("web_answer")) {
+        target = arguments.value(QStringLiteral("query")).toString();
+    } else if (name == QLatin1String("move_file")) {
+        target = arguments.value(QStringLiteral("path")).toString() + QStringLiteral(" → ")
+                 + arguments.value(QStringLiteral("destination")).toString();
+    } else if (name == QLatin1String("rename_symbol")) {
+        target = arguments.value(QStringLiteral("path")).toString();
+        const QString fresh = arguments.value(QStringLiteral("new_name")).toString();
+        if (!fresh.isEmpty())
+            target += QStringLiteral(" → ") + fresh;
+    } else {
+        target = arguments.value(QStringLiteral("path")).toString();
+    }
+    // Переводы строк в команде схлопываем: шапка карточки — одна строка.
+    target = target.simplified();
+    if (target.size() > kApprovalTargetLimit)
+        target = target.left(kApprovalTargetLimit - 1) + QChar(0x2026);
+    return target.isEmpty() ? name : name + QStringLiteral(" · ") + target;
+}
+
+// Карточка подтверждения: та же форма, что у ask_user (варианты кнопками и
+// поле своего ответа — «разрешаю, но не трогай тесты»), но ответ читается как
+// решение по вызову. Стоит в m_promptRow: тем самым её снимают cancel(), новый
+// вопрос и продолжение хода — ровно как висящий вопрос.
+void ChatController::startApproval(const QJsonObject &call, const QString &name,
+                                   const QJsonObject &arguments)
+{
+    // Пустая заглушка «думает…» перед карточкой не нужна: она висела бы над ней
+    // до самого ответа человека.
+    removeEmptyAnswerRow();
+    m_promptRow = appendPrompt(QStringLiteral("Разрешить вызов? %1").arg(approvalText(name, arguments)),
+                               {kApprovalAllow, kApprovalDeny});
+    m_messages[m_promptRow].promptApproval = true;
+    m_approvalCall = call;
+    m_approvalName = name;
+    m_approvalArguments = arguments;
+    emit dataChanged(index(m_promptRow), index(m_promptRow),
+                     {PromptApprovalRole, PromptCountdownRole});
+    emit promptPendingChanged();
+    // busy = false: подтверждение — пауза хода, а не работа модели. Композер
+    // при этом живой, но отложенный вопрос уйдёт только после ответа
+    // (см. flushQueued).
+    setBusy(false);
+    // Таймер тот же, что у вопроса, но молчание здесь не согласие: по таймауту
+    // вызов отклоняется (см. timeoutPrompt). Ждать вечно — значит держать ход
+    // открытым до закрытия окна.
+    const quint64 seq = ++m_promptSeq;
+    m_promptSecondsLeft = m_promptTimeoutMs > 0 ? (m_promptTimeoutMs + 999) / 1000 : -1;
+    if (m_promptTimeoutMs > 0) {
+        m_promptTick->start();
+        QTimer::singleShot(m_promptTimeoutMs, this, [this, seq] { timeoutPrompt(seq); });
+    }
+    setStatus(QStringLiteral("ждёт подтверждения · %1").arg(name));
+    qInfo("[INFO] TOOL approval %s %s", qUtf8Printable(name),
+          qUtf8Printable(approvalText(name, arguments)));
+}
+
+// Хвост подтверждения. Вызов и аргументы берём до closePrompt: она обнуляет
+// состояние карточки. Разрешено — вызов идёт ровно тем путём, что и обычный
+// (dispatchCall). Отклонено — модели уходит отказ решением человека, а не
+// ошибкой инструмента: иначе она решит, что инструмент сломан, и повторит его.
+void ChatController::finishApproval(const QString &answer, const QString &cardAnswer)
+{
+    const QJsonObject call = m_approvalCall;
+    const QString name = m_approvalName;
+    const QJsonObject arguments = m_approvalArguments;
+    closePrompt(cardAnswer);
+
+    // Шаг был на паузе: и разрешение, и отказ возвращают его в работу.
+    setBusy(true);
+    if (approvalAllowed(answer)) {
+        qInfo("[INFO] TOOL approval allowed %s", qUtf8Printable(name));
+        dispatchCall(call, name, arguments);
+        return;
+    }
+
+    const QString reason = answer.trimmed();
+    QString refusal = QStringLiteral("вызов %1 отклонён человеком").arg(name);
+    if (reason.isEmpty() || reason.compare(kApprovalDeny, Qt::CaseInsensitive) == 0)
+        refusal += QStringLiteral(", без пояснения");
+    else
+        refusal += QStringLiteral(": ") + reason;
+    refusal += QStringLiteral(". Не повторяй его: предложи другой путь или спроси, что делать.");
+    qInfo("[INFO] TOOL approval denied %s", qUtf8Printable(name));
+    setStatus(QStringLiteral("отклонено · %1").arg(name));
+    // ok = true: отказ — решение человека, а не сбой инструмента. Карточка
+    // в ленте остаётся обычной, а текст читают и человек, и модель.
+    completeCallAsync(call, refusal, 0, true);
 }
 
 // Секунды в «м:сс» — одна склейка на карточку и на статус: две разные
@@ -2488,6 +3232,14 @@ void ChatController::timeoutPrompt(quint64 seq)
     // Сколько ждали — тем же счётом, что и остаток на карточке: «15 мин» и
     // «0:15» — одно и то же время (в тестах таймаут задаётся секундами).
     const QString waited = clockText(qMax(0, m_promptTimeoutMs / 1000));
+    // У подтверждения таймаут — отказ, а не «пропустить»: молчание человека не
+    // бывает согласием на правку файла или запуск команды (см. startApproval).
+    if (!m_approvalCall.isEmpty()) {
+        qInfo("[INFO] TOOL approval timeout=%dms", m_promptTimeoutMs);
+        finishApproval(QStringLiteral("не дождался ответа за %1").arg(waited),
+                       QStringLiteral("вызов отклонён: нет ответа за %1").arg(waited));
+        return;
+    }
     qInfo("[INFO] TOOL ask_user timeout=%dms", m_promptTimeoutMs);
     finishPrompt(QStringLiteral("пользователь не ответил за %1 — вопрос пропущен; "
                                 "действуй по своему разумению или предложи план")
@@ -2788,9 +3540,16 @@ QString ChatController::systemPrompt() const
                                  "ответа, а не угадывай.");
     else
         system += QStringLiteral(" Режим «Вопрос»: объясняй и показывай код, файлы не меняй.");
-    system += m_settings.access == QLatin1String("full")
-                  ? QStringLiteral(" Доступ полный: действуй без подтверждений.")
-                  : QStringLiteral(" Доступ «Спрашивать»: перед правками перечисли шаги.");
+    // Три режима — три фразы: в режиме подтверждения агент должен знать, что
+    // пауза перед вызовом — норма, а не помеха, которую надо обойти.
+    if (m_settings.access == QLatin1String("full"))
+        system += QStringLiteral(" Доступ полный: действуй без подтверждений.");
+    else if (m_settings.access == QLatin1String("confirm"))
+        system += QStringLiteral(" Доступ с подтверждением: каждый вызов, который меняет файлы, "
+                                 "запускает команды или идёт в сеть, человек разрешает отдельно — "
+                                 "жди решения, а отказ принимай как ответ и не повторяй вызов.");
+    else
+        system += QStringLiteral(" Доступ «Спрашивать»: перед правками перечисли шаги.");
     // Правила работы с инструментами — одним блоком здесь, а не в описаниях
     // каждого инструмента: схема едет на каждом шаге цикла, и повторять в ней
     // одно и то же семь раз дорого (замер — в тесте TestToolSchema).
@@ -2829,24 +3588,33 @@ QJsonArray ChatController::composeMessages() const
                          QStringLiteral("Сводка предыдущей работы (часть переписки сжата): ") +
                              m_contextSummary}});
 
-    // Последние сообщения ограничиваем, чтобы не упираться в лимит модели;
-    // m_historyStart сдвигает начало вперёд, когда сработало сжатие.
-    const int from =
-        qBound(0, qMax(m_historyStart, m_messages.size() - kHistoryLimit), m_messages.size());
-    int lastUser = -1;
-    for (int i = from; i < m_messages.size(); ++i) {
-        if (m_messages.at(i).kind == QLatin1String("user"))
-            lastUser = i;
-    }
-    for (int i = from; i < m_messages.size(); ++i) {
+    // Окно истории — по сообщениям, которые реально уходят модели, а не по
+    // строкам ленты (TASKS.md, «Чат»): служебные строки (usage, error,
+    // notice) и карточки шагов в запрос не едут, но раньше съедали окно —
+    // и предыдущий вопрос молча выпадал. Преамбулы и пустые заглушки тоже
+    // не в счёт. m_historyStart сдвигает начало вперёд после сжатия.
+    QVector<int> rows;
+    rows.reserve(m_messages.size());
+    for (int i = qMax(0, m_historyStart); i < m_messages.size(); ++i) {
         const Message &message = m_messages.at(i);
         if (message.kind != QLatin1String("user") && message.kind != QLatin1String("assistant"))
             continue;
-        if (message.text.isEmpty())
+        if (message.text.isEmpty() || message.preamble)
             continue;
-        // Преамбула шага с вызовами уже есть в m_stepMessages — не дублируем.
-        if (message.preamble)
+        rows.append(i);
+    }
+    int from = 0;
+    if (rows.size() > kHistoryLimit)
+        from = rows.at(rows.size() - kHistoryLimit);
+    int lastUser = -1;
+    for (const int i : rows) {
+        if (i >= from && m_messages.at(i).kind == QLatin1String("user"))
+            lastUser = i;
+    }
+    for (const int i : rows) {
+        if (i < from)
             continue;
+        const Message &message = m_messages.at(i);
         QString content = message.text;
         // Контекст (активный файл, вложения, упоминания) прикладываем к
         // последнему вопросу пользователя. Сравнивать с m_messages.size()-1
@@ -2877,7 +3645,14 @@ QJsonArray ChatController::composeMessages() const
 QByteArray ChatController::buildBody() const
 {
     QJsonObject body{
-        {"model", m_settings.model}, {"messages", composeMessages()}, {"stream", false}};
+        {"model", m_settings.model}, {"messages", composeMessages()}, {"stream", true}};
+    // usage в стриме приходит только по запросу (последний чанк с пустым
+    // choices): без него счётчик хода молчал бы. Сервер, который поля не знает,
+    // ответит 400 — тогда m_usageOptOut снимает его со следующей попытки
+    // (см. handleStep), а текст всё равно приедет.
+    if (!m_usageOptOut)
+        body.insert(QStringLiteral("stream_options"),
+                    QJsonObject{{QStringLiteral("include_usage"), true}});
     if (toolsEnabled()) {
         const QJsonArray tools = toolsSchema();
         if (!tools.isEmpty())
@@ -3259,8 +4034,9 @@ void ChatController::handleReply(const QJsonObject &root, QNetworkReply *reply, 
     }
 
     // Текст, мысли и блоки markdown пишутся одной точкой (guard внутри).
-    // Размышления приезжают вместе с ответом (stream выключен), поэтому их
-    // длительность — это время всего запроса: модель сначала думает, потом пишет.
+    // Размышления приезжают вместе с ответом (в стриме — дельтами по ходу),
+    // поэтому их длительность — это время всего запроса: модель сначала думает,
+    // потом пишет.
     const int thinkingMs =
         thinking.trimmed().isEmpty() || !m_stepClock.isValid() ? 0 : int(m_stepClock.elapsed());
     // Блоки markdown для длинного ответа считаются в потоке агента: UI-поток
@@ -3317,6 +4093,9 @@ int ChatController::appendToolCard(const QString &name, const ToolFeed &feed, in
     message.blocks = feed.blocks;
     message.toolName = name;
     message.toolSummary = feed.summary;
+    // Куда ведёт вывод: «перейти» в шапке карточки. Считается здесь, один раз
+    // на карточку (см. toolTargetsFor).
+    message.toolTargets = toolTargetsFor(feed.text);
     message.toolMs = elapsedMs;
     message.toolOk = ok;
     // Откат живёт на строке, а не в карточке: reuseItems иначе перенёс бы
@@ -3340,6 +4119,62 @@ int ChatController::appendToolResult(const QString &name, const QString &output,
                                      bool ok)
 {
     return appendToolCard(name, prepareToolFeed(output), elapsedMs, ok);
+}
+
+// Где в выводе карточки «путь:строка» — по ним в шапке появляется «перейти»
+// (TASKS.md, «Чат»). Разбор здесь, а не в QML: форматов два десятка
+// (search_text, diagnostics, git_diff, шапка read_file), а делегат не должен
+// разбирать текст на каждой пересборке вёрстки. Путь сразу абсолютный —
+// открывать его будет редактор.
+QVariantList ChatController::toolTargetsFor(const QString &text) const
+{
+    QVariantList targets;
+    if (text.isEmpty() || m_projectRoot.isEmpty())
+        return targets;
+    // Шапка read_file: «src/main.cpp (строки 5-20 из 100, sha1=…)».
+    static const QRegularExpression head(
+        QStringLiteral(R"(^\s*(\S[^\n(]*?)\s+\(строки\s+(\d+)-)"));
+    // Строка вывода: «путь/файл.cpp:12: текст» или «файл.cpp:12:5» — колонка
+    // в переходе не участвует, её только надо не съесть как строку.
+    static const QRegularExpression hit(
+        QStringLiteral(R"(([\w./+-]+\.[A-Za-z0-9_+-]+):(\d+))"));
+    const QDir root(m_projectRoot);
+    QSet<QString> seen;
+    const QStringList lines = text.split(QLatin1Char('\n'));
+    for (const QString &line : lines) {
+        QString rawPath;
+        int lineNumber = 0;
+        const QRegularExpressionMatch headMatch = head.match(line);
+        if (headMatch.hasMatch()) {
+            rawPath = headMatch.captured(1).trimmed();
+            lineNumber = headMatch.captured(2).toInt();
+        } else {
+            const QRegularExpressionMatch hitMatch = hit.match(line);
+            if (!hitMatch.hasMatch())
+                continue;
+            rawPath = hitMatch.captured(1);
+            lineNumber = hitMatch.captured(2).toInt();
+        }
+        if (rawPath.isEmpty() || lineNumber <= 0)
+            continue;
+        bool inside = false;
+        const QString absolute = FileTools::resolveInProject(m_projectRoot, rawPath, &inside);
+        if (!inside)
+            continue;
+        const QString key = absolute + QLatin1Char(':') + QString::number(lineNumber);
+        if (seen.contains(key))
+            continue;
+        seen.insert(key);
+        targets.append(QVariantMap{{QStringLiteral("path"), absolute},
+                                   {QStringLiteral("line"), lineNumber},
+                                   {QStringLiteral("label"),
+                                    root.relativeFilePath(absolute) + QLatin1Char(':')
+                                        + QString::number(lineNumber)}});
+        // Три цели — уже выбор; больше в шапку карточки не влезает.
+        if (targets.size() >= 3)
+            break;
+    }
+    return targets;
 }
 
 // Вывод готовится в потоке агента, карточка вставляется по его finished.
@@ -3848,11 +4683,13 @@ QString ChatController::revertToolWrite(int row)
     message.toolUndo.clear();
     message.toolUndoSnapshot.clear();
     message.toolUndoStamp.clear();
+    // Открытый дифф относится к снимку, которого больше нет.
+    message.toolDiff.clear();
     message.toolSummary = sha1.isEmpty()
                               ? QStringLiteral("%1 · удалён как до правки").arg(relative)
                               : QStringLiteral("%1 · возвращено как было").arg(relative);
     const QModelIndex changed = index(row, 0);
-    emit dataChanged(changed, changed, {ToolUndoRole, ToolSummaryRole});
+    emit dataChanged(changed, changed, {ToolUndoRole, ToolDiffRole, ToolSummaryRole});
     scheduleThreadSave();
 
     const QString text = QStringLiteral("вернул как было: %1").arg(relative);
@@ -3927,6 +4764,59 @@ QString ChatController::turnWriteDiff(int row) const
                                            "до правки")
                                 .arg(message.toolUndo)
                           : diff;
+}
+
+// Дифф у самой карточки шага: тот же текст, что у панели «Правки хода», но
+// рядом с сообщением, которое правило файл. Считается по требованию: чтение
+// файла и дифф на каждую вставку строки в ленту — это работа в UI-потоке на
+// каждое действие агента, а нужен он только тому, кто его открыл.
+QString ChatController::toggleToolDiff(int row)
+{
+    if (row < 0 || row >= m_messages.size())
+        return QString();
+    Message &message = m_messages[row];
+    if (message.toolUndo.isEmpty() || message.toolUndoSnapshot.isEmpty())
+        return QString();
+
+    // Открыт — закрываем: второй клик по «дифф» не должен оставлять блок
+    // висеть на экране.
+    if (!message.toolDiff.isEmpty()) {
+        message.toolDiff.clear();
+        const QModelIndex changed = index(row, 0);
+        emit dataChanged(changed, changed, {ToolDiffRole});
+        return QString();
+    }
+
+    message.toolDiff = turnWriteDiff(row);
+    const QModelIndex changed = index(row, 0);
+    emit dataChanged(changed, changed, {ToolDiffRole});
+    return message.toolDiff;
+}
+
+// «Оставить как есть»: решение человека, а не правка файла — на диске уже то,
+// что записал агент. Снимок при этом забывается: откат после «оставить»
+// предлагать нельзя, иначе кнопка «вернуть как было» спорит с решением.
+QString ChatController::acceptToolWrite(int row)
+{
+    if (row < 0 || row >= m_messages.size())
+        return QString();
+    Message &message = m_messages[row];
+    if (message.toolUndo.isEmpty())
+        return QString();
+
+    const QString relative = message.toolUndo;
+    message.toolUndo.clear();
+    message.toolUndoSnapshot.clear();
+    message.toolUndoStamp.clear();
+    message.toolDiff.clear();
+    message.toolSummary = QStringLiteral("%1 · оставлено как есть").arg(relative);
+    const QModelIndex changed = index(row, 0);
+    emit dataChanged(changed, changed, {ToolUndoRole, ToolDiffRole, ToolSummaryRole});
+    scheduleThreadSave();
+
+    const QString text = QStringLiteral("оставил как есть: %1").arg(relative);
+    setStatus(text);
+    return text;
 }
 
 QString ChatController::revertTurnWrites()
@@ -4698,8 +5588,9 @@ QString ChatController::commandRefusal(const QString &command, bool trusted) con
     // trusted — команда собрана инструментом (git_diff), а не моделью: запрет
     // «Спрашивать» существует потому, что run_command исполняет чужой текст,
     // а у git_diff текст свой и фиксированный. Иначе инструмент был бы
-    // объявлен доступным в этом режиме и всегда отказывал.
-    if (!trusted && m_settings.access != QLatin1String("full"))
+    // объявлен доступным в этом режиме и всегда отказывал. Режим подтверждения
+    // сюда доходит уже разрешённым на конкретный вызов (см. runNextCall).
+    if (!trusted && m_settings.access == QLatin1String("ask"))
         return QStringLiteral("запуск команд запрещён: доступ «Спрашивать». "
                               "Предложи команду текстом.");
     // Повышение прав — единственная проверка, которая не про политику доступа,
@@ -4853,9 +5744,10 @@ void ChatController::startWeb(const QJsonObject &call, const QString &name,
                               const QJsonObject &arguments)
 {
     // Сеть — исходящий трафик: вопрос уходит наружу, страница приходит внутрь.
-    // Как run_command, инструменты существуют только при полном доступе; отказ
-    // нужен и здесь, а не только в схеме: шаг мог начаться до смены режима.
-    if (m_settings.access != QLatin1String("full")) {
+    // Как run_command, инструменты запрещены только при доступе «Спрашивать»;
+    // отказ нужен и здесь, а не только в схеме: шаг мог начаться до смены
+    // режима. Режим подтверждения доходит сюда уже разрешённым.
+    if (m_settings.access == QLatin1String("ask")) {
         completeCallAsync(call,
                           QStringLiteral("сеть запрещена: доступ «Спрашивать». "
                                          "Предложи, что открыть, текстом."),
@@ -5160,6 +6052,23 @@ void ChatController::runNextCall()
         QJsonDocument::fromJson(function.value(QStringLiteral("arguments")).toString().toUtf8())
             .object();
 
+    // Третий режим доступа (TASKS.md, P2.6): вызов, который «Спрашивать»
+    // запрещает целиком, здесь сначала спрашивает человека. Номер в очереди
+    // уже сдвинут — после разрешения вызов идёт тем же путём, что и обычный
+    // (см. finishApproval), и заново его не выбирает.
+    if (m_settings.access == QLatin1String("confirm") && approvalRequired(name)) {
+        startApproval(call, name, arguments);
+        return;
+    }
+    dispatchCall(call, name, arguments);
+}
+
+// Выполнение вызова: вопрос, команда, сеть, языковой сервер или файловые
+// инструменты. Вынесено из runNextCall ради разрешённого вызова — он должен
+// идти ровно тем же путём, что и вызов при полном доступе.
+void ChatController::dispatchCall(const QJsonObject &call, const QString &name,
+                                 const QJsonObject &arguments)
+{
     // Статус: имя вызова и цена запроса, который его попросил. Номер шага
     // сюда не входит: он есть в ленте (`ChatUsage::formatStep`), а строка
     // статусбара должна быть короткой (qml/StatusBar.qml).
@@ -5276,6 +6185,19 @@ void ChatController::postStep()
     if (compactBeforeStep())
         return;
 
+    // Строка ответа открывается заранее: стриминг дописывает текст в неё по
+    // ходу ответа, а не после (см. readStream). Если шаг вернёт только вызовы
+    // инструментов, пустую заглушку уберёт removeEmptyAnswerRow.
+    resetStream();
+    if (m_answerRow < 0)
+        beginAnswerRow();
+    m_streamRow = m_answerRow;
+
+    // Граница шага: очередь вызовов пуста, а рабочий диалог согласован — только
+    // сейчас его можно писать в файл треда (см. threadJson). Запись отложена
+    // таймером, так что на диск она попадает уже во время этого запроса.
+    scheduleThreadSave();
+
     QNetworkRequest request{QUrl(m_settings.baseUrl + QStringLiteral("/chat/completions"))};
     request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
     if (!m_settings.apiKey.isEmpty())
@@ -5293,11 +6215,27 @@ void ChatController::postStep()
     m_stepClock.start();
     QNetworkReply *reply = m_network->post(request, buildBody());
     m_reply = reply;
+    // Дельты SSE приходят по readyRead: текст дописывается в ленту, пока сервер
+    // ещё говорит. Разбор живёт здесь, а не в finished — иначе выигрыша в
+    // ожидании нет вовсе.
+    connect(reply, &QNetworkReply::readyRead, this, [this, reply] {
+        if (reply != m_reply)
+            return;
+        readStream(reply);
+    });
     connect(reply, &QNetworkReply::finished, this, [this, reply] {
         // Ответ устарел (новый вопрос или cancel) — молча уходим.
         if (reply != m_reply) {
             reply->deleteLater();
             return;
+        }
+        // Добираем хвост: последняя строка SSE может прийти без перевода строки.
+        readStream(reply);
+        if (m_streamMode == StreamMode::Sse && !m_streamBuf.isEmpty()) {
+            const QByteArray tail = m_streamBuf.trimmed();
+            m_streamBuf.clear();
+            if (!tail.isEmpty())
+                consumeStreamLine(tail);
         }
         m_reply = nullptr;
         handleStep(reply);
@@ -5305,17 +6243,245 @@ void ChatController::postStep()
     });
 }
 
+// Ответ в стриме: разбор строк «data: {…}» и дописывание текста в ленту.
+// Формат определяется по первому байту тела: «{» — обычный JSON (прокси мог
+// проигнорировать stream, да и подмена транспорта в тестах отвечает целым
+// телом), «data:»/«:» — SSE. Пока байтов мало, решение откладывается: тело
+// приходит кусками, и «da» в первом куске — ещё не признак SSE.
+void ChatController::readStream(QNetworkReply *reply)
+{
+    if (m_streamMode == StreamMode::Plain) {
+        m_streamBuf += reply->readAll();
+        return;
+    }
+
+    QByteArray chunk = reply->readAll();
+    if (chunk.isEmpty())
+        return;
+    m_streamBuf += chunk;
+    if (m_streamMode == StreamMode::Unknown) {
+        const QByteArray probe = m_streamBuf.trimmed();
+        if (probe.isEmpty())
+            return;
+        const char first = probe.at(0);
+        if (first == '{' || first == '[')
+            m_streamMode = StreamMode::Plain;
+        else if (first == 'd' || first == ':')
+            m_streamMode = StreamMode::Sse;
+        // Иначе ждём следующий кусок: решение по одному байту ошиблось бы.
+        if (m_streamMode != StreamMode::Sse)
+            return;
+    }
+
+    int from = 0;
+    int nl = m_streamBuf.indexOf('\n', from);
+    while (nl >= 0) {
+        consumeStreamLine(m_streamBuf.mid(from, nl - from).trimmed());
+        from = nl + 1;
+        nl = m_streamBuf.indexOf('\n', from);
+    }
+    m_streamBuf.remove(0, from);
+    flushStreamText();
+}
+
+// Одна строка SSE. Всё, кроме «data:», — служебное: пустые строки между
+// чанками, keep-alive («: ping»), event:/id:. В дельте едет кусок content,
+// кусок reasoning_content или кусок вызова инструмента; имя и аргументы
+// вызова приходят по частям и склеиваются по index.
+void ChatController::consumeStreamLine(const QByteArray &line)
+{
+    if (!line.startsWith("data:"))
+        return;
+    const QByteArray data = line.mid(5).trimmed();
+    if (data.isEmpty())
+        return;
+    if (data == "[DONE]")
+        return; // конец потока: всё нужное уже в накопленном
+    const QJsonObject chunk = QJsonDocument::fromJson(data).object();
+    if (chunk.isEmpty())
+        return; // битый чанк: пропускаем, а не рвём поток из-за него
+    m_streamSawData = true;
+
+    // Ошибка посреди потока: HTTP уже 200, а сервер шлёт объект с error.
+    if (chunk.contains(QStringLiteral("error")))
+        m_streamError = chunk.value(QStringLiteral("error")).toObject();
+
+    // usage — последним чанком с пустым choices (stream_options.include_usage).
+    if (chunk.contains(QStringLiteral("usage")))
+        m_streamUsage = chunk.value(QStringLiteral("usage")).toObject();
+
+    const QJsonArray choices = chunk.value(QStringLiteral("choices")).toArray();
+    if (choices.isEmpty())
+        return;
+    const QJsonObject choice = choices.first().toObject();
+    const QString finish = choice.value(QStringLiteral("finish_reason")).toString();
+    if (!finish.isEmpty())
+        m_streamFinish = finish;
+
+    const QJsonObject delta = choice.value(QStringLiteral("delta")).toObject();
+    const QString thinking = delta.value(QStringLiteral("reasoning_content")).toString();
+    if (!thinking.isEmpty())
+        m_streamThinking += thinking;
+    const QString content = delta.value(QStringLiteral("content")).toString();
+    if (!content.isEmpty())
+        m_streamText += content;
+
+    const QJsonArray fragments = delta.value(QStringLiteral("tool_calls")).toArray();
+    for (const QJsonValue &value : fragments) {
+        const QJsonObject fragment = value.toObject();
+        const int slot = qMax(0, fragment.value(QStringLiteral("index")).toInt(m_streamCalls.size()));
+        while (m_streamCalls.size() <= slot)
+            m_streamCalls.append(QJsonObject());
+        QJsonObject call = m_streamCalls.at(slot).toObject();
+        // id и type приходят первым куском; дальше — только куски arguments.
+        if (call.value(QStringLiteral("id")).toString().isEmpty()) {
+            const QString id = fragment.value(QStringLiteral("id")).toString();
+            if (!id.isEmpty())
+                call.insert(QStringLiteral("id"), id);
+        }
+        if (call.value(QStringLiteral("type")).toString().isEmpty())
+            call.insert(QStringLiteral("type"), QStringLiteral("function"));
+        const QJsonObject piece = fragment.value(QStringLiteral("function")).toObject();
+        QJsonObject function = call.value(QStringLiteral("function")).toObject();
+        const QString name = piece.value(QStringLiteral("name")).toString();
+        if (!name.isEmpty())
+            function.insert(QStringLiteral("name"), name);
+        const QString arguments = piece.value(QStringLiteral("arguments")).toString();
+        if (!arguments.isEmpty())
+            function.insert(QStringLiteral("arguments"),
+                            function.value(QStringLiteral("arguments")).toString() + arguments);
+        call.insert(QStringLiteral("function"), function);
+        m_streamCalls.replace(slot, call);
+    }
+}
+
+// Текст в ленту — не чаще kStreamPaintMs: каждое дописывание пересобирает
+// вёрстку строки, а дельт за ответ бывают сотни. Блоки markdown здесь не
+// считаются вовсе: до конца ответа текст идёт как есть (делегат показывает
+// сырой текст), а разбор один раз делает applyAnswer.
+void ChatController::flushStreamText(bool force)
+{
+    if (m_streamRow < 0 || m_streamRow >= m_messages.size())
+        return;
+    if (!force && m_streamPaint.isValid() && m_streamPaint.elapsed() < kStreamPaintMs) {
+        // Рано: текст допишется таймером, иначе последняя дельта потерялась бы
+        // вовсе — поток мог закончиться сразу после неё.
+        m_streamPaintTimer->start();
+        return;
+    }
+    Message &message = m_messages[m_streamRow];
+    if (message.text == m_streamText && message.thinking == m_streamThinking)
+        return;
+    if (!m_streamPaint.isValid())
+        m_streamPaint.start();
+    else
+        m_streamPaint.restart();
+    message.text = m_streamText;
+    message.thinking = m_streamThinking;
+    if (m_settings.density == QLatin1String("detailed") && !m_streamThinking.isEmpty())
+        message.thinkingExpanded = true;
+    const QModelIndex changed = index(m_streamRow);
+    emit dataChanged(changed, changed, {TextRole, ThinkingRole, ThinkingExpandedRole});
+}
+
+// Собранный из дельт ответ — в том же виде, в каком он приходит без stream:
+// handleStep и handleReply разбирают его, не зная о стриминге.
+QJsonObject ChatController::streamRoot() const
+{
+    QJsonObject message{{QStringLiteral("role"), QStringLiteral("assistant")},
+                        {QStringLiteral("content"), m_streamText}};
+    if (!m_streamThinking.isEmpty())
+        message.insert(QStringLiteral("reasoning_content"), m_streamThinking);
+    if (!m_streamCalls.isEmpty())
+        message.insert(QStringLiteral("tool_calls"), m_streamCalls);
+
+    QJsonObject choice{{QStringLiteral("message"), message}};
+    if (!m_streamFinish.isEmpty())
+        choice.insert(QStringLiteral("finish_reason"), m_streamFinish);
+
+    QJsonObject root{{QStringLiteral("choices"), QJsonArray{choice}}};
+    if (!m_streamUsage.isEmpty())
+        root.insert(QStringLiteral("usage"), m_streamUsage);
+    if (!m_streamError.isEmpty())
+        root.insert(QStringLiteral("error"), m_streamError);
+    return root;
+}
+
+void ChatController::resetStream()
+{
+    m_streamMode = StreamMode::Unknown;
+    m_streamBuf.clear();
+    m_streamText.clear();
+    m_streamThinking.clear();
+    m_streamCalls = QJsonArray();
+    m_streamUsage = QJsonObject();
+    m_streamError = QJsonObject();
+    m_streamFinish.clear();
+    m_streamSawData = false;
+    m_streamRow = -1;
+    m_streamPaintTimer->stop();
+}
+
+// Повтор шага: 429/5xx и обрыв сети — это не «ответа нет», а «попробуем ещё».
+// Текст ошибки уходит в ленту строкой «повтор N из M», пауза удваивается,
+// «стоп» снимает и паузу, и сам повтор (см. cancel). 400/401/404 сюда не
+// попадают: повтор не исправит ни формат запроса, ни ключ.
+bool ChatController::scheduleRetry(const QString &reason, int status, int errorCode)
+{
+    const QNetworkReply::NetworkError error =
+        static_cast<QNetworkReply::NetworkError>(errorCode);
+    if (error == QNetworkReply::OperationCanceledError)
+        return false; // это «стоп», а не сбой
+    bool transient = status == 408 || status == 429 || status == 500 || status == 502
+                     || status == 503 || status == 504;
+    switch (error) {
+    case QNetworkReply::TimeoutError:
+    case QNetworkReply::TemporaryNetworkFailureError:
+    case QNetworkReply::NetworkSessionFailedError:
+    case QNetworkReply::ProxyTimeoutError:
+    case QNetworkReply::RemoteHostClosedError:
+    case QNetworkReply::ConnectionRefusedError:
+        transient = true;
+        break;
+    default:
+        break;
+    }
+    if (!transient || !m_busy || m_tryIndex >= kMaxTries)
+        return false;
+
+    ++m_tryIndex;
+    const int delayMs = kRetryBaseMs << (m_tryIndex - 2);
+    finishAnswerRow();
+    appendMessage(QStringLiteral("notice"),
+                  QStringLiteral("повтор %1 из %2 через %3 с: %4")
+                      .arg(m_tryIndex)
+                      .arg(kMaxTries)
+                      .arg(QString::number(delayMs / 1000.0, 'g', 2), reason));
+    setTurnPhase(QStringLiteral("thinking"));
+    setStatus(QStringLiteral("повтор %1 из %2…").arg(m_tryIndex).arg(kMaxTries));
+    m_retryTimer->start(delayMs);
+    return true;
+}
+
 void ChatController::handleStep(QNetworkReply *reply)
 {
-    const QByteArray payload = reply->readAll();
-    const QJsonObject root = QJsonDocument::fromJson(payload).object();
+    // Тело ответа: в стриме оно уже разобрано по дельтам, и root собирается из
+    // них (см. streamRoot) — дальше путь один и тот же.
+    const QByteArray payload = m_streamBuf + reply->readAll();
+    const bool streamed = m_streamMode == StreamMode::Sse;
+    const QJsonObject root =
+        streamed ? streamRoot() : QJsonDocument::fromJson(payload).object();
+    // Состояние стрима шага больше не нужно: дельты уже в root.
+    resetStream();
+
     const QJsonArray choices = root.value(QStringLiteral("choices")).toArray();
-    const QJsonObject message = choices.isEmpty()
-                                    ? QJsonObject()
-                                    : choices.first().toObject()
-                                          .value(QStringLiteral("message"))
-                                          .toObject();
+    const QJsonObject choice = choices.isEmpty() ? QJsonObject() : choices.first().toObject();
+    const QJsonObject message =
+        choice.value(QStringLiteral("message")).toObject();
     const QJsonArray calls = message.value(QStringLiteral("tool_calls")).toArray();
+    // finish_reason: length — потолок ответа (см. ниже), прочие значения нам
+    // ничего не меняют.
+    const QString finish = choice.value(QStringLiteral("finish_reason")).toString();
 
     // Токены шага — из usage ответа. Ошибок сети это не касается: там usage нет.
     const ChatUsage::Usage stepUsage = addUsage(root);
@@ -5330,12 +6496,49 @@ void ChatController::handleStep(QNetworkReply *reply)
             text = QStringLiteral("HTTP %1 · %2").arg(status).arg(text);
         if (!detail.isEmpty() && !detail.startsWith(QLatin1Char('<')))
             text += QStringLiteral("\n") + detail;
+        // Сервер не знает stream_options — это не сбой, а другая база: снимаем
+        // поле и повторяем сразу, без паузы и без строки «повтор» (иначе
+        // человек видел бы две ошибки на ровном месте).
+        if (!m_usageOptOut && (status == 400 || status == 422)
+            && (detail.contains(QLatin1String("stream_options"))
+                || detail.contains(QLatin1String("include_usage")))) {
+            m_usageOptOut = true;
+            finishAnswerRow();
+            appendMessage(QStringLiteral("notice"),
+                          QStringLiteral("сервер не знает stream_options: счётчик токенов "
+                                         "в этом ходе отключён"));
+            setTurnPhase(QStringLiteral("thinking"));
+            m_retryTimer->start(0);
+            return;
+        }
+        // 429/5xx и обрыв сети — повод попробовать ещё (см. scheduleRetry).
+        if (scheduleRetry(text, status, reply->error()))
+            return;
         // «думает…» гасим: иначе на весь ход остаётся пустой пузырь со спиннером.
         finishAnswerRow();
         appendMessage(QStringLiteral("error"), text);
         // Ошибка — не ответ и не работа: стадия возвращается в покой, иначе
         // селектор показывал бы завершённый ход, которого не было.
         setTurnPhase(QStringLiteral("idle"));
+        // Ход оборван сбоем, а не ответом: рабочий диалог шага остаётся
+        // основанием для «продолжить» — без него сделанное пришлось бы
+        // повторять целиком (TASKS.md, P2.6).
+        offerResume();
+        setBusy(false);
+        return;
+    }
+
+    // Ошибка внутри потока: сервер ответил 200 и прислал объект с error.
+    // Без этой ветки человек увидел бы пустой ответ вместо причины.
+    const QString streamError =
+        root.value(QStringLiteral("error")).toObject().value(QStringLiteral("message")).toString();
+    if (streamed && !streamError.isEmpty() && calls.isEmpty()
+        && message.value(QStringLiteral("content")).toString().trimmed().isEmpty()) {
+        finishAnswerRow();
+        appendMessage(QStringLiteral("error"), streamError);
+        setTurnPhase(QStringLiteral("idle"));
+        // Оборванный ход — тоже повод продолжить с того же шага (см. выше).
+        offerResume();
         setBusy(false);
         return;
     }
@@ -5347,9 +6550,23 @@ void ChatController::handleStep(QNetworkReply *reply)
         setTurnPhase(QStringLiteral("answer"));
         if (m_answerRow < 0)
             beginAnswerRow();
-        handleReply(root, reply, m_answerRow);
+        const int row = m_answerRow;
+        handleReply(root, reply, row);
+        // Потолок ответа режет текст посередине (живой deepseek-v4-pro
+        // обрывался на 2000 токенах): говорим об этом и предлагаем «продолжить».
+        if (finish == QLatin1String("length") && row >= 0 && row < m_messages.size()) {
+            m_messages[row].truncated = true;
+            const QModelIndex changed = index(row);
+            emit dataChanged(changed, changed, {TruncatedRole});
+            appendMessage(QStringLiteral("notice"),
+                          QStringLiteral("ответ оборван по потолку ответа (finish_reason=length): "
+                                         "«продолжить» дошлёт его без повтора вопроса, либо "
+                                         "поднимите «Предел ответа» в настройках AI."));
+        }
         // Строка закрыта: следующий ход откроет свою (см. beginAnswerRow).
         m_answerRow = -1;
+        // Ход дошёл до ответа — продолжать в нём нечего.
+        m_turnOpen = false;
         setBusy(false);
         return;
     }

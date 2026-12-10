@@ -8,7 +8,7 @@ Item {
     id: icon
 
     // bubble — вопрос, robot — агент, plan — план,
-    // lock / lockOpen — доступ закрыт / полный,
+    // lock / key / lockOpen — доступ закрыт / по одному вызову / полный,
     // chip / bolt / sparkle — обычная, быстрая и думающая модель,
     // bulb — размышления.
     property string kind: ""
@@ -89,6 +89,22 @@ Item {
             ctx.stroke();
             ctx.beginPath();
             ctx.arc(6 * s, 5.6 * s, 2.2 * s, Math.PI, Math.PI * 2);
+            ctx.stroke();
+        } else if (icon.kind === "key") {
+            // Ключ: доступ выдаётся не целиком, а по одному вызову.
+            ctx.beginPath();
+            ctx.arc(4.0 * s, 6.0 * s, 2.4 * s, 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.arc(4.0 * s, 6.0 * s, 0.9 * s, 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.moveTo(6.4 * s, 6.0 * s);
+            ctx.lineTo(10.4 * s, 6.0 * s);
+            ctx.moveTo(8.7 * s, 6.0 * s);
+            ctx.lineTo(8.7 * s, 8.0 * s);
+            ctx.moveTo(10.4 * s, 6.0 * s);
+            ctx.lineTo(10.4 * s, 7.4 * s);
             ctx.stroke();
         } else if (icon.kind === "lockOpen") {
             // Дужка сдвинута вбок и висит над корпусом: замок открыт.

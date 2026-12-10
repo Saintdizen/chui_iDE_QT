@@ -24,6 +24,9 @@ Island {
     signal activated(string path, int line)
     signal codeActionsRequested(int row)
     signal codeActionChosen(int index)
+    // «Спросить об этом»: путь, строка и готовая подпись диагностики едут
+    // в чат (TASKS.md, «Чат»). Связывает их Main — панель с чатом не знакома.
+    signal askRequested(string path, int line, string diagnostic)
 
     backgroundColor: Theme.islandBg
     headerVisible: true
@@ -53,6 +56,19 @@ Island {
         fixesMenu.x = 12
         fixesMenu.y = Math.max(4, Math.min(panel.height - 60, rowAnchorY(row)))
         fixesMenu.open()
+    }
+
+    // Строка «Проблем» — в вопрос к ассистенту. Тяжесть и источник едут вместе
+    // с текстом: «ошибка (clangd): …» говорит модели больше, чем голый текст,
+    // а строка — с единицы (LSP считает с нуля).
+    function askRow(row) {
+        if (!model || row < 0 || row >= model.count)
+            return
+        const info = model.rowInfo(row)
+        const kind = info.severity === 1 ? "ошибка"
+                                         : info.severity === 2 ? "предупреждение" : "замечание"
+        const source = info.source ? " (" + info.source + ")" : ""
+        askRequested(info.path, info.line + 1, kind + source + ": " + info.message)
     }
 
     component HeaderButton: Item {
@@ -105,7 +121,7 @@ Island {
                 // различаются цветом и числом, как в строке состояния.
                 text: panel.model
                       ? qsTr("%1 ошибок · %2 предупреждений")
-                            .arg(panel.model.errorCount).arg(panel.model.warningCount)
+                        .arg(panel.model.errorCount).arg(panel.model.warningCount)
                       : ""
                 color: Theme.textTertiary
                 font.pixelSize: 11
@@ -153,8 +169,8 @@ Island {
             readonly property bool current: ListView.isCurrentItem
             // 1 — ошибка (красный), 2 — предупреждение (жёлтый), остальное — инфо.
             readonly property color severityColor: severity === 1 ? Theme.textError
-                                                       : severity === 2 ? Theme.warning
-                                                                        : Theme.info
+                                                                  : severity === 2 ? Theme.warning
+                                                                                   : Theme.info
 
             Rectangle {
                 anchors.fill: parent
@@ -164,7 +180,7 @@ Island {
                 anchors.rightMargin: 2
                 radius: Theme.radius
                 color: rowItem.current ? Theme.selection
-                     : (rowHover.hovered ? Theme.hover : "transparent")
+                                       : (rowHover.hovered ? Theme.hover : "transparent")
             }
 
             RowLayout {
@@ -254,6 +270,11 @@ Island {
                 // Ctrl+. — как быстрая правка в IDE: то же меню без мыши.
                 panel.requestFixes(list.currentIndex)
                 event.accepted = true
+            } else if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter)
+                       && (event.modifiers & Qt.ControlModifier)) {
+                // Ctrl+Enter — тот же вопрос к ассистенту, без мыши.
+                panel.askRow(list.currentIndex)
+                event.accepted = true
             } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
                 panel.activateRow(list.currentIndex)
                 event.accepted = true
@@ -279,6 +300,35 @@ Island {
 
         contentItem: Column {
             spacing: 1
+
+            // Первым пунктом — не быстрая правка, а вопрос к ассистенту: он
+            // есть всегда, даже когда правок сервер не предложил.
+            Rectangle {
+                id: askItem
+                width: fixesMenu.width - 8
+                height: 24
+                radius: Theme.radius
+                color: askHover.hovered ? Theme.control : "transparent"
+
+                Text {
+                    anchors.verticalCenter: parent.verticalCenter
+                    x: 8
+                    width: parent.width - 16
+                    text: qsTr("Спросить об этом")
+                    elide: Text.ElideRight
+                    color: Theme.textSecondary
+                    font.pixelSize: 11
+                }
+
+                HoverHandler { id: askHover }
+
+                TapHandler {
+                    onTapped: {
+                        panel.askRow(list.currentIndex)
+                        fixesMenu.close()
+                    }
+                }
+            }
 
             Repeater {
                 model: panel.codeActions

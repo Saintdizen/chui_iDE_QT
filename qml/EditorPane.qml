@@ -8,6 +8,12 @@ Rectangle {
 
     property var controller: null
 
+    // «Спросить об этом» из контекстного меню редактора: выделение (путь,
+    // строки и текст) уходит в композер чата. Считаем здесь, а не в
+    // CodeEditorView: путь файла знает контроллер, а перевод смещений
+    // в строки и текст — дело редактора (selectionInfo).
+    signal askAboutSelection(var selection)
+
     // Публичный доступ для горячих клавиш Main.qml: редактор — вложенный
     // элемент, снаружи до него через id не добраться.
     function openFind() {
@@ -35,10 +41,13 @@ Rectangle {
         const view = editor.view;
         const from = Math.min(view.selectionStart, view.selectionEnd);
         const to = Math.max(view.selectionStart, view.selectionEnd);
+        // lineAt() уже считает строки с единицы (как и columnAt): прежний
+        // «+ 1» сдвигал шапку шага на строку вниз — при каретке на первой
+        // строке модели говорилось «строка 2».
         const info = {
             path: doc.filePath,
-            from: editor.lineAt(from) + 1,
-            to: editor.lineAt(to) + 1,
+            from: editor.lineAt(from),
+            to: editor.lineAt(to),
             empty: from === to
         };
         // Текст — только для настоящего выделения: у каретки его нет, и
@@ -46,6 +55,13 @@ Rectangle {
         if (withText && from !== to)
             info.text = view.text.substring(from, to);
         return info;
+    }
+
+    // Открыть меню редактора (отладочный хук CHUI_DEBUG_EDITORMENU): правый
+    // клик в offscreen мышью не сделать, а вид меню проверяется глазами.
+    function openEditorMenu() {
+        if (editor.visible)
+            editor.openContextMenu()
     }
 
     function focusEditor() {
@@ -85,6 +101,14 @@ Rectangle {
         // через контроллер (он знает пути и активную вкладку).
         controller: pane.controller
         visible: pane.controller && pane.controller.tabCount > 0
+
+        // Меню редактора попросило «спросить об этом»: текст выделения едет
+        // всегда — ради него и спрашивают, а не только ради строк.
+        onAskRequested: {
+            const selection = pane.selectionInfo(true);
+            if (selection && selection.text && selection.text.length > 0)
+                pane.askAboutSelection(selection);
+        }
     }
 
     Text {

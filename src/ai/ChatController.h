@@ -78,6 +78,14 @@ class ChatController : public QAbstractListModel
     // Готовые варианты для этой пилюли: [{ key, title, hint }] — имя набора,
     // состав строкой и пустой ключ «свой набор» (текущие значения).
     Q_PROPERTY(QVariantList presetOptions READ presetOptions NOTIFY settingsChanged)
+    // Профиль провайдера (TASKS.md, P2.6): ключ, база и модель вместе. Это не
+    // пресет хода: тот про режим и глубину, этот — про то, к какому серверу
+    // идти. Пустое имя — ключ и база собраны руками.
+    Q_PROPERTY(QString profile READ profile WRITE setProfile NOTIFY settingsChanged)
+    // Готовые варианты для переключателя: [{ key, title, hint }] — имя профиля,
+    // «хост · модель» в подсказке и пустой ключ «свои настройки». Ключа
+    // в подсказке нет никогда: её видно на скриншоте.
+    Q_PROPERTY(QVariantList profileOptions READ profileOptions NOTIFY settingsChanged)
 
     // Понимает ли выбранная модель картинки (vision). По имени id не угадать:
     // OpenAI-совместимый сервер без vision отвечает 400 на часть image_url,
@@ -119,6 +127,11 @@ class ChatController : public QAbstractListModel
     // true, пока агент ждёт ответа на ask_user: ход приостановлен, busy = false,
     // а композер подсказывает, что ответ можно дать в карточке вопроса.
     Q_PROPERTY(bool promptPending READ promptPending NOTIFY promptPendingChanged)
+    // Незавершённый ход из файла треда: рабочий диалог шага сохранён, а
+    // процесса, который его вёл, уже нет. Композер показывает кнопку
+    // «продолжить ход» — ход идёт с того же шага, а не с вопроса.
+    Q_PROPERTY(bool resumeAvailable READ resumeAvailable NOTIFY resumeChanged)
+    Q_PROPERTY(QString resumeHint READ resumeHint NOTIFY resumeChanged)
     // Токены текущего хода: после первого ответа — usage сервера, до него —
     // оценка вложений (картинки). Живёт по ходу и сбрасывается новым вопросом.
     Q_PROPERTY(int turnTokens READ turnTokens NOTIFY turnUsageChanged)
@@ -168,6 +181,11 @@ public:
         // (см. ai/FileHistory.h): в шапке карточки появляется «вернуть как
         // было». Пустая строка — откатывать нечего.
         ToolUndoRole,
+        // Дифф правки, открытый прямо в ленте: пустая строка — блок спрятан.
+        // Считается по требованию (toggleToolDiff), а не на каждую вставку
+        // строки: дифф читает файл с диска, а роль спрашивают на каждой
+        // пересборке вёрстки.
+        ToolDiffRole,
         ThinkingExpandedRole, // размышления раскрыты целиком
         ThinkingMsRole, // сколько заняли размышления (0 — неизвестно)
         // Карточка вопроса ask_user: варианты и ответ тоже в модели, чтобы
@@ -175,11 +193,29 @@ public:
         PromptOptionsRole, // готовые варианты ответа (кнопки)
         PromptAnsweredRole, // вопрос уже закрыт (ответили, пропустили, отменили)
         PromptAnswerRole, // что выбрал/написал пользователь
+        // Карточка подтверждения вызова (доступ «у каждого вызова») — та же
+        // форма, что у вопроса, но шапка говорит, что решают не вопрос,
+        // а разрешение на вызов (см. startApproval).
+        PromptApprovalRole,
         // Готовый остаток времени на ответ («осталось 14:59»; пусто — таймаута
         // нет или вопрос закрыт). Строку собирает модель, а не QML: во-первых,
         // формат должен совпадать со statusText, во-вторых, таймер на строке
         // с reuseItems переехал бы на чужой вопрос.
         PromptCountdownRole,
+        // Ответ оборван потолком ответа (finish_reason=length): у строки
+        // появляется «продолжить» — досыл без повтора вопроса (см.
+        // continueAnswer).
+        TruncatedRole,
+        // Куда ведёт вывод карточки: [{ path, line, label }] — разобранные
+        // строки «путь:строка» (TASKS.md, «Чат»). Считается один раз при
+        // создании карточки: делегат не должен разбирать текст на каждой
+        // пересборке вёрстки.
+        ToolTargetsRole,
+        // Вложения вопроса в виде чипов ленты: [{ name, path, type, image,
+        // previewUrl }]. Собираются из строки (Message::attachments), а не из
+        // композера: после отправки видно, что именно ушло модели. Файлов не
+        // читают — только путь и тип, поэтому роль не дороже прочих.
+        AttachmentsRole,
     };
 
     // Готовый к показу вывод инструмента. Собирается в потоке агента
@@ -220,6 +256,16 @@ public:
     // «Вернуть весь ход»: откат по одному файлу в обратном порядке правок.
     // Возвращает строку с итогом (она же уходит в статус).
     Q_INVOKABLE QString revertTurnWrites();
+
+    // Дифф правки у самой карточки шага (TASKS.md, «Чат»: «дифф хода в ленте»).
+    // Возвращает текст, который ленте надо показать под карточкой; пусто —
+    // блок закрыт. Первый вызов считает дифф тем же turnWriteDiff, второй
+    // закрывает блок: состояние живёт в модели, потому что делегаты
+    // переиспользуются (reuseItems).
+    Q_INVOKABLE QString toggleToolDiff(int row);
+    // «Оставить как есть» у карточки: правка принята, откат по ней больше не
+    // предлагается. Файл не трогаем — на диске уже то, что записал агент.
+    Q_INVOKABLE QString acceptToolWrite(int row);
 
     explicit ChatController(QObject *parent = nullptr);
     ~ChatController() override;
@@ -298,6 +344,15 @@ public:
     // делает пресет привычкой, а не разовой настройкой.
     Q_INVOKABLE void savePreset(const QString &name);
     Q_INVOKABLE bool removePreset(const QString &name);
+    QString profile() const { return m_settings.profile; }
+    QVariantList profileOptions() const;
+    // Переключить профиль: ключ, база и модель сразу, а следом — сброс того,
+    // что от сервера знали (модели, окна, модальности). Пустое имя — «свои
+    // настройки»: значения остаются, имя только снимается.
+    void setProfile(const QString &name);
+    // Сохранить текущие ключ, базу и модель под именем (перезапись по имени).
+    Q_INVOKABLE void saveProfile(const QString &name);
+    Q_INVOKABLE bool removeProfile(const QString &name);
     void setVision(bool on);
     // Выключатель уведомлений: живёт в настройках AI вместе с пилюлями.
     void setNotify(bool on);
@@ -386,9 +441,31 @@ public:
     // «Ещё раз»: тот же вопрос без второй пары в ленте. Контекст (файл,
     // вложения) и команда берутся из самой строки, а не из композера.
     Q_INVOKABLE bool retryQuestion(int row);
+    // «Продолжить» у оборванного ответа (finish_reason=length): досыл
+    // последнего assistant-сообщения без повтора вопроса — он уже едет
+    // в истории запроса. false — продолжать нечего или ход занят.
+    Q_INVOKABLE bool continueAnswer(int row);
+    // Незавершённый ход (падение, закрытое окно): в файле треда лежит рабочий
+    // диалог шага — сделанные вызовы повторять незачем. Продолжение идёт с того
+    // же места, а не с вопроса; вопрос, контекст и вложения — из строки.
+    // false — продолжать нечего, ход занят или модель не настроена.
+    Q_INVOKABLE bool resumeTurn();
+    // Отказ от продолжения: состояние из файла забывается, лента остаётся.
+    Q_INVOKABLE void dropResume();
+    bool resumeAvailable() const { return !m_resumeSteps.isEmpty(); }
+    // «ход не доведён: шагов N» — подпись у кнопки, собирается здесь, а не в QML.
+    QString resumeHint() const;
 
     // Треды: файл на разговор (chat/<id>.json), список и переключение.
     Q_INVOKABLE QVariantList threads() const;
+    // Поиск по переписке: строки ленты с совпадением, по строке на совпадение
+    // — { row, kind, tool, snippet, html }. Пустой запрос — пустой список:
+    // искать «всё» — это не поиск.
+    Q_INVOKABLE QVariantList searchMessages(const QString &needle) const;
+    // Поиск по разговорам: тот же список, что у threads(), но только те, где
+    // совпал заголовок или текст строки. Совпадение в тексте даёт сниппет и
+    // номер строки — разговор открывается сразу на нём.
+    Q_INVOKABLE QVariantList searchThreads(const QString &needle) const;
     QString threadId() const { return m_threadId; }
     QString threadTitle() const { return m_threadTitle; }
     // «тред: 1234 ток.» — сумма по всем вопросам разговора; цена текущего хода
@@ -415,6 +492,8 @@ signals:
     void projectRootChanged();
     void promptPendingChanged();
     void turnUsageChanged();
+    // Незавершённый ход найден (открыт разговор) или начат заново.
+    void resumeChanged();
     // Изменился бюджет контекста: другая модель/окно, новое сообщение, сжатие.
     void contextChanged();
     void balanceChanged();
@@ -429,14 +508,19 @@ private:
         QString toolUndo;
         QString toolUndoSnapshot;
         QString toolUndoStamp;
+        // Дифф «на диске сейчас» против снимка — текст открытого блока ленты
+        // (см. toggleToolDiff). В файл разговора не пишется: это вид, а не
+        // состояние правки; открытая заново карточка считает его снова.
+        QString toolDiff;
         QString kind;
         QString text;
         QString thinking;
         bool pending = false;
-        // Разобранный markdown. Считаем один раз при записи текста: делегат
-        // запрашивает роль на каждом пересчёте вёрстки, а ответ приходит целиком
-        // (stream выключен), так что кэш всегда актуален. Длинный текст
-        // разбирается в пуле агента (см. updateBlocks) — UI-поток не ждёт.
+        // Разобранный markdown. Считаем один раз — по концу ответа: делегат
+        // запрашивает роль на каждом пересчёте вёрстки, а в стриме текст растёт
+        // по дельтам и разбирать его на каждой — дороже самого ответа. Пока
+        // blocks пуст, делегат показывает сырой text (см. flushStreamText).
+        // Длинный текст разбирается в пуле агента (updateBlocks/applyAnswer).
         QVariantList blocks;
         QString toolName;
         // Сводка для шапки: первая строка вывода, обрезанная по длине.
@@ -445,30 +529,50 @@ private:
         int toolMs = 0;
         bool toolOk = true;
         bool toolExpanded = false;
+        // Куда ведёт вывод: разобранные «путь:строка» (путь абсолютный,
+        // строка с 1). Пусто — переходить некуда, кнопки в карточке нет.
+        QVariantList toolTargets;
         bool thinkingExpanded = false;
         // Карточка вопроса ask_user: варианты — кнопками, ответ — текстом.
         QStringList promptOptions;
         bool promptAnswered = false;
         QString promptAnswer;
+        // Та же карточка в роли подтверждения вызова (доступ «у каждого
+        // вызова»): шапка другая, смысл ответа — разрешено/отклонено.
+        bool promptApproval = false;
         // Текст, который модель написала в шаге с tool_calls. В ленте он нужен,
         // а в историю запроса не идёт: те же слова уже едут в m_stepMessages
         // вместе с вызовами, дублировать их модели незачем.
         bool preamble = false;
-        // Длительность размышлений: stream выключен, reasoning_content приходит
-        // вместе с ответом, поэтому мерим по часам запроса — это честное
-        // «сколько модель думала перед тем, как ответить».
+        // Длительность размышлений: reasoning_content приходит вместе с ответом
+        // (в стриме — теми же дельтами), поэтому мерим по часам запроса — это
+        // честное «сколько модель думала перед тем, как ответить».
         int thinkingMs = 0;
+        // Ответ пришёл с finish_reason=length: текст оборван, и человеку
+        // предлагается «продолжить» (см. continueAnswer). Это состояние
+        // строки, а не разговора: в файл треда не пишется — досылать после
+        // перезапуска нечего, ответ уже закрыт.
+        bool truncated = false;
 
         // Контекст хода (активный файл, вложения, упоминания) и команда
         // композера — как они ушли модели. По ним «ещё раз» и правка вопроса
         // собирают тот же запрос, даже если композер уже показывает другое.
         QString contextBlock;
         QString command;
+        // Вложения вопроса так, как их прислал композер: путь, имя, тип,
+        // размеры и оценка токенов — без байтов и превью. Картинка читается с
+        // диска заново, поэтому «ещё раз» и правка вопроса уходят с теми же
+        // файлами и после перезапуска (TASKS.md, P2.6).
+        QVariantList attachments;
         // Токены этого вопроса (usage хода). Пишутся по ходу ответа, поэтому
         // итог по разговору — простая сумма по строкам, и она переживает
         // перезапуск вместе с файлом треда.
         int turnTokens = 0;
     };
+
+    // Вложения строки в виде чипов ленты: имя, путь, тип и ссылка на превью у
+    // картинки. Файлов не читает — миниатюру грузит Image по sourceSize.
+    QVariantList attachmentChips(const Message &message) const;
 
     // Общий хвост send/sendRequest: запись вопроса, проверка настроек, старт шага.
     // appendUser = false — вопрос уже стоит в ленте: так идут правка вопроса и
@@ -487,25 +591,37 @@ private:
     // Лента и всё, что по ней считается (токены, сжатие, стадия хода) — общая
     // часть «Очистить переписку» и «Новый разговор»: разница только в файле.
     void dropFeed();
-    // Файл разговора: шапка (заголовок, время, токены, границы сжатия) и лента.
+    // Файл разговора: шапка (заголовок, время, токены, границы сжатия), лента
+    // и — если ход не доведён — его рабочий диалог (см. resumeTurn).
     QJsonObject threadJson() const;
+    // Ход оборван сбоем: его рабочий диалог становится основанием для
+    // «продолжить» (тот же путь, что у загруженного из файла хода).
+    void offerResume();
     bool loadThreadJson(const QJsonObject &root);
     void scheduleThreadSave();
     // Итог токенов по разговору: сумма по строкам вопросов.
     int threadTokens() const;
+    // Строки списка разговоров. Пустой запрос — все разговоры (так работает
+    // threads()), непустой — только совпавшие: поиск и список идут одним
+    // путём, иначе у поиска был бы свой формат строки.
+    QVariantList threadRows(const QString &needle) const;
     // Уровень размышлений существует только у думающей модели: при смене на
     // быструю он возвращается в «Авто» — иначе пилюля обещала бы глубину,
     // которой у выбранной модели нет.
     // Сброс уровня при быстрой модели; true — сброс случился (о нём говорим
     // в settingsNote, иначе человек не понимает, почему уровня нет).
     bool normalizeEffortForModel();
+    // Ручная правка ключа, базы или модели разъезжается с выбранным профилем:
+    // имя снимается, значения остаются (как у пресета хода).
+    void syncProfileName();
     // Контекст хода одним блоком: активный файл, вложения, упоминания.
     // Собирается здесь, а не в QML: существование и размер файла проверяет C++.
     QString contextBlock(const QVariantMap &payload) const;
     // Картинки-вложения отдельными частями content (image_url + data URL):
     // текстом их не прочитать, а в контекст-блок они попасть не должны.
     // Формат — OpenAI-совместимый; сервер без vision вернёт 400 на таком шаге.
-    QJsonArray contextImageParts(const QVariantMap &payload) const;
+    // На вход — вложения хода (Message::attachments или payload композера).
+    QJsonArray contextImageParts(const QVariantList &attachments) const;
     int appendMessage(const QString &kind, const QString &text, bool pending = false);
     // Карточка вопроса: вид "prompt", варианты ответа и отметка «ждёт ответа».
     int appendPrompt(const QString &question, const QStringList &options);
@@ -519,6 +635,24 @@ private:
     // продолжается с того же места очереди. Используется и ответом человека,
     // и таймаутом (у него подпись и текст разведены).
     void finishPrompt(const QString &toolContent, const QString &cardAnswer);
+    // Третий режим доступа (TASKS.md, P2.6): вызовы, которые «Спрашивать»
+    // запрещает целиком, в режиме confirm ждут разрешения человека.
+    static bool approvalRequired(const QString &tool);
+    // Карточка подтверждения: вопрос, два варианта, шаг на паузе (busy = false).
+    // Стоит в m_promptRow — форма и механика те же, что у ask_user.
+    void startApproval(const QJsonObject &call, const QString &name, const QJsonObject &arguments);
+    // Хвост закрытия: разрешено — вызов идёт своим обычным путём, отклонено —
+    // модели уходит отказ решением человека, а шаг продолжается.
+    void finishApproval(const QString &answer, const QString &cardAnswer);
+    // Ответ человека = разрешение? «Разрешить»/«разрешаю»/«да» — да; пустое,
+    // «Отклонить» и любое пояснение — нет (пояснение уйдёт модели причиной).
+    static bool approvalAllowed(const QString &answer);
+    // Что именно разрешают, одной строкой: «edit_file · src/a.cpp»,
+    // «run_command · ctest -R TestChat», «web_fetch · https://…».
+    static QString approvalText(const QString &name, const QJsonObject &arguments);
+    // Выполнение вызова: ветки инструментов, вынесенные из runNextCall, чтобы
+    // разрешённый вызов шёл ровно тем же путём, что и обычный.
+    void dispatchCall(const QJsonObject &call, const QString &name, const QJsonObject &arguments);
     // Таймаут вопроса: вопрос закрывается как пропущенный, ход продолжается.
     // seq — поколение вопроса, которому ставился таймер: срабатывание от
     // прошлого вопроса (человек ответил, а следующий уже спросил) игнорируется.
@@ -589,6 +723,25 @@ private:
     // Разбор уже разобранного ответа: handleStep отдаёт готовый JSON, чтобы
     // тело ответа не парсилось второй раз (оно бывает в сотни килобайт).
     void handleReply(const QJsonObject &root, QNetworkReply *reply, int row);
+    // Стриминг ответа (SSE): readyRead копит байты, разбирает строки
+    // «data: {…}» и дописывает текст в открытую строку ленты. Из дельт
+    // собирается тот же JSON, что приходит без stream, поэтому дальше путь
+    // один — handleStep: разбор дельт и целого ответа не разъезжаются.
+    enum class StreamMode { Unknown, Sse, Plain };
+    void readStream(QNetworkReply *reply);
+    void consumeStreamLine(const QByteArray &line);
+    // Дописать накопленный текст в строку ленты — не чаще раза в
+    // kStreamPaintMs: пересборка вёрстки на каждую дельту дороже самого ответа.
+    void flushStreamText(bool force = false);
+    // Собранный из дельт ответ в том виде, в каком его ждёт handleStep.
+    QJsonObject streamRoot() const;
+    void resetStream();
+    // Повтор шага при 429/5xx и обрыве сети: пауза растёт, «стоп» её снимает
+    // (см. cancel). true — повтор назначен и шаг ещё не завершён.
+    // status и error — код ответа и вид сбоя того запроса, который сорвался.
+    bool scheduleRetry(const QString &reason, int status, int error);
+    // Где в тексте карточки «путь:строка»: путь абсолютный, строка с 1.
+    QVariantList toolTargetsFor(const QString &text) const;
     bool toolsEnabled() const;
     QJsonArray toolsSchema() const;
     // ok выставляется в false на ошибке инструмента: карточка красит шапку.
@@ -742,6 +895,11 @@ private:
     // Контекст хода (активный файл, вложения, упоминания) — уже собранный блок:
     // buildBody приклеивает его к последнему вопросу пользователя.
     QString m_contextBlock;
+    // Вложения того же хода (см. Message::attachments): из них собираются и
+    // m_contextImages, и m_attachmentTokens — при старте хода, «ещё раз» и
+    // правке вопроса. Живут весь ход: контекст приклеивается к последнему
+    // вопросу на каждом шаге агента.
+    QVariantList m_contextAttachments;
     // Картинки того же хода: готовые части content. Живут весь ход, потому что
     // контекст приклеивается к последнему вопросу на каждом шаге агента.
     QJsonArray m_contextImages;
@@ -764,6 +922,12 @@ private:
     // шаг не продолжается: ответ пользователя и есть вывод инструмента.
     int m_promptRow = -1;
     QJsonObject m_pendingCall;
+    // Висящее подтверждение вызова: карточка стоит в m_promptRow (та же форма,
+    // что у ask_user), а решение относится к этому вызову. Пустой
+    // m_approvalCall — карточка спрашивает человека, а не разрешает вызов.
+    QJsonObject m_approvalCall;
+    QString m_approvalName;
+    QJsonObject m_approvalArguments;
     // Таймаут висящего вопроса: без него ход замирает навсегда (см. startAskUser).
     int m_promptTimeoutMs = 0;
     // Поколение вопроса: таймер ставится на номер, поэтому запоздавшее
@@ -801,6 +965,15 @@ private:
     // заменено сводкой. Лента при этом показывает историю целиком — сжатие
     // касается запроса, а не экрана.
     int m_historyStart = 0;
+    // Ход открыт: начат и ещё не закончен ни ответом, ни ошибкой, ни «стоп». По
+    // нему видно, стоит ли писать рабочий диалог шага в файл треда: у
+    // завершённого хода продолжать нечего.
+    bool m_turnOpen = false;
+    // Рабочий диалог шага из файла треда: assistant(tool_calls) и tool-ответы
+    // на границе шага (очередь вызовов пуста). Отсюда resumeTurn поднимает ход
+    // после перезапуска: в памяти этих сообщений уже нет.
+    QJsonArray m_resumeSteps;
+    int m_resumeRow = -1;
     // Сводка выпавшей истории. Живёт до конца сеанса: переживает ходы, потому
     // что вопрос следующего хода опирается на то же, на что и предыдущий.
     QString m_contextSummary;
@@ -993,6 +1166,29 @@ private:
     QNetworkAccessManager *m_ownedNetwork = nullptr;
     QNetworkAccessManager *m_network = nullptr;
     QNetworkReply *m_reply = nullptr;
+    // Стриминг текущего шага (см. readStream): режим разбора, недочитанная
+    // строка, накопленные дельты и строка ленты, куда они дописываются.
+    StreamMode m_streamMode = StreamMode::Unknown;
+    QByteArray m_streamBuf;
+    QString m_streamText;
+    QString m_streamThinking;
+    QJsonArray m_streamCalls;
+    QJsonObject m_streamUsage;
+    QJsonObject m_streamError;
+    QString m_streamFinish;
+    bool m_streamSawData = false;
+    int m_streamRow = -1;
+    QElapsedTimer m_streamPaint;
+    // Дописывание не чаще kStreamPaintMs, но последний кусок терять нельзя:
+    // если дельты кончились между двумя тиками, хвост допишет этот таймер.
+    QTimer *m_streamPaintTimer = nullptr;
+    // Сервер не понял stream_options (include_usage): второй раз не шлём,
+    // иначе шаг упирался бы в 400 на каждом запросе, а счётчика токенов нет.
+    bool m_usageOptOut = false;
+    // Попытка отправки шага: 1 — первая, дальше 2 и 3 с паузой (см.
+    // scheduleRetry). Сбрасывается в beginTurn.
+    int m_tryIndex = 1;
+    QTimer *m_retryTimer = nullptr;
     QNetworkReply *m_probe = nullptr;
     // Остаток на счёте: последний удачный ответ, пояснение к нему (ошибка
     // связи пишется сюда, а не в settingsNote: окно про сессию, не про ключ)

@@ -219,6 +219,7 @@ ApplicationWindow {
                         ] },
                     { t: qsTr("AI"), items: [
                             { t: qsTr("Очистить переписку"), k: "", a: "aiClear" },
+                            { t: qsTr("Поиск по переписке"), k: "Ctrl+Shift+K", a: "aiFind" },
                             { t: qsTr("Разговоры…"), k: "", a: "aiThreads" },
                             { t: qsTr("Правки хода…"), k: "", a: "aiWrites" }
                         ] },
@@ -419,6 +420,7 @@ ApplicationWindow {
         case "stopRun": root.stopRun(); break;
         case "settings": settingsDialog.open(); break;
         case "aiClear": chatIsland.clearChat(); break;
+        case "aiFind": root.openChatSearch(); break;
         case "aiThreads": threadsSheet.open(); break;
         case "aiWrites": writesSheet.open(); break;
         }
@@ -433,10 +435,31 @@ ApplicationWindow {
         projectPanel.openContextMenu()
     }
 
+    // Поиск по переписке: панель чата открывается вместе с ним — искать
+    // в невидимой панели нечего.
+    function openChatSearch() {
+        root.chatVisible = true
+        chatIsland.openSearch()
+    }
+
     // Хук для скриншот-тестов (main.cpp, CHUI_DEBUG_TEXTMENU): открыть
     // контекстное меню композера чата — в offscreen правой кнопкой не щёлкнуть.
     function openInputMenu() {
         chatIsland.openInputMenu()
+    }
+
+    // Хук (main.cpp, CHUI_DEBUG_CHATFIND): поиск по переписке с готовым
+    // запросом — набрать его в offscreen нечем, а полоска и обводка найденной
+    // строки проверяются глазами.
+    function openChatSearchWith(query) {
+        root.chatVisible = true
+        chatIsland.openSearchWith(query)
+    }
+
+    // Хук (main.cpp, CHUI_DEBUG_EDITORMENU): контекстное меню редактора —
+    // правый клик в offscreen мышью не сделать.
+    function openEditorMenu() {
+        editorPane.openEditorMenu()
     }
 
     // Хуки для скриншот-тестов: окно настроек одно, а раздел задаётся ключом.
@@ -618,6 +641,9 @@ ApplicationWindow {
     ChatThreadsSheet {
         id: threadsSheet
         chat: ChatController
+        // Поиск по разговорам открывает найденное на строке совпадения —
+        // прокрутка и лента живут в панели чата.
+        chatPanel: chatIsland
     }
 
     // Ревизия правок последнего хода: что тронул агент, дифф против снимка
@@ -807,6 +833,9 @@ ApplicationWindow {
     }
 
     Shortcut { sequences: ["Ctrl+Shift+A"]; onActivated: root.chatVisible = !root.chatVisible }
+    // Поиск по переписке: Ctrl+Shift+F занят поиском по проекту, Ctrl+F —
+    // поиском в файле.
+    Shortcut { sequences: ["Ctrl+Shift+K"]; onActivated: root.openChatSearch() }
     // Терминал: Ctrl+` (как в VS Code) — показать/скрыть нижнюю панель.
     Shortcut { sequences: ["Ctrl+`"]; onActivated: root.toggleTerminal() }
     Shortcut { sequences: ["Ctrl+S"]; onActivated: root.saveActive() }
@@ -1018,6 +1047,13 @@ ApplicationWindow {
                         id: editorPane
                         anchors.fill: parent
                         controller: root.ctrl
+                        // «Спросить об этом» в меню редактора: выделение едет
+                        // в композер чипом, а панель чата открывается — иначе
+                        // клавиатура ушла бы в невидимое поле.
+                        onAskAboutSelection: (selection) => {
+                            root.chatVisible = true
+                            chatIsland.askAboutSelection(selection)
+                        }
                     }
                 }
 
@@ -1045,6 +1081,13 @@ ApplicationWindow {
                     // Отправили вопрос — клавиатура возвращается редактору: композер
                     // не держит фокус, пока в него снова не ткнут.
                     onSubmitted: editorPane.focusEditor()
+                    // «Перейти» в карточке инструмента: тот же путь, что у панели
+                    // «Проблемы» — открыть файл и поставить каретку на строку.
+                    onGotoRequested: (path, line) => {
+                        if (root.ctrl)
+                            root.ctrl.openPath(path)
+                        editorPane.gotoLine(line)
+                    }
                     // Скрыли панель с фокусом в композере — иначе клавиатура уходит
                     // в никуда вместе с невидимым полем.
                     onVisibleChanged: if (!visible) editorPane.focusEditor()
@@ -1104,6 +1147,13 @@ ApplicationWindow {
                 if (root.ctrl)
                     root.ctrl.openPath(path)
                 editorPane.gotoLine(line)
+            }
+            // «Спросить об этом»: панель чата открывается (иначе клавиатура
+            // ушла бы в невидимое поле), а путь, строка и текст диагностики
+            // становятся контекстом шага.
+            onAskRequested: (path, line, diagnostic) => {
+                root.chatVisible = true
+                chatIsland.askAboutDiagnostic({ path: path, line: line, diagnostic: diagnostic })
             }
             onCodeActionsRequested: (row) => {
                 if (root.ctrl)

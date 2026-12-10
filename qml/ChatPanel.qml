@@ -25,6 +25,11 @@ Island {
     // Заполняет Main.qml — композер редактора не видит, а знать о нём должен
     // только момент отправки: между вопросом и ответом человек двигает каретку.
     property var selectionProvider: null
+    // Выделение, пришедшее из меню редактора («Спросить об этом»): в запрос
+    // уходит именно оно, а не выделение в момент отправки — человек успевает
+    // сдвинуть каретку, пока набирает вопрос. Чип в композере показывает,
+    // о чём спросят, и снимается крестиком.
+    property var pinnedSelection: null
 
     readonly property string contextFile: {
         const doc = panel.activeDocument;
@@ -46,9 +51,59 @@ Island {
                                            && activeDocument !== null
     readonly property string contextChipLabel: "контекст: " + contextFile
 
+    // Подпись чипа выделения: «выделено: файл.cpp:12–20» («:12» без второй
+    // строки — каретка). Считает панель, чтобы строка не разъезжалась между
+    // чипом и отладочным дампом.
+    readonly property string selectionChipLabel: {
+        if (!pinnedSelection)
+            return "";
+        const name = baseName(pinnedSelection.path);
+        if (pinnedSelection.from === pinnedSelection.to)
+            return "выделено: " + name + ":" + pinnedSelection.from;
+        return "выделено: " + name + ":" + pinnedSelection.from
+                + "–" + pinnedSelection.to;
+    }
+
+    // Выделение из меню редактора: становится контекстом вопроса, поле ввода
+    // забирает клавиатуру — дальше человек пишет, о чём спросить.
+    function askAboutSelection(selection) {
+        if (!selection || !selection.path)
+            return;
+        pinnedSelection = selection;
+        focusComposer();
+    }
+
+    // «Спросить об этом» из панели «Проблемы»: то же, что выделение из меню
+    // редактора, только вместо текста строки едет сама диагностика (её текст
+    // и путь со строкой). Заодно подставляем вопрос в композер: без него
+    // человек должен сам догадаться, что спросить про это место.
+    function askAboutDiagnostic(info) {
+        if (!info || !info.path)
+            return;
+        pinnedSelection = {
+            path: info.path,
+            from: info.line,
+            to: info.line,
+            empty: true,
+            text: "",
+            diagnostic: info.diagnostic
+        };
+        input.text = "Что не так в этом месте и как это починить?";
+        input.cursorPosition = input.text.length;
+        focusComposer();
+    }
+
+    function focusComposer() {
+        input.forceActiveFocus();
+    }
+
     // Композер не держит клавиатуру: после вопроса фокус уходит наружу
     // (в редактор), чтобы дальше работать горячими клавишами, не кликая.
     signal submitted()
+
+    // Переход к «путь:строка» из шапки карточки инструмента. Делает это Main:
+    // у контроллера чата нет ни вкладок, ни редактора (см. EditorPane.gotoLine).
+    signal gotoRequested(string path, int line)
 
     // ── Состояние композера ───────────────────────────────────────────
     // Вложения и упоминания живут в массивах, а не в тексте поля: текст
@@ -85,6 +140,86 @@ Island {
         editRow = -1
         input.text = ""
         suggestOpen = false
+    }
+
+    // ── Поиск по переписке ────────────────────────────────────────────
+    // Поиск — навигация, а не фильтр: лента не переписывается, поэтому
+    // закрытие поиска ничего не теряет. Совпадения считает контроллер
+    // (searchMessages): он один знает строки ленты целиком, включая
+    // вывод инструментов и размышления.
+    property bool searchOpen: false
+    property var searchHits: []
+    property int searchIndex: -1
+    // Строка, к которой прокрутили: в делегате она обведена акцентом, иначе
+    // после перехода непонятно, какое из одинаковых сообщений нашлось.
+    property int searchHitRow: -1
+
+    readonly property string searchCountText: {
+        if (searchField.text.trim().length === 0)
+            return "";
+        if (searchHits.length === 0)
+            return "не найдено";
+        return (searchIndex + 1) + " из " + searchHits.length;
+    }
+
+    function openSearch() {
+        searchOpen = true;
+        searchField.forceActiveFocus();
+        searchField.selectAll();
+        if (searchField.text.trim().length > 0)
+            runSearch();
+    }
+
+    // Поиск с готовым запросом (отладочный хук CHUI_DEBUG_CHATFIND): в offscreen
+    // мышью в поле не набрать, а вид полоски и обводка найденной строки
+    // проверяются глазами.
+    function openSearchWith(query) {
+        searchOpen = true;
+        searchField.text = query;
+        runSearch();
+    }
+
+    function closeSearch() {
+        searchOpen = false;
+        searchHitRow = -1;
+        searchHits = [];
+        searchIndex = -1;
+        searchField.text = "";
+    }
+
+    function runSearch() {
+        searchHits = ChatController.searchMessages(searchField.text);
+        searchIndex = searchHits.length > 0 ? 0 : -1;
+        revealSearchHit();
+    }
+
+    // Переход к совпадению: лента перестаёт липнуть к низу (иначе следующая
+    // запись агента утащила бы её вниз от найденного) и встаёт на строку.
+    function revealSearchHit() {
+        if (searchIndex < 0 || searchIndex >= searchHits.length) {
+            searchHitRow = -1;
+            return;
+        }
+        const row = searchHits[searchIndex].row;
+        searchHitRow = row;
+        log.autoScroll = log.atYEnd;
+        log.positionViewAtIndex(row, ListView.Beginning);
+    }
+
+    function stepSearch(delta) {
+        if (searchHits.length === 0)
+            return;
+        searchIndex = (searchIndex + delta + searchHits.length) % searchHits.length;
+        revealSearchHit();
+    }
+
+    // Переход к строке ленты снаружи — поиск по разговорам открыл найденное:
+    // та же прокрутка, что у поиска по переписке, только без подсветки.
+    function revealRow(row) {
+        if (row < 0 || row >= log.count)
+            return
+        log.autoScroll = false
+        log.positionViewAtIndex(row, ListView.Beginning)
     }
 
     // Отложенный вопрос (набран в занятом ходе): строка композера, а не статус —
@@ -407,11 +542,14 @@ Island {
         }
         // Шапка шага: путь и строки едут всегда, текст выделения — только при
         // включённом контексте активного файла (по флагу, как договорено).
-        if (typeof panel.selectionProvider === "function") {
-            const selection = panel.selectionProvider(panel.useContext);
-            if (selection && selection.path)
-                payload.editor = selection;
-        }
+        // Выделение из меню («Спросить об этом») главнее текущего: его человек
+        // выбрал намеренно, и текст в нём есть всегда.
+        const selection = panel.pinnedSelection
+              ? panel.pinnedSelection
+              : (typeof panel.selectionProvider === "function"
+                 ? panel.selectionProvider(panel.useContext) : null);
+        if (selection && selection.path)
+            payload.editor = selection;
         // Правка вопроса: та же отправка, но с точкой отката — контроллер
         // снимет хвост ленты и заменит текст вопроса, а не добавит новый.
         if (panel.editRow >= 0)
@@ -422,6 +560,7 @@ Island {
         input.text = "";
         attachments = [];
         mentions = [];
+        pinnedSelection = null;
         suggestOpen = false;
         composerNotice = "";
         imagePreview.close();
@@ -429,6 +568,55 @@ Island {
         // его редактору — дальше работают горячие клавиши, без лишнего клика.
         input.focus = false;
         panel.submitted();
+    }
+
+    // Вложение в ленте: тот же чип, но без крестика — отправленный файл из
+    // вопроса не убрать. Картинка — миниатюрой (клик открывает превью), файл —
+    // именем. Данные — из строки (Message::attachments), поэтому чипы есть и у
+    // перечитанного разговора.
+    component FeedAttachmentChip: Rectangle {
+        id: feedChip
+        property string label: ""
+        property string previewUrl: ""
+        readonly property bool image: previewUrl.length > 0
+        signal previewed()
+
+        implicitWidth: feedChip.image ? 40 : Math.min(feedLabel.implicitWidth + 14, 194)
+        implicitHeight: feedChip.image ? 40 : 20
+        radius: Theme.radiusLarge
+        color: Theme.control
+        border.width: feedChip.image ? 1 : 0
+        border.color: Theme.border
+
+        Image {
+            anchors.fill: parent
+            anchors.margins: 1
+            source: feedChip.previewUrl
+            fillMode: Image.PreserveAspectCrop
+            // Миниатюра, а не полноразмер: 40 px в вёрстке — 40 px в памяти.
+            sourceSize.width: 40
+            sourceSize.height: 40
+            asynchronous: true
+            cache: false
+            visible: feedChip.image
+        }
+
+        TapHandler {
+            enabled: feedChip.image
+            onTapped: feedChip.previewed()
+        }
+
+        Label {
+            id: feedLabel
+            anchors.centerIn: parent
+            width: Math.min(implicitWidth, 180)
+            visible: !feedChip.image
+            text: feedChip.label
+            elide: Text.ElideMiddle
+            color: Theme.textSecondary
+            font.family: Theme.uiFont
+            font.pixelSize: 10
+        }
     }
 
     // Чип файла в композере: вложение или упоминание. Крестик убирает файл
@@ -600,6 +788,14 @@ Island {
         onTriggered: panel.loadFileSuggestions()
     }
 
+    // Пауза перед поиском по переписке: лента бывает длинной, а каждая буква —
+    // проход по всем строкам.
+    Timer {
+        id: searchDebounce
+        interval: 140
+        onTriggered: panel.runSearch()
+    }
+
     // QML не даёт доступа к буферу обмена напрямую: невидимый TextEdit
     // копирует выделенное — этим пользуется кнопка «копировать» в блоке кода.
     TextEdit {
@@ -641,8 +837,13 @@ Island {
         { key: "agent", title: "Агент", icon: "robot", tint: Theme.accent },
         { key: "plan", title: "План", icon: "plan", tint: Theme.modified }
     ]
+    // Доступ — три ступени, а не две (TASKS.md, P2.6): «Спрашивать» не даёт
+    // инструментов правки вовсе, «По одному вызову» даёт, но каждый вызов ждёт
+    // разрешения карточкой, «Полный доступ» выполняет сразу. Жёлтый тон ключа
+    // — тот же, что у «Плана»: это не запрет, а предупреждение.
     readonly property var accessOptions: [
         { key: "ask", title: "Спрашивать", icon: "lock", tint: Theme.textSecondary },
+        { key: "confirm", title: "Спрашивать по одному вызову", icon: "key", tint: Theme.modified },
         { key: "full", title: "Полный доступ", icon: "lockOpen", tint: Theme.conflicted }
     ]
     // Значок модели: звёздочка у думающих (признак — тот же C++, что включает
@@ -713,6 +914,73 @@ Island {
         anchors.fill: parent
         anchors.margins: 6
         spacing: 6
+
+        // Полоска поиска по переписке: над лентой, потому что лента
+        // прокручивается под ней. Прячется целиком — «просто строка» занимала
+        // бы высоту и без запроса.
+        Rectangle {
+            objectName: "chatSearchBar"
+            Layout.fillWidth: true
+            visible: panel.searchOpen
+            height: visible ? searchRow.implicitHeight + 8 : 0
+            radius: Theme.radius
+            color: Theme.panel
+            border.width: 1
+            border.color: Theme.border
+
+            RowLayout {
+                id: searchRow
+                anchors.fill: parent
+                anchors.margins: 4
+                spacing: 6
+
+                AppTextField {
+                    id: searchField
+                    objectName: "chatSearchField"
+                    Layout.fillWidth: true
+                    placeholderText: qsTr("что искать в переписке")
+                    // Enter и стрелки — переход к следующему совпадению:
+                    // список открыт только по запросу, и листать его мышью
+                    // пришлось бы от ленты к полю и обратно.
+                    onAccepted: panel.stepSearch(1)
+                    onTextChanged: searchDebounce.restart()
+                    Keys.onEscapePressed: panel.closeSearch()
+
+                    Keys.onDownPressed: panel.stepSearch(1)
+                    Keys.onUpPressed: panel.stepSearch(-1)
+                }
+
+                Label {
+                    objectName: "chatSearchCount"
+                    text: panel.searchCountText
+                    color: Theme.textTertiary
+                    font.pixelSize: 10
+                }
+
+                AppButton {
+                    objectName: "chatSearchPrev"
+                    text: "↑"
+                    implicitHeight: 22
+                    enabled: panel.searchHits.length > 0
+                    onClicked: panel.stepSearch(-1)
+                }
+
+                AppButton {
+                    objectName: "chatSearchNext"
+                    text: "↓"
+                    implicitHeight: 22
+                    enabled: panel.searchHits.length > 0
+                    onClicked: panel.stepSearch(1)
+                }
+
+                AppButton {
+                    objectName: "chatSearchClose"
+                    text: "×"
+                    implicitHeight: 22
+                    onClicked: panel.closeSearch()
+                }
+            }
+        }
 
         Item {
             Layout.fillWidth: true
@@ -846,6 +1114,9 @@ Island {
                     // Путь файла, если вызов сохранил прежнюю версию (снимок
                     // FileHistory): в шапке появляется «вернуть как было».
                     required property string toolUndo
+                    // Текст открытого диффа этой правки: пусто — блока нет
+                    // (считает контроллер, см. toggleToolDiff).
+                    required property string toolDiff
                     required property int toolMs
                     required property bool toolOk
                     required property bool toolExpanded
@@ -859,6 +1130,19 @@ Island {
                     // Остаток времени на ответ («осталось 14:59») — тоже роль
                     // модели: тикает она, а не QML-таймер в делегате.
                     required property string promptCountdown
+                    // Карточка подтверждения вызова: та же форма, другая шапка.
+                    required property bool promptApproval
+                    // Ответ оборван потолком (finish_reason=length): у строки
+                    // появляется «продолжить» — досыл без повтора вопроса.
+                    required property bool truncated
+                    // Куда ведёт вывод карточки: [{ path, line, label }]. Разбор
+                    // «путь:строка» живёт в контроллере (toolTargetsFor): делегат
+                    // не должен разбирать текст на каждой пересборке вёрстки.
+                    required property var toolTargets
+                    // Вложения вопроса: [{ name, path, type, image, previewUrl }].
+                    // Строка их хранит (Message::attachments), поэтому чипы есть
+                    // и у вопроса, отправленного до перезапуска.
+                    required property var attachments
                     required property int index
 
                     readonly property bool mine: kind === "user"
@@ -875,6 +1159,9 @@ Island {
                     // Цена шага агентского хода — служебная строка: одна
                     // серая строка, без пузыря и без markdown.
                     readonly property bool isUsage: kind === "usage"
+                    // Ответ модели: единственная строка с «копировать» и (после
+                    // обрыва по потолку) с «продолжить».
+                    readonly property bool answer: kind === "assistant"
 
                     // «Плотная» прячет удачные вызовы инструментов: остаются
                     // ошибки и сам ответ. Ошибки не прячем никогда.
@@ -920,6 +1207,20 @@ Island {
                         font.family: Theme.uiFont
                         font.pixelSize: messageRow.mine ? Theme.chatFontSize
                                                         : Theme.chatSecondaryFontSize
+                    }
+
+                    // Найденная строка обведена акцентом: после перехода
+                    // непонятно, какое из двух одинаковых сообщений нашли.
+                    // Лежит поверх пузыря (z) и повторяет его форму.
+                    Rectangle {
+                        objectName: "searchHitFrame"
+                        visible: panel.searchHitRow === messageRow.index
+                        anchors.fill: bubble
+                        radius: bubble.topLeftRadius
+                        color: "transparent"
+                        border.width: 1
+                        border.color: Theme.accent
+                        z: 3
                     }
 
                     Rectangle {
@@ -1218,6 +1519,63 @@ Island {
                                         font.pixelSize: 10
                                     }
 
+                                    // Дифф у самой карточки: тот же текст, что в панели
+                                    // «Правки хода», но рядом с сообщением, которое правило
+                                    // файл. Текст считает контроллер (toggleToolDiff) —
+                                    // чтение файла и дифф на каждый пересчёт вёрстки были бы
+                                    // дороги.
+                                    Label {
+                                        objectName: "toolDiffToggle"
+                                        visible: messageRow.toolUndo.length > 0
+                                        text: messageRow.toolDiff.length > 0 ? "скрыть дифф"
+                                                                             : "дифф"
+                                        color: diffMouse.containsMouse ? Theme.accent
+                                                                       : Theme.textTertiary
+                                        font.family: Theme.uiFont
+                                        font.pixelSize: 10
+
+                                        MouseArea {
+                                            id: diffMouse
+                                            anchors.fill: parent
+                                            anchors.margins: -4
+                                            hoverEnabled: true
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: ChatController.toggleToolDiff(messageRow.index)
+                                        }
+                                    }
+
+                                    // Куда ведёт вывод: первый «путь:строка» из
+                                    // него (search_text, diagnostics, git_diff,
+                                    // шапка read_file). Переход делает Main: у
+                                    // контроллера нет ни вкладок, ни редактора.
+                                    Label {
+                                        objectName: "toolGoto"
+                                        visible: messageRow.toolTargets.length > 0
+                                        // Список может быть пустым: видимость
+                                        // не спасает от разыменования — текст
+                                        // считается всегда.
+                                        text: messageRow.toolTargets.length > 0
+                                              ? "перейти · " + messageRow.toolTargets[0].label
+                                              : ""
+                                        Layout.maximumWidth: 160
+                                        elide: Text.ElideMiddle
+                                        color: gotoMouse.containsMouse ? Theme.accent
+                                                                       : Theme.textTertiary
+                                        font.family: Theme.uiFont
+                                        font.pixelSize: 10
+
+                                        MouseArea {
+                                            id: gotoMouse
+                                            anchors.fill: parent
+                                            anchors.margins: -4
+                                            hoverEnabled: true
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: panel.gotoRequested(
+                                                           messageRow.toolTargets[0].path,
+                                                           messageRow.toolTargets[0].line)
+                                        }
+                                    }
+
                                     // Откат правки: снимок прежнего текста сделан
                                     // до записи (ai/FileHistory). Видимость и путь —
                                     // из модели: состояние строки переживает reuseItems.
@@ -1267,6 +1625,83 @@ Island {
                                 }
                             }
 
+                            // Дифф правки прямо в ленте: строики не пересказывают,
+                            // а показывают — здесь же рядом с карточкой шага, кнопки
+                            // «оставить» и «вернуть как было» относятся к этому файлу.
+                            // Состояние — в модели (toolDiff): делегаты
+                            // переиспользуются, и локальный bool уехал бы на соседнее
+                            // сообщение.
+                            Rectangle {
+                                id: toolDiffCard
+                                objectName: "toolDiffCard"
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                visible: messageRow.isTool && messageRow.toolDiff.length > 0
+                                height: visible ? diffColumn.implicitHeight
+                                                  + 2 * Theme.chatCardPadding
+                                                : 0
+                                color: Theme.codeBlockBackground
+                                radius: Theme.chatCardRadius
+                                border.width: 1
+                                border.color: Theme.border
+                                clip: true
+
+                                Column {
+                                    id: diffColumn
+                                    anchors.left: parent.left
+                                    anchors.right: parent.right
+                                    anchors.top: parent.top
+                                    anchors.margins: Theme.chatCardPadding
+                                    spacing: 2
+
+                                    // Строки диффа разбираются по первому знаку, как в
+                                    // файле: «+» — добавлено, «-» — убрано, «@@» —
+                                    // заголовок блока. Потолок строк — у changedDiff,
+                                    // а высота карточки растёт вместе с ними.
+                                    Repeater {
+                                        model: messageRow.toolDiff.split("\n")
+
+                                        delegate: Text {
+                                            required property string modelData
+
+                                            width: diffColumn.width
+                                            text: modelData
+                                            textFormat: Text.PlainText
+                                            wrapMode: Text.WrapAnywhere
+                                            font.family: Theme.monoFont
+                                            font.pixelSize: Theme.chatMetaFontSize
+                                            color: modelData.charAt(0) === "+" ? Theme.green
+                                                                               : modelData.charAt(0) === "-" ? Theme.red
+                                                                                                             : modelData.charAt(0) === "@" ? Theme.textTertiary
+                                                                                                                                           : Theme.textDim
+                                        }
+                                    }
+
+                                    Row {
+                                        spacing: 6
+
+                                        AppButton {
+                                            objectName: "toolDiffAccept"
+                                            text: qsTr("Оставить")
+                                            implicitHeight: 22
+                                            onClicked: {
+                                                ChatController.acceptToolWrite(messageRow.index)
+                                            }
+                                        }
+
+                                        AppButton {
+                                            objectName: "toolDiffRevert"
+                                            text: qsTr("Вернуть как было")
+                                            implicitHeight: 22
+                                            danger: true
+                                            onClicked: {
+                                                ChatController.revertToolWrite(messageRow.index)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
                             // Карточка вопроса ask_user: агент остановил шаг
                             // и ждёт решения. Сама вёрстка — отдельный
                             // компонент (PromptCard): состояние приходит
@@ -1281,6 +1716,10 @@ Island {
                                 answered: messageRow.promptAnswered
                                 answer: messageRow.promptAnswer
                                 countdown: messageRow.promptCountdown
+                                // Та же карточка служит подтверждением вызова:
+                                // меняется только шапка (см. startApproval).
+                                kindText: messageRow.promptApproval
+                                          ? "подтверждение вызова" : "вопрос агента"
                                 onChosen: function (text) {
                                     ChatController.answerPrompt(messageRow.index, text)
                                 }
@@ -1612,10 +2051,14 @@ Island {
                                 Label {
                                     anchors.left: parent.left
                                     anchors.right: parent.right
-                                    visible: messageRow.pending
-                                             ? messageRow.blocks.length === 0
-                                             : messageRow.blocks.length === 0 && messageRow.text.length > 0
-                                    text: messageRow.pending ? "…" : messageRow.text
+                                    // В стриме текст растёт на глазах, а блоки
+                                    // markdown до конца ответа не считаются: пока
+                                    // они пусты, показываем сырой текст, а «…» —
+                                    // только когда текста ещё нет вовсе.
+                                    visible: messageRow.blocks.length === 0
+                                             && (messageRow.text.length > 0 || messageRow.pending)
+                                    text: messageRow.pending && messageRow.text.length === 0
+                                          ? "…" : messageRow.text
                                     textFormat: Text.PlainText
                                     wrapMode: Text.Wrap
                                     color: messageRow.isError ? Theme.textError
@@ -1623,6 +2066,89 @@ Island {
                                     font.family: Theme.uiFont
                                     font.pixelSize: Theme.chatFontSize
                                     lineHeight: Theme.chatLineHeight
+                                }
+                            }
+
+                            // Что приложено к вопросу: после отправки от вложений
+                            // оставался только текст, и человек не видел, ушли ли
+                            // файлы с запросом. Ряд под текстом, как в композере.
+                            Flow {
+                                objectName: "questionAttachments"
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                visible: messageRow.mine && messageRow.attachments.length > 0
+                                spacing: 4
+
+                                Repeater {
+                                    model: messageRow.attachments
+
+                                    delegate: FeedAttachmentChip {
+                                        required property var modelData
+
+                                        label: modelData.name || ""
+                                        previewUrl: modelData.image ? modelData.previewUrl : ""
+                                        onPreviewed: {
+                                            imagePreview.source = modelData.previewUrl;
+                                            imagePreview.open();
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Действия у самого ответа: абзацы рисуются Label
+                            // с RichText и мышью не выделяются, поэтому копируем
+                            // ответ целиком (TASKS.md, «Чат»). «Продолжить» —
+                            // только у строки, оборванной по потолку ответа.
+                            Row {
+                                id: answerActions
+                                objectName: "answerActions"
+                                visible: messageRow.answer && messageRow.text.length > 0
+                                height: visible ? implicitHeight : 0
+                                spacing: 10
+
+                                Label {
+                                    objectName: "answerCopy"
+                                    text: answerCopyTimer.running ? "скопировано" : "копировать"
+                                    color: answerCopyMouse.containsMouse ? Theme.accent
+                                                                         : Theme.textTertiary
+                                    font.family: Theme.uiFont
+                                    font.pixelSize: 10
+
+                                    MouseArea {
+                                        id: answerCopyMouse
+                                        anchors.fill: parent
+                                        anchors.margins: -3
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: {
+                                            panel.copyToClipboard(messageRow.text)
+                                            answerCopyTimer.restart()
+                                        }
+                                    }
+
+                                    Timer {
+                                        id: answerCopyTimer
+                                        interval: 1200
+                                    }
+                                }
+
+                                Label {
+                                    objectName: "answerContinue"
+                                    visible: messageRow.truncated
+                                    text: "продолжить"
+                                    color: answerContinueMouse.containsMouse ? Theme.accent
+                                                                            : Theme.textTertiary
+                                    font.family: Theme.uiFont
+                                    font.pixelSize: 10
+
+                                    MouseArea {
+                                        id: answerContinueMouse
+                                        anchors.fill: parent
+                                        anchors.margins: -3
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: ChatController.continueAnswer(messageRow.index)
+                                    }
                                 }
                             }
                         }
@@ -1743,6 +2269,41 @@ Island {
                 anchors.bottomMargin: 8
                 spacing: 6
 
+                // Ход не доведён: рабочий диалог шага уцелел (в памяти после
+                // сбоя или в файле треда после перезапуска), поэтому продолжение
+                // идёт с того же шага — без повтора сделанных вызовов и без
+                // второго вопроса. Отказ убирает кнопку, лента остаётся.
+                RowLayout {
+                    objectName: "chatResumeBanner"
+                    Layout.fillWidth: true
+                    spacing: 6
+                    visible: ChatController.resumeAvailable
+
+                    Label {
+                        Layout.fillWidth: true
+                        text: ChatController.resumeHint
+                        color: Theme.warning
+                        font.family: Theme.uiFont
+                        font.pixelSize: 11
+                        elide: Text.ElideRight
+                    }
+
+                    AppButton {
+                        objectName: "chatResumeTurn"
+                        text: qsTr("Продолжить ход")
+                        implicitHeight: 22
+                        onClicked: ChatController.resumeTurn()
+                    }
+
+                    AppButton {
+                        objectName: "chatDropResume"
+                        text: qsTr("Не надо")
+                        implicitHeight: 22
+                        danger: true
+                        onClicked: ChatController.dropResume()
+                    }
+                }
+
                 // Агент ждёт ответа на ask_user: вопрос живёт в ленте, а не
                 // в композере, поэтому подсказываем, где именно ответить.
                 Label {
@@ -1764,6 +2325,7 @@ Island {
                     spacing: 5
                     visible: panel.hasContextChip || panel.attachments.length > 0
                              || panel.mentions.length > 0 || panel.editRow >= 0
+                             || panel.pinnedSelection !== null
 
                     // Активный файл — тоже участник контекста, поэтому живёт
                     // в общем ряду. Крестик выключает его для следующих
@@ -1812,6 +2374,15 @@ Island {
                         visible: panel.editRow >= 0
                         label: "правка вопроса"
                         onRemoved: panel.cancelEdit()
+                    }
+
+                    // Выделение из меню редактора: видно, о чём именно спросят,
+                    // и его можно снять, не закрывая панель.
+                    ComposerChip {
+                        objectName: "composerSelectionChip"
+                        visible: panel.pinnedSelection !== null
+                        label: panel.selectionChipLabel
+                        onRemoved: panel.pinnedSelection = null
                     }
                 }
 
@@ -1981,7 +2552,9 @@ Island {
                             hint: ChatController.mode === "agent"
                                   ? (ChatController.access === "full"
                                      ? "«Полный доступ»: правка файлов и команды без подтверждений"
-                                     : "«Спрашивать»: перед правками перечисляю шаги, файлы не меняются сами")
+                                     : ChatController.access === "confirm"
+                                       ? "«Спрашивать по одному вызову»: правка, команда и сеть — с разрешения на каждый вызов"
+                                       : "«Спрашивать»: перед правками перечисляю шаги, файлы не меняются сами")
                                   : "доступ работает в режиме «Агент»: в «Вопросе» и «Плане» файлы не правятся"
                             onPicked: function (key) { ChatController.access = key; }
                         }

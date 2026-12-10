@@ -158,8 +158,13 @@ set(CHUI_TEST_QML_FILES
     # экземпляром компонента (TestFileIcons), а не снимком дерева.
     ${CMAKE_SOURCE_DIR}/qml/FileIcon.qml
     # Редактор кода: ширина таба и шаг отступа меряются у настоящего TextEdit
-    # (TestCodeEditor) — ошибиться в них иначе видно только глазами.
+    # (TestCodeEditor) — ошибиться в них иначе видно только глазами. Панель
+    # редактора нужна меню «Спросить об этом»: выделение и путь файла собирает она.
     ${CMAKE_SOURCE_DIR}/qml/CodeEditorView.qml
+    ${CMAKE_SOURCE_DIR}/qml/EditorPane.qml
+    # Панель чата: полоска поиска по переписке и чип выделения из меню
+    # редактора (TestChatFind) — те же файлы, что в приложении.
+    ${CMAKE_SOURCE_DIR}/qml/ChatPanel.qml
     # Выпадающее меню окна: строки рисует MenuList (TestMenuList) — он же
     # второй уровень, подменю раздела. Угол подменю — общий Chevron.
     ${CMAKE_SOURCE_DIR}/qml/Chevron.qml

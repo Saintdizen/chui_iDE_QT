@@ -100,10 +100,39 @@ AiSettings AiSettings::load()
     // Имя выбранного пресета: если такого больше нет, набор считается своим.
     const QString active = ini.value(QStringLiteral("preset")).toString();
     settings.preset = settings.presetByName(active) ? active : QString();
+    // Профили провайдеров — второй массив той же группы: имя, база, ключ и
+    // модель. Ключ лежит рядом с обычным ключом в том же файле, то есть права
+    // остаются те же (0600, только владелец).
+    const int profileCount = ini.beginReadArray(QStringLiteral("profiles"));
+    for (int i = 0; i < profileCount; ++i) {
+        ini.setArrayIndex(i);
+        Profile item;
+        item.name = ini.value(QStringLiteral("name")).toString().trimmed();
+        if (item.name.isEmpty())
+            continue;
+        item.baseUrl = normalizeBaseUrl(ini.value(QStringLiteral("baseUrl")).toString());
+        item.apiKey = ini.value(QStringLiteral("apiKey")).toString();
+        item.model = ini.value(QStringLiteral("model")).toString().trimmed();
+        settings.profiles.append(item);
+    }
+    ini.endArray();
+    // Имя выбранного профиля читаем внутри группы: после endGroup это был бы
+    // уже корневой ключ файла, а не «ai/profile».
+    const QString activeProfile = ini.value(QStringLiteral("profile")).toString();
     ini.endGroup();
 
-    while (settings.baseUrl.endsWith(QLatin1Char('/')))
-        settings.baseUrl.chop(1);
+    settings.baseUrl = normalizeBaseUrl(settings.baseUrl);
+    // Имя выбранного профиля: если такого больше нет (файл правили руками),
+    // настройки считаются своими — ключ с базой остаются как есть. Имя
+    // снимается и тогда, когда ключ, база или модель разъехались с профилем:
+    // иначе подпись обещала бы не то, куда идёт запрос.
+    settings.profile.clear();
+    if (const Profile *item = settings.profileByName(activeProfile)) {
+        settings.profile = item->name;
+        if (item->baseUrl != settings.baseUrl || item->apiKey != settings.apiKey
+            || item->model != settings.model)
+            settings.profile.clear();
+    }
     return settings;
 }
 
@@ -121,7 +150,9 @@ void AiSettings::save() const
     QSettings ini(path, QSettings::IniFormat);
     ini.beginGroup(QStringLiteral("ai"));
     ini.setValue(QStringLiteral("apiKey"), apiKey);
-    ini.setValue(QStringLiteral("baseUrl"), baseUrl);
+    // Хвостовая косая в адресе базы дала бы «//models»— нормализуем на записи,
+    // чтобы ai.ini, правленый руками, читался так же, как записанный нами.
+    ini.setValue(QStringLiteral("baseUrl"), normalizeBaseUrl(baseUrl));
     ini.setValue(QStringLiteral("model"), model);
     ini.setValue(QStringLiteral("maxTokens"), maxTokens);
     if (temperature >= 0)
@@ -151,6 +182,21 @@ void AiSettings::save() const
         ini.endArray();
     }
     ini.setValue(QStringLiteral("preset"), preset);
+    // Профили провайдеров — тот же файл, те же права: ключ профиля — такой же
+    // секрет, как и основной (closeFromOthers выше и ниже).
+    ini.remove(QStringLiteral("profiles"));
+    if (!profiles.isEmpty()) {
+        ini.beginWriteArray(QStringLiteral("profiles"), int(profiles.size()));
+        for (int i = 0; i < profiles.size(); ++i) {
+            ini.setArrayIndex(i);
+            ini.setValue(QStringLiteral("name"), profiles.at(i).name);
+            ini.setValue(QStringLiteral("baseUrl"), normalizeBaseUrl(profiles.at(i).baseUrl));
+            ini.setValue(QStringLiteral("apiKey"), profiles.at(i).apiKey);
+            ini.setValue(QStringLiteral("model"), profiles.at(i).model);
+        }
+        ini.endArray();
+    }
+    ini.setValue(QStringLiteral("profile"), profile);
     ini.endGroup();
     ini.sync();
 
@@ -166,10 +212,8 @@ AiSettings AiSettings::fromEnvironment()
     if (settings.apiKey.isEmpty())
         settings.apiKey = qEnvironmentVariable("OPENAI_API_KEY");
 
-    settings.baseUrl = qEnvironmentVariable("CHUI_AI_BASE_URL",
-                                            QString::fromLatin1(kDefaultBaseUrl));
-    while (settings.baseUrl.endsWith(QLatin1Char('/')))
-        settings.baseUrl.chop(1);
+    settings.baseUrl = normalizeBaseUrl(
+        qEnvironmentVariable("CHUI_AI_BASE_URL", QString::fromLatin1(kDefaultBaseUrl)));
 
     settings.model = qEnvironmentVariable("CHUI_AI_MODEL", QString::fromLatin1(kChatModel));
     settings.maxTokens = qEnvironmentVariableIntValue("CHUI_AI_MAX_TOKENS");
@@ -296,7 +340,11 @@ QString AiSettings::normalizeMode(const QString &value)
 QString AiSettings::normalizeAccess(const QString &value)
 {
     const QString v = value.trimmed().toLower();
-    if (v == QStringLiteral("full"))
+    // Три режима, а не два (TASKS.md, P2.6): «Полный» выполняет всё сразу,
+    // «Спрашивать у каждого вызова» (confirm) объявляет те же инструменты, но
+    // ждёт разрешения на каждый вызов, «Спрашивать» (ask) их не даёт вовсе.
+    // Старые файлы знают только ask|full — их значение разбирается как есть.
+    if (v == QStringLiteral("full") || v == QStringLiteral("confirm"))
         return v;
     return QStringLiteral("ask");
 }
@@ -391,6 +439,52 @@ const AiSettings::Preset *AiSettings::presetByName(const QString &name) const
     if (trimmed.isEmpty())
         return nullptr;
     for (const Preset &item : presets) {
+        if (item.name.compare(trimmed, Qt::CaseInsensitive) == 0)
+            return &item;
+    }
+    return nullptr;
+}
+
+// Адрес базы без хвостовой косой черты и пробелов: «https://api.deepseek.com/»
+// и «https://api.deepseek.com» — один сервер, а склеенный с ним «/models»
+// у первого — уже другой путь.
+QString AiSettings::normalizeBaseUrl(const QString &value)
+{
+    QString base = value.trimmed();
+    while (base.endsWith(QLatin1Char('/')))
+        base.chop(1);
+    return base;
+}
+
+// Хост профиля: только имя сервера, без схемы, порта и пути — по ним профили
+// и различаются в меню. Ключ в подпись не попадает никогда: её видно и на
+// скриншоте, и в журнале.
+QString AiSettings::Profile::host() const
+{
+    const QString base = normalizeBaseUrl(baseUrl);
+    const int scheme = base.indexOf(QStringLiteral("://"));
+    const QString rest = scheme >= 0 ? base.mid(scheme + 3) : base;
+    const int slash = rest.indexOf(QLatin1Char('/'));
+    return slash >= 0 ? rest.left(slash) : rest;
+}
+
+QString AiSettings::Profile::summary() const
+{
+    QStringList parts;
+    const QString where = host();
+    if (!where.isEmpty())
+        parts.append(where);
+    if (!model.isEmpty())
+        parts.append(model);
+    return parts.join(QStringLiteral(" · "));
+}
+
+const AiSettings::Profile *AiSettings::profileByName(const QString &name) const
+{
+    const QString trimmed = name.trimmed();
+    if (trimmed.isEmpty())
+        return nullptr;
+    for (const Profile &item : profiles) {
         if (item.name.compare(trimmed, Qt::CaseInsensitive) == 0)
             return &item;
     }

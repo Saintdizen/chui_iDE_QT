@@ -1519,9 +1519,10 @@ QString testCommand(const QString &root, const QString &suiteName, const QString
 
 Result applyServerEdits(const Context &context, const QVariantList &files)
 {
-    // Те же правила, что у edit_file/write_file: в режиме «Спрашивать» агент
-    // ничего не пишет.
-    if (context.access != QLatin1String("full"))
+    // Те же правила, что у edit_file/write_file: только в режиме «Спрашивать»
+    // агент не пишет ничего. Режим с подтверждением сюда доходит уже
+    // разрешённым: разрешение спрашивает контроллер перед вызовом.
+    if (context.access == QLatin1String("ask"))
         return failure(
             QStringLiteral("запись запрещена: доступ «Спрашивать». Покажи правку текстом."));
     if (files.isEmpty())
@@ -1849,7 +1850,7 @@ Result run(const Context &context, const QString &name, const QJsonObject &argum
     }
 
     if (name == QLatin1String("edit_file")) {
-        if (context.access != QLatin1String("full")) {
+        if (context.access == QLatin1String("ask")) {
             return failure(
                 QStringLiteral("запись запрещена: доступ «Спрашивать». Покажи правку текстом."));
         }
@@ -2006,7 +2007,7 @@ Result run(const Context &context, const QString &name, const QJsonObject &argum
     }
 
     if (name == QLatin1String("write_file")) {
-        if (context.access != QLatin1String("full")) {
+        if (context.access == QLatin1String("ask")) {
             return failure(
                 QStringLiteral("запись запрещена: доступ «Спрашивать». Покажи правку текстом."));
         }
@@ -2107,7 +2108,7 @@ Result run(const Context &context, const QString &name, const QJsonObject &argum
     }
 
     if (name == QLatin1String("delete_file")) {
-        if (context.access != QLatin1String("full")) {
+        if (context.access == QLatin1String("ask")) {
             return failure(
                 QStringLiteral("удаление запрещено: доступ «Спрашивать». Покажи, что убрать."));
         }
@@ -2158,7 +2159,7 @@ Result run(const Context &context, const QString &name, const QJsonObject &argum
     }
 
     if (name == QLatin1String("move_file")) {
-        if (context.access != QLatin1String("full")) {
+        if (context.access == QLatin1String("ask")) {
             return failure(
                 QStringLiteral("перемещение запрещено: доступ «Спрашивать». Покажи, что куда."));
         }
