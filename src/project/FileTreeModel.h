@@ -5,6 +5,7 @@
 #include <QHash>
 #include <QSortFilterProxyModel>
 #include <QQmlEngine>
+#include <QStringList>
 
 class QTimer;
 
@@ -32,6 +33,11 @@ class FileTreeModel : public QSortFilterProxyModel
     // «изменено 3 · новых 1» — строка под фильтром. Пусто — либо чисто, либо
     // не репозиторий: подсвечивать нечего.
     Q_PROPERTY(QString gitSummary READ gitSummary NOTIFY gitStatusChanged)
+    // Фильтр упёрся в бюджет обхода: совпадение в глубине есть, а строки в
+    // дереве нет. Вид говорит об этом словами вместо молчания.
+    Q_PROPERTY(bool filterTruncated READ filterTruncated NOTIFY filterTruncatedChanged)
+    // Последний listFiles() урезан потолком индекса: палитра файлов — тоже.
+    Q_PROPERTY(bool listTruncated READ listTruncated NOTIFY listTruncatedChanged)
 
 public:
     explicit FileTreeModel(QObject *parent = nullptr);
@@ -45,10 +51,17 @@ public:
     QModelIndex projectIndex() const;
     int gitRevision() const { return m_gitRevision; }
     QString gitSummary() const { return m_gitSummary; }
+    bool filterTruncated() const { return m_filterTruncated.load(); }
+    bool listTruncated() const { return m_listTruncated; }
     // Перечитать git-статус в фоне (QtConcurrent): `git status` на большом
     // дереве думает секунды, а вызывается он из UI-потока — и при открытии
     // проекта, и после каждой правки файла из дерева.
     Q_INVOKABLE void refreshGitStatus();
+    // «Обновить» в шапке панели: события файлового вольера теряются (сеть,
+    // чужие монтирования), и тогда дерево показывает старое до перезапуска.
+    // Перечитывает корень и сбрасывает индекс путей проекта: без сброса новые
+    // и исчезнувшие файлы не увидят ни палитра, ни поиск, ни агент до TTL.
+    Q_INVOKABLE void refresh();
 
     // Дерево показывает только имена: у QFileSystemModel четыре колонки
     // (имя, размер, тип, дата), и TreeView рисовал делегат в каждой.
@@ -66,8 +79,7 @@ public:
         SizeTextRole,
     };
     QHash<int, QByteArray> roleNames() const override;
-    QVariant data(const QModelIndex &index,
-                  int role = Qt::DisplayRole) const override;
+    QVariant data(const QModelIndex &index, int role = Qt::DisplayRole) const override;
 
     Q_INVOKABLE QModelIndex indexForPath(const QString &path) const;
     // План «показать в дереве» (Alt+F1). Раскрытие узла виду мало: QFileSystemModel
@@ -92,9 +104,45 @@ public:
     Q_INVOKABLE void createFile(const QModelIndex &parentIndex, const QString &name);
     Q_INVOKABLE void rename(const QModelIndex &item, const QString &newName);
     Q_INVOKABLE bool removeItem(const QModelIndex &item);
+    // Удаление пачки (мультивыбор в дереве). Одна запись отмены на всю пачку:
+    // «Вернуть» возвращает все строки, а не только последнюю. Возвращает,
+    // сколько уехало в корзину.
+    Q_INVOKABLE int removePaths(const QStringList &paths);
+    // Вернуть можно последнее действие, которое уводит строки с прежнего места:
+    // удаление в корзину и перенос. Запись у них одна — «Вернуть» в подсказке
+    // относится к последнему действию, и второго «Вернуть» не бывает.
+    // Копия, создание и переименование запись НЕ трогают: у них откат не
+    // обещан, а уже записанному возврату они не мешают (сбой по дороге
+    // отмены — это ответ словами, а не тишина).
+    Q_PROPERTY(QString undoKind READ undoKind NOTIFY undoChanged) // remove | move | ""
+    Q_PROPERTY(int undoCount READ undoCount NOTIFY undoChanged)
+    // Первый путь записи: по нему подпись «Удалено: файл»/«Перенесено: файл».
+    Q_PROPERTY(QString undoPath READ undoPath NOTIFY undoChanged)
+    QString undoKind() const;
+    int undoCount() const { return int(m_undoEntries.size()); }
+    QString undoPath() const
+    {
+        return m_undoEntries.isEmpty() ? QString() : m_undoEntries.first().first;
+    }
+    Q_INVOKABLE bool
+    undoLast(); // Перенос и копирование пачки — один вход на меню, клавиши и перетаскивание
+    // в дереве (источник — мультивыбор selectedPaths). Возвращают число строк,
+    // которым операция удалась; 0 — причина уходит в operationFailed.
+    //
+    // Пачка либо проходит целиком, либо не начинается: занятое имя, «папка
+    // внутрь себя» и пропавший файл проверяются ДО первой операции
+    // (transferRefusal), а сбой в середине откатывает уже сделанное.
+    Q_INVOKABLE int movePaths(const QStringList &paths, const QString &targetDir);
+    Q_INVOKABLE int copyPaths(const QStringList &paths, const QString &targetDir);
+    // Пусто — бросать можно; иначе причина словами. Тем же правилом живут
+    // movePaths/copyPaths: проверка в одном месте, а не в двух.
+    Q_INVOKABLE QString transferRefusal(const QStringList &paths, const QString &targetDir) const;
     Q_INVOKABLE QString dirPathOf(const QModelIndex &item) const;
     Q_INVOKABLE QString pathOf(const QModelIndex &item) const;
     Q_INVOKABLE QString nameOf(const QModelIndex &item) const;
+    // Каталог, в котором лежит путь (для «создать рядом с файлом»):
+    // QFileInfo::absolutePath без лишнего перехода в QML.
+    Q_INVOKABLE QString parentPathOf(const QString &path) const;
     Q_INVOKABLE bool openInSystem(const QModelIndex &item) const;
     Q_INVOKABLE bool openPathInSystem(const QString &path) const;
 
@@ -105,8 +153,9 @@ public:
     // Плоский список файлов проекта для палитры (Ctrl+P). Дерево для неё не
     // годится: TreeView отдаёт только раскрытые узлы, а искать надо по всему
     // проекту. Обход синхронный — на больших репозиториях это заметно, поэтому
-    // есть потолок limit и пропуск каталогов сборки.
-    Q_INVOKABLE QVariantList listFiles(const QString &needle = QString(), int limit = 500) const;
+    // есть потолок limit и пропуск каталогов сборки. Не const: сообщает
+    // наружу, что индекс путей урезан (listTruncated).
+    Q_INVOKABLE QVariantList listFiles(const QString &needle = QString(), int limit = 500);
 
 signals:
     void rootPathChanged();
@@ -119,6 +168,9 @@ signals:
     void itemCreated(const QString &path);
     void itemRenamed(const QString &oldPath, const QString &newPath);
     void itemRemoved(const QString &path);
+    void filterTruncatedChanged();
+    void listTruncatedChanged();
+    void undoChanged();
 
 protected:
     bool filterAcceptsRow(int sourceRow, const QModelIndex &sourceParent) const override;
@@ -129,6 +181,7 @@ private slots:
     void onDirectoryLoaded(const QString &dir);
 
 private:
+    int transferPaths(const QStringList &paths, const QString &targetDir, bool move);
     QModelIndex sourceOf(const QModelIndex &proxyIndex) const;
     QModelIndex proxyIndexAt(int row) const;
     bool rowMatchesRecursive(const QModelIndex &sourceIndex, int depth) const;
@@ -160,4 +213,15 @@ private:
     // atomic: Qt 6 зовёт фильтр из нескольких потоков прокси-модели, и
     // обычный int при --  в двух потоках уводит бюджет в минус без остановки.
     mutable std::atomic<int> m_filterVisitBudget{0};
+    // Обход фильтра остановился на бюджете или глубине: результат неполный.
+    mutable std::atomic<bool> m_filterTruncated{false};
+    bool m_listTruncated = false;
+    // Запись отмены: пара читается как «где строке место» -> «где она сейчас».
+    // У корзины это (место на диске, файл в корзине), у переноса — (откуда
+    // уехало, куда приехало). Пачка уходит и возвращается одним вызовом.
+    enum class UndoKind { None, Trash, Move };
+    void setUndo(UndoKind kind, const QVector<QPair<QString, QString>> &entries);
+
+    UndoKind m_undoKind = UndoKind::None;
+    QVector<QPair<QString, QString>> m_undoEntries;
 };

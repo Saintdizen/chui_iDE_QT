@@ -15,12 +15,34 @@ Rectangle {
 
     property string selectedPath: ""
     property bool selectedIsDir: false
+    // Выбор строк: текущая (selectedPath) — та, на которой стоит каретка,
+    // selectedPaths — весь выбор для Ctrl/Shift и пакетных операций.
+    property var selectedPaths: []
+    // Якорь диапазона Shift: от него до щёлкнутой строки.
+    property string selectionAnchor: ""
+    readonly property int selectionCount: selectedPaths.length
     // Ответ на действие панели («файл вне корня проекта»). Живёт недолго: это
     // объяснение, а не состояние дерева.
     property string note: ""
     // Срок жизни подсказки — свойство, а не литерал в таймере: тест не должен
     // ждать шесть секунд, чтобы проверить, что подсказка гаснет.
     property int noteTimeout: 6000
+    // Высота строки дерева: одна на весь вид. По ней же считается первая
+    // видимая строка при запоминании прокрутки — строки в дереве ровные.
+    readonly property int rowHeight: 22
+
+    // Состояние дерева (раскрытие, выбор, прокрутка) уходит в tree.json с
+    // задержкой; ключ в файле — корень проекта, поэтому раскрытие второго
+    // проекта не стирает первый (см. TreeState).
+    property bool treeDirty: false
+    property string lastTreeState: ""
+    // Очередь раскрытия при восстановлении: QFileSystemModel грузит каталоги в
+    // фоне, и путь появляется в модели не сразу.
+    property var restoreQueue: []
+    property string restoreSelected: ""
+    property int restoreScrollRow: -1
+    property int restoreAttempts: 0
+    readonly property string stateRoot: treeModel ? treeModel.rootPath : ""
 
     ColumnLayout {
         anchors.fill: parent
@@ -109,8 +131,8 @@ Rectangle {
                 ToolTip.visible: hovered
                 enabled: !!panel.treeModel && !!panel.controller && !!panel.controller.projectPath
                 onClicked: {
-                    panel.selectedPath = ""
-                    panel.selectedIsDir = true
+                    // Выбор НЕ сбрасываем: иначе «+» создаёт папку в корне,
+                    // хотя в дереве выбрана папка (или файл) — рядом с ней и ждут.
                     newItemDialog.mode = "folder"
                     newItemField.text = ""
                     newItemDialog.open()
@@ -140,12 +162,12 @@ Rectangle {
                 ToolTip.visible: hovered
                 enabled: !!panel.treeModel && !!panel.controller
                 onClicked: {
-                    if (panel.controller.projectPath)
-                        panel.controller.setProjectPath(panel.controller.projectPath)
-                    // Дерево и git — разные источники: «обновить» обновляет оба,
-                    // иначе после ручной правки буква статуса отставала бы.
+                    // Дерево и git — разные источники: «обновить» трогает оба.
+                    // Через setProjectPath того же пути не работает: тот молчит,
+                    // если корень не изменился.
                     if (panel.treeModel)
-                        panel.treeModel.refreshGitStatus()
+                        panel.treeModel.refresh()
+                    panel.treeDirty = true
                 }
                 contentItem: Text {
                     text: refreshButton.text
@@ -178,6 +200,76 @@ Rectangle {
             HoverHandler { id: gitSummaryHover }
             ToolTip.text: qsTr("Состояние рабочего дерева git")
             ToolTip.visible: gitSummaryHover.hovered && text.length > 0
+        }
+
+        // Фильтр остановился на бюджете обхода: совпадение в глубине есть,
+        // а строки нет. Молчать нельзя — человек ищет и не находит.
+        Label {
+            objectName: "filterTruncatedNote"
+            Layout.fillWidth: true
+            Layout.leftMargin: 8
+            Layout.rightMargin: 8
+            Layout.bottomMargin: 2
+            visible: !!panel.treeModel && panel.treeModel.filterTruncated
+                     && panel.treeModel.filterText.length > 0
+            text: qsTr("Показаны не все совпадения: фильтр остановился на бюджете обхода (глубина 8 или 2000 записей)")
+            color: Theme.textDim
+            font.pixelSize: 10
+            wrapMode: Text.Wrap
+        }
+
+        // Строки ушли с прежнего места — удалением в корзину или переносом:
+        // одна кнопка возвращает их обратно. Запись одна на оба действия
+        // (см. FileTreeModel::undoKind), поэтому «Вернуть» всегда про последнее.
+        RowLayout {
+            objectName: "undoRow"
+            Layout.fillWidth: true
+            Layout.leftMargin: 8
+            Layout.rightMargin: 8
+            Layout.bottomMargin: 2
+            spacing: 6
+            visible: !!panel.treeModel && panel.treeModel.undoCount > 0
+            Label {
+                objectName: "undoLabel"
+                Layout.fillWidth: true
+                text: {
+                    if (!panel.treeModel || panel.treeModel.undoCount < 1)
+                        return ""
+                    const moved = panel.treeModel.undoKind === "move"
+                    const count = panel.treeModel.undoCount
+                    if (count > 1)
+                        return moved ? qsTr("Перенесено строк: %1").arg(count)
+                                     : qsTr("Удалено в корзину строк: %1").arg(count)
+                    const name = panel.treeModel.undoPath.split("/").pop()
+                    return moved ? qsTr("Перенесено: %1").arg(name)
+                                 : qsTr("Удалено в корзину: %1").arg(name)
+                }
+                color: Theme.textDim
+                font.pixelSize: 10
+                elide: Text.ElideMiddle
+            }
+            AppButton {
+                objectName: "undoButton"
+                text: qsTr("Вернуть")
+                onClicked: {
+                    if (panel.treeModel)
+                        panel.treeModel.undoLast()
+                }
+            }
+        }
+
+        // Мультивыбор: сколько строк заберёт пакетная операция (Delete,
+        // «копировать пути»). Одна строка — обычный выбор, молчим.
+        Label {
+            objectName: "selectionNote"
+            Layout.fillWidth: true
+            Layout.leftMargin: 8
+            Layout.rightMargin: 8
+            Layout.bottomMargin: 2
+            visible: panel.selectedPaths.length > 1
+            text: qsTr("Выбрано строк: %1").arg(panel.selectedPaths.length)
+            color: Theme.textDim
+            font.pixelSize: 10
         }
 
         // Подсказка панели: почему «показать в дереве» не вышло и что легло в
@@ -214,6 +306,30 @@ Rectangle {
             // built index + setCurrentIndex на СВОЕЙ selectionModel давал
             // несогласованную пару индексов и ронял прокси в parent().
             selectionModel: ItemSelectionModel { model: panel.treeModel }
+            // Клавиатура: Enter, F2, Delete и Shift+F10 — те же действия, что
+            // в контекстном меню, без мыши. Стрелки и раскрытие — свои у
+            // TreeView. Фокус берётся кликом, а не при загрузке: иначе он
+            // увёл бы его у редактора на старте.
+            activeFocusOnTab: true
+            Keys.onPressed: (e) => {
+                // Любая клавиша в дереве может раскрыть или свернуть строку
+                // (стрелки обрабатывает сам TreeView) — состояние стало другим.
+                panel.treeDirty = true
+                if (e.key === Qt.Key_Return || e.key === Qt.Key_Enter) {
+                    panel.activateSelected()
+                    e.accepted = true
+                } else if (e.key === Qt.Key_F2) {
+                    panel.openRenameDialog()
+                    e.accepted = true
+                } else if (e.key === Qt.Key_Delete) {
+                    panel.openDeleteDialog()
+                    e.accepted = true
+                } else if (e.key === Qt.Key_Menu
+                           || (e.key === Qt.Key_F10 && (e.modifiers & Qt.ShiftModifier))) {
+                    contextMenu.popup()
+                    e.accepted = true
+                }
+            }
 
             // У TreeView нет currentIndex: текущая строка живёт в selectionModel.
             // index(r, 0) берётся у ВИДА (он учитывает rootIndex), а не
@@ -226,12 +342,45 @@ Rectangle {
 
             ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
+            // Раскрытие и прокрутка — повод запомнить состояние: отдельных
+            // сигналов expand/collapse у TreeView до 6.6 нет, а эти два
+            // свойства меняются ровно тогда, когда дерево стало другим.
+            onRowsChanged: panel.treeDirty = true
+            onContentYChanged: panel.treeDirty = true
+
+            // Приём перетаскивания — один на всё дерево: цель считается по
+            // строке под курсором (папка — она сама, файл — его каталог,
+            // пустое место — корень проекта). Так корень тоже доступен, и не
+            // нужен приёмник в каждой строке.
+            DropArea {
+                objectName: "treeDropArea"
+                // Размер — привязками, а не anchors.fill: parent: родитель — сам
+                // TreeView (Flickable), и высоту ребёнку он не считает.
+                x: 0
+                y: 0
+                width: treeView.width
+                height: treeView.height
+                onEntered: (drag) => { drag.accepted = panel.acceptsDrop(drag) }
+                onDropped: (drop) => panel.dropAt(drop)
+
+                // Куда ляжет строка — видно до отпускания кнопки.
+                Rectangle {
+                    anchors.fill: parent
+                    anchors.margins: 1
+                    radius: Theme.radius
+                    color: "transparent"
+                    border.width: 1
+                    border.color: Theme.selection
+                    visible: parent.containsDrag
+                }
+            }
+
             delegate: Item {
                 id: rowItem
                 // TreeView требует implicitWidth > 0, иначе ширина контента схлопывается.
                 // Ширину берём по вьюпорту, высоту строки — фиксированную.
                 implicitWidth: treeView.width
-                implicitHeight: 22
+                implicitHeight: panel.rowHeight
                 required property int row
                 required property int column
 
@@ -255,6 +404,9 @@ Rectangle {
 
                 readonly property bool current: filePath.length > 0
                                                 && filePath === panel.selectedPath
+                // Выбранная строка (мультивыбор): подсвечиваем весь выбор, а
+                // не только ту, где стоит каретка.
+                readonly property bool picked: panel.isSelected(filePath)
 
                 // Подложка строки — пилюлей в стиле вкладок: скруглённая
                 // и с отступом от кромок островка.
@@ -265,8 +417,8 @@ Rectangle {
                     anchors.leftMargin: 4
                     anchors.rightMargin: 4
                     radius: Theme.radius
-                    color: rowItem.current ? Theme.selection
-                                           : (rowHover.hovered ? Theme.hover : "transparent")
+                    color: rowItem.picked ? Theme.selection
+                                          : (rowHover.hovered ? Theme.hover : "transparent")
                 }
 
                 RowLayout {
@@ -344,27 +496,70 @@ Rectangle {
 
                 HoverHandler { id: rowHover }
 
+                // Источник перетаскивания: строка тянет весь выбор (Ctrl+клик по
+                // нескольким строкам — это пачка). Элемент невидим: Drag требует
+                // источник, а «едет» за курсором он сам.
+                Item {
+                    id: dragSource
+                    width: 1
+                    height: 1
+                    // Что тянут — строка на путь. Приёмник берёт это отсюда
+                    // (drop.source): DragEvent в QML не отдаёт содержимое mimeData.
+                    property string dragPaths: ""
+                    // Свой признак: чужой текст, брошенный на дерево, — не пути.
+                    property bool chuiPaths: true
+                    Drag.active: rowMouse.drag.active
+                    Drag.hotSpot: Qt.point(0, 0)
+                    // Без Ctrl — перенос, с Ctrl — копия: так решает Qt при
+                    // отпускании (см. drop.action).
+                    Drag.supportedActions: Qt.CopyAction | Qt.MoveAction
+                    Drag.mimeData: ({ "text/plain": dragSource.dragPaths })
+                    // Прокси уехал за курсором — вернуть его на место, иначе
+                    // следующее перетаскивание начнётся со сдвигом.
+                    Drag.onActiveChanged: {
+                        if (!Drag.active) {
+                            dragSource.x = 0
+                            dragSource.y = 0
+                        }
+                    }
+                }
+
                 MouseArea {
+                    id: rowMouse
                     anchors.fill: parent
                     acceptedButtons: Qt.LeftButton | Qt.RightButton
+                    // Порог, чтобы щелчок не превращался в перетаскивание.
+                    drag.threshold: 8
+                    drag.target: dragSource
+                    onPressed: (m) => {
+                        // Тянется весь выбор, поэтому строка под курсором сначала
+                        // в него попадает.
+                        if (m.button === Qt.LeftButton && rowItem.filePath.length
+                                && !panel.isSelected(rowItem.filePath))
+                            panel.selectRow(0, rowItem.filePath, rowItem.isDir)
+                        dragSource.dragPaths = rowItem.filePath.length
+                                ? panel.dragPayload(rowItem.filePath) : ""
+                    }
                     onClicked: (m) => {
                         if (!rowItem.filePath.length)
                             return
-                        panel.selectedPath = rowItem.filePath
-                        panel.selectedIsDir = rowItem.isDir
-                        // Индекс строки берём у модели по пути: у вида он
-                        // живёт в пространстве видимых строк, и отдавать его
-                        // в selectionModel нельзя — прокси падает в parent().
-                        const sel = panel.treeModel.indexForPath(rowItem.filePath)
-                        if (sel && sel.valid)
-                            treeView.selectionModel.setCurrentIndex(sel,
-                                                                    ItemSelectionModel.Select | ItemSelectionModel.Current)
+                        // Клик по строке отдаёт фокус дереву: без этого стрелки
+                        // и F2/Delete после мыши уходили в поле фильтра.
+                        treeView.forceActiveFocus()
+                        panel.treeDirty = true
+                        // Правый щелчок по невыбранной строке сначала делает её
+                        // текущей: меню иначе работало бы с чужим выбором.
+                        if (m.button === Qt.RightButton && !panel.isSelected(rowItem.filePath))
+                            panel.selectRow(0, rowItem.filePath, rowItem.isDir)
+                        else if (m.button !== Qt.RightButton)
+                            panel.selectRow(m.modifiers, rowItem.filePath, rowItem.isDir)
                         if (m.button === Qt.RightButton)
                             contextMenu.popup()
                     }
                     onDoubleClicked: (m) => {
                         if (m.button !== Qt.LeftButton || !rowItem.filePath.length)
                             return
+                        panel.treeDirty = true
                         if (rowItem.hasChildren > 0)
                             treeView.toggleExpanded(rowItem.row)
                         else
@@ -423,42 +618,22 @@ Rectangle {
         AppMenuSeparator {}
         AppMenuItem {
             text: qsTr("Новая папка…")
-            onTriggered: {
-                newItemDialog.mode = "folder"
-                newItemField.text = ""
-                newItemDialog.open()
-            }
+            onTriggered: panel.openNewItem("folder")
         }
         AppMenuItem {
             text: qsTr("Новый файл…")
-            onTriggered: {
-                newItemDialog.mode = "file"
-                newItemField.text = ""
-                newItemDialog.open()
-            }
+            onTriggered: panel.openNewItem("file")
         }
         AppMenuSeparator {}
         AppMenuItem {
             text: qsTr("Переименовать…")
             enabled: !!panel.selectedPath
-            onTriggered: {
-                const idx = panel.treeModel.indexForPath(panel.selectedPath)
-                if (!idx)
-                    return
-                renameDialog.originalPath = panel.selectedPath
-                renameField.text = panel.treeModel.nameOf(idx)
-                renameDialog.open()
-            }
+            onTriggered: panel.openRenameDialog()
         }
         AppMenuItem {
             text: qsTr("Удалить")
             enabled: !!panel.selectedPath
-            onTriggered: {
-                if (!panel.selectedPath)
-                    return
-                deleteDialog.targetPath = panel.selectedPath
-                deleteDialog.open()
-            }
+            onTriggered: panel.openDeleteDialog()
         }
     }
 
@@ -466,6 +641,353 @@ Rectangle {
     // (скриншот-тест стиля, мышью в offscreen-режиме не кликнуть).
     function openContextMenu() {
         contextMenu.popup()
+    }
+
+    // ------------------------------------------------------------------
+    // Выбор строк (Ctrl — точечно, Shift — диапазон)
+    // ------------------------------------------------------------------
+    function isSelected(path) {
+        return path.length > 0 && panel.selectedPaths.indexOf(path) >= 0
+    }
+
+    // Пути видимых строк сверху вниз: диапазон Shift считается по ним, а не
+    // по индексам модели — раскрытые строки живут в виде, не в прокси.
+    function visiblePaths() {
+        const out = []
+        if (!panel.treeModel)
+            return out
+        const rows = treeView.rows
+        for (let r = 0; r < rows; ++r) {
+            const idx = treeView.index(r, 0)
+            if (!idx || !idx.valid)
+                continue
+            const info = panel.treeModel.rowInfo(idx)
+            if (info && info.valid && info.path.length)
+                out.push(info.path)
+        }
+        return out
+    }
+
+    // Щелчок по строке: Ctrl переключает одну, Shift берёт диапазон от якоря,
+    // обычный — одна строка. selectionModel держим на текущей: по ней работают
+    // клавиши и прокрутка дерева.
+    function selectRow(modifiers, path, isDir) {
+        if (!path.length)
+            return
+        let list
+        if (modifiers & Qt.ControlModifier) {
+            list = panel.selectedPaths.slice()
+            const at = list.indexOf(path)
+            if (at >= 0)
+                list.splice(at, 1)
+            else
+                list.push(path)
+        } else if ((modifiers & Qt.ShiftModifier) && panel.selectionAnchor.length) {
+            const all = panel.visiblePaths()
+            const from = all.indexOf(panel.selectionAnchor)
+            const to = all.indexOf(path)
+            if (from >= 0 && to >= 0) {
+                list = all.slice(Math.min(from, to), Math.max(from, to) + 1)
+            } else {
+                list = [path]
+            }
+        } else {
+            list = [path]
+            panel.selectionAnchor = path
+        }
+
+        // Текущая строка — та, по которой щёлкнули: по ней Enter/F2/Delete.
+        const current = list.indexOf(path) >= 0
+        panel.selectedPaths = list
+        panel.selectedPath = current ? path : (list[0] || "")
+        // Признак папки — у ТЕКУЩЕЙ строки, а не у щёлкнутой: после Ctrl-снятия
+        // текущей становится другая, и isDir снятой строки увёл бы «Новый файл»
+        // не в ту папку. У оставшейся спрашиваем модель, у щёлкнутой он есть.
+        if (current) {
+            panel.selectedIsDir = isDir
+        } else if (panel.selectedPath.length && panel.treeModel) {
+            panel.selectedIsDir = panel.treeModel.rowInfoByPath(panel.selectedPath).isDir === true
+        } else {
+            panel.selectedIsDir = false
+        }
+
+        const sel = panel.treeModel.indexForPath(path)
+        if (sel && sel.valid) {
+            treeView.selectionModel.setCurrentIndex(sel,
+                                                    ItemSelectionModel.Select | ItemSelectionModel.Current)
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Перетаскивание строк (drag&drop)
+    // ------------------------------------------------------------------
+    // Что тянет строка: весь выбор, а не только она. Приёмник читает это из
+    // drop.source — DragEvent в QML не отдаёт содержимое mimeData.
+    function dragPayload(path) {
+        const paths = (panel.isSelected(path) && panel.selectedPaths.length)
+              ? panel.selectedPaths
+              : (path.length ? [path] : [])
+        return paths.join("\n")
+    }
+
+    // Принимаем только свои перетаскивания: брошенный из чужого окна текст — не
+    // список путей, и делать вид, что мы его поняли, незачем.
+    function acceptsDrop(drag) {
+        return !!drag.source && drag.source.chuiPaths === true
+    }
+
+    // Куда ляжет строка: папка — она сама, файл — его каталог, пустое место
+    // под строками — корень проекта (в него тоже надо уметь перетащить).
+    function dropTargetAt(y) {
+        if (!panel.treeModel)
+            return ""
+        const root = panel.treeModel.rootPath
+        // Строку ищем по координате, а не по делегату: делегаты
+        // переиспользуются, и их индексы в момент броска уже чужие.
+        const cell = treeView.cellAtPosition(4, y)
+        if (!cell || cell.y < 0 || cell.y >= treeView.rows)
+            return root
+        const idx = treeView.index(cell.y, 0)
+        const info = idx && idx.valid ? panel.treeModel.rowInfo(idx) : null
+        if (!info || !info.valid || !info.path.length)
+            return root
+        return info.isDir ? info.path : panel.treeModel.parentPathOf(info.path)
+    }
+
+    // Бросок: пути — из источника, цель — из строки под курсором, действие —
+    // из модификатора (Ctrl — копия). Само событие отделено от работы: в
+    // offscreen смоук зовёт dropPaths без мыши (QDrag без платформенного drag
+    // не начинается) и проверяет всё, что идёт после неё — цель, перенос,
+    // копию, «Вернуть» и подсказку.
+    function dropAt(drop) {
+        const raw = (drop.source && drop.source.dragPaths) ? drop.source.dragPaths : ""
+        return panel.dropPaths(raw.split("\n").filter(p => p.length > 0), drop.y,
+                               drop.action === Qt.CopyAction)
+    }
+
+    // Пути и координата — всё, что нужно для броска; откуда они взялись (из
+    // события Drag или из смоука) работе безразлично.
+    function dropPaths(paths, y, copy) {
+        if (!paths || !paths.length)
+            return showNote(qsTr("Перетаскивать нечего: строка не выбрана"))
+        const target = panel.dropTargetAt(y)
+        if (!target.length)
+            return showNote(qsTr("Не понял, куда бросили: корень проекта не известен"))
+        const done = copy ? panel.treeModel.copyPaths(paths, target)
+                          : panel.treeModel.movePaths(paths, target)
+        if (!done)
+            return "" // причина уже сказана моделью (operationFailed → подсказка)
+        // Перенесённое живёт по новому пути: прежний выбор указывал бы в никуда.
+        panel.selectedPath = ""
+        panel.selectedIsDir = false
+        panel.selectedPaths = []
+        panel.selectionAnchor = ""
+        if (treeView.selectionModel)
+            treeView.selectionModel.clear()
+        return showNote(copy ? qsTr("Скопировано строк: %1").arg(done)
+                             : qsTr("Перенесено строк: %1").arg(done))
+    }
+
+    // ------------------------------------------------------------------
+    // Состояние дерева: что было раскрыто, выбрано и прокручено
+    // ------------------------------------------------------------------
+    // Снимок того, что видно сейчас. Обход идёт по видимым строкам вида: строки
+    // есть только у раскрытых родителей, поэтому это и есть список раскрытых
+    // папок — модель про раскрытие ничего не знает.
+    function treeStateNow() {
+        const expanded = []
+        if (panel.treeModel && treeView.rows > 0) {
+            for (let r = 0; r < treeView.rows; ++r) {
+                if (!treeView.isExpanded(r))
+                    continue
+                const idx = treeView.index(r, 0)
+                if (!idx || !idx.valid)
+                    continue
+                const info = panel.treeModel.rowInfo(idx)
+                if (info && info.valid && info.isDir && info.path.length)
+                    expanded.push(info.path)
+            }
+        }
+        return {
+            expanded: expanded,
+            selected: panel.selectedPath,
+            scrollRow: Math.max(0, Math.round(treeView.contentY / panel.rowHeight))
+        }
+    }
+
+    function saveTreeStateNow() {
+        if (!panel.controller || !panel.stateRoot.length || !panel.treeModel)
+            return
+        // Окно закрывается: вида может уже не быть, и «0 строк» — это не «всё
+        // свёрнуто», а «смотреть не на что». Записав это, мы стёрли бы
+        // раскрытие проекта — пусть останется прежнее.
+        if (treeView.rows <= 0)
+            return
+        const state = panel.treeStateNow()
+        // Сравнение с прошлым записанным: таймер стучит и тогда, когда в дереве
+        // ничего не менялось, а файл на диске — не место для одинаковых строк.
+        const json = JSON.stringify(state)
+        if (json === panel.lastTreeState)
+            return
+        if (panel.controller.saveTreeState(panel.stateRoot, state))
+            panel.lastTreeState = json
+    }
+
+    function restoreTreeState() {
+        panel.restoreQueue = []
+        panel.restoreSelected = ""
+        panel.restoreScrollRow = -1
+        panel.restoreAttempts = 0
+        panel.lastTreeState = ""
+        if (!panel.controller || !panel.stateRoot.length)
+            return
+        const state = panel.controller.treeState(panel.stateRoot)
+        const expanded = state.expanded ? state.expanded : []
+        panel.restoreSelected = state.selected ? state.selected : ""
+        panel.restoreScrollRow = state.scrollRow !== undefined ? state.scrollRow : -1
+        panel.restoreQueue = expanded.slice()
+        if (!panel.restoreQueue.length && !panel.restoreSelected.length
+                && panel.restoreScrollRow <= 0)
+            return
+        // Раскрывать сразу нечего: каталоги грузятся в фоне, и путь появляется в
+        // модели только после directoryLoaded — поэтому шаги по таймеру.
+        restoreTimer.restart()
+    }
+
+    // Один шаг раскрытия: раскрываем то, что уже загружено, остальное оставляем
+    // в очереди. true — раскрывать больше нечего (или попытки кончились).
+    function stepRestore() {
+        if (!panel.treeModel) {
+            restoreTimer.stop()
+            return true
+        }
+        const pending = []
+        for (const path of panel.restoreQueue) {
+            const idx = panel.treeModel.indexForPath(path)
+            if (!idx || !idx.valid) {
+                pending.push(path)
+                continue
+            }
+            // Раскрываем по СТРОКЕ, а не по индексу (expandToIndex): пути идут от
+            // коротких к длинным, поэтому родитель раскрыт раньше, а строка
+            // ребёнка к этому шагу уже есть.
+            const row = treeView.rowAtIndex(idx)
+            if (row < 0) {
+                pending.push(path)
+                continue
+            }
+            treeView.expand(row)
+            // Строки раскрытого родителя появляются только после раскладки: без
+            // forceLayout вложенная папка ещё не имеет строки.
+            treeView.forceLayout()
+            // Раскрылось ли на самом деле — проверяем по строке: раскрытие
+            // невидимой строки молчит, и такой путь остаётся на следующий шаг.
+            if (treeView.isExpanded(row))
+                continue
+            pending.push(path)
+        }
+        panel.restoreQueue = pending
+        panel.restoreAttempts += 1
+        // Больше пяти секунд (40 шагов по 120 мс) на восстановление не тратим:
+        // человек уже работает с деревом, а не ждёт, пока доедет раскрытие.
+        if (pending.length === 0 || panel.restoreAttempts > 40)
+            return panel.finishRestore()
+        return false
+    }
+
+    function finishRestore() {
+        restoreTimer.stop()
+        if (panel.treeModel)
+            treeView.forceLayout()
+        if (panel.restoreScrollRow > 0)
+            treeView.positionViewAtRow(panel.restoreScrollRow, TableView.Beginning)
+        if (panel.restoreSelected.length && panel.treeModel) {
+            const info = panel.treeModel.rowInfoByPath(panel.restoreSelected)
+            if (info && info.valid)
+                panel.selectRow(0, info.path, info.isDir)
+        }
+        // Запоминаем то, что получилось: иначе первый же тик таймера сравнивал
+        // бы состояние с пустой строкой и писал файл сразу после открытия.
+        panel.treeDirty = false
+        panel.lastTreeState = JSON.stringify(panel.treeStateNow())
+        return true
+    }
+
+    // Восстановление сразу после загрузки панели: проект уже открыт (его ставит
+    // main.cpp до QML), а дерево ещё нет — второй повод раскрыться даёт
+    // onRootPathChanged.
+    Component.onCompleted: panel.restoreTreeState()
+    // Окно закрывают — запомнить, что было видно: таймер мог не успеть.
+    Component.onDestruction: panel.saveTreeStateNow()
+
+    Timer {
+        id: restoreTimer
+        interval: 120
+        repeat: true
+        onTriggered: if (panel.stepRestore()) stop()
+    }
+
+    // Запись с задержкой: стучит часто, а пишет только когда раскрытие, выбор
+    // или прокрутка действительно изменились (и не посреди восстановления).
+    Timer {
+        id: treeStateTimer
+        interval: 1200
+        repeat: true
+        running: !!panel.controller && panel.stateRoot.length > 0
+        onTriggered: {
+            if (restoreTimer.running || !panel.treeDirty)
+                return
+            panel.treeDirty = false
+            panel.saveTreeStateNow()
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Действия проводника — одни для меню, клавиш и палитры команд
+    // ------------------------------------------------------------------
+    // Меню, клавиши дерева и команды палитры зовут одно и то же место:
+    // иначе три пути к одной операции разошлись бы в проверках.
+    function activateSelected() {
+        if (!panel.selectedPath.length || !panel.treeModel)
+            return
+        // Папку открывает раскрытие: activatePath для неё молчит специально.
+        if (panel.selectedIsDir)
+            return
+        panel.treeModel.activatePath(panel.selectedPath)
+    }
+
+    function openNewItem(mode) {
+        newItemDialog.mode = mode
+        newItemField.text = ""
+        newItemDialog.open()
+    }
+
+    function openRenameDialog() {
+        if (!panel.selectedPath.length)
+            return showNote(qsTr("Переименовывать нечего: строка не выбрана"))
+        const idx = panel.treeModel.indexForPath(panel.selectedPath)
+        if (!idx || !idx.valid) {
+            // Строки нет в дереве — причина у модели: снял фильтр, файла нет на
+            // диске (удалён или переименован мимо панели), служебный каталог.
+            // Без этого любая из них называлась бы фильтром.
+            const plan = panel.treeModel.revealPlan(panel.selectedPath)
+            if (plan.reason && plan.reason.length)
+                return showNote(plan.reason)
+            return showNote(qsTr("Строка скрыта фильтром — снимите фильтр и повторите"))
+        }
+        renameDialog.originalPath = panel.selectedPath
+        renameField.text = panel.treeModel.nameOf(idx)
+        renameDialog.open()
+    }
+
+    function openDeleteDialog() {
+        if (!panel.selectedPath.length)
+            return showNote(qsTr("Удалять нечего: строка не выбрана"))
+        deleteDialog.targetPaths = panel.selectedPaths.length
+                ? panel.selectedPaths.slice()
+                : [panel.selectedPath]
+        deleteDialog.targetPath = panel.selectedPath
+        deleteDialog.open()
     }
 
     // ------------------------------------------------------------------
@@ -507,6 +1029,8 @@ Rectangle {
                                                 ItemSelectionModel.ClearAndSelect)
         panel.selectedPath = plan.path
         panel.selectedIsDir = false
+        panel.selectedPaths = [plan.path]
+        panel.selectionAnchor = plan.path
         panel.note = ""
         return ""
     }
@@ -520,11 +1044,90 @@ Rectangle {
     // Корень проекта свой у дерева: панели не обязательно иметь контроллер.
     // Подсказка показывает и текст, и причину отказа словами.
     function copyPath(form) {
-        if (!panel.selectedPath)
+        // Один путь и пачка — один вход: выделено несколько строк — в буфер
+        // ложится строка на каждый путь.
+        const paths = panel.selectedPaths.length
+              ? panel.selectedPaths
+              : (panel.selectedPath.length ? [panel.selectedPath] : [])
+        if (!paths.length)
             return showNote(qsTr("Копировать нечего: строка не выбрана"))
         const root = panel.treeModel ? panel.treeModel.rootPath : ""
-        const result = ClipboardHelper.copyPath(panel.selectedPath, form, root)
-        return showNote(result.ok ? qsTr("Скопировано: %1").arg(result.text) : result.reason)
+        const result = ClipboardHelper.copyPaths(paths, form, root)
+        if (!result.ok)
+            return showNote(result.reason)
+        return showNote(paths.length === 1
+                        ? qsTr("Скопировано: %1").arg(result.text)
+                        : qsTr("Скопировано путей: %1").arg(result.count))
+    }
+
+    // Ошибки и события модели — панели. Раньше operationFailed не слушал
+    // никто, и «Уже существует: …» уходило в никуда.
+    Connections {
+        target: panel.treeModel
+
+        function onOperationFailed(message) {
+            panel.showNote(message)
+        }
+
+        // Строка переехала (F2, перенос, откат переноса): прежний путь больше
+        // никуда не ведёт, и выбор должен ехать за строкой. Без этого F2 после
+        // переименования искала бы старый путь и говорила про фильтр.
+        function onItemRenamed(oldPath, newPath) {
+            if (panel.selectedPath === oldPath) {
+                panel.selectedPath = newPath
+            } else if (panel.selectedPath.indexOf(oldPath + "/") === 0) {
+                panel.selectedPath = newPath + panel.selectedPath.slice(oldPath.length)
+            }
+            if (panel.selectionAnchor === oldPath
+                    || panel.selectionAnchor.indexOf(oldPath + "/") === 0) {
+                panel.selectionAnchor = panel.selectedPath
+            }
+            const list = []
+            for (let i = 0; i < panel.selectedPaths.length; ++i) {
+                const path = panel.selectedPaths[i]
+                if (path === oldPath)
+                    list.push(newPath)
+                else if (path.indexOf(oldPath + "/") === 0)
+                    list.push(newPath + path.slice(oldPath.length))
+                else
+                    list.push(path)
+            }
+            panel.selectedPaths = list
+            panel.treeDirty = true
+        }
+
+        // Строку удалили (в корзину или мимо панели): в выборе её быть не должно.
+        function onItemRemoved(path) {
+            const inside = (item) => item === path || item.indexOf(path + "/") === 0
+            if (inside(panel.selectedPath)) {
+                panel.selectedPath = ""
+                panel.selectedIsDir = false
+            }
+            panel.selectedPaths = panel.selectedPaths.filter(item => !inside(item))
+            if (inside(panel.selectionAnchor))
+                panel.selectionAnchor = ""
+            panel.treeDirty = true
+        }
+
+        // Создали файл или папку — состояние дерева изменилось, его надо записать.
+        function onItemCreated(path) {
+            panel.treeDirty = true
+        }
+
+        // Выбор строки живёт в панели и путь прежнего проекта после смены
+        // корня указывал бы в чужой каталог (переименование, удаление).
+        function onRootPathChanged() {
+            panel.selectedPath = ""
+            panel.selectedIsDir = false
+            panel.selectedPaths = []
+            panel.selectionAnchor = ""
+            if (treeView.selectionModel)
+                treeView.selectionModel.clear()
+            // Новый проект — своё раскрытие: состояние прежнего уже записано
+            // таймером (он стучит чаще, чем человек успевает сменить проект).
+            panel.restoreTreeState()
+            panel.treeDirty = true
+        }
     }
 
     // Подсказка гаснет сама: иначе «файл вне корня» висело бы вечно.
@@ -552,13 +1155,19 @@ Rectangle {
         onOpened: newItemField.forceActiveFocus()
 
         onAccepted: {
-            const base = (panel.selectedIsDir && panel.selectedPath.length)
-                       ? panel.selectedPath
-                       : (panel.controller ? panel.controller.projectPath : "")
-            const idx = panel.treeModel.indexForPath(base)
             const name = newItemField.text.trim()
-            if (!idx || !name.length)
+            if (!panel.treeModel || !name.length)
                 return
+            // Место: выбранная папка — она сама, выбранный файл — его каталог,
+            // ничего не выбрано — корень проекта. Раньше выбранный файл вёл
+            // себя как «ничего не выбрано», и новый файл ложился в корень.
+            const base = panel.selectedPath.length
+                  ? panel.treeModel.parentPathOf(panel.selectedPath)
+                  : (panel.controller ? panel.controller.projectPath : "")
+            const idx = panel.treeModel.indexForPath(base)
+            if (!idx || !idx.valid)
+                return panel.showNote(qsTr("Каталог «%1» скрыт фильтром — снимите фильтр и повторите").arg(
+                                          base.split("/").pop()))
             if (mode === "folder")
                 panel.treeModel.createFolder(idx, name)
             else
@@ -607,25 +1216,31 @@ Rectangle {
         id: deleteDialog
         property string targetPath: ""
         property bool targetIsDir: false
+        // Пачка: весь выбор на момент открытия. Одна запись отмены на всё.
+        property var targetPaths: []
 
         title: qsTr("Удалить")
         width: 400
         danger: true
         acceptText: qsTr("Удалить")
 
-        // Удаление необратимо — никакого "просто спросим для вида".
-        // Для папки отдельно предупреждаем: removeRecursively снесёт всё внутри.
+        // Удаление идёт в корзину: промах мышью возвращается кнопкой «Вернуть»
+        // в подсказке панели. Для папки предупреждаем отдельно — в корзину
+        // уезжает всё, что внутри.
         onOpened: {
-            const p = panel.selectedPath
-            if (p)
-                targetIsDir = panel.treeModel.isDir(panel.treeModel.indexForPath(p))
+            if (targetPath.length)
+                targetIsDir = panel.treeModel.isDir(panel.treeModel.indexForPath(targetPath))
         }
 
         onAccepted: {
-            const p = targetPath
-            if (p)
-                panel.treeModel.removeItem(panel.treeModel.indexForPath(p))
+            if (targetPaths.length > 1)
+                panel.treeModel.removePaths(targetPaths)
+            else if (targetPath.length)
+                panel.treeModel.removeItem(panel.treeModel.indexForPath(targetPath))
         }
+        // «Выбрано 3» в подсказке панели — до открытия диалога: по нему видно,
+        // что Delete снесёт, а что нет.
+        objectName: "deleteDialog"
 
         Label {
             width: parent.width
@@ -633,11 +1248,14 @@ Rectangle {
             color: Theme.textSecondary
             font.pixelSize: Theme.fontSize - 1
             lineHeight: 1.25
-            text: deleteDialog.targetIsDir
-                ? qsTr("Удалить папку «%1» со всем содержимым? Отменить это будет нельзя.").arg(
-                      deleteDialog.targetPath.split("/").pop())
-                : qsTr("Удалить файл «%1»? Отменить это будет нельзя.").arg(
-                      deleteDialog.targetPath.split("/").pop())
+            text: deleteDialog.targetPaths.length > 1
+                  ? qsTr("Удалить строк: %1? Они уйдут в корзину — вернуть можно кнопкой «Вернуть».").arg(
+                        deleteDialog.targetPaths.length)
+                  : deleteDialog.targetIsDir
+                    ? qsTr("Удалить папку «%1» со всем содержимым? Она уйдёт в корзину — вернуть можно кнопкой «Вернуть».").arg(
+                        deleteDialog.targetPath.split("/").pop())
+                  : qsTr("Удалить файл «%1»? Он уйдёт в корзину — вернуть можно кнопкой «Вернуть».").arg(
+                        deleteDialog.targetPath.split("/").pop())
         }
     }
 }

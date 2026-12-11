@@ -1,4 +1,5 @@
 #include "lsp/LspManager.h"
+#include "project/ProjectPath.h"
 #include "python/PythonSettings.h"
 
 #include "lsp/LspClient.h"
@@ -143,11 +144,55 @@ QStringList LspManager::programOverride(const QString &language)
     return QProcess::splitCommand(value);
 }
 
+QString LspManager::sessionKey(const QString &language, const QString &root)
+{
+    // Пустой корень — «как у языка»: так ключ сервера проекта остаётся просто
+    // языком, и все прежние места (настройки, перезапуск) узнают его без правок.
+    return root.isEmpty() ? language : language + QLatin1Char('@') + root;
+}
+
+bool LspManager::keyHasLanguage(const QString &key, const QString &language)
+{
+    return key == language || key.startsWith(language + QLatin1Char('@'));
+}
+
+QString LspManager::rootForPath(const QString &path, const QString &language) const
+{
+    if (m_root.isEmpty())
+        return {};
+    // Файл в проекте: корень проекта (или свой корень языка из lsp.ini).
+    if (ProjectPath::inside(m_root, path))
+        return {};
+    // Файл вне проекта: второй сервер того же языка с корнем в каталоге первого
+    // такого файла. Тот же clangd разберёт и следующий файл из другого каталога
+    // (в didOpen уходит полный путь), а сервер проекта, которому чужой файл
+    // отдали бы с его корнем, отвечал бы про него по чужому индексу.
+    const auto known = m_foreignRoot.constFind(language);
+    return known == m_foreignRoot.constEnd() ? QFileInfo(path).absolutePath() : known.value();
+}
+
+bool LspManager::hasLanguage(const QString &language) const
+{
+    for (const QString &key : m_failed) {
+        if (keyHasLanguage(key, language))
+            return true;
+    }
+    for (const QString &key : m_openSession) {
+        if (keyHasLanguage(key, language))
+            return true;
+    }
+    for (auto it = m_sessions.constBegin(); it != m_sessions.constEnd(); ++it) {
+        if (keyHasLanguage(it.key(), language))
+            return true;
+    }
+    return false;
+}
+
 int LspManager::runningCount() const
 {
     int count = 0;
-    for (LspClient *client : m_sessions) {
-        if (client && client->running())
+    for (const Session &session : m_sessions) {
+        if (session.client && session.client->running())
             ++count;
     }
     return count;
@@ -161,7 +206,7 @@ void LspManager::setProjectRoot(const QString &path)
 
     // Правки, ещё не ушедшие серверу, вливаем в текст: иначе stopAll их
     // выкинет, а новый сервер получил бы в didOpen устаревший текст.
-    const QStringList openPaths = m_openLanguage.keys();
+    const QStringList openPaths = m_openSession.keys();
     for (const QString &openPath : openPaths)
         foldPendingChanges(openPath);
     // Сами открытые документы тоже переживают смену корня: редактор не
@@ -173,8 +218,10 @@ void LspManager::setProjectRoot(const QString &path)
     // заново, иначе он будет отвечать про старый проект.
     stopAll();
     m_root = absolute;
+    // Каталоги «вне проекта» были привязаны к старому корню: там теперь свои.
+    m_foreignRoot.clear();
 
-    // Документы уйдут уже новому серверу — каждый в своём языке.
+    // Документы уйдут уже новым серверам — каждый в своём языке и корне.
     for (auto it = openText.constBegin(); it != openText.constEnd(); ++it)
         openDocument(it.key(), it.value());
 }
@@ -186,8 +233,10 @@ QString LspManager::signatureFor(const QString &language) const
     // должен погаснуть, включённый — подняться.
     return QStringList{spec.enabled ? QStringLiteral("on") : QStringLiteral("off"),
                        spec.programs.join(QLatin1Char('|')),
-                       spec.arguments.join(QLatin1Char('|')), spec.initializationOptions,
-                       spec.root, spec.languageId}
+                       spec.arguments.join(QLatin1Char('|')),
+                       spec.initializationOptions,
+                       spec.root,
+                       spec.languageId}
         .join(QLatin1Char('#'));
 }
 
@@ -209,35 +258,49 @@ void LspManager::setSettings(const LspSettings &settings)
         ++index;
     }
     for (const QString &language : std::as_const(changed)) {
-        if (m_sessions.contains(language) || m_failed.contains(language) ||
-            m_openLanguage.values().contains(language))
+        if (hasLanguage(language))
             restartLanguage(language);
     }
 }
 
 void LspManager::restartLanguage(const QString &language)
 {
-    bool hasDocuments = false;
-    for (auto it = m_openLanguage.constBegin(); it != m_openLanguage.constEnd(); ++it) {
-        if (it.value() != language)
+    // Какие сессии языка открывали документы: их и поднимаем заново — и сервер
+    // проекта, и сервер чужого каталога (если такой был).
+    QSet<QString> keys;
+    for (auto it = m_openSession.constBegin(); it != m_openSession.constEnd(); ++it) {
+        if (!keyHasLanguage(it.value(), language))
             continue;
-        hasDocuments = true;
+        keys.insert(it.value());
         foldPendingChanges(it.key());
     }
 
-    if (LspClient *client = m_sessions.take(language)) {
-        client->stop();
-        client->deleteLater();
+    // Роняем все сессии языка: и проектную, и внепроектную.
+    const QStringList live = m_sessions.keys();
+    for (const QString &key : live) {
+        if (!keyHasLanguage(key, language))
+            continue;
+        const Session session = m_sessions.take(key);
+        if (!session.client)
+            continue;
+        session.client->stop();
+        session.client->deleteLater();
     }
     // Сервер, который не поднялся, с новой настройкой надо поискать заново.
-    m_failed.remove(language);
-    if (!hasDocuments)
+    for (const QString &key : m_failed.values()) {
+        if (keyHasLanguage(key, language))
+            m_failed.remove(key);
+    }
+    if (keys.isEmpty())
         return;
-    // Документы уйдут новому серверу сами — didOpen соберётся из m_openText
+    // Документы уйдут новым серверам сами — didOpen соберётся из m_openText
     // (см. flushPendingDocuments), когда тот ответит на initialize.
-    if (LspClient *client = ensureSession(language)) {
-        if (client->isReady())
-            flushPendingDocuments(client, language);
+    for (const QString &key : std::as_const(keys)) {
+        const QString root = key == language ? QString() : key.mid(language.size() + 1);
+        if (LspClient *client = ensureSession(language, root)) {
+            if (client->isReady())
+                flushPendingDocuments(client, key);
+        }
     }
 }
 
@@ -253,17 +316,23 @@ void LspManager::foldPendingChanges(const QString &path)
                       applyChanges(replaced.isNull() ? m_openText.value(path) : replaced, changes));
 }
 
-LspClient *LspManager::ensureSession(const QString &language)
+LspClient *LspManager::ensureSession(const QString &language, const QString &root)
 {
     if (language.isEmpty() || m_root.isEmpty())
         return nullptr;
     if (qEnvironmentVariableIsSet("CHUI_LSP_OFF"))
         return nullptr;
-    if (LspClient *existing = m_sessions.value(language))
-        return existing;
+
+    // Пустой корень — сервер языка: корень проекта или свой из lsp.ini. Корень,
+    // названный вызывающим, — второй сервер для файла вне проекта (rootForPath),
+    // и ключ у него свой: чужие файлы не должны попасть в индекс проекта.
+    const QString key = sessionKey(language, root);
+    const auto alive = m_sessions.constFind(key);
+    if (alive != m_sessions.constEnd() && alive->client)
+        return alive->client;
     // Сервер, который уже не поднялся, второй раз не ищем: иначе каждый
     // открытый файл стоил бы бесполезного поиска в PATH и записи в лог.
-    if (m_failed.contains(language))
+    if (m_failed.contains(key))
         return nullptr;
 
     ServerSpec spec = specForLanguage(language);
@@ -272,39 +341,50 @@ LspClient *LspManager::ensureSession(const QString &language)
         emit statusChanged(QStringLiteral("LSP %1: выключен в настройках").arg(language));
         return nullptr;
     }
-    // Свой корень у языка (монорепозиторий) важнее корня проекта.
-    const QString root = spec.root.isEmpty() ? m_root : QDir(spec.root).absolutePath();
+    // Свой корень у языка (монорепозиторий) важнее корня проекта; названный
+    // вызывающим — важнее обоих: он и есть причина, по которой сессия вторая.
+    const QString serverRoot =
+        !root.isEmpty() ? root : (spec.root.isEmpty() ? m_root : QDir(spec.root).absolutePath());
+    // Подпись в статусе: у сервера проекта — просто язык, у сервера чужого
+    // каталога — ещё и каталог. Иначе две строки «LSP cpp: работает» выглядели
+    // бы повтором одной, а это разные серверы.
+    const QString label =
+        root.isEmpty()
+            ? language
+            : QStringLiteral("%1 (вне корня: %2)").arg(language, QFileInfo(serverRoot).fileName());
     QString program;
     for (const QString &candidate : std::as_const(spec.programs)) {
         // Путь — это уже выбранный руками сервер (override). Имя ищется
         // сначала в node_modules/.bin корня, потом в PATH: локальный пакет npm
         // в PATH не попадает, пока его не запустят через npx.
-        program = lspResolveProgram(candidate, root);
+        program = lspResolveProgram(candidate, serverRoot);
         if (!program.isEmpty())
             break;
     }
     if (program.isEmpty()) {
-        m_failed.insert(language);
-        qInfo("[INFO] LSP %s: сервер не найден (%s)", qUtf8Printable(language),
+        m_failed.insert(key);
+        qInfo("[INFO] LSP %s: сервер не найден (%s)", qUtf8Printable(label),
               qUtf8Printable(spec.programs.join(QLatin1String("/"))));
-        emit statusChanged(QStringLiteral("LSP %1: сервер не найден").arg(language));
+        emit statusChanged(QStringLiteral("LSP %1: сервер не найден").arg(label));
         return nullptr;
     }
 
     auto *client = new LspClient(this);
-    connect(client, &LspClient::failed, this, [this, language](const QString &reason) {
-        m_failed.insert(language);
-        emit statusChanged(QStringLiteral("LSP %1: %2").arg(language, reason));
+    connect(client, &LspClient::failed, this, [this, label, key](const QString &reason) {
+        m_failed.insert(key);
+        emit statusChanged(QStringLiteral("LSP %1: %2").arg(label, reason));
     });
-    connect(client, &LspClient::ready, this, [this, client, language]() {
-        emit statusChanged(QStringLiteral("LSP %1: работает").arg(language));
-        flushPendingDocuments(client, language);
+    connect(client, &LspClient::ready, this, [this, client, label, key]() {
+        emit statusChanged(QStringLiteral("LSP %1: работает").arg(label));
+        flushPendingDocuments(client, key);
     });
     connect(client, &LspClient::diagnostics, this, &LspManager::diagnostics);
     connect(client, &LspClient::pullDiagnostics, this, &LspManager::pullDiagnostics);
     connect(client, &LspClient::semanticTokens, this, &LspManager::semanticTokens);
     connect(client, &LspClient::hoverResult, this, &LspManager::hover);
     connect(client, &LspClient::definitionResult, this, &LspManager::definition);
+    connect(client, &LspClient::implementationResult, this, &LspManager::implementation);
+    connect(client, &LspClient::typeDefinitionResult, this, &LspManager::typeDefinition);
     connect(client, &LspClient::referencesResult, this, &LspManager::references);
     connect(client, &LspClient::workspaceSymbolsResult, this, &LspManager::workspaceSymbols);
     connect(client, &LspClient::documentSymbolsResult, this, &LspManager::documentSymbols);
@@ -318,8 +398,8 @@ LspClient *LspManager::ensureSession(const QString &language)
     connect(client, &LspClient::formattingResult, this, &LspManager::formatting);
     connect(client, &LspClient::codeActionsResult, this, &LspManager::codeActions);
     connect(client, &LspClient::codeActionEditResult, this, &LspManager::codeActionEdit);
-    connect(client, &LspClient::message, this, [this, language](const QString &text) {
-        emit statusChanged(QStringLiteral("LSP %1: %2").arg(language, text));
+    connect(client, &LspClient::message, this, [this, label](const QString &text) {
+        emit statusChanged(QStringLiteral("LSP %1: %2").arg(label, text));
     });
 
     // Каталог сборки qmlls сам не ищет: если он нужен для разбора собственных
@@ -342,26 +422,30 @@ LspClient *LspManager::ensureSession(const QString &language)
                 doc.isObject() ? QJsonValue(doc.object()) : QJsonValue(doc.array());
         else
             qInfo("[WARN] LSP %s: initializationOptions — не JSON, пропущены",
-                  qUtf8Printable(language));
+                  qUtf8Printable(label));
     }
-    if (!client->start(config, root)) {
-        m_failed.insert(language);
+    if (!client->start(config, serverRoot)) {
+        m_failed.insert(key);
         client->deleteLater();
         return nullptr;
     }
-    m_sessions.insert(language, client);
-    emit statusChanged(QStringLiteral("LSP %1: запускается").arg(language));
+    m_sessions.insert(key, Session{language, serverRoot, client});
+    // Каталог второго сервера запоминаем: следующий файл вне проекта пойдёт
+    // тому же серверу, а не поднимет ещё один (см. m_foreignRoot).
+    if (!root.isEmpty())
+        m_foreignRoot.insert(language, root);
+    emit statusChanged(QStringLiteral("LSP %1: запускается").arg(label));
     // Локальный typescript-language-server без пакета typescript поднимается,
     // но на первый же запрос отвечает «Cannot find module 'typescript'»:
     // сказать об этом сейчас дешевле, чем искать причину по пустым подсказкам.
-    if (!lspTypeScriptInstalled(root)
-        && program.startsWith(QDir(root).filePath(QStringLiteral("node_modules")))) {
+    if (!lspTypeScriptInstalled(serverRoot) &&
+        program.startsWith(QDir(serverRoot).filePath(QStringLiteral("node_modules")))) {
         // Говорим именно про tsserver.js: пакет typescript может быть и без
         // него — так приходит TypeScript 7, где файла нет вовсе.
         qInfo("[WARN] LSP %s: рядом нет node_modules/typescript/lib/tsserver.js",
-              qUtf8Printable(language));
+              qUtf8Printable(label));
         emit statusChanged(QStringLiteral("LSP %1: нет typescript/lib/tsserver.js (%2)")
-                               .arg(language, lspInstallHint(config.languageId)));
+                               .arg(label, lspInstallHint(config.languageId)));
     }
     return client;
 }
@@ -373,13 +457,17 @@ void LspManager::openDocument(const QString &path, const QString &text)
     const QString language = languageForPath(path);
     if (language.isEmpty())
         return;
+    // Корень сервера: пустой — сервер языка (корень проекта), иначе — второй
+    // сервер для файла вне проекта (см. rootForPath). Ключ сессии считается тем
+    // же способом, что и при запуске: иначе закрытие искало бы не того клиента.
+    const QString root = rootForPath(path, language);
     m_openText.insert(path, text);
-    m_openLanguage.insert(path, language);
+    m_openSession.insert(path, sessionKey(language, root));
     // Документ открывается заново целиком: накопленные правки уже в тексте.
     m_pendingChanges.remove(path);
     m_fullUpdates.remove(path);
 
-    LspClient *client = ensureSession(language);
+    LspClient *client = ensureSession(language, root);
     if (!client)
         return;
     if (!client->isReady()) {
@@ -420,7 +508,7 @@ void LspManager::closeDocument(const QString &path)
 {
     if (!m_openText.contains(path))
         return;
-    const QString language = m_openLanguage.take(path);
+    const QString key = m_openSession.take(path);
     m_openText.remove(path);
     m_pendingChanges.remove(path);
     m_fullUpdates.remove(path);
@@ -428,14 +516,17 @@ void LspManager::closeDocument(const QString &path)
         timer->stop();
         timer->deleteLater();
     }
-    if (LspClient *client = m_sessions.value(language))
-        client->closeDocument(path);
+    // Сессия могла так и не подняться (сервера нет) — тогда закрывать нечего.
+    const auto session = m_sessions.constFind(key);
+    if (session != m_sessions.constEnd() && session->client)
+        session->client->closeDocument(path);
 }
 
 void LspManager::saveDocument(const QString &path)
 {
-    if (LspClient *client = m_sessions.value(m_openLanguage.value(path)))
-        client->saveDocument(path);
+    const auto session = m_sessions.constFind(m_openSession.value(path));
+    if (session != m_sessions.constEnd() && session->client)
+        session->client->saveDocument(path);
 }
 
 void LspManager::notifyFilesChanged(const QStringList &paths)
@@ -456,9 +547,10 @@ void LspManager::notifyFilesChanged(const QStringList &paths)
                 continue;
             const QString text = QString::fromUtf8(file.readAll());
             file.close();
-            LspClient *client = m_sessions.value(m_openLanguage.value(path));
-            if (!client || !client->isReady())
+            const auto session = m_sessions.constFind(m_openSession.value(path));
+            if (session == m_sessions.constEnd() || !session->client || !session->client->isReady())
                 continue; // сервер поднимется — didOpen возьмёт текст с диска
+            LspClient *client = session->client;
             // Всё, что ещё не ушло серверу, перекрыто перечитанным файлом:
             // правки считались от старого текста, применялись бы к новому.
             m_pendingChanges.remove(path);
@@ -484,9 +576,9 @@ void LspManager::notifyFilesChanged(const QStringList &paths)
     // Событие уходит всем живым серверам, а не только «своему»: правка
     // заголовка касается и того языка, что держит .cpp рядом с ним, а гадать
     // о зависимостях — работа сервера, не наша.
-    for (LspClient *client : std::as_const(m_sessions)) {
-        if (client && client->isReady())
-            client->notifyFilesChanged(watched);
+    for (const Session &session : std::as_const(m_sessions)) {
+        if (session.client && session.client->isReady())
+            session.client->notifyFilesChanged(watched);
     }
     qInfo("[INFO] LSP watched changed files=%d", int(watched.size()));
 }
@@ -499,8 +591,9 @@ bool LspManager::prepareDocument(const QString &path)
     if (language.isEmpty())
         return false;
     // ensureSession и запускает сервер, и говорит «его нет» — один ответ на
-    // оба вопроса, поэтому проверка тут одна.
-    if (!ensureSession(language))
+    // оба вопроса, поэтому проверка тут одна. Сервер — того корня, к которому
+    // относится файл: для файла вне проекта это второй сервер (rootForPath).
+    if (!ensureSession(language, rootForPath(path, language)))
         return false;
     if (m_openText.contains(path))
         return true;
@@ -551,8 +644,9 @@ bool LspManager::prepareWorkspaceSymbols()
 {
     // Поиск по имени не привязан к файлу: годится любой живой сервер проекта,
     // который объявил workspaceSymbolProvider.
-    for (LspClient *client : std::as_const(m_sessions)) {
-        if (client && client->isReady() && client->supportsWorkspaceSymbols())
+    for (const Session &session : std::as_const(m_sessions)) {
+        if (session.client && session.client->isReady() &&
+            session.client->supportsWorkspaceSymbols())
             return true;
     }
     // Ни один ещё не поднят: поднимаем сервер первого файла проекта. Он
@@ -567,10 +661,11 @@ bool LspManager::prepareWorkspaceSymbols()
 
 void LspManager::requestWorkspaceSymbols(const QString &query)
 {
-    for (LspClient *client : std::as_const(m_sessions)) {
-        if (!client || !client->isReady() || !client->supportsWorkspaceSymbols())
+    for (const Session &session : std::as_const(m_sessions)) {
+        if (!session.client || !session.client->isReady() ||
+            !session.client->supportsWorkspaceSymbols())
             continue;
-        client->requestWorkspaceSymbols(query);
+        session.client->requestWorkspaceSymbols(query);
         return;
     }
 }
@@ -619,12 +714,15 @@ QString LspManager::serverState(const QString &path) const
     const QString language = languageForPath(path);
     if (language.isEmpty())
         return QStringLiteral("none");
-    const LspClient *client = m_sessions.value(language);
-    if (client && client->isReady())
+    // Ключ — той сессии, которая обслуживает именно этот файл: у файла вне
+    // проекта это второй сервер, и готовность у него своя.
+    const QString key = sessionKey(language, rootForPath(path, language));
+    const auto session = m_sessions.constFind(key);
+    if (session != m_sessions.constEnd() && session->client && session->client->isReady())
         return QStringLiteral("ready");
     // Живой или ещё не отмеченный как упавший — «поднимается»: prepareDocument
     // как раз его и запустил, а отказ «сервера нет» сейчас был бы ложью.
-    if (!m_failed.contains(language))
+    if (!m_failed.contains(key))
         return QStringLiteral("starting");
     return QStringLiteral("none");
 }
@@ -637,10 +735,11 @@ bool LspManager::supportsPullDiagnostics(const QString &path)
 
 LspClient *LspManager::sessionForPath(const QString &path)
 {
-    LspClient *client = m_sessions.value(m_openLanguage.value(path));
-    if (!client || !client->isReady())
+    // Сессия — та, что открыла документ: у файла вне проекта это второй сервер.
+    const auto session = m_sessions.constFind(m_openSession.value(path));
+    if (session == m_sessions.constEnd() || !session->client || !session->client->isReady())
         return nullptr;
-    return client;
+    return session->client;
 }
 
 void LspManager::requestHover(const QString &path, int line, int character)
@@ -661,6 +760,36 @@ void LspManager::requestDefinition(const QString &path, int line, int character)
         client->requestDefinition(path, line, character);
 }
 
+void LspManager::requestImplementation(const QString &path, int line, int character)
+{
+    // Требования те же, что у определения: неоткрытый документ — запрос в
+    // пустоту, а «реализации нет» было бы ложью.
+    if (!m_openText.contains(path))
+        return;
+    if (LspClient *client = sessionForPath(path))
+        client->requestImplementation(path, line, character);
+}
+
+void LspManager::requestTypeDefinition(const QString &path, int line, int character)
+{
+    if (!m_openText.contains(path))
+        return;
+    if (LspClient *client = sessionForPath(path))
+        client->requestTypeDefinition(path, line, character);
+}
+
+bool LspManager::supportsImplementation(const QString &path)
+{
+    LspClient *client = sessionForPath(path);
+    return client && client->supportsImplementation();
+}
+
+bool LspManager::supportsTypeDefinition(const QString &path)
+{
+    LspClient *client = sessionForPath(path);
+    return client && client->supportsTypeDefinition();
+}
+
 void LspManager::requestReferences(const QString &path, int line, int character)
 {
     // Если сервер не знает документа, запрос молча уйдёт в пустоту: агент
@@ -671,8 +800,7 @@ void LspManager::requestReferences(const QString &path, int line, int character)
         client->requestReferences(path, line, character);
 }
 
-void LspManager::requestCallHierarchy(const QString &path, int line, int character,
-                                      bool outgoing)
+void LspManager::requestCallHierarchy(const QString &path, int line, int character, bool outgoing)
 {
     // Требование то же, что у references: неоткрытый документ — запрос в
     // пустоту, а «никто не зовёт» было бы ложью.
@@ -723,8 +851,7 @@ void LspManager::requestPrepareRename(const QString &path, int line, int charact
         client->requestPrepareRename(path, line, character);
 }
 
-void LspManager::requestRename(const QString &path, int line, int character,
-                               const QString &newName)
+void LspManager::requestRename(const QString &path, int line, int character, const QString &newName)
 {
     if (!m_openText.contains(path) || newName.isEmpty())
         return;
@@ -829,54 +956,73 @@ void LspManager::scheduleUpdate(const QString &path)
         timer = new QTimer(this);
         timer->setSingleShot(true);
         timer->setInterval(kUpdateDelayMs);
-        connect(timer, &QTimer::timeout, this, [this, path]() {
-            LspClient *client = m_sessions.value(m_openLanguage.value(path));
-            if (!client || !client->isReady()) {
-                // Сервер не готов (ещё поднимается или упал): правки не теряем,
-                // а вливаем в текст, который менеджер отдаст didOpen-ом. Без
-                // этого сервер разошёлся бы с редактором до правки следующего
-                // символа. Так же поступает restartLanguage (foldPendingChanges).
-                foldPendingChanges(path);
-                return;
-            }
-            const QVector<LspClient::TextChange> changes = m_pendingChanges.take(path);
-            if (m_fullUpdates.contains(path)) {
-                // Замена пришла целиком: правки после неё применяем к её тексту
-                // и отдаём серверу итог — порядок тот же, что в редакторе.
-                const QString text = applyChanges(m_fullUpdates.take(path), changes);
-                m_openText.insert(path, text);
-                client->changeDocument(path, text);
-            } else {
-                if (changes.isEmpty())
-                    return;
-                client->changeDocument(path, changes);
-                m_openText.insert(path, applyChanges(m_openText.value(path), changes));
-            }
-            // Токены приходят отдельным запросом: сервер пересчитывает их сам
-            // после didChange, а клиент забирает результат — дельтой, если
-            // сервер её умеет (тогда пересчитаны только изменившиеся строки).
-            client->requestSemanticTokens(path);
-            // Диагностика — тем же порядком: правка ушла, теперь можно спросить,
-            // что с ней не так, не надеясь на push.
-            client->requestDiagnostics(path);
-        });
+        connect(timer, &QTimer::timeout, this, [this, path]() { sendPendingChanges(path); });
         m_updateTimers.insert(path, timer);
     }
     timer->start();
 }
 
-void LspManager::flushPendingDocuments(LspClient *client, const QString &language)
+void LspManager::sendPendingChanges(const QString &path)
+{
+    const auto session = m_sessions.constFind(m_openSession.value(path));
+    LspClient *client = session == m_sessions.constEnd() ? nullptr : session->client;
+    if (!client || !client->isReady()) {
+        // Сервер не готов (ещё поднимается или упал): правки не теряем,
+        // а вливаем в текст, который менеджер отдаст didOpen-ом. Без
+        // этого сервер разошёлся бы с редактором до правки следующего
+        // символа. Так же поступает restartLanguage (foldPendingChanges).
+        foldPendingChanges(path);
+        return;
+    }
+    const QVector<LspClient::TextChange> changes = m_pendingChanges.take(path);
+    if (m_fullUpdates.contains(path)) {
+        // Замена пришла целиком: правки после неё применяем к её тексту
+        // и отдаём серверу итог — порядок тот же, что в редакторе.
+        const QString text = applyChanges(m_fullUpdates.take(path), changes);
+        m_openText.insert(path, text);
+        client->changeDocument(path, text);
+    } else {
+        if (changes.isEmpty())
+            return;
+        client->changeDocument(path, changes);
+        m_openText.insert(path, applyChanges(m_openText.value(path), changes));
+    }
+    // Токены приходят отдельным запросом: сервер пересчитывает их сам
+    // после didChange, а клиент забирает результат — дельтой, если
+    // сервер её умеет (тогда пересчитаны только изменившиеся строки).
+    client->requestSemanticTokens(path);
+    // Диагностика — тем же порядком: правка ушла, теперь можно спросить,
+    // что с ней не так, не надеясь на push.
+    client->requestDiagnostics(path);
+}
+
+void LspManager::flushPendingChanges(const QString &path)
+{
+    // Пауза больше не нужна: тот, кто спросил, считает координаты по тексту
+    // документа — форматирование перед записью (см. ApplicationController).
+    if (QTimer *timer = m_updateTimers.value(path))
+        timer->stop();
+    sendPendingChanges(path);
+}
+
+void LspManager::flushPendingDocuments(LspClient *client, const QString &key)
 {
     if (!client)
         return;
     // Документы, открытые до готовности сервера: didOpen ушёл бы в пустоту,
     // поэтому их открывает именно этот проход.
-    for (auto it = m_openLanguage.constBegin(); it != m_openLanguage.constEnd(); ++it) {
-        if (it.value() != language)
+    for (auto it = m_openSession.constBegin(); it != m_openSession.constEnd(); ++it) {
+        // Документ открывает та сессия, к которой он приписан: файлы вне
+        // проекта — второй сервер того же языка, и его didOpen — только его.
+        if (it.value() != key)
             continue;
+        // Правки, ещё не ушедшие серверу (пауза набора не успела выждать, а
+        // сервер уже готов), вливаем в текст ДО didOpen: иначе сервер получил бы
+        // текст на момент открытия, а следующий didChange считался бы по
+        // другому — и координаты в его ответах разошлись бы с редактором.
+        foldPendingChanges(it.key());
         client->openDocument(it.key(), m_openText.value(it.key()));
-        // Документ ушёл серверу целиком — накопленные правки в нём уже есть:
-        // неготовый клиент вливает их в m_openText (см. scheduleUpdate).
+        // Документ ушёл серверу целиком — накопленные правки в нём уже есть.
         m_pendingChanges.remove(it.key());
         m_fullUpdates.remove(it.key());
         client->requestSemanticTokens(it.key());
@@ -889,16 +1035,17 @@ void LspManager::stopAll()
     for (QTimer *timer : std::as_const(m_updateTimers))
         timer->deleteLater();
     m_updateTimers.clear();
-    for (LspClient *client : std::as_const(m_sessions)) {
-        if (!client)
+    for (const Session &session : std::as_const(m_sessions)) {
+        if (!session.client)
             continue;
-        client->stop();
-        client->deleteLater();
+        session.client->stop();
+        session.client->deleteLater();
     }
     m_sessions.clear();
     m_failed.clear();
     m_openText.clear();
-    m_openLanguage.clear();
+    m_openSession.clear();
+    m_foreignRoot.clear();
     m_pendingChanges.clear();
     m_fullUpdates.clear();
 }

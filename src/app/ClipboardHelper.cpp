@@ -530,6 +530,45 @@ QVariantMap ClipboardHelper::copyPath(const QString &path, const QString &form,
     return result;
 }
 
+QVariantMap ClipboardHelper::copyPaths(const QStringList &paths, const QString &form,
+                                       const QString &projectRoot) const
+{
+    const PathText::Form parsed = PathText::formFromName(form);
+
+    QStringList lines;
+    QString firstReason;
+    for (const QString &path : paths) {
+        const QString copied = PathText::text(path, parsed, projectRoot);
+        if (copied.isEmpty()) {
+            // Пропущенный путь — не повод терять остальные: строки, которые
+            // скопировать можно, всё равно попадают в буфер.
+            if (firstReason.isEmpty())
+                firstReason = PathText::reason(path, parsed, projectRoot);
+            continue;
+        }
+        lines.append(copied);
+    }
+
+    QVariantMap result;
+    result.insert(QStringLiteral("text"), lines.join(QLatin1Char('\n')));
+    result.insert(QStringLiteral("count"), int(lines.size()));
+    result.insert(QStringLiteral("ok"), false);
+    if (lines.isEmpty()) {
+        result.insert(QStringLiteral("reason"),
+                      firstReason.isEmpty() ? QStringLiteral("Копировать нечего: строки не выбраны")
+                                            : firstReason);
+        return result;
+    }
+    if (!setText(result.value(QStringLiteral("text")).toString())) {
+        result.insert(QStringLiteral("reason"),
+                      QStringLiteral("Буфер обмена недоступен — скопировать не удалось"));
+        return result;
+    }
+    result.insert(QStringLiteral("ok"), true);
+    result.insert(QStringLiteral("reason"), QString());
+    return result;
+}
+
 QVariantMap ClipboardHelper::validateFile(const QString &path) const
 {
     QString error;

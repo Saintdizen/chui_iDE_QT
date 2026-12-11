@@ -102,9 +102,12 @@ CHUI_DEBUG_DUMP=1 ./build/chui_ide src/main.cpp
 
 ## Настройки
 
-Ini-файлы и снимок сессии лежат в `QStandardPaths::AppConfigLocation` (Linux:
-`~/.config/Saintdizen/chui_iDE`): `ai.ini`, `lsp.ini`, `editor.ini`,
-`python.ini`, `terminal.ini`, `session.json`. Путь каждого подменяется
-переменной окружения — `CHUI_AI_INI`, `CHUI_LSP_INI`, `CHUI_EDITOR_INI`,
-`CHUI_PYTHON_INI`, `CHUI_TERMINAL_INI`, `CHUI_SESSION_JSON` (так делают тесты и
-портативный запуск).
+Ini-файлы, снимок сессии и состояние дерева проводника лежат в
+`QStandardPaths::AppConfigLocation` (Linux: `~/.config/Saintdizen/chui_iDE`):
+`ai.ini`, `lsp.ini`, `editor.ini`, `python.ini`, `terminal.ini`,
+`session.json`, `tree.json`. Путь каждого подменяется переменной окружения —
+`CHUI_AI_INI`, `CHUI_LSP_INI`, `CHUI_EDITOR_INI`, `CHUI_PYTHON_INI`,
+`CHUI_TERMINAL_INI`, `CHUI_SESSION_JSON`, `CHUI_TREE_JSON` (так делают тесты и
+портативный запуск). В `tree.json` хранится раскрытие, выбор и прокрутка
+дерева — отдельно для каждого корня проекта, поэтому открытие второго проекта
+не стирает первый.

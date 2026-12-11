@@ -6,6 +6,9 @@ add_executable(chui_tests
     ${CMAKE_SOURCE_DIR}/src/app/ClipboardHelper.cpp
     # Текст пути для копирования (путь / относительный / имя) — чистые строки.
     ${CMAKE_SOURCE_DIR}/src/app/PathText.cpp
+    # Ссылки «файл:строка» в выводе: разбор строк gcc/ruff/pytest/traceback,
+    # MSVC и стека node — без окна и без терминала.
+    ${CMAKE_SOURCE_DIR}/src/app/OutputLinks.cpp
     # Уведомления о ходе агента: правила «когда звонить» проверяются тестом,
     # показ подменяется — трей и D-Bus в тесте не нужны.
     ${CMAKE_SOURCE_DIR}/src/app/Notifier.cpp
@@ -26,6 +29,9 @@ add_executable(chui_tests
     # Снимок сессии (hot exit): формат JSON, потолки, запись и чтение файла —
     # CHUI_SESSION_JSON уводит запись во временный каталог.
     ${CMAKE_SOURCE_DIR}/src/app/SessionSnapshot.cpp
+    # Состояние дерева проводника: раскладка по проектам, потолки и чтение-запись
+    # tree.json — CHUI_TREE_JSON уводит файл во временный каталог.
+    ${CMAKE_SOURCE_DIR}/src/app/TreeState.cpp
     # «Вкладка против диска»: состояния (нет файла, одно и то же, отличия) и
     # строки диффа — сравнение и чтение диска без окна и без контроллера.
     ${CMAKE_SOURCE_DIR}/src/app/DiskDiffModel.cpp
@@ -106,6 +112,9 @@ add_executable(chui_tests
     # Выделение → диапазон для форматирования: «какие строки уйдут серверу»
     # проверяется без окна и без clangd.
     ${CMAKE_SOURCE_DIR}/src/editor/FormatRange.cpp
+    # Правки сервера в буфер: форматирование перед записью правит QTextDocument,
+    # а не файл (на диске текст старее) — проверяется без окна.
+    ${CMAKE_SOURCE_DIR}/src/editor/DocumentEdits.cpp
     ${CMAKE_SOURCE_DIR}/src/ai/PromptOptions.cpp
     # Схема инструментов и правила к ней: цена в токенах замеряется тестом.
     ${CMAKE_SOURCE_DIR}/src/ai/ToolSchema.cpp

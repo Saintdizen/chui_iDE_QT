@@ -28,6 +28,7 @@ Item {
                              indentWidth: 4,
                              trimTrailingWhitespace: false,
                              insertFinalNewline: false,
+                             formatOnSave: false,
                              autosaveSeconds: 0
                          })
 
@@ -50,6 +51,7 @@ Item {
             indentWidth: settings.indentWidth || 4,
             trimTrailingWhitespace: settings.trimTrailingWhitespace === true,
             insertFinalNewline: settings.insertFinalNewline === true,
+            formatOnSave: settings.formatOnSave === true,
             autosaveSeconds: settings.autosaveSeconds || 0
         }
         indentBox.currentIndex = page.draft.indentWidth - 1
@@ -78,6 +80,7 @@ Item {
                                                indentWidth: page.draft.indentWidth,
                                                trimTrailingWhitespace: page.draft.trimTrailingWhitespace,
                                                insertFinalNewline: page.draft.insertFinalNewline,
+                                               formatOnSave: page.draft.formatOnSave,
                                                autosaveSeconds: page.draft.autosaveSeconds
                                            })
     }
@@ -131,6 +134,7 @@ Item {
                         indentWidth: 4,
                         trimTrailingWhitespace: false,
                         insertFinalNewline: false,
+                        formatOnSave: false,
                         autosaveSeconds: 0
                     }
                     indentBox.currentIndex = 3
@@ -279,6 +283,25 @@ Item {
             Label {
                 Layout.fillWidth: true
                 text: qsTr("Перевод строки в конце файла")
+                color: Theme.textSecondary
+                font.pixelSize: Theme.fontSize
+                wrapMode: Text.WordWrap
+            }
+        }
+
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 8
+
+            Switch {
+                id: formatSwitch
+                checked: page.draft.formatOnSave
+                onToggled: page.update("formatOnSave", checked)
+            }
+
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("Форматировать при сохранении (языковым сервером)")
                 color: Theme.textSecondary
                 font.pixelSize: Theme.fontSize
                 wrapMode: Text.WordWrap

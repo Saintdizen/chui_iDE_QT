@@ -6,6 +6,8 @@
 #include <QtGui/QFont>
 #include <QtQuick/QQuickPaintedItem>
 
+#include "app/OutputLinks.h"
+
 #include "TerminalSearch.h"
 #include "TerminalSession.h"
 #include "VtScreen.h"
@@ -34,6 +36,10 @@ class TerminalItem : public QQuickPaintedItem
                    NOTIFY colorsChanged)
     // Сколько строк прокрутки уходит на одно деление колеса.
     Q_PROPERTY(int wheelStep READ wheelStep WRITE setWheelStep NOTIFY wheelStepChanged)
+    // Корень проекта: от него считаются относительные пути в ссылках
+    // «файл:строка» (у каждой вкладки свой рабочий каталог, но путь в выводе
+    // значит файл проекта).
+    Q_PROPERTY(QString projectRoot READ projectRoot WRITE setProjectRoot NOTIFY projectRootChanged)
     // Поиск по экрану и истории (scrollback): сколько совпадений и какое из них
     // текущее (с нуля, -1 — ни одного). Содержимое терминала меняется само,
     // поэтому попадания пересчитываются после вывода, а не только по запросу.
@@ -62,6 +68,9 @@ public:
     int wheelStep() const { return m_wheelStep; }
     void setWheelStep(int step);
 
+    QString projectRoot() const { return m_projectRoot; }
+    void setProjectRoot(const QString &root);
+
     Q_INVOKABLE void copySelection();
     Q_INVOKABLE void pasteClipboard();
     Q_INVOKABLE void selectAll();
@@ -86,6 +95,10 @@ signals:
     void fontChanged();
     void colorsChanged();
     void wheelStepChanged();
+    void projectRootChanged();
+    // Ctrl+клик по ссылке в выводе: путь уже абсолютный, вкладку открывает и
+    // каретку ставит панель (терминал про редактор не знает).
+    void linkActivated(const QString &path, int line, int column);
 
 protected:
     void keyPressEvent(QKeyEvent *event) override;
@@ -95,13 +108,18 @@ protected:
     void mouseMoveEvent(QMouseEvent *event) override;
     void mouseReleaseEvent(QMouseEvent *event) override;
     void mouseDoubleClickEvent(QMouseEvent *event) override;
+    // Курсор над ссылкой при зажатом Ctrl: без него не видно, что Ctrl+клик
+    // вообще что-то сделает.
+    void hoverMoveEvent(QHoverEvent *event) override;
+    void hoverLeaveEvent(QHoverEvent *event) override;
     void wheelEvent(QWheelEvent *event) override;
     void geometryChange(const QRectF &newGeometry, const QRectF &oldGeometry) override;
     void focusInEvent(QFocusEvent *event) override;
     void focusOutEvent(QFocusEvent *event) override;
 
 private:
-    struct Point {
+    struct Point
+    {
         int row = 0; // координата экрана: отрицательная — история
         int column = 0;
         bool operator==(const Point &other) const = default;
@@ -117,6 +135,9 @@ private:
     void sendKeySequence(const QByteArray &sequence);
     QByteArray keySequenceFor(QKeyEvent *event) const;
     Point pointFor(const QPointF &position) const;
+    // Ссылка в ячейке — общая половина для linkAtCell и Ctrl+клика.
+    OutputLinks::Link linkInCell(int row, int column) const;
+    QVariantMap linkMap(const OutputLinks::Link &link) const;
     bool selectionContains(int row, int column) const;
     QString selectedText() const;
     void clearSelection();
@@ -131,6 +152,7 @@ private:
     QColor m_cursorColor = QColor(0xd4, 0xd4, 0xd4);
     QColor m_selectionColor = QColor(0x26, 0x4f, 0x78);
     int m_wheelStep = 3;
+    QString m_projectRoot;
 
     qreal m_cellWidth = 8;
     qreal m_cellHeight = 16;

@@ -485,6 +485,13 @@ void CodeDocument::setContents(const QString &contents)
     emit contentsChanged();
 }
 
+void CodeDocument::retargetPath(const QString &path)
+{
+    // Ни чтения, ни записи: файл переименовали, содержимое то же. filePathChanged
+    // сам обновит наблюдение за файлом и расширение для подсветки.
+    setFilePath(path.isEmpty() ? QString() : QFileInfo(path).absoluteFilePath());
+}
+
 void CodeDocument::setFilePath(const QString &path)
 {
     if (m_filePath == path)

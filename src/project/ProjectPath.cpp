@@ -5,6 +5,51 @@
 
 namespace ProjectPath {
 
+const QStringList &noisyNames()
+{
+    static const QStringList names{QStringLiteral(".git"),       QStringLiteral("build"),
+                                   QStringLiteral(".cache"),     QStringLiteral("node_modules"),
+                                   QStringLiteral(".venv"),      QStringLiteral("__pycache__"),
+                                   QStringLiteral(".mypy_cache")};
+    return names;
+}
+
+bool isNoisyName(const QString &name)
+{
+    return noisyNames().contains(name);
+}
+
+bool isNoisy(const QString &path)
+{
+    if (path.isEmpty())
+        return false;
+    // Сравниваем компоненты, а не подстроку: «src/build» шумный, а
+    // «builder.cpp» — нет.
+    const QStringList parts = path.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+    for (const QString &part : parts) {
+        if (isNoisyName(part))
+            return true;
+    }
+    return false;
+}
+
+QString absolute(const QString &root, const QString &path)
+{
+    if (path.trimmed().isEmpty())
+        return {};
+    const QFileInfo info(path);
+    // Абсолютный путь берётся как есть: файл может быть вне проекта (свой
+    // заголовок из /usr/include, файл из ссылки в выводе сборки).
+    if (info.isAbsolute())
+        return QDir::cleanPath(info.absoluteFilePath());
+    // Относительный — от корня проекта: «src/main.cpp» в выводе сборки значит
+    // файл проекта, а не файл рядом с программой. Без корня — как раньше, от
+    // рабочего каталога процесса (в смоуках и тестах это он и есть).
+    if (root.isEmpty())
+        return QDir::cleanPath(info.absoluteFilePath());
+    return QDir::cleanPath(QDir(root).absoluteFilePath(path));
+}
+
 QString canonical(const QString &absolute)
 {
     const QString resolved = QFileInfo(absolute).canonicalFilePath();

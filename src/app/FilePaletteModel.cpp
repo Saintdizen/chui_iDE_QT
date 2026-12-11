@@ -160,7 +160,14 @@ void FilePaletteModel::rebuildFiles()
     m_rows = m_tree
                  ? m_tree->listFiles(m_needle, m_needle.isEmpty() ? kFileRowsEmpty : kFileRowsTyped)
                  : QVariantList();
-    m_note = m_rows.isEmpty() ? tr("Ничего не найдено") : QString();
+    if (m_rows.isEmpty())
+        m_note = tr("Ничего не найдено");
+    else if (m_tree && m_tree->listTruncated())
+        // Индекс путей упёрся в потолок: в проекте есть файлы, которых в
+        // палитре нет. Молчать об этом — искать «где-то там» вслепую.
+        m_note = tr("Показаны не все файлы: индекс проекта урезан");
+    else
+        m_note.clear();
 }
 
 void FilePaletteModel::rebuildLine()

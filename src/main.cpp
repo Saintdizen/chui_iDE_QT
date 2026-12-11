@@ -106,6 +106,18 @@ int main(int argc, char *argv[])
     if (qEnvironmentVariableIsSet("CHUI_DEBUG_UI") && !qEnvironmentVariableIsSet("CHUI_AI_INI"))
         qputenv("CHUI_AI_INI", "/tmp/chui_ide_debug/ai.ini");
 
+    // Смоук состояния дерева (CHUI_DEBUG_UI=tree): свой tree.json, чтобы
+    // проверка не трогала боевое раскрытие и начинала с пустого файла.
+    // Ставится до engine.load: панель зовёт restoreTreeState в
+    // Component.onCompleted.
+    if (qEnvironmentVariable("CHUI_DEBUG_UI") == QLatin1String("tree")) {
+        const QString dirPath = QStringLiteral("/tmp/chui_ide_debug/tree");
+        QDir().mkpath(dirPath);
+        const QString statePath = dirPath + QStringLiteral("/tree.json");
+        QFile::remove(statePath);
+        qputenv("CHUI_TREE_JSON", statePath.toUtf8());
+    }
+
     // Смоук снимка сессии (CHUI_DEBUG_UI=session): свой файл снимка, чтобы
     // проверка не трогала боевой и не зависела от него. Ставится до
     // engine.load: Main.qml зовёт restoreSession в Component.onCompleted.
@@ -680,6 +692,14 @@ int main(int argc, char *argv[])
     //   reveal       — «показать в дереве»: раскрылись ли родители файла —
     //                  видно по числу строк дерева, а подсказка панели —
     //                  по строке над им.
+    //   tree         — проводник: раскрытие запоминается и восстанавливается
+    //                  (видно по числу строк), а цель броска считается по
+    //                  строке под курсором;
+    //   tree-drag    — перенос и копия броском во временной папке: цель по
+    //                  строке, файлы на диске, отказ словами и «Вернуть».
+    //   links        — ссылки «файл:строка» в выводе: точка по раскладке
+    //                  текста, разбор traceback, абсолютный путь и каретка на
+    //                  строке; корень проекта у терминала — тот же.
     //   session      — снимок сессии (hot exit): свой файл, изменённая вкладка с
     //                  CRLF и BOM и чистая вкладка с диска — печатает числа
     //                  восстановления (вкладки, изменённость, каретка).
@@ -1326,6 +1346,249 @@ int main(int argc, char *argv[])
                 inspect("UI-REVEAL", {QStringLiteral("treeView"), QStringLiteral("projectNote")});
             };
 
+            // Проводник помнит раскрытие: раскрываем папки, пишем tree.json,
+            // сворачиваем всё и восстанавливаем — числами строк, а не обещанием.
+            auto runTree = [&]() {
+                QObject *view = root->findChild<QObject *>(QStringLiteral("treeView"));
+                QObject *panel = root->findChild<QObject *>(QStringLiteral("projectPanel"));
+                if (!view || !panel) {
+                    qWarning("UI-дерево или панель проводника не найдены");
+                    return;
+                }
+                // Делегаты рождаются на кадре: без отрисовки в offscreen строк в
+                // виде нет, и любые числа по ним — ноль.
+                auto rows = [&]() -> QVariant {
+                    win->grabWindow();
+                    QTest::qWait(250);
+                    return view->property("rows");
+                };
+                auto note = [&]() -> QString {
+                    QObject *label = root->findChild<QObject *>(QStringLiteral("projectNote"));
+                    return label ? label->property("text").toString()
+                                 : QStringLiteral("нет строки");
+                };
+
+                const QString projectRoot = controller.projectPath();
+                FileTreeModel *model = controller.fileTree();
+                // QFileSystemModel грузит каталог в фоне: без ожидания индекса
+                // корня в дереве нет ни одной строки и проверять нечего.
+                QElapsedTimer loading;
+                loading.start();
+                while (!model->projectIndex().isValid() && loading.elapsed() < 10000)
+                    QTest::qWait(100);
+                qInfo("UI-TREE модель: корень=%s индекс корня=%d строк в корне=%d (ждали %lld мс)",
+                      qUtf8Printable(model->rootPath()), int(model->projectIndex().isValid()),
+                      model->rowCount(model->projectIndex()), loading.elapsed());
+                controller.openPath(
+                    QDir(projectRoot).absoluteFilePath(QStringLiteral("src/ai/FileTools.cpp")));
+                QTest::qWait(300);
+                QMetaObject::invokeMethod(root, "revealActiveFile");
+                QTest::qWait(700);
+                const QVariant expandedRows = rows();
+                qInfo("UI-TREE подсказка раскрытия=%s", qUtf8Printable(note()));
+
+                // Запоминаем — и сами же читаем записанное: файл виден глазами.
+                if (!QMetaObject::invokeMethod(panel, "saveTreeStateNow"))
+                    qWarning("UI saveTreeStateNow не позвался");
+                QTest::qWait(300);
+                const QVariantMap saved = controller.treeState(projectRoot);
+                qInfo(
+                    "UI-TREE строк при раскрытии=%s записано раскрытых=%s выбрано=%s прокрутка=%s",
+                    qUtf8Printable(expandedRows.toString()),
+                    qUtf8Printable(
+                        QString::number(saved.value(QStringLiteral("expanded")).toList().size())),
+                    qUtf8Printable(saved.value(QStringLiteral("selected")).toString()),
+                    qUtf8Printable(saved.value(QStringLiteral("scrollRow")).toString()));
+                qInfo("UI-TREE раскрытые пути: %s",
+                      qUtf8Printable(saved.value(QStringLiteral("expanded"))
+                                         .toStringList()
+                                         .join(QStringLiteral(", "))));
+
+                // Свернули всё — строк стало меньше: от самого нижнего ряда к
+                // верхнему, иначе индексы раскрытых строк съезжают на ходу.
+                for (int r = view->property("rows").toInt() - 1; r >= 0; --r) {
+                    bool expanded = false;
+                    QMetaObject::invokeMethod(view, "isExpanded", Q_RETURN_ARG(bool, expanded),
+                                              Q_ARG(int, r));
+                    if (expanded)
+                        QMetaObject::invokeMethod(view, "collapse", Q_ARG(int, r));
+                }
+                QTest::qWait(400);
+                const QVariant collapsedRows = rows();
+
+                // ...и восстановили: строки вернулись. Состояние возвращаем из
+                // прочитанного: само сворачивание уже записало пустое раскрытие
+                // (таково поведение — дерево запоминается таким, какое есть).
+                controller.saveTreeState(projectRoot, saved);
+                QMetaObject::invokeMethod(panel, "restoreTreeState");
+                QTest::qWait(2000);
+                // Первый замер сразу после восстановления, а не только через
+                // секунду: видно, доезжают ли строки с задержкой.
+                const QVariant restoredRows = rows();
+                QTest::qWait(1000);
+                // Что раскрыто после восстановления — по снимку самой панели:
+                // число строк зависит ещё и от того, сколько каталогов модель
+                // успела загрузить в фоне.
+                QVariant afterRestore;
+                if (QMetaObject::invokeMethod(panel, "treeStateNow",
+                                              Q_RETURN_ARG(QVariant, afterRestore)))
+                    qInfo("UI-TREE раскрыто после восстановления: %s",
+                          qUtf8Printable(afterRestore.toMap()
+                                             .value(QStringLiteral("expanded"))
+                                             .toStringList()
+                                             .join(QStringLiteral(", "))));
+                qInfo("UI-TREE строк свёрнуто=%s после восстановления=%s (через секунду %s) "
+                      "выбрано=%s",
+                      qUtf8Printable(collapsedRows.toString()),
+                      qUtf8Printable(restoredRows.toString()), qUtf8Printable(rows().toString()),
+                      qUtf8Printable(panel->property("selectedPath").toString()));
+
+                // Цель броска: строка под курсором (у файла — его каталог), а
+                // пустое место под строками — корень проекта.
+                QVariant rowTarget;
+                QVariant emptyTarget;
+                const int belowRows = view->property("height").toInt() - 2;
+                if (!QMetaObject::invokeMethod(panel, "dropTargetAt",
+                                               Q_RETURN_ARG(QVariant, rowTarget),
+                                               Q_ARG(QVariant, QVariant(2))) ||
+                    !QMetaObject::invokeMethod(panel, "dropTargetAt",
+                                               Q_RETURN_ARG(QVariant, emptyTarget),
+                                               Q_ARG(QVariant, QVariant(belowRows))))
+                    qWarning("UI dropTargetAt не позвался");
+                qInfo("UI-TREE цель броска: строка=%s пустое место=%s",
+                      qUtf8Printable(rowTarget.toString()), qUtf8Printable(emptyTarget.toString()));
+
+                inspect("UI-TREE", {QStringLiteral("treeView"), QStringLiteral("treeDropArea")});
+            };
+
+            // Перенос и копия броском — во временной папке, чтобы смоюк не
+            // трогал файлы проекта. Настоящую мышь в offscreen не провести:
+            // QDrag без платформенного drag не начинается и до DropArea не
+            // доходит. Поэтому проверяется всё, что идёт ПОСЛЕ события:
+            // цель по строке под курсором, перенос, копия, отказ словами,
+            // «Вернуть» и подсказка — тот же код, что зовёт DropArea.
+            auto runTreeDrag = [&]() {
+                QObject *view = root->findChild<QObject *>(QStringLiteral("treeView"));
+                QObject *panel = root->findChild<QObject *>(QStringLiteral("projectPanel"));
+                if (!view || !panel) {
+                    qWarning("UI-дерево или панель проводника не найдены");
+                    return;
+                }
+
+                const QString base = QStringLiteral("/tmp/chui_ide_debug/drag-project");
+                QDir(base).removeRecursively();
+                if (!QDir().mkpath(base + QStringLiteral("/aa-target")))
+                    qWarning("UI-DRAG не удалось создать каталог проекта");
+                const auto write = [](const QString &path) {
+                    QFile file(path);
+                    if (file.open(QIODevice::WriteOnly))
+                        file.write("text\n");
+                };
+                const QString source = base + QStringLiteral("/source.txt");
+                const QString copied = base + QStringLiteral("/copy.txt");
+                const QString target = base + QStringLiteral("/aa-target");
+                write(source);
+                write(copied);
+
+                controller.setProjectPath(base);
+                FileTreeModel *model = controller.fileTree();
+                QElapsedTimer loading;
+                loading.start();
+                while (!model->projectIndex().isValid() && loading.elapsed() < 10000)
+                    QTest::qWait(100);
+                // Делегаты дерева рождаются на кадре.
+                win->grabWindow();
+                QTest::qWait(400);
+
+                const int rowHeight = qMax(1, panel->property("rowHeight").toInt());
+                // Строка по номеру: папки выше файлов, значит строка 0 — aa-target,
+                // файлы — ниже. Высота строки одна на всё дерево.
+                const auto yOfRow = [&](int row) {
+                    // Середина строки: половина высоты — дробная, а не целая.
+                    return (row + 0.5) * rowHeight - view->property("contentY").toReal();
+                };
+                const auto drop = [&](const QStringList &paths, int row, bool copy) {
+                    QVariantList list;
+                    for (const QString &path : paths)
+                        list.append(path);
+                    QVariant answer;
+                    if (!QMetaObject::invokeMethod(
+                            panel, "dropPaths", Q_RETURN_ARG(QVariant, answer),
+                            Q_ARG(QVariant, QVariant(list)), Q_ARG(QVariant, QVariant(yOfRow(row))),
+                            Q_ARG(QVariant, QVariant(copy))))
+                        qWarning("UI dropPaths не позвался");
+                    return answer.toString();
+                };
+                const auto note = [&]() {
+                    QObject *label = root->findChild<QObject *>(QStringLiteral("projectNote"));
+                    return label ? label->property("text").toString()
+                                 : QStringLiteral("нет строки");
+                };
+
+                QVariant targetOfRow;
+                if (!QMetaObject::invokeMethod(panel, "dropTargetAt",
+                                               Q_RETURN_ARG(QVariant, targetOfRow),
+                                               Q_ARG(QVariant, QVariant(yOfRow(0)))))
+                    qWarning("UI dropTargetAt не позвался");
+                qInfo("UI-DRAG строк=%d строка 0 -> цель=%s (ждали %lld мс)",
+                      view->property("rows").toInt(), qUtf8Printable(targetOfRow.toString()),
+                      loading.elapsed());
+
+                // Перенос на строку папки: файл уезжает, подсказка говорит
+                // словами, а в записи отмены лежит именно перенос.
+                const QString movedNote = drop({source}, 0, false);
+                qInfo("UI-DRAG перенос: подсказка=%s на диске в цели=%d на старом месте=%d"
+                      " запись=%s строк=%d",
+                      qUtf8Printable(movedNote),
+                      int(QFileInfo::exists(target + QStringLiteral("/source.txt"))),
+                      int(QFileInfo::exists(source)), qUtf8Printable(model->undoKind()),
+                      model->undoCount());
+                inspect("UI-DRAG", {QStringLiteral("undoRow"), QStringLiteral("undoLabel"),
+                                    QStringLiteral("projectNote")});
+
+                // «Вернуть»: обратный перенос, и второго возврата уже нет.
+                const bool back = model->undoLast();
+                QTest::qWait(200);
+                qInfo("UI-DRAG вернуть: %d файл на месте=%d в цели=%d запись=%d", int(back),
+                      int(QFileInfo::exists(source)),
+                      int(QFileInfo::exists(target + QStringLiteral("/source.txt"))),
+                      model->undoCount());
+
+                // Копия (Ctrl при броске): источник цел, копия появилась, а
+                // отменять её не обещано — записи нет.
+                const QString copyNote = drop({copied}, 0, true);
+                qInfo("UI-DRAG копия: подсказка=%s источник=%d в цели=%d запись=%d",
+                      qUtf8Printable(copyNote), int(QFileInfo::exists(copied)),
+                      int(QFileInfo::exists(target + QStringLiteral("/copy.txt"))),
+                      model->undoCount());
+
+                // Отказ словами: бросок на строку файла — это его же каталог.
+                const QString refused = drop({copied}, 1, false);
+                QTest::qWait(150);
+                qInfo("UI-DRAG отказ: возвращено=[%s] подсказка=%s", qUtf8Printable(refused),
+                      qUtf8Printable(note()));
+
+                // Та же строка отмены про удаление и сама кнопка: подпись
+                // меняется на корзину, а клик возвращает файл с диска (корзина
+                // на offscreen живёт в temp — возврат тот же, что у переноса).
+                const int trashed = model->removePaths({copied});
+                QTest::qWait(200);
+                QObject *undoRow = root->findChild<QObject *>(QStringLiteral("undoRow"));
+                QObject *undoLabel = root->findChild<QObject *>(QStringLiteral("undoLabel"));
+                QObject *undoButton = root->findChild<QObject *>(QStringLiteral("undoButton"));
+                qInfo("UI-DRAG удаление: корзина=%d запись=%s строка видима=%d подпись=%s", trashed,
+                      qUtf8Printable(model->undoKind()),
+                      undoRow ? int(undoRow->property("visible").toBool()) : -1,
+                      qUtf8Printable(undoLabel ? undoLabel->property("text").toString()
+                                               : QStringLiteral("нет подписи")));
+                if (undoButton && !QMetaObject::invokeMethod(undoButton, "clicked"))
+                    qWarning("UI кнопка «Вернуть» не нажалась");
+                QTest::qWait(250);
+                qInfo("UI-DRAG кнопка «Вернуть»: файл=%d запись=%d", int(QFileInfo::exists(copied)),
+                      model->undoCount());
+
+                QDir(base).removeRecursively();
+            };
             if (debugUi == QLatin1String("chat") || debugUi == QLatin1String("chat-edit"))
                 runChatEdit();
             if (debugUi == QLatin1String("chat") || debugUi == QLatin1String("chat-tools"))
@@ -1338,6 +1601,104 @@ int main(int argc, char *argv[])
                 runRecent();
             if (debugUi == QLatin1String("disk-diff"))
                 runDiskDiff();
+            // Ссылки «файл:строка» в выводе. Мышь в offscreen не провести,
+            // поэтому проверяется всё после доставки щелчка: точка по раскладке
+            // текста, разбор строки, абсолютный путь и переход каретки на
+            // строку — тем же сигналом, что и у мыши. Терминал здесь только
+            // проводкой: корень проекта у него тот же, что у панели.
+            auto runLinks = [&]() {
+                const QString projectRoot = controller.projectPath();
+                const QString file =
+                    QDir(projectRoot).absoluteFilePath(QStringLiteral("src/app/OutputLinks.cpp"));
+                QObject *panel = root->findChild<QObject *>(QStringLiteral("runPanel"));
+                if (!panel) {
+                    qWarning("UI-LINKS панель «Вывод» не найдена");
+                    return;
+                }
+
+                // Подставной раннер: настоящего прогона в смоуке нет, а текст
+                // должен быть ровно тем, что печатает python.
+                QQmlComponent stub(&engine);
+                stub.setData(QByteArrayLiteral("import QtQml\n"
+                                               "QtObject {\n"
+                                               "    property bool running: false\n"
+                                               "    property string summary: \"1 failed\"\n"
+                                               "    property string commandLine: \"python x.py\"\n"
+                                               "    property int exitCode: 1\n"
+                                               "    property var failures: []\n"
+                                               "    property string output: \"\"\n"
+                                               "}\n"),
+                             QUrl());
+                std::unique_ptr<QObject> runner(stub.create());
+                if (!runner) {
+                    qWarning("UI-LINKS подставной раннер не создался: %s",
+                             qUtf8Printable(stub.errorString()));
+                    return;
+                }
+                const QString text =
+                    QStringLiteral("Traceback (most recent call last):\n") +
+                    QStringLiteral("  File \"%1\", line 42, in <module>\n").arg(file) +
+                    QStringLiteral("NameError: name 'x' is not defined\n");
+                runner->setProperty("output", text);
+                panel->setProperty("runner", QVariant::fromValue(runner.get()));
+                panel->setProperty("visible", true);
+                win->grabWindow();
+                QTest::qWait(400);
+
+                const int position = int(text.indexOf(file)) + 2;
+                QVariant link;
+                if (!QMetaObject::invokeMethod(panel, "linkAtPosition",
+                                               Q_RETURN_ARG(QVariant, link),
+                                               Q_ARG(QVariant, QVariant(position))))
+                    qWarning("UI-LINKS linkAtPosition не позвался");
+                const QVariantMap map = link.toMap();
+                qInfo("UI-LINKS ссылка: путь=%s строка=%d столбец=%d подпись=%s",
+                      qUtf8Printable(map.value(QStringLiteral("path")).toString()),
+                      map.value(QStringLiteral("line")).toInt(),
+                      map.value(QStringLiteral("column")).toInt(),
+                      qUtf8Printable(map.value(QStringLiteral("label")).toString()));
+
+                // Щелчок мимо ссылки: пусто — каретка и выделение остаются тексту.
+                QVariant away;
+                QMetaObject::invokeMethod(panel, "linkAt", Q_RETURN_ARG(QVariant, away),
+                                          Q_ARG(QVariant, QVariant(2.0)),
+                                          Q_ARG(QVariant, QVariant(2.0)));
+                qInfo("UI-LINKS мимо ссылки: пусто=%d", int(away.toMap().isEmpty()));
+
+                // Тот же сигнал, что у щелчка: вкладка открывается, каретка на
+                // строке из ссылки.
+                if (!map.isEmpty()) {
+                    // Параметры сигнала объявлены типами (string, int, int) —
+                    // QVariant здесь не подойдёт: QML-функции принимают
+                    // QVariant, а объявленный сигнал — нет.
+                    const bool fired = QMetaObject::invokeMethod(
+                        panel, "linkActivated",
+                        Q_ARG(QString, map.value(QStringLiteral("path")).toString()),
+                        Q_ARG(int, map.value(QStringLiteral("line")).toInt()),
+                        Q_ARG(int, map.value(QStringLiteral("column")).toInt()));
+                    QTest::qWait(400);
+                    CodeDocument *document = controller.activeDocument();
+                    // Каретку читаем у самого редактора: у документа она
+                    // отстаёт до ближайшего движения каретки (как в смоуке
+                    // «недавние файлы»).
+                    QObject *editor = root->findChild<QObject *>(QStringLiteral("codeEditor"));
+                    qInfo("UI-LINKS открыто: сигнал=%d вкладок=%d вкладка=%s каретка=%d",
+                          int(fired), controller.tabCount(),
+                          qUtf8Printable(document ? document->filePath() : QString()),
+                          editor ? editor->property("cursorLine").toInt() : -1);
+                }
+
+                // Терминал получает тот же корень проекта, что и панель: иначе
+                // относительный путь из вывода оболочки считался бы от чужого
+                // каталога.
+                QObject *terminal = root->findChild<QObject *>(QStringLiteral("terminalItem"));
+                qInfo("UI-LINKS терминал: корень=%s",
+                      qUtf8Printable(terminal ? terminal->property("projectRoot").toString()
+                                              : QStringLiteral("нет элемента")));
+                inspect("UI-LINKS", {QStringLiteral("runOutput")});
+            };
+            if (debugUi == QLatin1String("links"))
+                runLinks();
             // Копирование пути и имени: буфер настоящий (на offscreen он живёт в памяти
             // плагина), поэтому текст можно прочитать тем же процессом и напечатать —
             // иначе видно только глазами при вставке.
@@ -1482,6 +1843,10 @@ int main(int argc, char *argv[])
                 runSession();
             if (debugUi == QLatin1String("reveal"))
                 runReveal();
+            if (debugUi == QLatin1String("tree"))
+                runTree();
+            if (debugUi == QLatin1String("tree") || debugUi == QLatin1String("tree-drag"))
+                runTreeDrag();
             if (debugUi == QLatin1String("outline"))
                 runOutline();
             if (debugUi == QLatin1String("copy"))

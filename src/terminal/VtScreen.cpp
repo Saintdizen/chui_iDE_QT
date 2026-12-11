@@ -182,6 +182,26 @@ const VtScreen::Cell &VtScreen::cellAt(int row, int column) const
     return column < line.size() ? line.at(column) : blank;
 }
 
+QString VtScreen::rowText(int row) const
+{
+    QString text;
+    text.reserve(m_columns);
+    for (int column = 0; column < m_columns; ++column) {
+        const Cell &cell = cellAt(row, column);
+        // Вторая половина широкого символа — пробел, чтобы номер символа
+        // в строке совпадал с номером колонки.
+        if (cell.wide == 2)
+            text.append(QLatin1Char(' '));
+        else if (cell.ch > 0xFFFF)
+            text.append(QChar(QChar::ReplacementCharacter));
+        else
+            text.append(QChar(char16_t(cell.ch)));
+    }
+    while (!text.isEmpty() && text.endsWith(QLatin1Char(' ')))
+        text.chop(1);
+    return text;
+}
+
 void VtScreen::scrollBy(int lines)
 {
     if (lines == 0)

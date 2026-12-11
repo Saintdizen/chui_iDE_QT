@@ -251,6 +251,10 @@ qt_add_executable(chui_ide
     # (BOM/CRLF) — формат, потолки и запись файла проверяются без окна.
     src/app/SessionSnapshot.h
     src/app/SessionSnapshot.cpp
+    # Состояние дерева проводника (раскрытие, выбор, прокрутка) — своё для
+    # каждого корня, в tree.json: формат и потолки проверяются без окна.
+    src/app/TreeState.h
+    src/app/TreeState.cpp
     # Системное уведомление о конце хода и о вопросе ask_user (см. TASKS.md).
     src/app/Notifier.h
     src/app/Notifier.cpp
@@ -258,6 +262,10 @@ qt_add_executable(chui_ide
     # дерева, из вкладки и из палитры команд — чистые строки, без окна.
     src/app/PathText.h
     src/app/PathText.cpp
+    # Ссылки «файл:строка» в выводе (панель «Вывод» и терминал): разбор
+    # строк компиляторов и инструментов — чистые строки, без окна.
+    src/app/OutputLinks.h
+    src/app/OutputLinks.cpp
     # «Глаза» без дисплея: обход сцены и проверка геометрии по objectName
     # (CHUI_DEBUG_UI: сценарии и ключи — в src/main.cpp).
     src/app/UiProbe.h
@@ -280,6 +288,10 @@ qt_add_executable(chui_ide
     # нулевой колонке строку под курсором не забирает — проверяется без окна.
     src/editor/FormatRange.h
     src/editor/FormatRange.cpp
+    # Правки сервера в буфер (formatOnSave): диапазоны LSP → смещения документа,
+    # замена с конца, один шаг отмены — проверяется без окна и без сервера.
+    src/editor/DocumentEdits.h
+    src/editor/DocumentEdits.cpp
     src/project/FileTreeModel.h
     src/project/FileTreeModel.cpp
     src/project/ProjectSearchModel.h

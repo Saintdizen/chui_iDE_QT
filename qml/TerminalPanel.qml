@@ -22,6 +22,10 @@ Island {
     property bool active: false
 
     signal closeRequested()
+    // Ctrl+клик по ссылке «файл:строка» в выводе оболочки: путь абсолютный
+    // (относительные посчитаны от корня проекта — тот же ProjectPath, что у
+    // панели «Вывод»). Открывает вкладку Main.
+    signal linkActivated(string path, int line, int column)
 
     backgroundColor: Theme.islandBg
     // Шапка сливается с телом островка, как полоса табов у редактора.
@@ -237,7 +241,7 @@ Island {
                         anchors.bottomMargin: 3
                         radius: Theme.radiusLarge
                         color: tabItem.current || tabMouse.containsMouse ? Theme.control
-                                                                       : "transparent"
+                                                                         : "transparent"
                     }
 
                     Text {
@@ -331,10 +335,16 @@ Island {
     // ── Экран ─────────────────────────────────────────────────────────
     TerminalItem {
         id: view
+        // Для смоука (CHUI_DEBUG_UI=links): экран ищется по имени.
+        objectName: "terminalItem"
         anchors.fill: parent
         anchors.margins: 6
         visible: !!tabs.current
         session: tabs.current
+        // Рабочий каталог вкладки — он же корень проекта: по нему считаются
+        // относительные пути в ссылках, как у панели «Вывод».
+        projectRoot: panel.workingDirectory
+        onLinkActivated: (path, line, column) => panel.linkActivated(path, line, column)
         fontFamily: Theme.monoFont
         pixelSize: 13
         backgroundColor: Theme.islandBg

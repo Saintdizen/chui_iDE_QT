@@ -407,6 +407,11 @@ ApplicationWindow {
                 root.ctrl.setActiveBom(!root.ctrl.activeDocument.bom);
             break;
         case "reveal": root.revealActiveFile(); break;
+            // Проводник: те же действия, что F2/Delete в дереве и в его меню.
+        case "treeNewFile": projectPanel.openNewItem("file"); break;
+        case "treeNewFolder": projectPanel.openNewItem("folder"); break;
+        case "treeRename": projectPanel.openRenameDialog(); break;
+        case "treeRemove": projectPanel.openDeleteDialog(); break;
         case "save": root.saveActive(); break;
         case "saveAs": saveDialog.open(); break;
         case "quit": root.requestQuit(); break;
@@ -423,6 +428,10 @@ ApplicationWindow {
             // Alt+F12: тот же путь, что у клавиши в редакторе — вопрос уходит из
             // редактора, а островок открывает EditorPane.
         case "peek": editorPane.requestPeek(); break;
+            // Реализация и тип: та же просьба к серверу, только про другое место
+            // символа. Переход открывает вкладку тем же сигналом, что у F12.
+        case "implementation": editorPane.requestImplementation(); break;
+        case "typeDefinition": editorPane.requestTypeDefinition(); break;
             // Вхождения слова: та же клавиша, что Ctrl+Shift+F7 в редакторе —
             // второй раз снимает подсветку.
         case "occurrences": editorPane.toggleOccurrences(); break;
@@ -1206,6 +1215,13 @@ ApplicationWindow {
             workingDirectory: root.ctrl ? root.ctrl.projectPath : ""
             active: visible
             onCloseRequested: root.terminalVisible = false
+            // Ctrl+клик по «файл:строка» в выводе оболочки: тот же переход,
+            // что у панели «Проблемы», — открыть файл и поставить каретку.
+            onLinkActivated: (path, line, column) => {
+                if (root.ctrl)
+                    root.ctrl.openPath(path)
+                editorPane.gotoPlace(line, column)
+            }
         }
 
         // Вывод запущенного: Python (файл, pytest, ruff) или node. Панель
@@ -1224,6 +1240,13 @@ ApplicationWindow {
             onFailureActivated: (path) => {
                 if (root.ctrl)
                     root.ctrl.openPath(path)
+            }
+            // Щелчок по «файл:строка» в выводе pytest/ruff/traceback: путь и
+            // номера посчитаны на C++ (OutputLinks), здесь только открытие.
+            onLinkActivated: (path, line, column) => {
+                if (root.ctrl)
+                    root.ctrl.openPath(path)
+                editorPane.gotoPlace(line, column)
             }
         }
 

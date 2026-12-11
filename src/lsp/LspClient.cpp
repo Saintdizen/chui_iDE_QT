@@ -869,6 +869,8 @@ bool LspClient::start(const ServerConfig &config, const QString &rootPath)
     m_syncKind = 1;
     m_semanticDelta = false;
     m_referencesProvider = false;
+    m_implementationProvider = false;
+    m_typeDefinitionProvider = false;
     m_workspaceSymbolProvider = false;
     m_documentSymbolProvider = false;
     m_symbolQuery.clear();
@@ -1292,6 +1294,19 @@ void LspClient::requestHover(const QString &path, int line, int character)
 void LspClient::requestDefinition(const QString &path, int line, int character)
 {
     requestAtPosition(QStringLiteral("textDocument/definition"), path, line, character);
+}
+
+// Реализация и тип идут тем же путём, что определение: параметры у всех трёх
+// методов одни и те же (документ и позиция), а разбирается ответ общим
+// takeLocationAnswer.
+void LspClient::requestImplementation(const QString &path, int line, int character)
+{
+    requestAtPosition(QStringLiteral("textDocument/implementation"), path, line, character);
+}
+
+void LspClient::requestTypeDefinition(const QString &path, int line, int character)
+{
+    requestAtPosition(QStringLiteral("textDocument/typeDefinition"), path, line, character);
 }
 
 void LspClient::requestReferences(const QString &path, int line, int character)
@@ -1896,6 +1911,10 @@ void LspClient::handleResponse(const QJsonObject &response)
         handleHoverResponse(id, resultValue);
     } else if (method == QLatin1String("textDocument/definition")) {
         handleDefinitionResponse(id, resultValue);
+    } else if (method == QLatin1String("textDocument/implementation")) {
+        handleImplementationResponse(id, resultValue);
+    } else if (method == QLatin1String("textDocument/typeDefinition")) {
+        handleTypeDefinitionResponse(id, resultValue);
     } else if (method == QLatin1String("textDocument/references")) {
         handleReferencesResponse(id, resultValue);
     } else if (method == QLatin1String("workspace/symbol")) {
@@ -1981,6 +2000,12 @@ void LspClient::handleInitializeResult(const QJsonObject &result)
     // без них запрос ушёл бы в пустоту, а молчание вернулось бы как «нет».
     m_referencesProvider =
         providerEnabled(capabilities.value(QStringLiteral("referencesProvider")));
+    // Реализация и тип: у clangd объявлены bool, у части серверов — объектом.
+    // Сервер вправе уметь одно и не уметь другого, поэтому признаки отдельные.
+    m_implementationProvider =
+        providerEnabled(capabilities.value(QStringLiteral("implementationProvider")));
+    m_typeDefinitionProvider =
+        providerEnabled(capabilities.value(QStringLiteral("typeDefinitionProvider")));
     m_workspaceSymbolProvider =
         providerEnabled(capabilities.value(QStringLiteral("workspaceSymbolProvider")));
     // Карта файла: в спеке documentSymbolProvider — bool или DocumentSymbolOptions.
@@ -2295,17 +2320,54 @@ void LspClient::handleHoverResponse(int id, const QJsonValue &result)
     emit hoverResult(path, line, character, text);
 }
 
+bool LspClient::takeLocationAnswer(int id, const QJsonValue &result, QString *path, int *line,
+                                   int *character, QVariantList *locations)
+{
+    *path = m_requestPaths.take(id);
+    const bool fresh = responseIsFresh(id, *path);
+    m_requestVersions.remove(id);
+    // Позицию помним из запроса: по ней вызывающий решает, к какому месту
+    // относится ответ (редактор мог спросить уже про другое).
+    const QVariantMap context = m_requestContexts.take(id);
+    if (path->isEmpty() || !fresh)
+        return false;
+    *line = context.value(QStringLiteral("line")).toInt();
+    *character = context.value(QStringLiteral("character")).toInt();
+    *locations = locationsFrom(result);
+    return true;
+}
+
 void LspClient::handleDefinitionResponse(int id, const QJsonValue &result)
 {
-    const QString path = m_requestPaths.take(id);
-    const bool fresh = responseIsFresh(id, path);
-    m_requestVersions.remove(id);
-    if (path.isEmpty() || !fresh)
+    QString path;
+    int line = 0;
+    int character = 0;
+    QVariantList locations;
+    if (!takeLocationAnswer(id, result, &path, &line, &character, &locations))
         return;
-    const QVariantMap context = m_requestContexts.take(id);
-    const int line = context.value(QStringLiteral("line")).toInt();
-    const int character = context.value(QStringLiteral("character")).toInt();
-    emit definitionResult(path, line, character, locationsFrom(result));
+    emit definitionResult(path, line, character, locations);
+}
+
+void LspClient::handleImplementationResponse(int id, const QJsonValue &result)
+{
+    QString path;
+    int line = 0;
+    int character = 0;
+    QVariantList locations;
+    if (!takeLocationAnswer(id, result, &path, &line, &character, &locations))
+        return;
+    emit implementationResult(path, line, character, locations);
+}
+
+void LspClient::handleTypeDefinitionResponse(int id, const QJsonValue &result)
+{
+    QString path;
+    int line = 0;
+    int character = 0;
+    QVariantList locations;
+    if (!takeLocationAnswer(id, result, &path, &line, &character, &locations))
+        return;
+    emit typeDefinitionResult(path, line, character, locations);
 }
 
 void LspClient::handleReferencesResponse(int id, const QJsonValue &result)

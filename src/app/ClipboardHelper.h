@@ -80,6 +80,12 @@ public:
     Q_INVOKABLE QVariantMap copyPath(const QString &path, const QString &form,
                                      const QString &projectRoot = QString()) const;
 
+    // То же для пачки (мультивыбор в дереве): строки по одной на путь, через
+    // перевод строки — так их принимает терминал и чат. {ok, text, reason, count}:
+    // reason — почему не скопировано ни одной (пусто при ok).
+    Q_INVOKABLE QVariantMap copyPaths(const QStringList &paths, const QString &form,
+                                      const QString &projectRoot = QString()) const;
+
 private:
     // Вложение по файлу на диске. Пустой map — файл не подходит.
     QVariantMap attachmentForFile(const QString &path, QString *error) const;

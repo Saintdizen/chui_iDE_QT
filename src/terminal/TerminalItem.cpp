@@ -3,10 +3,13 @@
 #include "TerminalSession.h"
 #include "VtScreen.h"
 
+#include <QtCore/QFileInfo>
 #include <QtCore/QMimeData>
 #include <QtGui/QClipboard>
+#include <QtGui/QCursor>
 #include <QtGui/QGuiApplication>
 #include <QtGui/QInputMethodEvent>
+#include <QtGui/QHoverEvent>
 #include <QtGui/QKeyEvent>
 #include <QtGui/QMouseEvent>
 #include <QtGui/QPainter>
@@ -55,6 +58,9 @@ TerminalItem::TerminalItem(QQuickItem *parent)
     setFlag(ItemIsFocusScope, false);
     setActiveFocusOnTab(true);
     setAcceptedMouseButtons(Qt::LeftButton | Qt::MiddleButton);
+    // Наведение нужно ради курсора над ссылкой: без HoverEvents C++-элемент
+    // про мышь знает только по нажатиям.
+    setAcceptHoverEvents(true);
     setAntialiasing(true);
     setOpaquePainting(true);
 
@@ -167,6 +173,49 @@ void TerminalItem::setWheelStep(int step)
         return;
     m_wheelStep = step;
     emit wheelStepChanged();
+}
+
+void TerminalItem::setProjectRoot(const QString &root)
+{
+    if (m_projectRoot == root)
+        return;
+    m_projectRoot = root;
+    emit projectRootChanged();
+}
+
+OutputLinks::Link TerminalItem::linkInCell(int row, int column) const
+{
+    const VtScreen *screen = m_session ? m_session->screen() : nullptr;
+    if (!screen || column < 0)
+        return {};
+    // Разбор строки целиком, а не байта под курсором: ссылка ищется по
+    // кликабельной части («путь:12:5»), а она может быть длиннее видимого пути.
+    const QVector<OutputLinks::Link> links = OutputLinks::inLine(screen->rowText(row));
+    for (const OutputLinks::Link &link : links) {
+        if (column >= link.start && column < link.start + link.length)
+            return link;
+    }
+    return {};
+}
+
+QVariantMap TerminalItem::linkMap(const OutputLinks::Link &link) const
+{
+    if (!link.isValid())
+        return {};
+    const QString absolute = OutputLinks::absolute(link, m_projectRoot);
+    if (absolute.isEmpty())
+        return {};
+    QString label = QFileInfo(absolute).fileName();
+    if (link.line > 0)
+        label += QStringLiteral(":%1").arg(link.line);
+    if (link.column > 0)
+        label += QStringLiteral(":%1").arg(link.column);
+    QVariantMap map;
+    map.insert(QStringLiteral("path"), absolute);
+    map.insert(QStringLiteral("line"), link.line);
+    map.insert(QStringLiteral("column"), link.column);
+    map.insert(QStringLiteral("label"), label);
+    return map;
 }
 
 void TerminalItem::applyFont()
@@ -819,12 +868,47 @@ void TerminalItem::mousePressEvent(QMouseEvent *event)
         QQuickItem::mousePressEvent(event);
         return;
     }
+    // Ctrl+клик по ссылке — открыть файл: как в обычном терминале, без Ctrl
+    // клик ставит каретку выделения, а не открывает вкладку.
+    if (event->modifiers().testFlag(Qt::ControlModifier)) {
+        const Point point = pointFor(event->position());
+        const QVariantMap link = linkMap(linkInCell(point.row, point.column));
+        if (!link.isEmpty()) {
+            emit linkActivated(link.value(QStringLiteral("path")).toString(),
+                               link.value(QStringLiteral("line")).toInt(),
+                               link.value(QStringLiteral("column")).toInt());
+            event->accept();
+            return;
+        }
+    }
     m_anchor = pointFor(event->position());
     m_cursorPoint = m_anchor;
     m_selecting = true;
     m_hasSelection = false;
     update();
     event->accept();
+}
+
+void TerminalItem::hoverMoveEvent(QHoverEvent *event)
+{
+    // Ссылку подсвечиваем только с зажатым Ctrl: без него щелчок по строке —
+    // выделение, и «рука» обманывала бы.
+    if (m_session && event->modifiers().testFlag(Qt::ControlModifier)) {
+        const Point point = pointFor(event->position());
+        if (!linkMap(linkInCell(point.row, point.column)).isEmpty()) {
+            setCursor(QCursor(Qt::PointingHandCursor));
+            QQuickItem::hoverMoveEvent(event);
+            return;
+        }
+    }
+    unsetCursor();
+    QQuickItem::hoverMoveEvent(event);
+}
+
+void TerminalItem::hoverLeaveEvent(QHoverEvent *event)
+{
+    unsetCursor();
+    QQuickItem::hoverLeaveEvent(event);
 }
 
 void TerminalItem::mouseMoveEvent(QMouseEvent *event)

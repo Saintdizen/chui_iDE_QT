@@ -93,6 +93,14 @@ public:
     // для языка не поднят, ответа не будет вовсе.
     void requestHover(const QString &path, int line, int character);
     void requestDefinition(const QString &path, int line, int character);
+    // Куда ведёт реализация символа (Ctrl+F12) и его тип (Ctrl+Alt+F12).
+    // Требования те же, что у определения (открытый документ и живой сервер),
+    // ответы — сигналами implementation() и typeDefinition(). Отдельные
+    // признаки — ниже: сервер вправе уметь определение и не уметь реализацию.
+    void requestImplementation(const QString &path, int line, int character);
+    void requestTypeDefinition(const QString &path, int line, int character);
+    bool supportsImplementation(const QString &path);
+    bool supportsTypeDefinition(const QString &path);
     // «Кто это использует». Документ должен быть открыт у сервера (см.
     // prepareDocument): иначе запрос молча уйдёт в пустоту. Ответ — сигналом
     // references(); места могут быть в файлах, которых сервер не открывал.
@@ -112,8 +120,7 @@ public:
     // «Кто это зовёт» и «кого зовёт»: prepareCallHierarchy + incomingCalls или
     // outgoingCalls двумя ответами сервера. Документ должен быть открыт (см.
     // prepareDocument). Ответ — сигналом callHierarchy() с полем direction.
-    void requestCallHierarchy(const QString &path, int line, int character,
-                              bool outgoing = false);
+    void requestCallHierarchy(const QString &path, int line, int character, bool outgoing = false);
     // Автодополнение для того же места. Ответ — сигналом completion().
     void requestCompletion(const QString &path, int line, int character);
     // Подсказка параметров у каретки. Спрашивают только при объявленном
@@ -132,8 +139,8 @@ public:
     bool supportsRename(const QString &path);
     // Форматирование диапазона: нужно агенту после своей же правки — выровнять
     // тронутое, а не весь файл. Ответ — сигналом rangeFormatting().
-    void requestRangeFormatting(const QString &path, int startLine, int startCharacter,
-                                int endLine, int endCharacter);
+    void requestRangeFormatting(const QString &path, int startLine, int startCharacter, int endLine,
+                                int endCharacter);
     bool supportsRangeFormatting(const QString &path);
     // Форматирование всего файла средствами сервера
     // (documentFormattingProvider). Нужно команде «Форматировать файл» для
@@ -149,6 +156,12 @@ public:
                             const QVariantList &diagnostics = {});
     void requestApplyCodeAction(const QString &path, int line, int character, int index);
     bool supportsCodeActions(const QString &path);
+
+    // Отправить серверу накопленные правки прямо сейчас, не дожидаясь паузы
+    // набора: нужно тому, кто сразу за этим спросит про координаты в документе
+    // (форматирование перед сохранением), — иначе ответ считался бы по
+    // старому тексту, и правки легли бы не туда.
+    void flushPendingChanges(const QString &path);
 
     void stopAll();
 
@@ -183,6 +196,12 @@ signals:
     // Цели перехода: {path, line, character, endLine, endCharacter} —
     // может быть несколько; конец диапазона есть не у всех серверов.
     void definition(const QString &path, int line, int character, const QVariantList &locations);
+    // Реализация и тип символа: места того же вида, что у definition.
+    // Пустой список — сервер ответил «такого нет», а не промолчал.
+    void implementation(const QString &path, int line, int character,
+                        const QVariantList &locations);
+    void typeDefinition(const QString &path, int line, int character,
+                        const QVariantList &locations);
     // Ссылки: {path, line, character, endLine, endCharacter}. Пустой список —
     // сервер ответил «нигде не используется», а не промолчал.
     void references(const QString &path, int line, int character, const QVariantList &locations);
@@ -247,9 +266,35 @@ private:
     // Переопределение из окружения: CHUI_LSP_<ЯЗЫК> = «программа аргументы».
     static QStringList programOverride(const QString &language);
 
-    LspClient *ensureSession(const QString &language);
-    void flushPendingDocuments(LspClient *client, const QString &language);
+    // Сессия сервера: язык, корень и клиент. Обычно она одна на язык и корень
+    // у неё — проекта; файл вне проекта обслуживает вторая сессия того же языка
+    // (её корень — каталог чужого файла).
+    struct Session
+    {
+        QString language;
+        QString root;
+        LspClient *client = nullptr;
+    };
+
+    // Корень сервера для файла. Пусто — «как у языка»: корень проекта или свой
+    // из lsp.ini. Иначе — каталог чужого файла: файл вне корня проекта разбирает
+    // второй сервер, потому что индекс проекта про него ничего не знает.
+    QString rootForPath(const QString &path, const QString &language) const;
+    // Ключ сессии по корню: пустой корень — просто язык, иначе «язык@корень».
+    // Один на всех, чтобы ключ, собранный при открытии документа, совпал с тем,
+    // под которым сервер запускали.
+    static QString sessionKey(const QString &language, const QString &root);
+    // Ключ принадлежит языку: «cpp» и «cpp@/tmp/x» — оба про cpp.
+    static bool keyHasLanguage(const QString &key, const QString &language);
+    // Есть ли у языка хоть что-то живое: сессия, открытый документ или память
+    // о том, что сервер не поднялся.
+    bool hasLanguage(const QString &language) const;
+    LspClient *ensureSession(const QString &language, const QString &root = QString());
+    void flushPendingDocuments(LspClient *client, const QString &key);
     void scheduleUpdate(const QString &path);
+    // Общий проход для таймера паузы и flushPendingChanges: работа одна, а две
+    // копии разошлись бы тем, что забыли повторить.
+    void sendPendingChanges(const QString &path);
     // Клиент, который уже открыл этот документ: по нему и спрашиваем.
     LspClient *sessionForPath(const QString &path);
     // Первый файл проекта с известным языком: по нему поднимается сервер,
@@ -259,11 +304,16 @@ private:
 
     QString m_root;
     LspSettings m_settings;
-    QHash<QString, LspClient *> m_sessions;      // languageId → клиент
-    QSet<QString> m_failed;                      // язык, сервер которого не поднялся
-    QHash<QString, QString> m_openText;          // путь → текст, который знает сервер
-    QHash<QString, QString> m_openLanguage;      // путь → язык
-    QHash<QString, QTimer *> m_updateTimers;     // путь → пауза перед didChange
+    QHash<QString, Session> m_sessions; // ключ сессии → клиент и его корень
+    QSet<QString> m_failed; // ключ сессии, сервер которой не поднялся
+    QHash<QString, QString> m_openText; // путь → текст, который знает сервер
+    QHash<QString, QString> m_openSession; // путь → ключ сессии
+    // Язык → каталог вне проекта, где уже поднят второй сервер этого языка.
+    // Корень у него один на язык: файл из другого каталога сервер всё равно
+    // разберёт по полному пути из didOpen, а сервер на каждый каталог — это
+    // десяток clangd из-за нескольких открытых файлов из /tmp.
+    QHash<QString, QString> m_foreignRoot;
+    QHash<QString, QTimer *> m_updateTimers; // путь → пауза перед didChange
     // Правки, накопившиеся за паузу: уйдут одним didChange в том же порядке.
     QHash<QString, QVector<LspClient::TextChange>> m_pendingChanges;
     // Полная замена, ждущая паузы: путь → текст после неё. Она отменяет

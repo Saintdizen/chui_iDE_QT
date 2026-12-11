@@ -261,6 +261,21 @@ CodeEditorItem {
             controller.requestDefinition(position)
     }
 
+    // Ctrl+F12 и Ctrl+Alt+F12 — реализация и тип символа (VS Code, JetBrains):
+    // вопрос тот же, что у определения, а место в ответе другое. У заглушки
+    // контроллера в тестах таких вызовов может и не быть — тогда молчим.
+    function requestImplementationAt(position) {
+        if (controller && position >= 0
+                && typeof controller.requestImplementation === "function")
+            controller.requestImplementation(position)
+    }
+
+    function requestTypeDefinitionAt(position) {
+        if (controller && position >= 0
+                && typeof controller.requestTypeDefinition === "function")
+            controller.requestTypeDefinition(position)
+    }
+
     // Alt+F12 — определение в просмотре: тот же вопрос к серверу, но ответ
     // ложится в островок (EditorPane), а не открывает вкладку. false — спрашивать
     // некого: у заглушки контроллера в тестах такого вызова может и не быть.
@@ -1416,6 +1431,20 @@ CodeEditorItem {
                 // по тексту, поэтому работает и без языкового сервера.
                 if (event.key === Qt.Key_M && (event.modifiers & Qt.ControlModifier)) {
                     root.jumpToBracket()
+                    event.accepted = true
+                    return
+                }
+                // Ctrl+Alt+F12 — куда ведёт тип символа, Ctrl+F12 — его
+                // реализация (VS Code). Стоят выше Shift+F12 и обычного F12:
+                // те ветки забрали бы сочетание себе.
+                if (event.key === Qt.Key_F12 && (event.modifiers & Qt.ControlModifier)
+                        && (event.modifiers & Qt.AltModifier)) {
+                    root.requestTypeDefinitionAt(view.cursorPosition)
+                    event.accepted = true
+                    return
+                }
+                if (event.key === Qt.Key_F12 && (event.modifiers & Qt.ControlModifier)) {
+                    root.requestImplementationAt(view.cursorPosition)
                     event.accepted = true
                     return
                 }

@@ -18,6 +18,8 @@
 #include <QSet>
 #include <QUrl>
 #include <QLocale>
+#include <QStandardPaths>
+#include <QDateTime>
 
 namespace {
 // Сколько записей максимум просматривает рекурсивный поиск при фильтрации.
@@ -30,6 +32,117 @@ constexpr int kFilterMaxDepth = 8;
 // в один `git status`. git пишет index одним переименованием, так что дольше
 // этой паузы ждать нечего.
 constexpr int kGitWatchDelay = 150;
+
+// Корзина, когда системной нет: свой каталог в temp. Без неё удаление либо
+// безвозвратно, либо не работает вовсе, а кнопка «Вернуть» обещана.
+QString moveToLocalTrash(const QString &path)
+{
+    const QString dir = QDir(QStandardPaths::writableLocation(QStandardPaths::TempLocation))
+                            .filePath(QStringLiteral("chui-ide-trash"));
+    if (!QDir().mkpath(dir))
+        return {};
+    const QString target = QDir(dir).filePath(QString::number(QDateTime::currentMSecsSinceEpoch()) +
+                                              QLatin1Char('-') + QFileInfo(path).fileName());
+    if (!QFile::rename(path, target))
+        return {};
+    return target;
+}
+
+// Копия файла или каталога целиком. Нужна и самой команде «копировать», и
+// переезду между файловыми системами, где QFile::rename не работает (EXDEV).
+// Симлинк остаётся симлинком: копия, разыменованная в дерево, утащила бы
+// чужое содержимое (и могла бы уйти в бесконечность по кольцу ссылок).
+bool copyPathRecursively(const QString &from, const QString &to)
+{
+    const QFileInfo info(from);
+    if (info.isSymLink())
+        return QFile::link(info.symLinkTarget(), to);
+    if (!info.isDir()) {
+        if (!QFile::copy(from, to))
+            return false;
+        // Права за собой: копия скрипта без +x — уже не скрипт.
+        QFile::setPermissions(to, info.permissions());
+        return true;
+    }
+    if (!QDir().mkpath(to))
+        return false;
+    const QFileInfoList entries = QDir(from).entryInfoList(QDir::AllEntries | QDir::NoDotAndDotDot |
+                                                           QDir::Hidden | QDir::System);
+    for (const QFileInfo &entry : entries) {
+        if (!copyPathRecursively(entry.absoluteFilePath(), QDir(to).filePath(entry.fileName())))
+            return false;
+    }
+    return true;
+}
+
+// Своё же созданное убираем без корзины: это откат копии, а не удаление
+// файла человека — возвращать его в корзину нечего.
+bool removePathHard(const QString &path)
+{
+    const QFileInfo info(path);
+    if (info.isDir() && !info.isSymLink())
+        return QDir(path).removeRecursively();
+    return QFile::remove(path);
+}
+
+// Один перенос: rename, а на разных файловых системах — копия и удаление
+// источника. Копия, не убравшая источник, переносом не считается: иначе
+// «переехало» значило бы «теперь их два».
+bool movePathAcross(const QString &from, const QString &to)
+{
+    if (QFile::rename(from, to))
+        return true;
+    if (!copyPathRecursively(from, to))
+        return false;
+    if (removePathHard(from))
+        return true;
+    removePathHard(to);
+    return false;
+}
+
+// Годится ли имя для новой строки дерева: без разделителей пути, без «.»/«..»
+// и не пустое. Имя с «/» (или «..») — это путь, а не имя: mkdir создал бы
+// вложенный каталог, а QFile::rename молча увёл бы файл за пределы выбранной
+// папки. Об этом надо сказать словами, а не сделать молча.
+bool isPlainName(const QString &name)
+{
+    if (name.isEmpty() || name == QLatin1String(".") || name == QLatin1String(".."))
+        return false;
+    return !name.contains(QLatin1Char('/')) && !name.contains(QLatin1Char('\\'));
+}
+
+// Строки, с которыми действительно надо работать: без дублей и без вложенных
+// в выбранную папку. В пачке из дерева бывает и папка, и файл внутри неё
+// (Ctrl+клик по двум строкам), и одна и та же строка дважды: файл уедет вместе
+// с папкой, а после первого переноса (или удаления) его старого пути уже нет —
+// второй заход по нему был бы ошибкой, которую человек не заказывал. Порядок
+// строк сохраняем: по нему видно, что выделили первым.
+QStringList topLevelPaths(const QStringList &paths)
+{
+    QStringList cleaned;
+    for (const QString &path : paths) {
+        if (path.isEmpty())
+            continue;
+        const QString clean = QDir::cleanPath(path);
+        if (!cleaned.contains(clean))
+            cleaned.append(clean);
+    }
+
+    QStringList picked;
+    picked.reserve(cleaned.size());
+    for (const QString &path : std::as_const(cleaned)) {
+        bool nested = false;
+        for (const QString &other : std::as_const(cleaned)) {
+            if (other != path && (path + QLatin1Char('/')).startsWith(other + QLatin1Char('/'))) {
+                nested = true;
+                break;
+            }
+        }
+        if (!nested)
+            picked.append(path);
+    }
+    return picked;
+}
 } // namespace
 
 FileTreeModel::FileTreeModel(QObject *parent)
@@ -119,6 +232,20 @@ void FileTreeModel::scheduleGitRefresh(int delayMs)
     m_gitDelay->start(delayMs);
 }
 
+void FileTreeModel::refresh()
+{
+    if (m_rootPath.isEmpty())
+        return;
+    // Индекс путей проекта: без сброса новые и исчезнувшие файлы не увидят ни
+    // палитра файлов, ни поиск, ни агент — до истечения TTL.
+    ProjectIndex::invalidate(m_rootPath);
+    // Корень — единственный каталог, чьё содержимое видно без раскрытия; его и
+    // перечитываем. Раскрытые вложенные каталоги QFileSystemModel обновляет сам
+    // по событиям вольера, а «обновить» — про то, что вольер пропустил.
+    refreshDir(m_rootPath);
+    refreshGitStatus();
+}
+
 void FileTreeModel::refreshGitStatus()
 {
     if (m_rootPath.isEmpty())
@@ -188,13 +315,22 @@ void FileTreeModel::setFilterText(const QString &text)
     // Свежий бюджет на весь проход фильтрации: без сброса он выгорел бы
     // на первой же папке и фильтр перестал бы находить совпадения.
     m_filterVisitBudget = kFilterVisitBudget;
+    const bool wasTruncated = m_filterTruncated.exchange(false);
     beginFilterChange();
     endFilterChange(QSortFilterProxyModel::Direction::Rows);
     emit filterTextChanged();
+    if (wasTruncated || m_filterTruncated.load())
+        emit filterTruncatedChanged();
 }
 
 bool FileTreeModel::filterAcceptsRow(int sourceRow, const QModelIndex &sourceParent) const
 {
+    // Шумные каталоги (.git, build, node_modules…) в дереве не показываем —
+    // тот же список, что у поиска и агента. Сравниваем только имя: isDir()
+    // на недогруженном узле из фонового потока читает диск и роняет прокси.
+    if (ProjectPath::isNoisyName(m_fs->fileName(m_fs->index(sourceRow, 0, sourceParent))))
+        return false;
+
     if (m_filterText.isEmpty())
         return true;
 
@@ -229,15 +365,23 @@ bool FileTreeModel::rowMatchesRecursive(const QModelIndex &sourceIndex, int dept
     // QFileSystemModel синхронно читать диск, а рекурсия по build/ (тысячи
     // файлов) уходила вглубь без ограничения — стек кончался, приложение
     // падало без сообщения. Глубина теперь жёстко ограничена.
-    if (depth >= kFilterMaxDepth)
+    if (depth >= kFilterMaxDepth) {
+        // Глубже не смотрим — значит, совпадение могло остаться ненайденным.
+        // Молчать об этом нельзя: вид скажет «показаны не все совпадения».
+        m_filterTruncated.store(true);
         return false;
-    if (m_filterVisitBudget <= 0)
+    }
+    if (m_filterVisitBudget <= 0) {
+        m_filterTruncated.store(true);
         return false;
+    }
 
     const int rows = m_fs->rowCount(sourceIndex);
     for (int r = 0; r < rows; ++r) {
-        if (m_filterVisitBudget <= 0)
+        if (m_filterVisitBudget <= 0) {
+            m_filterTruncated.store(true);
             return false;
+        }
         --m_filterVisitBudget;
 
         const QModelIndex child = m_fs->index(r, 0, sourceIndex);
@@ -345,6 +489,11 @@ QVariantMap FileTreeModel::revealPlan(const QString &path) const
     // прямо — иначе «показать в дереве» молча ничего не делало бы.
     if (!ProjectPath::inside(m_rootPath, absolute))
         return fail(tr("Файл вне корня проекта — в дереве его нет"));
+    // Шумный каталог (.git, build, node_modules…) дерево не показывает
+    // совсем — раскрывать в нём нечего.
+    if (ProjectPath::isNoisy(QDir(m_rootPath).relativeFilePath(absolute)))
+        return fail(
+            tr("Служебный каталог (.git, build, node_modules…) — дерево его не показывает"));
 
     // Родители: от первого уровня проекта вниз до родителя файла. Считаем по
     // относительному пути, а не по родителям QFileSystemModel: у того каждый
@@ -413,7 +562,7 @@ void FileTreeModel::activatePath(const QString &path)
     // вида, здесь только файлы.
     const QFileInfo fi(path);
     if (fi.isDir())
-        return;   // папку раскрывает вид, не открываем её как файл
+        return; // папку раскрывает вид, не открываем её как файл
     if (!fi.exists())
         return;
 
@@ -439,7 +588,7 @@ QVariantMap FileTreeModel::rowInfoByPath(const QString &path) const
 
 // --- палитра файлов ---------------------------------------------------------
 
-QVariantList FileTreeModel::listFiles(const QString &needle, int limit) const
+QVariantList FileTreeModel::listFiles(const QString &needle, int limit)
 {
     QVariantList out;
     if (m_rootPath.isEmpty() || limit <= 0)
@@ -453,7 +602,12 @@ QVariantList FileTreeModel::listFiles(const QString &needle, int limit) const
     // отсекая результат, но не сам обход.
     // allFiles, а не files: индексу нужен только текст, а палитра показывает
     // все файлы проекта — иначе из неё пропали бы .svg, .ttf и прочее.
-    const QStringList files = ProjectIndex::allFiles(m_rootPath);
+    bool truncated = false;
+    const QStringList files = ProjectIndex::allFiles(m_rootPath, &truncated);
+    if (m_listTruncated != truncated) {
+        m_listTruncated = truncated;
+        emit listTruncatedChanged();
+    }
     const QString lower = needle.trimmed().toLower();
     const QDir root(m_rootPath);
 
@@ -497,6 +651,16 @@ QString FileTreeModel::nameOf(const QModelIndex &item) const
     return src.isValid() ? m_fs->fileName(src) : QString();
 }
 
+QString FileTreeModel::parentPathOf(const QString &path) const
+{
+    if (path.isEmpty())
+        return m_rootPath;
+    const QFileInfo info(path);
+    // У каталога «рядом» — он сам (новая папка ложится внутрь), у файла — его
+    // родитель. Так диалог создания делает то, что человек видит в дереве.
+    return info.isDir() ? info.absoluteFilePath() : info.absolutePath();
+}
+
 QString FileTreeModel::dirPathOf(const QModelIndex &item) const
 {
     const QModelIndex src = sourceOf(item);
@@ -537,17 +701,23 @@ QString FileTreeModel::iconText(const QModelIndex &index) const
 void FileTreeModel::createFolder(const QModelIndex &parentIndex, const QString &name)
 {
     const QString dir = dirPathOf(parentIndex);
-    if (name.trimmed().isEmpty()) {
+    const QString clean = name.trimmed();
+    if (clean.isEmpty()) {
         emit operationFailed(tr("Имя папки пустое"));
         return;
     }
-    const QString target = QDir(dir).filePath(name);
-    if (QFileInfo::exists(target)) {
-        emit operationFailed(tr("Уже существует: %1").arg(name));
+    if (!isPlainName(clean)) {
+        emit operationFailed(tr("Имя папки не может содержать «/» и не быть «.» или «..»: %1")
+                                 .arg(clean));
         return;
     }
-    if (!QDir(dir).mkdir(name)) {
-        emit operationFailed(tr("Не удалось создать папку: %1").arg(name));
+    const QString target = QDir(dir).filePath(clean);
+    if (QFileInfo::exists(target)) {
+        emit operationFailed(tr("Уже существует: %1").arg(clean));
+        return;
+    }
+    if (!QDir(dir).mkdir(clean)) {
+        emit operationFailed(tr("Не удалось создать папку: %1").arg(clean));
         return;
     }
 
@@ -561,18 +731,24 @@ void FileTreeModel::createFolder(const QModelIndex &parentIndex, const QString &
 void FileTreeModel::createFile(const QModelIndex &parentIndex, const QString &name)
 {
     const QString dir = dirPathOf(parentIndex);
-    if (name.trimmed().isEmpty()) {
+    const QString clean = name.trimmed();
+    if (clean.isEmpty()) {
         emit operationFailed(tr("Имя файла пустое"));
         return;
     }
-    const QString target = QDir(dir).filePath(name);
+    if (!isPlainName(clean)) {
+        emit operationFailed(tr("Имя файла не может содержать «/» и не быть «.» или «..»: %1")
+                                 .arg(clean));
+        return;
+    }
+    const QString target = QDir(dir).filePath(clean);
     if (QFileInfo::exists(target)) {
-        emit operationFailed(tr("Уже существует: %1").arg(name));
+        emit operationFailed(tr("Уже существует: %1").arg(clean));
         return;
     }
     QFile file(target);
     if (!file.open(QIODevice::WriteOnly)) {
-        emit operationFailed(tr("Не удалось создать файл: %1").arg(name));
+        emit operationFailed(tr("Не удалось создать файл: %1").arg(clean));
         return;
     }
     file.close();
@@ -644,13 +820,21 @@ void FileTreeModel::refreshDir(const QString &dir)
 void FileTreeModel::rename(const QModelIndex &item, const QString &newName)
 {
     const QString oldPath = pathOf(item);
-    if (oldPath.isEmpty() || newName.trimmed().isEmpty())
+    const QString clean = newName.trimmed();
+    if (oldPath.isEmpty() || clean.isEmpty())
         return;
-    if (newName == QFileInfo(oldPath).fileName())
+    // «a/b» и «../x» — это путь, а не имя: QFile::rename с таким именем увёл бы
+    // строку в подкаталог или за пределы папки, ничего не сказав.
+    if (!isPlainName(clean)) {
+        emit operationFailed(
+            tr("Имя не может содержать «/» и не быть «.» или «..»: %1").arg(clean));
         return;
-    const QString newPath = QFileInfo(oldPath).dir().filePath(newName);
+    }
+    if (clean == QFileInfo(oldPath).fileName())
+        return;
+    const QString newPath = QFileInfo(oldPath).dir().filePath(clean);
     if (QFileInfo::exists(newPath)) {
-        emit operationFailed(tr("Уже существует: %1").arg(newName));
+        emit operationFailed(tr("Уже существует: %1").arg(clean));
         return;
     }
     if (!QFile::rename(oldPath, newPath)) {
@@ -658,11 +842,10 @@ void FileTreeModel::rename(const QModelIndex &item, const QString &newName)
         return;
     }
 
-    // Две папки: после rename изменился и старый, и новый каталог.
-    // Без этого дерево показывает старое имя до следующего события вольера.
+    // Каталог один: новое имя — в той же папке (имя с разделителем отвергнуто
+    // выше). Без обновления дерево показывало бы старое имя до следующего
+    // события вольера.
     refreshDir(QFileInfo(oldPath).absolutePath());
-    if (QFileInfo(oldPath).absolutePath() != QFileInfo(newPath).absolutePath())
-        refreshDir(QFileInfo(newPath).absolutePath());
 
     emit itemRenamed(oldPath, newPath);
     scheduleGitRefresh(300);
@@ -673,18 +856,235 @@ bool FileTreeModel::removeItem(const QModelIndex &item)
     const QString path = pathOf(item);
     if (path.isEmpty())
         return false;
-    const QFileInfo info(path);
-    const bool ok = info.isDir() ? QDir(path).removeRecursively() : QFile::remove(path);
-    if (!ok) {
-        emit operationFailed(tr("Не удалось удалить: %1").arg(path));
-        return false;
+    return removePaths(QStringList{path}) > 0;
+}
+
+int FileTreeModel::removePaths(const QStringList &paths)
+{
+    // Пачка — одна запись отмены: «Вернуть» после удаления нескольких строк
+    // возвращает все, а не только последнюю.
+    QVector<QPair<QString, QString>> trashed;
+    QStringList failed;
+    QStringList dirs;
+
+    // Дубли и вложенные строки убираем: файл внутри выбранной папки уедет
+    // вместе с ней, и второй заход по его старому пути был бы ошибкой.
+    for (const QString &path : topLevelPaths(paths)) {
+        // Удаление — только в корзину: безвозвратное removeRecursively не
+        // отменить, а промах мышью в дереве стоит дорого.
+        QString inTrash;
+        if (!QFile::moveToTrash(path, &inTrash)) {
+            // Системной корзины нет (или платформа её не даёт) — своя в temp:
+            // безвозвратно удалять файл из дерева нельзя, это обещание «Вернуть».
+            inTrash = moveToLocalTrash(path);
+        }
+        if (inTrash.isEmpty()) {
+            failed.append(QFileInfo(path).fileName());
+            continue;
+        }
+        trashed.append({path, inTrash});
+        dirs.append(QFileInfo(path).absolutePath());
+        emit itemRemoved(path);
     }
 
-    refreshDir(QFileInfo(path).absolutePath());
+    if (!trashed.isEmpty()) {
+        setUndo(UndoKind::Trash, trashed);
+        for (const QString &dir : dirs)
+            refreshDir(dir);
+        scheduleGitRefresh(300);
+    }
+    if (!failed.isEmpty())
+        emit operationFailed(
+            tr("Не удалось переместить в корзину: %1").arg(failed.join(QStringLiteral(", "))));
 
-    emit itemRemoved(path);
+    return int(trashed.size());
+}
+
+// Одна запись отмены на удаление и перенос. Пустая — отменять нечего, и
+// подсказка с «Вернуть» не показывается.
+void FileTreeModel::setUndo(UndoKind kind, const QVector<QPair<QString, QString>> &entries)
+{
+    m_undoKind = entries.isEmpty() ? UndoKind::None : kind;
+    m_undoEntries = entries;
+    emit undoChanged();
+}
+
+QString FileTreeModel::undoKind() const
+{
+    switch (m_undoKind) {
+    case UndoKind::Trash: return QStringLiteral("remove");
+    case UndoKind::Move: return QStringLiteral("move");
+    case UndoKind::None: break;
+    }
+    return QString();
+}
+
+bool FileTreeModel::undoLast()
+{
+    if (m_undoEntries.isEmpty())
+        return false;
+
+    // Запись снимается до работы: второй откат того же действия вернул бы
+    // строки на место неудачного отката, а не туда, где они были.
+    const UndoKind kind = m_undoKind;
+    const QVector<QPair<QString, QString>> pending = m_undoEntries;
+    m_undoKind = UndoKind::None;
+    m_undoEntries.clear();
+
+    QStringList dirs;
+    QStringList failed;
+
+    for (const auto &[original, current] : pending) {
+        // Пара во всех видах записи читается одинаково: где строке место и где
+        // она сейчас. Возврат — всегда из второго в первое, отличается только
+        // сигнал (у переноса это переезд, у корзины — появление).
+        // Один не вернулся — остальные всё равно возвращаются: терять из-за
+        // чужого конфликта то, что вернуть можно, незачем.
+        const QString from = current;
+        const QString to = original;
+        if (!QFileInfo::exists(from) || QFileInfo::exists(to) ||
+            !QDir().mkpath(QFileInfo(to).absolutePath()) || !movePathAcross(from, to)) {
+            failed.append(QFileInfo(original).fileName());
+            continue;
+        }
+        dirs.append(QFileInfo(to).absolutePath());
+        dirs.append(QFileInfo(from).absolutePath());
+        // Вкладки едут за строками в обе стороны: перенос назад — тоже переезд.
+        if (kind == UndoKind::Move)
+            emit itemRenamed(current, original);
+        else
+            emit itemCreated(original);
+    }
+
+    emit undoChanged();
+
+    dirs.removeDuplicates();
+    for (const QString &dir : dirs)
+        refreshDir(dir);
+    if (!dirs.isEmpty())
+        scheduleGitRefresh(300);
+    if (!failed.isEmpty()) {
+        emit operationFailed(
+            kind == UndoKind::Move
+                ? tr("Не удалось вернуть на место: %1").arg(failed.join(QStringLiteral(", ")))
+                : tr("Не удалось вернуть: %1").arg(failed.join(QStringLiteral(", "))));
+    }
+
+    return !dirs.isEmpty();
+}
+
+// --- перенос и копирование --------------------------------------------------
+
+QString FileTreeModel::transferRefusal(const QStringList &paths, const QString &targetDir) const
+{
+    if (targetDir.isEmpty() || !QFileInfo(targetDir).isDir())
+        return tr("Нет такого каталога: %1").arg(targetDir);
+
+    const QString target = QDir(targetDir).absolutePath();
+    for (const QString &path : paths) {
+        if (path.isEmpty())
+            continue;
+        const QFileInfo info(path);
+        if (!info.exists())
+            return tr("Нет такого файла: %1").arg(path);
+        const QString from = info.absoluteFilePath();
+        if (from == target)
+            return tr("Нельзя перенести «%1» внутрь самой себя").arg(info.fileName());
+        // Папку нельзя положить в её же подкаталог: получилось бы дерево без
+        // корня, и вернуть его на место было бы уже нечем.
+        if (info.isDir() && (target + QLatin1Char('/')).startsWith(from + QLatin1Char('/')))
+            return tr("Нельзя перенести папку «%1» внутрь себя").arg(info.fileName());
+        if (info.absolutePath() == target)
+            return tr("«%1» уже лежит в этом каталоге").arg(info.fileName());
+        // Занятое имя — отказ всей пачке, а не «(2)» к имени: переименование за
+        // спиной человека ломает ссылки в коде, а сказать об этом ему некому.
+        if (QFileInfo::exists(QDir(target).filePath(info.fileName())))
+            return tr("Уже существует: %1").arg(info.fileName());
+    }
+    return QString();
+}
+
+int FileTreeModel::transferPaths(const QStringList &paths, const QString &targetDir, bool move)
+{
+    // В пачке из дерева может быть и папка, и файл внутри неё (Ctrl+клик по двум
+    // строкам): файл переедет вместе с папкой, а отдельно его тащить нельзя —
+    // после первого переноса его старого пути уже нет. Дубль той же строки —
+    // тот же случай: второй заход упёрся бы в занятое имя и откатил всю пачку.
+    const QStringList picked = topLevelPaths(paths);
+    if (picked.isEmpty()) {
+        emit operationFailed(tr("Переносить нечего: строки не выбраны"));
+        return 0;
+    }
+
+    const QString refusal = transferRefusal(picked, targetDir);
+    if (!refusal.isEmpty()) {
+        emit operationFailed(refusal);
+        return 0;
+    }
+
+    const QString target = QDir(targetDir).absolutePath();
+    // Что уже сделано: сбой в середине возвращает пачку в исходное состояние,
+    // а не оставляет половину в новом каталоге.
+    QVector<QPair<QString, QString>> done;
+    QStringList sourceDirs;
+    QString failure;
+    for (const QString &path : picked) {
+        const QFileInfo info(path);
+        const QString to = QDir(target).filePath(info.fileName());
+        const bool ok = move ? movePathAcross(path, to) : copyPathRecursively(path, to);
+        if (!ok) {
+            failure = info.fileName();
+            break;
+        }
+        done.append({path, to});
+        sourceDirs.append(info.absolutePath());
+    }
+
+    if (!failure.isEmpty()) {
+        for (int i = done.size() - 1; i >= 0; --i) {
+            const auto &[from, to] = done.at(i);
+            if (move)
+                movePathAcross(to, from);
+            else
+                removePathHard(to);
+        }
+        emit operationFailed(move ? tr("Не удалось перенести: %1").arg(failure)
+                                  : tr("Не удалось скопировать: %1").arg(failure));
+        return 0;
+    }
+
+    // О результате сообщаем только после успеха всей пачки: откат не должен
+    // оставить вкладки с путями, которых на диске нет.
+    for (const auto &[from, to] : done) {
+        if (move)
+            emit itemRenamed(from, to);
+        else
+            emit itemCreated(to);
+    }
+
+    // Перенос возвращается тем же путём (см. undoLast): пару «откуда/куда»
+    // довольно записать. Копия в запись не идёт — её откат не обещан, а
+    // прежней записи она не портит: та по-прежнему про своё действие.
+    if (move)
+        setUndo(UndoKind::Move, done);
+
+    QStringList dirs = sourceDirs;
+    dirs.append(target);
+    dirs.removeDuplicates();
+    for (const QString &dir : dirs)
+        refreshDir(dir);
     scheduleGitRefresh(300);
-    return true;
+    return int(done.size());
+}
+
+int FileTreeModel::movePaths(const QStringList &paths, const QString &targetDir)
+{
+    return transferPaths(paths, targetDir, true);
+}
+
+int FileTreeModel::copyPaths(const QStringList &paths, const QString &targetDir)
+{
+    return transferPaths(paths, targetDir, false);
 }
 
 bool FileTreeModel::openInSystem(const QModelIndex &item) const

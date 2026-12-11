@@ -56,6 +56,8 @@ EditorSettings EditorSettings::load()
             .toBool();
     settings.insertFinalNewline =
         ini.value(QStringLiteral("insertFinalNewline"), settings.insertFinalNewline).toBool();
+    settings.formatOnSave =
+        ini.value(QStringLiteral("formatOnSave"), settings.formatOnSave).toBool();
     settings.autosaveSeconds = boundedAutosave(
         ini.value(QStringLiteral("autosaveSeconds"), settings.autosaveSeconds).toInt());
     ini.endGroup();
@@ -79,6 +81,7 @@ bool EditorSettings::save(QString *error) const
     ini.setValue(QStringLiteral("indentWidth"), boundedIndent(indentWidth));
     ini.setValue(QStringLiteral("trimTrailingWhitespace"), trimTrailingWhitespace);
     ini.setValue(QStringLiteral("insertFinalNewline"), insertFinalNewline);
+    ini.setValue(QStringLiteral("formatOnSave"), formatOnSave);
     ini.setValue(QStringLiteral("autosaveSeconds"), boundedAutosave(autosaveSeconds));
     ini.endGroup();
     ini.sync();

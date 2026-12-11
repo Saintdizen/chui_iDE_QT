@@ -1,5 +1,8 @@
 #include "ai/ProjectIndex.h"
 
+// Список шумных каталогов один на поиск, дерево и агента.
+#include "project/ProjectPath.h"
+
 #include <QCoreApplication>
 #include <QDebug>
 #include <QDir>
@@ -373,18 +376,11 @@ int &ttlOverride()
 }
 
 // Каталоги, в которых поиск по исходникам бессмысленен, а файлов бывает
-// больше, чем в самом проекте.
+// больше, чем в самом проекте. Список один на поиск, дерево и агента —
+// ProjectPath::noisyNames().
 bool isNoisyPath(const QString &path)
 {
-    static const QStringList skip{QStringLiteral("/.git"),         QStringLiteral("/build"),
-                                  QStringLiteral("/.cache"),      QStringLiteral("/node_modules"),
-                                  QStringLiteral("/.venv"),       QStringLiteral("/__pycache__"),
-                                  QStringLiteral("/.mypy_cache")};
-    for (const QString &part : skip) {
-        if (path.contains(part))
-            return true;
-    }
-    return false;
+    return ProjectPath::isNoisy(path);
 }
 
 // Расширения, которые имеет смысл искать: языки этого проекта и соседних,

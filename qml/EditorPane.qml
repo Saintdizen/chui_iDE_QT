@@ -35,6 +35,18 @@ Rectangle {
             editor.requestReferences()
     }
 
+    // Ctrl+F12 и Ctrl+Alt+F12 из меню «Правка» и из палитры: тот же путь, что
+    // у клавиши в редакторе, — вопрос уходит из места каретки.
+    function requestImplementation() {
+        if (editor.visible)
+            editor.requestImplementationAt(editor.view.cursorPosition)
+    }
+
+    function requestTypeDefinition() {
+        if (editor.visible)
+            editor.requestTypeDefinitionAt(editor.view.cursorPosition)
+    }
+
     // Shift+Alt+F с выделением — только выделенные строки. false — выделения
     // нет (или редактор скрыт): тогда Main форматирует файл целиком.
     function formatSelection() {

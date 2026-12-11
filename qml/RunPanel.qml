@@ -15,6 +15,9 @@ import ChuiIde
 // входа (и «сохранить перед запуском») была ровно одна.
 Island {
     id: panel
+    // Для смоука (CHUI_DEBUG_UI=links): панель ищется по имени, а не по id —
+    // id в QML снаружи не виден.
+    objectName: "runPanel"
 
     // Активный раннер из контроллера (controller.activeRunner): PythonRunner
     // или NodeRunner.
@@ -26,12 +29,37 @@ Island {
 
     signal closeRequested()
     signal failureActivated(string path)
+    // Щелчок по ссылке «файл:строка» в выводе: путь уже абсолютный (разбор и
+    // границы проекта — в OutputLinks на C++). Открывает вкладку Main:
+    // панель про редактор и каретку не знает.
+    signal linkActivated(string path, int line, int column)
 
     backgroundColor: Theme.islandBg
     headerVisible: true
     headerSeparator: false
 
     readonly property bool running: runner ? runner.running : false
+
+    // Ссылка «файл:строка» под точкой (x, y) редактора вывода: {path, line,
+    // column, label} или null. Один разбор на три вещи — курсор при наведении,
+    // щелчок и подсказку.
+    function linkAt(x, y) {
+        if (!controller || outputEdit.text.length === 0)
+            return null
+        const position = outputEdit.positionAt(x, y)
+        if (position < 0)
+            return null
+        const link = controller.outputLinkAt(outputEdit.text, position)
+        return link && link.path ? link : null
+    }
+
+    // То же по позиции в тексте: точку считает раскладка самого TextEdit.
+    // Нужно смоуку — у него есть номер символа, а координат мыши в offscreen
+    // не бывает; вручную координаты считать значило бы проверять не то.
+    function linkAtPosition(position) {
+        const rect = outputEdit.positionToRectangle(position)
+        return linkAt(rect.x + rect.width / 2, rect.y + rect.height / 2)
+    }
 
     // Кнопка шапки: узкая, с подписью и подсказкой. В шапке 22 пикселя по
     // высоте, поэтому подпись — мелким шрифтом, а смысл дублирует ToolTip.
@@ -51,7 +79,7 @@ Island {
             anchors.fill: parent
             radius: Theme.radius
             color: headerButton.accent && headerButton.enabledButton ? Theme.accent
-                                                                    : (headerHover.hovered ? Theme.control : "transparent")
+                                                                     : (headerHover.hovered ? Theme.control : "transparent")
             opacity: headerButton.enabledButton ? 1 : 0.4
         }
         Text {
@@ -59,7 +87,7 @@ Island {
             anchors.centerIn: parent
             text: headerButton.label
             color: headerButton.accent && headerButton.enabledButton ? Theme.background
-                                                                    : (headerHover.hovered ? Theme.text : Theme.textDim)
+                                                                     : (headerHover.hovered ? Theme.text : Theme.textDim)
             font.pixelSize: 11
         }
         HoverHandler { id: headerHover }
@@ -181,11 +209,11 @@ Island {
                 anchors.right: parent.right
                 anchors.rightMargin: 12
                 anchors.verticalCenter: parent.verticalCenter
-                text: (failureRow.modelData.status || "FAILED") + "  "
+                text: (failureRow.modelData.status || "FAILED") + " "
                       + (failureRow.modelData.file || "") + "::"
                       + (failureRow.modelData.test || "")
                       + (failureRow.modelData.message
-                         ? "  —  " + failureRow.modelData.message : "")
+                         ? " — " + failureRow.modelData.message : "")
                 color: Theme.warning
                 font.pixelSize: 11
                 elide: Text.ElideRight
@@ -218,6 +246,7 @@ Island {
 
         TextEdit {
             id: outputEdit
+            objectName: "runOutput"
             x: 8
             y: 6
             width: flick.width - 24
@@ -239,6 +268,32 @@ Island {
             onTextChanged: Qt.callLater(() => {
                 flick.contentY = Math.max(0, flick.contentHeight - flick.height)
             })
+
+            // Над ссылкой курсор-рука, над остальным — обычный текстовый:
+            // вывод остаётся выделяемым и копируемым.
+            HoverHandler {
+                id: outputHover
+                acceptedDevices: PointerDevice.Mouse
+                cursorShape: panel.linkAt(point.position.x, point.position.y)
+                             ? Qt.PointingHandCursor : Qt.IBeamCursor
+            }
+
+            // Щелчок по ссылке открывает файл на строке. Включён только над
+            // ссылкой: всегда включённый обработчик забирал бы себе любой щелчок,
+            // и каретка в выводе не ставилась бы — то же правило, что у Ctrl+клика
+            // в редакторе (CodeEditorView). Ссылки ищет то же вычисление, что и
+            // курсор выше.
+            TapHandler {
+                acceptedButtons: Qt.LeftButton
+                enabled: outputHover.hovered
+                         && panel.linkAt(outputHover.point.position.x,
+                                         outputHover.point.position.y) !== null
+                onSingleTapped: (eventPoint) => {
+                    const link = panel.linkAt(eventPoint.position.x, eventPoint.position.y)
+                    if (link)
+                        panel.linkActivated(link.path, link.line, link.column)
+                }
+            }
         }
     }
 }

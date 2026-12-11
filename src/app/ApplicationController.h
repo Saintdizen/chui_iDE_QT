@@ -12,6 +12,7 @@
 #include "app/FileSymbolsModel.h"
 #include "app/RecentFilesModel.h"
 #include "app/SessionSnapshot.h"
+#include "app/TreeState.h"
 #include "document/CodeDocument.h"
 #include "document/DocumentModel.h"
 #include "lsp/DefinitionPeekModel.h"
@@ -134,6 +135,11 @@ public:
 
     Q_INVOKABLE void openFile(const QUrl &url);
     Q_INVOKABLE void openPath(const QString &path);
+    // Ссылка «файл:строка» в тексте вывода под позицией (панель «Вывод»):
+    // {path, line, column, label} уже с абсолютным путём; пусто — ссылки нет.
+    // Разбор и границы проекта — в OutputLinks (C++): QML остаётся открыть
+    // вкладку и поставить каретку.
+    Q_INVOKABLE QVariantMap outputLinkAt(const QString &text, int position) const;
     Q_INVOKABLE void setProjectPath(const QString &path);
     Q_INVOKABLE void closeTab(int index);
     // Вернуть последнюю закрытую вкладку (Ctrl+Shift+U): путь и место каретки
@@ -175,6 +181,16 @@ public:
     // или смоук не трогает боевой файл), иначе причина для строки состояния.
     Q_INVOKABLE QString saveSession();
     Q_INVOKABLE QString sessionPath() const { return SessionSnapshot::filePath(); }
+
+    // --- Состояние дерева проводника (tree.json) ---
+    // Что было раскрыто, выбрано и прокручено — своё для каждого корня проекта
+    // (ключ — путь корня). Пустой словарь — состояния нет: дерево откроется как
+    // раньше, и это не ошибка. Формат и потолки живут в TreeState.
+    Q_INVOKABLE QVariantMap treeState(const QString &root) const;
+    // Записать состояние: {expanded: [...], selected: "...", scrollRow: n}.
+    // false — записать не удалось (причина уходит в строку состояния).
+    Q_INVOKABLE bool saveTreeState(const QString &root, const QVariantMap &state);
+    Q_INVOKABLE QString treeStatePath() const { return TreeState::filePath(); }
 
     Q_INVOKABLE bool save();
     // Автосохранение (editor.ini): пишет все изменённые вкладки с путём.
@@ -235,6 +251,12 @@ public:
     // только документ знает границы блоков.
     Q_INVOKABLE void requestHover(int position);
     Q_INVOKABLE void requestDefinition(int position);
+    // Переход к реализации (Ctrl+F12) и к типу (Ctrl+Alt+F12) символа под
+    // позицией. Переход тот же, что у определения (сигнал definitionTarget):
+    // разница только в вопросе к серверу. Пустой ответ и «не умеет» говорят
+    // об этом в статусбаре — иначе нажатие выглядело бы как «ничего не было».
+    Q_INVOKABLE void requestImplementation(int position);
+    Q_INVOKABLE void requestTypeDefinition(int position);
     // Автодополнение для каретки на position. Ответ — сигналом completionReady.
     Q_INVOKABLE void requestCompletion(int position);
     // Подсказка параметров у каретки (спрашивается по '(' и ','). Ответ —
@@ -379,9 +401,24 @@ private:
     void watchDocument(CodeDocument *document);
     void unwatchDocument(CodeDocument *document);
     void onWatchedFileChanged(const QString &path);
+    // События дерева: файл создан/переименован/удалён. Раньше они эмитились
+    // без слушателей — вкладка после переименования оставалась на старом пути,
+    // а индекс проекта держал старые имена до TTL.
+    void onTreeItemCreated(const QString &path);
+    void onTreeItemRenamed(const QString &oldPath, const QString &newPath);
+    void onTreeItemRemoved(const QString &path);
     // Место в активном документе в LSP-координатах: {path, line, character}.
     // Пустой результат — активного документа нет.
     QVariantMap lspPosition(int position) const;
+    // Что именно спросить у сервера про место: один путь на «реализацию» и
+    // «тип» — проверки и сообщения у них одинаковые, отличается только метод
+    // и слово в отчёте.
+    enum class Navigation { Implementation, Type };
+    void requestNavigation(int position, Navigation kind);
+    // Переход по месту из ответа: цель одна на definition, implementation и
+    // typeDefinition — у всех трёх ответ одинаковый. Пустой список — не
+    // переход (места нет).
+    void gotoLocation(const QVariantList &locations);
     // Обратный перевод для попапа автодополнения: строка и колонка (с нуля) →
     // смещение в активном документе (назад, к началу набранного префикса).
     int offsetAtLsp(int line, int character) const;
@@ -405,6 +442,15 @@ private:
     // а «файл против выделения» — по m_formatRange: ответ на файл, подменённый
     // ответом на диапазон, лег бы не туда.
     void finishFormatting(const QString &path, const QVariantList &edits, bool range);
+    // Форматирование перед записью файла. startFormattingBeforeSave решает,
+    // надо ли вообще ждать сервер (настройка, язык, живой сервер, готовность);
+    // finishSaveFormatting — хвост: правки пришли (или сторож сказал, что их не
+    // будет) — правки ложатся в буфер и файл пишется.
+    bool startFormattingBeforeSave(CodeDocument *document);
+    void finishSaveFormatting(const QString &path, const QVariantList &edits, bool timedOut);
+    // Запись документа на диск — общий хвост save() и «сохранить после
+    // форматирования»: наблюдение за файлом после QSaveFile и одно сообщение.
+    bool writeDocument(CodeDocument *document);
     // Карта файла для палитры (`@символ`): своя сразу, ответ сервера — когда
     // придёт. Оба источника отдают один и тот же вид строки
     // ({name, container, kindName, line}), поэтому палитра их не различает.
@@ -510,6 +556,12 @@ private:
     QString m_formatPath;
     bool m_formatRange = false;
     QTimer *m_formatTimer = nullptr;
+    // Сохранение, которое ждёт форматирования (editor.ini, formatOnSave): путь,
+    // по которому ждём ответ, и сторож. Ответ сервера асинхронный, а Ctrl+S не
+    // должен ни писать файл раньше форматирования, ни ждать молчащего сервера
+    // дольше сторожа: по его сигналу файл пишется как есть.
+    QString m_saveFormatPath;
+    QTimer *m_saveFormatTimer = nullptr;
     // Снимок сессии по таймеру: падение окна не должно уносить несохранённое.
     // Последний записанный текст — чтобы не писать на диск то же самое каждые
     // двадцать секунд.

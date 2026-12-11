@@ -101,6 +101,13 @@ CommandRegistry::CommandRegistry(QObject *parent)
     // Просмотр определения — рядом с картой файла: обе команды про «показать,
     // не уходя из файла», только одна — про объявления, а вторая — про одно.
     add(QStringLiteral("peek"), tr("Определение в просмотре"), edit, QStringLiteral("Alt+F12"));
+    // Реализация и тип — рядом с просмотром определения: та же просьба к
+    // серверу, только про другое место того же символа. Ctrl+F12 — как в
+    // VS Code; тип — Ctrl+Alt+F12 (Alt+F12 уже занят просмотром).
+    add(QStringLiteral("implementation"), tr("Переход к реализации"), edit,
+        QStringLiteral("Ctrl+F12"));
+    add(QStringLiteral("typeDefinition"), tr("Переход к типу"), edit,
+        QStringLiteral("Ctrl+Alt+F12"));
     // Подсветка вхождений — рядом с ними: не переход и не список, а «покажи
     // все такие же в этом файле». Заголовок без слова «файл»: тогда поиск по
     // нему не путается с командами про файлы целиком.
@@ -130,6 +137,15 @@ CommandRegistry::CommandRegistry(QObject *parent)
     add(QStringLiteral("aiFind"), tr("Поиск по переписке"), ai, QStringLiteral("Ctrl+Shift+K"));
     add(QStringLiteral("aiThreads"), tr("Разговоры…"), ai, QString());
     add(QStringLiteral("aiWrites"), tr("Правки хода…"), ai, QString());
+
+    // Проводник — отдельный раздел: команды про файлы на диске, а не про
+    // текст в буфере. Своих сочетаний нет: те же клавиши работают в дереве
+    // (Enter, F2, Delete), а здесь — путь мышью — для меню и палитры.
+    const QString project = tr("Проект");
+    add(QStringLiteral("treeNewFile"), tr("Новый файл в проводнике…"), project, QString());
+    add(QStringLiteral("treeNewFolder"), tr("Новая папка в проводнике…"), project, QString());
+    add(QStringLiteral("treeRename"), tr("Переименовать в проводнике…"), project, QString());
+    add(QStringLiteral("treeRemove"), tr("Удалить в проводнике"), project, QString());
 
     const QString settings = tr("Настройки");
     add(QStringLiteral("settings"), tr("Настройки…"), settings, QStringLiteral("Ctrl+,"));
