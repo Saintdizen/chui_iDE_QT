@@ -260,6 +260,10 @@ qt_add_executable(chui_ide
     # каждого корня, в tree.json: формат и потолки проверяются без окна.
     src/app/TreeState.h
     src/app/TreeState.cpp
+    # История поиска по файлу (Ctrl+F): строки запросов в find.json — порядок,
+    # потолки и запись проверяются без окна.
+    src/app/FindHistory.h
+    src/app/FindHistory.cpp
     # Системное уведомление о конце хода и о вопросе ask_user (см. TASKS.md).
     src/app/Notifier.h
     src/app/Notifier.cpp

@@ -33,6 +33,7 @@
 #include "app/FilePaletteModel.h"
 // Карта файла: островок символов (Ctrl+Shift+O), крошки и закреплённая строка.
 #include "app/FileSymbolsModel.h"
+#include "app/FindHistory.h"
 #include "app/Notifier.h"
 // Текст пути для буфера: «копировать путь/относительный/имя» — чистые строки.
 #include "app/OutputLinks.h"
@@ -4795,6 +4796,114 @@ void TestTreeState::capsProjectsAndExpanded()
     one.insert(QStringLiteral("/p"), many);
     QVERIFY(TreeState::fromJson(TreeState::toJson(one), &parsed));
     QCOMPARE(parsed.value(QStringLiteral("/p")).expanded.size(), TreeState::kMaxExpanded);
+}
+
+class TestFindHistory : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void rememberKeepsNewestFirst();
+    void dropsEmptyAndTooLong();
+    void capsEntries();
+    void writesAndReadsFile();
+    void refusesForeignVersion();
+};
+
+void TestFindHistory::rememberKeepsNewestFirst()
+{
+    // Новый запрос — первым, а повтор поднимается наверх, а не остаётся на
+    // старом месте: Up/Down после запроса начинают с него.
+    const QStringList kept = FindHistory::remember(
+        {QStringLiteral("alpha"), QStringLiteral("beta")}, QStringLiteral("beta"));
+    QCOMPARE(kept, (QStringList{QStringLiteral("beta"), QStringLiteral("alpha")}));
+
+    // Пробелы по краям — часть запроса, а не мусор: «x » ищется иначе, чем «x»,
+    // и история обязана помнить именно то, что искали.
+    const QStringList spaced = FindHistory::remember({QStringLiteral("x")}, QStringLiteral("x "));
+    QCOMPARE(spaced, (QStringList{QStringLiteral("x "), QStringLiteral("x")}));
+}
+
+void TestFindHistory::dropsEmptyAndTooLong()
+{
+    // Пустая строка и строка из одних пробелов в историю не идут: такие
+    // приходят при закрытии пустого поля.
+    QCOMPARE(FindHistory::remember({}, QString()), QStringList{});
+    QCOMPARE(FindHistory::remember({}, QStringLiteral("   ")), QStringList{});
+
+    // Вставленный кусок файла — не запрос: одна вставка вытеснила бы десяток
+    // настоящих.
+    const QString huge(FindHistory::kMaxLength + 1, QLatin1Char('x'));
+    QCOMPARE(FindHistory::remember({}, huge), QStringList{});
+    QCOMPARE(FindHistory::remember({huge}, QStringLiteral("alpha")),
+             QStringList{QStringLiteral("alpha")});
+
+    // Ровно по потолку — ещё запрос, а не вставка.
+    const QString edge(FindHistory::kMaxLength, QLatin1Char('y'));
+    QCOMPARE(FindHistory::remember({}, edge), QStringList{edge});
+}
+
+void TestFindHistory::capsEntries()
+{
+    // Файл не растёт вместе с числом поисков: остаются последние, самые давние
+    // вытесняются — по тому же порядку, что и в списке.
+    QStringList old;
+    for (int i = 0; i < FindHistory::kMaxEntries + 2; ++i)
+        old.append(QStringLiteral("needle%1").arg(i));
+    const QStringList kept = FindHistory::remember(old, QStringLiteral("newest"));
+    QCOMPARE(kept.size(), int(FindHistory::kMaxEntries));
+    QCOMPARE(kept.first(), QStringLiteral("newest"));
+    QCOMPARE(kept.at(1), QStringLiteral("needle0"));
+    QVERIFY(!kept.contains(QStringLiteral("needle%1").arg(FindHistory::kMaxEntries + 1)));
+
+    // Потолок держится и на чтении: файл могли дописать руками.
+    QStringList parsed;
+    QVERIFY(FindHistory::fromJson(FindHistory::toJson(old), &parsed));
+    QCOMPARE(parsed.size(), int(FindHistory::kMaxEntries));
+}
+
+void TestFindHistory::writesAndReadsFile()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("find.json"));
+    qputenv("CHUI_FIND_JSON", path.toUtf8());
+
+    QVERIFY(FindHistory::save({QStringLiteral("alpha"), QStringLiteral("beta")}));
+    QStringList read;
+    QVERIFY(FindHistory::load(&read));
+    QCOMPARE(read, (QStringList{QStringLiteral("alpha"), QStringLiteral("beta")}));
+
+    // История перезаписывается целиком: это список недавних запросов, а не
+    // журнал.
+    QVERIFY(FindHistory::save({QStringLiteral("gamma")}));
+    QVERIFY(FindHistory::load(&read));
+    QCOMPARE(read, QStringList{QStringLiteral("gamma")});
+
+    // Файла нет — это не ошибка: панель откроется с пустым полем.
+    QVERIFY(QFile::remove(path));
+    QString error;
+    QCOMPARE(FindHistory::load(&read, &error), false);
+    QVERIFY(error.isEmpty());
+    qunsetenv("CHUI_FIND_JSON");
+}
+
+void TestFindHistory::refusesForeignVersion()
+{
+    QStringList entries;
+    QString error;
+    QCOMPARE(
+        FindHistory::fromJson(QStringLiteral("{\"version\":99,\"entries\":[]}"), &entries, &error),
+        false);
+    QVERIFY(error.contains(QStringLiteral("99")));
+    QCOMPARE(FindHistory::fromJson(QStringLiteral("не json"), &entries, &error), false);
+    QVERIFY(!error.isEmpty());
+    // Список обязателен: без него файл испорчен, а не пуст.
+    QCOMPARE(FindHistory::fromJson(QStringLiteral("{\"version\":1}"), &entries, &error), false);
+    // Строки не строкой пропускаются, а не отменяют всю историю.
+    QVERIFY(FindHistory::fromJson(QStringLiteral("{\"version\":1,\"entries\":[\"a\",3]}"), &entries,
+                                  &error));
+    QCOMPARE(entries, QStringList{QStringLiteral("a")});
 }
 
 void TestFileTree::listFilesFromIndex()
@@ -23460,6 +23569,10 @@ int main(int argc, char **argv)
     {
         TestTreeState treeState;
         failed += QTest::qExec(&treeState, argc, argv);
+    }
+    {
+        TestFindHistory findHistory;
+        failed += QTest::qExec(&findHistory, argc, argv);
     }
     {
         TestGitStatus gitStatus;

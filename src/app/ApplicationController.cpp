@@ -1722,6 +1722,34 @@ bool ApplicationController::saveTreeState(const QString &root, const QVariantMap
     return true;
 }
 
+QStringList ApplicationController::findHistory() const
+{
+    QStringList entries;
+    // Истории ещё нет или файл испорчен — пустой список: панель откроется с
+    // пустым полем. Говорить об этом в статусе нечего, человек ничего не терял.
+    FindHistory::load(&entries, nullptr);
+    return entries;
+}
+
+void ApplicationController::rememberFind(const QString &needle)
+{
+    if (needle.trimmed().isEmpty())
+        return;
+    QStringList entries;
+    FindHistory::load(&entries, nullptr);
+    const QStringList kept = FindHistory::remember(entries, needle);
+    // История — удобство, а не данные: сбой записи (нет прав, диск) не должен
+    // ни всплывать в статусе, ни мешать поиску, который уже нашёл вхождения.
+    FindHistory::save(kept, nullptr);
+}
+
+void ApplicationController::clearFindHistory()
+{
+    // Пустой файл вместо удаления: путь остаётся прежним, и следующий запрос
+    // просто ляжет на место прежних.
+    FindHistory::save({}, nullptr);
+}
+
 void ApplicationController::restoreSession()
 {
     // Сценарии смоука готовят своё окно сами: чужая сессия сдвигала бы им числа

@@ -35,6 +35,9 @@ add_executable(chui_tests
     # Состояние дерева проводника: раскладка по проектам, потолки и чтение-запись
     # tree.json — CHUI_TREE_JSON уводит файл во временный каталог.
     ${CMAKE_SOURCE_DIR}/src/app/TreeState.cpp
+    # История поиска по файлу: порядок, потолки и чтение-запись find.json —
+    # CHUI_FIND_JSON уводит файл во временный каталог.
+    ${CMAKE_SOURCE_DIR}/src/app/FindHistory.cpp
     # «Вкладка против диска»: состояния (нет файла, одно и то же, отличия) и
     # строки диффа — сравнение и чтение диска без окна и без контроллера.
     ${CMAKE_SOURCE_DIR}/src/app/DiskDiffModel.cpp

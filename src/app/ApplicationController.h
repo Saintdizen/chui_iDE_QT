@@ -11,6 +11,7 @@
 #include "app/FilePaletteModel.h"
 #include "app/FileSymbolsModel.h"
 #include "app/RecentFilesModel.h"
+#include "app/FindHistory.h"
 #include "app/SessionSnapshot.h"
 #include "app/TreeState.h"
 #include "document/CodeDocument.h"
@@ -191,6 +192,17 @@ public:
     // false — записать не удалось (причина уходит в строку состояния).
     Q_INVOKABLE bool saveTreeState(const QString &root, const QVariantMap &state);
     Q_INVOKABLE QString treeStatePath() const { return TreeState::filePath(); }
+
+    // --- История поиска по файлу (find.json) ---
+    // Строки, которые искали, от свежих к давним: панель поиска (Ctrl+F)
+    // открывается с прошлым запросом, а Up/Down в поле листают историю.
+    // Формат и потолки живут в FindHistory.
+    Q_INVOKABLE QStringList findHistory() const;
+    // Запомнить запрос: он встаёт первым, прежнее вхождение поднимается наверх.
+    Q_INVOKABLE void rememberFind(const QString &needle);
+    // Забыть историю целиком (кнопка в панели настроек редактора).
+    Q_INVOKABLE void clearFindHistory();
+    Q_INVOKABLE QString findHistoryPath() const { return FindHistory::filePath(); }
 
     Q_INVOKABLE bool save();
     // Автосохранение (editor.ini): пишет все изменённые вкладки с путём.

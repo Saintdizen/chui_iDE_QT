@@ -340,6 +340,50 @@ Item {
             wrapMode: Text.WordWrap
         }
 
+        Rectangle {
+            Layout.fillWidth: true
+            implicitHeight: 1
+            color: Theme.border
+        }
+
+        Label {
+            Layout.fillWidth: true
+            text: qsTr("Поиск по файлу")
+            color: Theme.textDim
+            font.pixelSize: 11
+            font.bold: true
+        }
+
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 8
+
+            AppButton {
+                text: qsTr("Забыть историю поиска")
+                // История — удобство, а не настройка: кнопка действует сразу,
+                // черновика и «Сохранить» у неё нет (find.json, а не editor.ini).
+                enabled: page.controller !== null
+                onClicked: page.controller.clearFindHistory()
+            }
+
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("Ctrl+F открывается с прошлым запросом, Up/Down листают прежние")
+                color: Theme.textSecondary
+                font.pixelSize: Theme.fontSize
+                wrapMode: Text.WordWrap
+            }
+        }
+
+        Label {
+            Layout.fillWidth: true
+            text: qsTr("Файл истории: ")
+                  + (page.controller ? page.controller.findHistoryPath() : "")
+            color: Theme.textTertiary
+            font.pixelSize: 10
+            elide: Text.ElideMiddle
+        }
+
         Item { Layout.fillHeight: true }
 
         Label {

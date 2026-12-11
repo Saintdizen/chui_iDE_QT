@@ -36,6 +36,12 @@ CodeEditorItem {
     // иначе Ctrl+F с пустым полем ничего бы не показывал.
     property bool findPanelOpened: false
     readonly property bool findOpen: findPanelOpened
+    // История поиска (find.json): панель открывается с прошлым запросом, а
+    // Up/Down в поле листают прежние. Список перечитывается явно после записи:
+    // Q_INVOKABLE в привязке не даёт сигнала об изменении.
+    property var findHistory: []
+    // Смещение листания: -1 — поле не из истории.
+    property int findHistoryIndex: -1
     // Поле «к строке» (Ctrl+G) — та же мысль: отдельное свойство видимости,
     // иначе открыть поле без номера было бы нечем.
     property bool gotoPanelOpened: false
@@ -787,10 +793,56 @@ CodeEditorItem {
 
     function openFind() {
         findPanelOpened = true
+        // История могла появиться позже запуска (контроллер приходит
+        // свойством): перед подстановкой перечитываем пустой список.
+        if (findHistory.length === 0)
+            loadFindHistory()
+        // Панель начинается с прошлого запроса: обычно ищут то же, что и в
+        // прошлый раз, а пустое поле заставляет набирать заново.
+        if (findNeedle.length === 0 && findHistory.length > 0) {
+            findNeedle = findHistory[0]
+            findCurrent = -1
+            // Подсветка сразу: строку не набирали, ждать паузы набора
+            // незачем.
+            searchChanged()
+        }
         focusFindField()
     }
 
+    function loadFindHistory() {
+        findHistory = root.controller ? root.controller.findHistory() : []
+    }
+
+    // Запомнить запрос: Enter и закрытие панели — это «искал», а набор по
+    // буквам — нет, иначе история заполнялась бы префиксами одного слова.
+    function rememberFind() {
+        if (!root.controller || findNeedle.trim().length === 0)
+            return
+        root.controller.rememberFind(findNeedle)
+        root.loadFindHistory()
+        root.findHistoryIndex = -1
+    }
+
+    // Up/Down в поле листают историю: Up — старее, Down — свежее. false —
+    // листать нечего, тогда клавиша идёт дальше, в TextField.
+    function cycleFindHistory(delta) {
+        if (findHistory.length === 0)
+            return false
+        let next = findHistoryIndex < 0 ? (delta > 0 ? 0 : -1) : findHistoryIndex + delta
+        if (next < 0 || next >= findHistory.length)
+            return false
+        findHistoryIndex = next
+        findNeedle = findHistory[next]
+        findCurrent = -1
+        searchChanged()
+        return true
+    }
+
     function closeFind() {
+        // Закрыл панель — значит искал: строку запоминаем до того, как её
+        // обнулить.
+        rememberFind()
+        findHistoryIndex = -1
         findPanelOpened = false
         // Придержанный пересчёт не должен ожить уже после закрытия панели.
         searchTimer.stop()
@@ -809,8 +861,12 @@ CodeEditorItem {
     }
 
     function findNext() {
-        if (findNeedle.length > 0)
+        if (findNeedle.length > 0) {
             flushSearch()
+            // Enter — это «искал»: строка в историю попадает и тогда, когда
+            // вхождений не нашлось (искать снова тоже захочется).
+            rememberFind()
+        }
         if (findHits.length === 0) {
             // Панель закрыта, а F3 всё равно нажали — открываем и ищем.
             if (findNeedle.length === 0)
@@ -822,8 +878,10 @@ CodeEditorItem {
     }
 
     function findPrev() {
-        if (findNeedle.length > 0)
+        if (findNeedle.length > 0) {
             flushSearch()
+            rememberFind()
+        }
         if (findHits.length === 0)
             return
         findCurrent = (findCurrent - 1 + findHits.length) % findHits.length
@@ -1715,7 +1773,10 @@ CodeEditorItem {
 
     // Начальный запрос: файл мог быть открыт уже после того, как сервер
     // поднялся, и без этого подсказки появились бы только после правки.
-    Component.onCompleted: inlayTimer.restart()
+    Component.onCompleted: {
+        inlayTimer.restart()
+        root.loadFindHistory()
+    }
 
     // Подсказка наведения: сервер отдаёт текст с разметкой Markdown, но
     // показываем его как есть — подсветки разметки в подсказке нет.
@@ -2045,6 +2106,12 @@ CodeEditorItem {
             onTextChanged: {
                 root.findNeedle = text
                 root.findCurrent = -1
+                // Набрали своё — листание начинается заново. Проверка по
+                // значению, а не по факту изменения: строка из истории ставит
+                // текст сам и своё место сохраняет.
+                if (root.findHistoryIndex >= 0
+                        && root.findHistory[root.findHistoryIndex] !== text)
+                    root.findHistoryIndex = -1
                 if (root.findPanelOpened)
                     searchTimer.restart()
             }
@@ -2058,6 +2125,11 @@ CodeEditorItem {
                     else
                         root.findNext()
                     event.accepted = true
+                } else if (event.key === Qt.Key_Up || event.key === Qt.Key_Down) {
+                    // Up/Down — по истории; если листать нечего, клавиша идёт
+                    // дальше, в TextField (каретка, выделение).
+                    if (root.cycleFindHistory(event.key === Qt.Key_Up ? 1 : -1))
+                        event.accepted = true
                 } else if (event.key === Qt.Key_Escape) {
                     root.closeFind()
                     event.accepted = true
