@@ -37,6 +37,10 @@ class CodeEditorItem : public QQuickItem
     // свойством: её считает шрифт редактора, а не QML.
     Q_PROPERTY(int indentWidth READ indentWidth WRITE setIndentWidth NOTIFY indentChanged)
     Q_PROPERTY(qreal indentPixels READ indentPixels NOTIFY indentChanged)
+    // Автозакрытие скобок и кавычек (editor.autoClosingBrackets): набранная «(»
+    // ставит пару, а каретка встаёт между скобками.
+    Q_PROPERTY(bool autoClosingBrackets READ autoClosingBrackets WRITE setAutoClosingBrackets NOTIFY
+                   autoClosingBracketsChanged)
     // Дополнительные каретки: их рисует QML, а правит документ C++.
     Q_PROPERTY(int extraCursorCount READ extraCursorCount NOTIFY caretsChanged)
     Q_PROPERTY(int caretPosition READ caretPosition NOTIFY caretsChanged)
@@ -61,6 +65,9 @@ public:
     void setIndentWidth(int width);
     qreal indentPixels() const;
 
+    bool autoClosingBrackets() const { return m_autoClosingBrackets; }
+    void setAutoClosingBrackets(bool enabled);
+
     // Перевод смещения в строку/столбец (с единицы) и обратно. Считает
     // документ: прежний QML-вариант бежал циклом по копии всего текста.
     Q_INVOKABLE int lineAt(int position) const;
@@ -81,6 +88,10 @@ public:
     // закрывающей скобкой. Считает документ, а не копия текста в QML (прежний
     // typeNewline брал view.text на каждое нажатие).
     Q_INVOKABLE void insertNewline();
+    // Набранный символ вместе с парой к нему: «(» превращается в «()», каретка
+    // встаёт внутрь. false — клавишу отдаём нативному TextEdit (буквы, цифры и
+    // всё, что пары не имеет): так остаются IME и его собственный undo.
+    Q_INVOKABLE bool insertTyped(const QString &text);
     Q_INVOKABLE void surroundSelection(const QString &prefix, const QString &suffix);
     Q_INVOKABLE void toggleLineComment(const QString &prefix);
     Q_INVOKABLE bool isUndoAvailable() const;
@@ -197,6 +208,7 @@ signals:
     void contentWidthChanged();
     void contentHeightChanged();
     void indentChanged();
+    void autoClosingBracketsChanged();
     // Каретку подвинули правкой из C++: QML должен переставить её у TextEdit.
     void cursorMoved();
     // Список дополнительных кареток изменился — QML перерисовывает полоски.
@@ -222,6 +234,7 @@ private:
     QTextDocument *m_park = nullptr;
     QFont m_editorFont;
     int m_indentWidth = kDefaultIndentWidth;
+    bool m_autoClosingBrackets = true;
 
     // Зеркало выделения TextEdit: (каретка, якорь). Нужно перед каждой правкой —
     // кареткой владеет QML, а курсор документа собирается здесь.
@@ -271,6 +284,9 @@ private:
         // На сколько каретка встаёт левее конца вставки: после '{}' Enter
         // оставляет её на внутренней строке, а не за закрывающей скобкой.
         int caretBack = 0;
+        // На сколько каретка шагает вперёд, ничего не вставив: набранная «)»
+        // при уже стоящей «)» просто переступает её, а не удваивает.
+        int caretForward = 0;
     };
 
     // Правка во всех каретках. Возвращает false, если править нечего.

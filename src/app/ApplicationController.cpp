@@ -2433,6 +2433,7 @@ QVariantMap ApplicationController::editorSettings() const
     map.insert(QStringLiteral("fontSize"), settings.fontSize);
     map.insert(QStringLiteral("wrapLines"), settings.wrapLines);
     map.insert(QStringLiteral("indentWidth"), settings.indentWidth);
+    map.insert(QStringLiteral("autoClosingBrackets"), settings.autoClosingBrackets);
     map.insert(QStringLiteral("trimTrailingWhitespace"), settings.trimTrailingWhitespace);
     map.insert(QStringLiteral("insertFinalNewline"), settings.insertFinalNewline);
     map.insert(QStringLiteral("formatOnSave"), settings.formatOnSave);
@@ -2452,6 +2453,8 @@ bool ApplicationController::saveEditorSettings(const QVariantMap &values)
         settings.wrapLines = values.value(QStringLiteral("wrapLines")).toBool();
     if (values.contains(QStringLiteral("indentWidth")))
         settings.indentWidth = values.value(QStringLiteral("indentWidth")).toInt();
+    if (values.contains(QStringLiteral("autoClosingBrackets")))
+        settings.autoClosingBrackets = values.value(QStringLiteral("autoClosingBrackets")).toBool();
     if (values.contains(QStringLiteral("trimTrailingWhitespace")))
         settings.trimTrailingWhitespace =
             values.value(QStringLiteral("trimTrailingWhitespace")).toBool();

@@ -146,6 +146,8 @@ QtObject {
     property int editorFontSize: fontSize
     property bool editorWrapLines: false
     property int editorIndentWidth: 4
+    // Автозакрытие скобок и кавычек — тоже настройка редактора, а не константа.
+    property bool editorAutoClosingBrackets: true
     // Высота строки дерева проекта — настройка проводника.
     readonly property int treeRowHeight: 24
     // Высота шапки островка: она же высота полосы табов. Одно значение на

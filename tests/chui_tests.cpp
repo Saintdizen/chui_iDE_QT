@@ -19281,6 +19281,14 @@ private slots:
     void caretListEditsOnce();
     // То же в настоящем редакторе настоящими клавишами: Ctrl+D и ввод.
     void ctrlDAndTypingAtCarets();
+    // Автозакрытие пар (editor.autoClosingBrackets): «(» ставит «()» и каретку
+    // внутрь, «)» при стоящей «)» переступает её, пары нет перед словом.
+    void autoclosePairs();
+    // Подавление на всех каретках сразу: если хоть у одной пары не получилось,
+    // её не ставит никто.
+    void autocloseSuppressedAtAllCarets();
+    // То же настоящими нажатиями в настоящем редакторе.
+    void autocloseWithRealKeys();
     // Ctrl+Shift+F7: вхождения слова под кареткой — целым словом и с учётом
     // регистра; поиск и пара скобок при этом не теряют свой фон.
     void occurrencesOfWordUnderCaret();
@@ -19943,6 +19951,173 @@ void TestCodeEditor::ctrlDAndTypingAtCarets()
     QVERIFY(
         QMetaObject::invokeMethod(editor.data(), "caret", Q_RETURN_ARG(QVariant, caretAfterClick)));
     QCOMPARE(caretAfterClick.toInt(), clicked.toInt());
+}
+
+// Автозакрытие пар (editor.autoClosingBrackets): набранная «(» ставит «()» и
+// каретку внутрь, «)» при уже стоящей «)» переступает её, а перед словом пара
+// не ставится вовсе. Каждой паре — своё дело: перечитывание файла пересоздаёт
+// QTextDocument, и позиции прежнего к новому не относятся.
+void TestCodeEditor::autoclosePairs()
+{
+    CodeDocument document;
+    document.setFileContent(QStringLiteral("/tmp/chui-autoclose.cpp"),
+                            QStringLiteral("int a = 1;\n"));
+    CodeEditorItem editor;
+    editor.setDocument(&document);
+
+    // Конец строки: пара ставится, каретка встаёт между скобками.
+    editor.setSelection(10, 10);
+    QVERIFY(editor.insertTyped(QStringLiteral("(")));
+    QCOMPARE(document.contents(), QStringLiteral("int a = 1;()\n"));
+    QCOMPARE(editor.caretPosition(), 11);
+    // Пара — одна запись undo-стека, а не два символа.
+    editor.undo();
+    QCOMPARE(document.contents(), QStringLiteral("int a = 1;\n"));
+
+    // Перед словом пары нет: «(|a» стало бы «()|a» — это уже чужая правка.
+    editor.setSelection(4, 4);
+    QVERIFY(!editor.insertTyped(QStringLiteral("(")));
+    QCOMPARE(document.contents(), QStringLiteral("int a = 1;\n"));
+
+    // Буквы и цифры — нативный ввод: пары у них нет.
+    QVERIFY(!editor.insertTyped(QStringLiteral("x")));
+    QVERIFY(!editor.insertTyped(QStringLiteral("7")));
+
+    // Выключенная настройка — не наше дело вовсе: символ идёт как набран.
+    editor.setAutoClosingBrackets(false);
+    QCOMPARE(editor.autoClosingBrackets(), false);
+    editor.setSelection(10, 10);
+    QVERIFY(!editor.insertTyped(QStringLiteral("(")));
+    editor.setAutoClosingBrackets(true);
+    QCOMPARE(editor.autoClosingBrackets(), true);
+
+    // Выделение в пару: набранная «{» оборачивает его целиком.
+    CodeDocument wrap;
+    wrap.setFileContent(QStringLiteral("/tmp/chui-autoclose-w.cpp"), QStringLiteral("abc\n"));
+    CodeEditorItem wrapEditor;
+    wrapEditor.setDocument(&wrap);
+    wrapEditor.setSelection(0, 3);
+    QVERIFY(wrapEditor.insertTyped(QStringLiteral("{")));
+    QCOMPARE(wrap.contents(), QStringLiteral("{abc}\n"));
+
+    // «)» при уже стоящей «)» переступает её: текст тот же, каретка за ней.
+    CodeDocument call;
+    call.setFileContent(QStringLiteral("/tmp/chui-autoclose-c.cpp"), QStringLiteral("f();\n"));
+    CodeEditorItem callEditor;
+    callEditor.setDocument(&call);
+    callEditor.setSelection(2, 2);
+    QVERIFY(callEditor.insertTyped(QStringLiteral(")")));
+    QCOMPARE(call.contents(), QStringLiteral("f();\n"));
+    QCOMPARE(callEditor.caretPosition(), 3);
+
+    // Кавычка закрывается собой, но не после слова: «don't», а не «don''t».
+    CodeDocument quotes;
+    quotes.setFileContent(QStringLiteral("/tmp/chui-autoclose-q.cpp"), QStringLiteral("x = \n"));
+    CodeEditorItem quoteEditor;
+    quoteEditor.setDocument(&quotes);
+    quoteEditor.setSelection(4, 4);
+    QVERIFY(quoteEditor.insertTyped(QStringLiteral("\"")));
+    QCOMPARE(quotes.contents(), QStringLiteral("x = \"\"\n"));
+    QCOMPARE(quoteEditor.caretPosition(), 5);
+    // После слова апостроф пары не получает — иначе «don't» разъехалось бы.
+    quoteEditor.setSelection(1, 1);
+    QVERIFY(!quoteEditor.insertTyped(QStringLiteral("'")));
+}
+
+// Подавление на всех каретках сразу (VS Code): если хоть у одной пары не
+// получилось, её не ставит никто — иначе у одной каретки «()», у другой «(»,
+// и текст разъезжается при первом же удалении.
+void TestCodeEditor::autocloseSuppressedAtAllCarets()
+{
+    CodeDocument document;
+    const QString text = QStringLiteral("int foo;\nint bar;\n");
+    document.setFileContent(QStringLiteral("/tmp/chui-autoclose-multi.cpp"), text);
+    CodeEditorItem editor;
+    editor.setDocument(&document);
+
+    // Первая каретка — конец первой строки (пара возможна), вторая — перед
+    // словом «bar» (пары не будет).
+    editor.setSelection(8, 8);
+    QVERIFY(editor.addCursorAt(text.indexOf(QStringLiteral("bar"))));
+    QCOMPARE(editor.extraCursorCount(), 1);
+    // Особенного нет: insertTyped говорит false, и символ вставляется обычным
+    // путём — в QML это insertTextAtCarets.
+    QVERIFY(!editor.insertTyped(QStringLiteral("(")));
+    QVERIFY(editor.insertTextAtCarets(QStringLiteral("(")));
+    QCOMPARE(document.contents(), QStringLiteral("int foo;(\nint (bar;\n"));
+
+    // Обе каретки могут поставить пару — она ставится в каждой, одной правкой.
+    document.setFileContent(QStringLiteral("/tmp/chui-autoclose-multi.cpp"),
+                            QStringLiteral("a\nb\n"));
+    editor.setDocument(&document);
+    editor.setSelection(1, 1);
+    QVERIFY(editor.addCursorAt(3));
+    QVERIFY(editor.insertTyped(QStringLiteral("(")));
+    QCOMPARE(document.contents(), QStringLiteral("a()\nb()\n"));
+    QCOMPARE(editor.extraCursorCount(), 1);
+}
+
+// То же настоящими нажатиями: клавишу забирает обработчик редактора, а пара и
+// каретка возвращаются в TextEdit через caretsChanged.
+void TestCodeEditor::autocloseWithRealKeys()
+{
+    CodeDocument document;
+    const QString text = QStringLiteral("int a = 1;\n");
+    document.setFileContent(QStringLiteral("/tmp/chui-autoclose-keys.cpp"), text);
+
+    QQmlEngine engine;
+    QQmlComponent component(&engine);
+    component.setData(QByteArrayLiteral("import QtQuick\n"
+                                        "import ChuiIde\n"
+                                        "CodeEditorView {\n"
+                                        "    width: 400; height: 200\n"
+                                        "    function putCaret(pos) { view.cursorPosition = pos }\n"
+                                        "    function focusMe() { view.forceActiveFocus() }\n"
+                                        "    function caret() { return view.cursorPosition }\n"
+                                        "}\n"),
+                      QUrl());
+    QScopedPointer<QObject> editor(component.create());
+    QVERIFY2(editor, qPrintable(component.errorString()));
+    editor->setProperty("document", QVariant::fromValue(static_cast<QObject *>(&document)));
+
+    QQuickWindow window;
+    window.resize(500, 300);
+    auto *item = qobject_cast<QQuickItem *>(editor.data());
+    QVERIFY(item);
+    item->setParentItem(window.contentItem());
+    window.show();
+    QVERIFY(QMetaObject::invokeMethod(editor.data(), "focusMe"));
+
+    const auto caretOf = [&editor]() {
+        QVariant caret;
+        QMetaObject::invokeMethod(editor.data(), "caret", Q_RETURN_ARG(QVariant, caret));
+        return caret.toInt();
+    };
+    QVERIFY(QMetaObject::invokeMethod(editor.data(), "putCaret", Q_ARG(QVariant, QVariant(10))));
+    QCOMPARE(caretOf(), 10);
+
+    // «(» — пара и каретка между скобками.
+    QKeyEvent openEvent(QEvent::KeyPress, Qt::Key_ParenLeft, Qt::NoModifier, QStringLiteral("("));
+    QCoreApplication::sendEvent(&window, &openEvent);
+    QTRY_COMPARE(document.contents(), QStringLiteral("int a = 1;()\n"));
+    QTRY_COMPARE(caretOf(), 11);
+
+    // «)» — переступает уже стоящую: текст тот же, каретка за ней.
+    QKeyEvent closeEvent(QEvent::KeyPress, Qt::Key_ParenRight, Qt::NoModifier, QStringLiteral(")"));
+    QCoreApplication::sendEvent(&window, &closeEvent);
+    QTRY_COMPARE(caretOf(), 12);
+    QCOMPARE(document.contents(), QStringLiteral("int a = 1;()\n"));
+
+    // Откат пары одной записью — в autoclosePairs: здесь на стеке уже лежит
+    // правка формата от подсветки пары (так же у поиска и вхождений), и первое
+    // Ctrl+Z сняло бы её, а не текст.
+
+    // Настройка выключена — «(» остаётся одна, как набрана.
+    editor->setProperty("autoClosingBrackets", false);
+    QVERIFY(QMetaObject::invokeMethod(editor.data(), "putCaret", Q_ARG(QVariant, QVariant(12))));
+    QCoreApplication::sendEvent(&window, &openEvent);
+    QTRY_COMPARE(document.contents(), QStringLiteral("int a = 1;()(\n"));
+    QTRY_COMPARE(caretOf(), 13);
 }
 
 // Ctrl+Shift+F7: вхождения слова под кареткой. Границы идентификатора — слово
@@ -20646,6 +20821,8 @@ void TestEditorSettings::defaultsWithoutFile()
     // должен сам звать сервер, пока этого не попросили.
     QCOMPARE(settings.formatOnSave, false);
     QCOMPARE(settings.autosaveSeconds, 0);
+    // Автозакрытие пар включено по умолчанию — как в VS Code.
+    QCOMPARE(settings.autoClosingBrackets, true);
     qputenv("CHUI_EDITOR_INI", savedIni);
 }
 
@@ -20664,6 +20841,7 @@ void TestEditorSettings::roundTripAndBounds()
     settings.insertFinalNewline = true;
     settings.formatOnSave = true;
     settings.autosaveSeconds = 30;
+    settings.autoClosingBrackets = false;
     QString error;
     QVERIFY2(settings.save(&error), qPrintable(error));
     const EditorSettings loaded = EditorSettings::load();
@@ -20674,6 +20852,7 @@ void TestEditorSettings::roundTripAndBounds()
     QCOMPARE(loaded.insertFinalNewline, true);
     QCOMPARE(loaded.formatOnSave, true);
     QCOMPARE(loaded.autosaveSeconds, 30);
+    QCOMPARE(loaded.autoClosingBrackets, false);
 
     // Из файла может прийти что угодно (правили руками) — значения зажимаются:
     // иначе шрифт в 1 px или шаг в 40 развалили бы раскладку редактора.

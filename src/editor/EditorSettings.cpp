@@ -51,6 +51,8 @@ EditorSettings EditorSettings::load()
     settings.wrapLines = ini.value(QStringLiteral("wrapLines"), settings.wrapLines).toBool();
     settings.indentWidth =
         boundedIndent(ini.value(QStringLiteral("indentWidth"), settings.indentWidth).toInt());
+    settings.autoClosingBrackets =
+        ini.value(QStringLiteral("autoClosingBrackets"), settings.autoClosingBrackets).toBool();
     settings.trimTrailingWhitespace =
         ini.value(QStringLiteral("trimTrailingWhitespace"), settings.trimTrailingWhitespace)
             .toBool();
@@ -79,6 +81,7 @@ bool EditorSettings::save(QString *error) const
     ini.setValue(QStringLiteral("fontSize"), boundedFontSize(fontSize));
     ini.setValue(QStringLiteral("wrapLines"), wrapLines);
     ini.setValue(QStringLiteral("indentWidth"), boundedIndent(indentWidth));
+    ini.setValue(QStringLiteral("autoClosingBrackets"), autoClosingBrackets);
     ini.setValue(QStringLiteral("trimTrailingWhitespace"), trimTrailingWhitespace);
     ini.setValue(QStringLiteral("insertFinalNewline"), insertFinalNewline);
     ini.setValue(QStringLiteral("formatOnSave"), formatOnSave);

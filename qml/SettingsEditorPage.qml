@@ -26,6 +26,7 @@ Item {
                              fontSize: 13,
                              wrapLines: false,
                              indentWidth: 4,
+                             autoClosingBrackets: true,
                              trimTrailingWhitespace: false,
                              insertFinalNewline: false,
                              formatOnSave: false,
@@ -49,6 +50,7 @@ Item {
             fontSize: settings.fontSize || 13,
             wrapLines: settings.wrapLines === true,
             indentWidth: settings.indentWidth || 4,
+            autoClosingBrackets: settings.autoClosingBrackets !== false,
             trimTrailingWhitespace: settings.trimTrailingWhitespace === true,
             insertFinalNewline: settings.insertFinalNewline === true,
             formatOnSave: settings.formatOnSave === true,
@@ -78,6 +80,7 @@ Item {
                                                fontSize: page.draft.fontSize,
                                                wrapLines: page.draft.wrapLines,
                                                indentWidth: page.draft.indentWidth,
+                                               autoClosingBrackets: page.draft.autoClosingBrackets,
                                                trimTrailingWhitespace: page.draft.trimTrailingWhitespace,
                                                insertFinalNewline: page.draft.insertFinalNewline,
                                                formatOnSave: page.draft.formatOnSave,
@@ -132,6 +135,7 @@ Item {
                         fontSize: 13,
                         wrapLines: false,
                         indentWidth: 4,
+                        autoClosingBrackets: true,
                         trimTrailingWhitespace: false,
                         insertFinalNewline: false,
                         formatOnSave: false,
@@ -232,6 +236,49 @@ Item {
             Layout.fillWidth: true
             text: qsTr("По умолчанию 4 — как TabWidth в .clang-format проекта: "
                        + "отступ в редакторе и отступ после форматирования совпадают.")
+            color: Theme.textTertiary
+            font.pixelSize: 10
+            wrapMode: Text.WordWrap
+        }
+
+        Rectangle {
+            Layout.fillWidth: true
+            implicitHeight: 1
+            color: Theme.border
+        }
+
+        Label {
+            Layout.fillWidth: true
+            text: qsTr("Скобки и кавычки")
+            color: Theme.textDim
+            font.pixelSize: 11
+            font.bold: true
+        }
+
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 8
+
+            Switch {
+                id: autoCloseSwitch
+                checked: page.draft.autoClosingBrackets
+                onToggled: page.update("autoClosingBrackets", checked)
+            }
+
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("Закрывать скобки и кавычки за собой")
+                color: Theme.textSecondary
+                font.pixelSize: Theme.fontSize
+                wrapMode: Text.WordWrap
+            }
+        }
+
+        Label {
+            Layout.fillWidth: true
+            text: qsTr("Набранная «(» сразу ставит «)», а каретка встаёт между ними; "
+                       + "набранная «)» при уже стоящей «)» переступает её. Выключено — "
+                       + "вводится ровно набранный символ.")
             color: Theme.textTertiary
             font.pixelSize: 10
             wrapMode: Text.WordWrap

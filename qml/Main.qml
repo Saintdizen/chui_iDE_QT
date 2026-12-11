@@ -78,6 +78,7 @@ ApplicationWindow {
         Theme.editorFontSize = settings.fontSize
         Theme.editorWrapLines = settings.wrapLines
         Theme.editorIndentWidth = settings.indentWidth
+        Theme.editorAutoClosingBrackets = settings.autoClosingBrackets === true
         root.autosaveMs = (settings.autosaveSeconds || 0) * 1000
     }
 

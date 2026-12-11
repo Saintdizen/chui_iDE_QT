@@ -7,6 +7,7 @@
 #include <QTextBlock>
 #include <QTextCursor>
 #include <QTextDocument>
+#include <QTextDocumentFragment>
 
 #include <algorithm>
 
@@ -67,6 +68,14 @@ void CodeEditorItem::setIndentWidth(int width)
         return;
     m_indentWidth = width;
     emit indentChanged();
+}
+
+void CodeEditorItem::setAutoClosingBrackets(bool enabled)
+{
+    if (enabled == m_autoClosingBrackets)
+        return;
+    m_autoClosingBrackets = enabled;
+    emit autoClosingBracketsChanged();
 }
 
 qreal CodeEditorItem::indentPixels() const
@@ -156,6 +165,27 @@ static QChar matchingBracket(QChar c)
     case ']': return QLatin1Char('[');
     case '(': return QLatin1Char(')');
     case ')': return QLatin1Char('(');
+    default: return QChar();
+    }
+}
+
+// Кавычка закрывается сама собой: она и открывающая, и закрывающая сразу.
+static bool isQuoteChar(QChar c)
+{
+    return c == QLatin1Char('"') || c == QLatin1Char('\'') || c == QLatin1Char('`');
+}
+
+// Пара, которая дописывается за набранным символом; пустой QChar — пары нет
+// (буквы, цифры, знаки).
+static QChar autoclosePartner(QChar typed)
+{
+    switch (typed.unicode()) {
+    case '(': return QLatin1Char(')');
+    case '[': return QLatin1Char(']');
+    case '{': return QLatin1Char('}');
+    case '"':
+    case '\'':
+    case '`': return typed;
     default: return QChar();
     }
 }
@@ -483,6 +513,124 @@ void CodeEditorItem::insertNewline()
     pushCursor(cursor);
 }
 
+// ── Автозакрытие скобок и кавычек ────────────────────────────────────────
+// Набранный символ и пара к нему ложатся одной правкой, как Enter: Ctrl+Z
+// снимает пару целиком, а не по символу. Правило простое, без токенизации:
+// пары нет, если сразу за кареткой стоит буква или цифра (иначе «(|foo» стало
+// бы «()|foo»), если там уже та же закрывающая скобка (иначе «())») и у кавычки
+// после слова («don't» не должно становиться «don''t»). Когда появится
+// токенизация, эти три случая заменятся конфигурацией языка.
+bool CodeEditorItem::insertTyped(const QString &text)
+{
+    QTextDocument *document = m_document ? m_document->textDocument() : nullptr;
+    // Пару ставим только вокруг одиночного символа: вставка из буфера и
+    // автозамена идут своим путём (QML), и скобку там не досочинить.
+    if (!document || text.size() != 1 || !m_autoClosingBrackets)
+        return false;
+
+    const QChar typed = text.at(0);
+    const QChar partner = autoclosePartner(typed);
+    const bool opens = !partner.isNull();
+    const bool closes = isClosingBracket(typed) || isQuoteChar(typed);
+    if (!opens && !closes)
+        return false;
+
+    const int last = qMax(0, document->characterCount() - 1);
+    const QVector<Caret> carets = allCarets();
+
+    // Решение по каждой каретке — до правки: у второй каретки в том же блоке
+    // сосед уже был бы другим (та же причина, что у newlineAt).
+    struct Step
+    {
+        int from = 0;
+        int to = 0;
+        QString text;      // что ляжет вместо набранного символа
+        int caretBack = 0; // пара поставлена: каретка встаёт внутрь
+        int caretForward = 0; // пара уже стояла: каретка шагает через символ
+        bool autocloses = false;
+        bool overtypes = false;
+    };
+    QVector<Step> steps;
+    steps.reserve(carets.size());
+    bool anyOvertype = false;
+    bool anyBlocked = false;
+    for (const Caret &caret : carets) {
+        const int from = qBound(0, qMin(caret.anchor, caret.position), last);
+        const int to = qBound(from, qMax(caret.anchor, caret.position), last);
+        const QChar next = to < last ? document->characterAt(to) : QChar();
+        const QChar prev = from > 0 ? document->characterAt(from - 1) : QChar();
+
+        Step step;
+        step.from = from;
+        step.to = to;
+        if (closes && !next.isNull() && next == typed) {
+            // Символ уже стоит — переступаем его, а не удваиваем.
+            step.overtypes = true;
+            anyOvertype = true;
+        } else if (opens && to > from) {
+            // Выделение в пару: набранная «(» оборачивает его целиком. Каретка
+            // встаёт за закрывающей: вопрос сохранения рамки — отдельный (у
+            // нативного TextEdit одно выделение, а не два).
+            QTextCursor selected(document);
+            selected.setPosition(from);
+            selected.setPosition(to, QTextCursor::KeepAnchor);
+            step.text = QString(typed) + selected.selection().toPlainText() + partner;
+            step.autocloses = true;
+        } else if (opens) {
+            const bool wordAhead = !next.isNull() && isWordChar(next);
+            const bool pairAhead = !next.isNull() && next == partner;
+            const bool wordBehind = !prev.isNull() && isWordChar(prev);
+            const bool blocked = wordAhead || pairAhead || (isQuoteChar(typed) && wordBehind);
+            if (blocked) {
+                anyBlocked = true;
+            } else {
+                step.text = QString(typed) + partner;
+                step.caretBack = 1;
+                step.autocloses = true;
+            }
+        }
+        steps.append(step);
+    }
+
+    // Подавление на всех каретках сразу (VS Code): если хоть у одной пары не
+    // получилось, её не ставит никто. Иначе у одной каретки «()», у другой
+    // просто «(» — и текст разъезжается при первом же удалении.
+    if (anyBlocked || anyOvertype) {
+        for (Step &step : steps) {
+            if (step.overtypes)
+                continue;
+            step.autocloses = false;
+            step.caretBack = 0;
+        }
+    }
+
+    QVector<CaretEdit> edits;
+    bool special = false;
+    for (int i = 0; i < steps.size(); ++i) {
+        const Step &step = steps.at(i);
+        CaretEdit edit;
+        edit.from = step.from;
+        edit.to = step.to;
+        edit.owner = i == 0 ? -1 : i - 1;
+        if (step.overtypes) {
+            edit.caretForward = 1;
+            special = true;
+        } else if (step.autocloses) {
+            edit.text = step.text;
+            edit.caretBack = step.caretBack;
+            special = true;
+        } else {
+            edit.text = text;
+        }
+        edits.append(edit);
+    }
+    // Особенного ничего нет — клавиша остаётся нативной: так работают IME и
+    // undo самого TextEdit.
+    if (!special)
+        return false;
+    return applyAtCarets(edits);
+}
+
 void CodeEditorItem::surroundSelection(const QString &prefix, const QString &suffix)
 {
     dropExtraCursors();
@@ -791,6 +939,12 @@ int CodeEditorItem::highlightBracketPair(int position)
         return second;
 
     clearBracketHighlight();
+    // Пару запоминаем ДО покраски: mergeCharFormat и markContentsDirty дают
+    // contentsChanged сразу, QML на него спрашивает пару снова — с прежним
+    // состоянием она покрасилась бы заново, и так до переполнения стека
+    // (ловушка видна, как только пара появляется вставкой из кода).
+    m_bracketFirst = first;
+    m_bracketSecond = second;
     if (!found)
         return -1;
 
@@ -808,8 +962,6 @@ int CodeEditorItem::highlightBracketPair(int position)
         cursor.mergeCharFormat(format);
         markBlocksDirty(document, pos, qMin(pos + 1, last));
     }
-    m_bracketFirst = first;
-    m_bracketSecond = second;
     return second;
 }
 
@@ -1096,8 +1248,16 @@ bool CodeEditorItem::applyAtCarets(const QVector<CaretEdit> &edits)
         guard = order.at(i).from;
     }
 
+    // Меняет ли что-то текст: «переступить символ» (caretForward) — нет. Пустой
+    // блок оставил бы в undo-стеке запись, которая ничего не откатывает, и
+    // Ctrl+Z съедал бы нажатие впустую.
+    const bool changes = std::any_of(order.cbegin(), order.cend(), [](const CaretEdit &edit) {
+        return !edit.text.isEmpty() || edit.to > edit.from;
+    });
+
     QTextCursor cursor(document);
-    cursor.beginEditBlock();
+    if (changes)
+        cursor.beginEditBlock();
     for (int i = 0; i < order.size(); ++i) {
         if (!applied.at(i))
             continue;
@@ -1112,7 +1272,8 @@ bool CodeEditorItem::applyAtCarets(const QVector<CaretEdit> &edits)
             cursor.insertText(edit.text);
         }
     }
-    cursor.endEditBlock();
+    if (changes)
+        cursor.endEditBlock();
 
     // Новая каретка каждой правки: конец вставленного текста плюс сдвиг от
     // правок, которые целиком левее (правка правее позицию не двигает).
@@ -1130,9 +1291,11 @@ bool CodeEditorItem::applyAtCarets(const QVector<CaretEdit> &edits)
                 shift += other.text.size() - (other.to - other.from);
         }
         // Каретка встаёт за вставленным текстом: текст начинается с from, а не с
-        // to — при замене слова (Ctrl+D) to уже за новым текстом.
+        // to — при замене слова (Ctrl+D) to уже за новым текстом. caretForward —
+        // случай без вставки: каретка переступает уже стоящий символ.
         const int caret =
-            (applied.at(i) ? edit.from + edit.text.size() - qMin(edit.caretBack, edit.text.size())
+            (applied.at(i) ? edit.from + edit.text.size() - qMin(edit.caretBack, edit.text.size()) +
+                                 edit.caretForward
                            : edit.from) +
             shift;
         const int anchor = edit.from + shift;

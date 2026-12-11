@@ -973,6 +973,9 @@ CodeEditorItem {
     // ── Редактирование ──────────────────────────────────────────────────
     // Шаг отступа идёт из настроек редактора: он же ширина таба (см. ниже).
     indentWidth: Theme.editorIndentWidth
+    // Автозакрытие пар — оттуда же (editor.autoClosingBrackets): по умолчанию
+    // включено, как в VS Code.
+    autoClosingBrackets: Theme.editorAutoClosingBrackets
 
     // Табуляция: при выделении — по строкам, без выделения — шаг отступа.
     // Шаг отступа — строкой из свойства indentWidth (C++): одна ширина на
@@ -1575,6 +1578,17 @@ CodeEditorItem {
                         root.insertNewline()
                     event.accepted = true
                 }
+                // Скобки и кавычки с парой: «(» ставит «()» и каретку внутрь,
+                // «)» при уже стоящей «)» просто переступает её. Считает C++
+                // (insertTyped): там же и мультикурсор, и одна запись undo.
+                // false — пара не нужна, клавиша идёт нативным путём ниже.
+                if (event.text.length > 0 && event.text.charCodeAt(0) >= 32
+                        && (event.modifiers
+                            & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)) === 0
+                        && root.insertTyped(event.text)) {
+                    event.accepted = true
+                    return
+                }
                 // Обычный ввод при нескольких каретках: символ вставляется в
                 // каждую. Нативный путь знает только каретку TextEdit, поэтому
                 // такой ввод перехватываем и событие забираем.
@@ -1628,7 +1642,11 @@ CodeEditorItem {
                 root.textChangedForCompletion()
                 root.textChangedForSignature()
                 // Скобки могли сдвинуться или появиться — пара пересчитывается.
-                root.refreshBracketHighlight()
+                // Отложенно: покраска пары — это mergeCharFormat и
+                // markBlocksDirty, а они дают contentsChanged сразу, здесь же,
+                // внутри его обработчика. Синхронный вызов уходил в рекурсию до
+                // переполнения стека (видно на вставке пары из кода).
+                Qt.callLater(root.refreshBracketHighlight)
                 // Вхождения слова тоже сдвинулись; пересчёт — с паузой, как у
                 // поиска: проход по файлу на каждый символ набора не нужен.
                 if (root.occurrenceHits > 0)
