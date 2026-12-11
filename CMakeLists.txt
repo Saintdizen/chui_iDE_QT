@@ -226,15 +226,48 @@ qt_add_executable(chui_ide
     src/app/ClipboardHelper.cpp
     src/app/SystemIcons.h
     src/app/SystemIcons.cpp
+    # Список команд приложения — данные для гамбургер-меню и палитры
+    # Ctrl+Shift+P: обе берут строки отсюда, а не из разметки QML.
+    src/app/CommandRegistry.h
+    src/app/CommandRegistry.cpp
+    # Палитра файлов Ctrl+P с префиксами `:`, `@`, `#`: разбор запроса и
+    # строки живут здесь, а не в QML — проверяются тестом без окна.
+    src/app/FilePaletteModel.h
+    src/app/FilePaletteModel.cpp
+    # Карта активного файла — одна на островок символов (Ctrl+Shift+O), крошки
+    # под вкладками и закреплённую строку: крошки и переходи по строке
+    # проверяются тестом без окна.
+    src/app/FileSymbolsModel.h
+    src/app/FileSymbolsModel.cpp
+    # «Вкладка против диска»: строки readonly-диффа и ответ «есть что
+    # возвращать» — сравниваются без окна.
+    src/app/DiskDiffModel.h
+    src/app/DiskDiffModel.cpp
+    # История сессии: «недавние файлы» (Ctrl+E) и стек закрытых вкладок с
+    # местом каретки (Ctrl+Shift+U) — потолки и строки проверяются без окна.
+    src/app/RecentFilesModel.h
+    src/app/RecentFilesModel.cpp
+    # Снимок сессии (hot exit): вкладки, несохранённые буферы и вид записи
+    # (BOM/CRLF) — формат, потолки и запись файла проверяются без окна.
+    src/app/SessionSnapshot.h
+    src/app/SessionSnapshot.cpp
     # Системное уведомление о конце хода и о вопросе ask_user (см. TASKS.md).
     src/app/Notifier.h
     src/app/Notifier.cpp
+    # Текст пути для буфера: «копировать путь/относительный путь/имя» из
+    # дерева, из вкладки и из палитры команд — чистые строки, без окна.
+    src/app/PathText.h
+    src/app/PathText.cpp
     # «Глаза» без дисплея: обход сцены и проверка геометрии по objectName
-    # (CHUI_DEBUG_UI, см. README).
+    # (CHUI_DEBUG_UI: сценарии и ключи — в src/main.cpp).
     src/app/UiProbe.h
     src/app/UiProbe.cpp
     src/document/CodeDocument.h
     src/document/CodeDocument.cpp
+    # Построчный дифф двух версий текста (patience): вкладка против диска.
+    # Чистые функции — проверяются тестом без файлов и окна.
+    src/document/LineDiff.h
+    src/document/LineDiff.cpp
     src/document/DocumentModel.h
     src/document/DocumentModel.cpp
     src/editor/CodeEditorItem.h
@@ -243,6 +276,10 @@ qt_add_executable(chui_ide
     src/editor/CppHighlighter.cpp
     src/editor/EditorSettings.h
     src/editor/EditorSettings.cpp
+    # Выделение → диапазон строк для rangeFormatting: целые строки, конец в
+    # нулевой колонке строку под курсором не забирает — проверяется без окна.
+    src/editor/FormatRange.h
+    src/editor/FormatRange.cpp
     src/project/FileTreeModel.h
     src/project/FileTreeModel.cpp
     src/project/ProjectSearchModel.h
@@ -261,6 +298,18 @@ qt_add_executable(chui_ide
     src/lsp/LspSettings.cpp
     src/lsp/DiagnosticsModel.h
     src/lsp/DiagnosticsModel.cpp
+    # Панель «Проблемы» деревом (папка → файл): строки показа, фильтр и шаг
+    # F8 по видимым проблемам — проверяется тестом без окна.
+    src/lsp/DiagnosticsGroupsModel.h
+    src/lsp/DiagnosticsGroupsModel.cpp
+    # «Кто это использует» (Shift+F12): ответ references строками того же
+    # вида, что у поиска по проекту, — проверяется тестом без окна.
+    src/lsp/ReferencesModel.h
+    src/lsp/ReferencesModel.cpp
+    # «Определение в просмотре» (Alt+F12): цели ответа definition, отрывок
+    # вокруг объявления и причина, по которой показа нет — без окна и сервера.
+    src/lsp/DefinitionPeekModel.h
+    src/lsp/DefinitionPeekModel.cpp
     src/python/PythonSettings.h
     src/python/PythonSettings.cpp
     src/python/PythonRunner.h
@@ -373,6 +422,7 @@ qt_add_qml_module(chui_ide
         qml/ProjectPanel.qml
         qml/ProjectSearchPanel.qml
         qml/DiagnosticsPanel.qml
+        qml/ReferencesPanel.qml
         qml/ChatPanel.qml
         qml/TerminalPanel.qml
         qml/SettingsDialog.qml
@@ -401,6 +451,11 @@ qt_add_qml_module(chui_ide
         qml/AppMenuSeparator.qml
         qml/AppTextContextMenu.qml
         qml/MenuList.qml
+        qml/CommandPalette.qml
+        qml/FilePalette.qml
+        qml/OutlinePanel.qml
+        qml/PeekPanel.qml
+        qml/DiskDiffSheet.qml
         qml/Pill.qml
         qml/PillIcon.qml
         qml/Theme.qml

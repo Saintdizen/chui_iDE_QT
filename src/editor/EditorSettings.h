@@ -2,8 +2,10 @@
 
 #include <QString>
 
-// EditorSettings — как выглядит редактор кода: размер шрифта, перенос строк
-// и ширина шага отступа. Лежит в отдельном ini рядом с ai.ini, lsp.ini и
+// EditorSettings — как выглядит редактор кода (размер шрифта, перенос строк и
+// ширина шага отступа) и что делается с текстом при записи файла (хвостовые
+// пробелы, перевод строки в конце) вместе с периодом автосохранения. Лежит
+// в отдельном ini рядом с ai.ini, lsp.ini и
 // python.ini (QStandardPaths::AppConfigLocation/editor.ini); CHUI_EDITOR_INI
 // подменяет путь — тесты и портативный запуск не трогают боевой файл.
 //
@@ -21,6 +23,14 @@ struct EditorSettings
     bool wrapLines = false;
     // Ширина шага отступа в пробелах: 1…8, она же ширина таба при рисовании.
     int indentWidth = 4;
+    // Обрезка пробелов и табов в конце строк перед записью файла: false —
+    // Ctrl+S пишет текст ровно таким, каким он в буфере (как было до настройки).
+    bool trimTrailingWhitespace = false;
+    // Перевод строки в конце файла перед записью: без него последняя строка
+    // уезжает в диффах и в git, а курсор не встаёт «на новую строку».
+    bool insertFinalNewline = false;
+    // Автосохранение изменённых вкладок: 0 — выключено, иначе период в секундах.
+    int autosaveSeconds = 0;
 
     // Границы допустимого — одни на загрузку, сохранение и зум в редакторе:
     // иначе из ini можно было бы получить шрифт в 1 px или отступ в 40.
@@ -28,6 +38,7 @@ struct EditorSettings
     static constexpr int kMaxFontSize = 32;
     static constexpr int kMinIndent = 1;
     static constexpr int kMaxIndent = 8;
+    static constexpr int kMaxAutosaveSeconds = 600;
 
     static QString filePath();
     static EditorSettings load();

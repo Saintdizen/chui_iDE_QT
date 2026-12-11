@@ -75,6 +75,67 @@ CodeDocument *DocumentModel::documentAt(int row) const
     return m_documents.at(row);
 }
 
+void DocumentModel::noteActivated(CodeDocument *document, bool fromMru)
+{
+    if (!document || rowOfDocument(document) < 0)
+        return;
+    m_mru.removeAll(document);
+    m_mru.prepend(document);
+    // Клик по вкладке, открытие файла, закрытие — обход начинается заново:
+    // только сам обход (fromMru) продолжает свой снимок.
+    if (!fromMru)
+        resetMruCycle();
+}
+
+void DocumentModel::resetMruCycle()
+{
+    m_cycle.clear();
+    m_cyclePos = 0;
+}
+
+void DocumentModel::normalizeMru()
+{
+    for (int i = m_mru.size() - 1; i >= 0; --i) {
+        if (rowOfDocument(m_mru.at(i)) < 0)
+            m_mru.removeAt(i);
+    }
+    if (CodeDocument *current = documentAt(m_active)) {
+        m_mru.removeAll(current);
+        m_mru.prepend(current);
+    }
+    for (CodeDocument *doc : std::as_const(m_documents)) {
+        if (!m_mru.contains(doc))
+            m_mru.append(doc);
+    }
+}
+
+int DocumentModel::nextMruRow(int step)
+{
+    const int count = m_documents.size();
+    if (count < 2 || step == 0)
+        return -1;
+    normalizeMru();
+
+    // Снимок обхода живёт, только пока в нём те же вкладки: открыли, закрыли
+    // или переставили — начинаем с истории.
+    bool fresh = m_cycle.size() == count && !m_cycle.isEmpty();
+    if (fresh) {
+        for (CodeDocument *doc : std::as_const(m_documents)) {
+            if (!m_cycle.contains(doc)) {
+                fresh = false;
+                break;
+            }
+        }
+    }
+    if (!fresh) {
+        m_cycle = m_mru;
+        m_cyclePos = 0;
+    }
+
+    m_cyclePos = ((m_cyclePos + step) % count + count) % count;
+    return rowOfDocument(m_cycle.at(m_cyclePos));
+}
+
 int DocumentModel::indexOfDocument(const CodeDocument *doc) const
 {
     return rowOfDocument(doc);
@@ -125,14 +186,17 @@ CodeDocument *DocumentModel::takeDocument(int row)
     CodeDocument *doc = m_documents.at(row);
     if (doc)
         disconnect(doc, nullptr, this, nullptr);
+    // Закрытой вкладки в истории нет: иначе обход звал бы на пустую строку.
+    m_mru.removeAll(doc);
+    if (m_cycle.contains(doc))
+        resetMruCycle();
 
     beginRemoveRows(QModelIndex(), row, row);
     m_documents.removeAt(row);
     endRemoveRows();
 
     if (m_active == row) {
-        m_active = m_documents.isEmpty() ? -1
-                                         : qMin(row, m_documents.size() - 1);
+        m_active = m_documents.isEmpty() ? -1 : qMin(row, m_documents.size() - 1);
         emit activeIndexChanged();
     } else if (m_active > row) {
         --m_active;
@@ -161,6 +225,8 @@ void DocumentModel::clear()
     }
     m_documents.clear();
     m_active = -1;
+    m_mru.clear();
+    resetMruCycle();
     endResetModel();
 
     emit countChanged();

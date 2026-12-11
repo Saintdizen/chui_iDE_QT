@@ -30,20 +30,17 @@ class CodeEditorItem : public QQuickItem
     Q_PROPERTY(int lineCount READ lineCount NOTIFY lineCountChanged)
     // Ширина/высота всего текста по документу. QML берёт их для размера
     // TextEdit и прокрутки: считать это из самого TextEdit нельзя — его
-    // contentWidth зависит от его же width, отсюда binding loop.
+    // contentWidth зависит от ширины окна, а не от текста.
     Q_PROPERTY(int contentWidth READ contentWidth NOTIFY contentWidthChanged)
     Q_PROPERTY(int contentHeight READ contentHeight NOTIFY contentHeightChanged)
-    // Ширина шага отступа (в пробелах) — одна на всё, что отступает: Enter
-    // в C++ (insertNewline), сдвиг выделения в QML и ширина таба при
-    // рисовании (TextEdit.tabStopDistance). Отдельной копии в QML нет:
-    // раньше «4» стояло в четырёх местах, и таб в файле рисовался шириной
-    // Qt по умолчанию, а не по отступу проекта (он же TabWidth в .clang-format).
+    // Шаг отступа: им живут Enter, Tab. Ширина в пикселях — отдельным
+    // свойством: её считает шрифт редактора, а не QML.
     Q_PROPERTY(int indentWidth READ indentWidth WRITE setIndentWidth NOTIFY indentChanged)
-    // Тот же шаг в пикселях — для TextEdit.tabStopDistance: ему нужна ширина,
-    // а не число пробелов. Считается по шрифту редактора в C++, а не TextMetrics
-    // в QML: без окна метрика отдаёт 0 до первой раскладки, и таб до неё
-    // рисуется шириной Qt (80 px) — ровно тот дефект, который здесь и лечится.
     Q_PROPERTY(qreal indentPixels READ indentPixels NOTIFY indentChanged)
+    // Дополнительные каретки: их рисует QML, а правит документ C++.
+    Q_PROPERTY(int extraCursorCount READ extraCursorCount NOTIFY caretsChanged)
+    Q_PROPERTY(int caretPosition READ caretPosition NOTIFY caretsChanged)
+    Q_PROPERTY(int anchorPosition READ anchorPosition NOTIFY caretsChanged)
 
 public:
     explicit CodeEditorItem(QQuickItem *parent = nullptr);
@@ -56,36 +53,33 @@ public:
     int contentWidth() const;
     int contentHeight() const;
 
-    // Шаг отступа в пробелах. Значение по умолчанию — kDefaultIndentWidth
-    // (4 — как TabWidth в .clang-format проекта). Меньше 1 и больше 8 не
-    // бывает: такой отступ нечитаем, и это уже не отступ.
+    // Четыре по умолчанию — как TabWidth в .clang-format проекта: цифра одна
+    // на C++, QML и стиль форматирования, поэтому она и держится здесь.
     static constexpr int kDefaultIndentWidth = 4;
+
     int indentWidth() const { return m_indentWidth; }
     void setIndentWidth(int width);
     qreal indentPixels() const;
 
-    // Позиция каретки для статусбара (строка и столбец — с единицы) и начало
-    // строки для перехода из панели поиска по проекту. Считает документ:
-    // прежний QML-вариант брал view.text (копия всего файла) и бежал по нему
-    // циклом в JS на каждое движение каретки и на каждый переход к строке.
+    // Перевод смещения в строку/столбец (с единицы) и обратно. Считает
+    // документ: прежний QML-вариант бежал циклом по копии всего текста.
     Q_INVOKABLE int lineAt(int position) const;
     Q_INVOKABLE int columnAt(int position) const;
     Q_INVOKABLE int positionAtLine(int line) const;
-    // Начало слова под позицией — граница для замены набранного префикса при
-    // автодополнении. Прежний QML-вариант брал view.text (копия всего файла)
-    // на каждый запрос вариантов; здесь достаточно одной строки блока.
+    // Начало слова под позицией — для набора с автодополнением: префикс
+    // считается от границы идентификатора, а не от каретки.
     Q_INVOKABLE int wordStartAt(int position) const;
 
-    // Вызывается QML-обёрткой, когда TextEdit создал свой QQuickTextDocument:
-    // только тогда есть куда отдать документ модели.
+    // Мост в QQuickTextDocument, которым владеет TextEdit: item только
+    // заполняет его документом модели и хранит указатель без delete.
     Q_INVOKABLE void attachTextDocument(QObject *quickDocument);
 
-    // Правка через документ, а не через TextEdit: так корректно работает
-    // undo-стек QTextDocument и не теряется форматирование подсветки.
+    // Правки идут через документ, а не через typeText в QML: только так они
+    // попадают в undo-стек одной записью.
     Q_INVOKABLE void insertPlainText(const QString &text);
-    // Enter: перевод строки с отступом текущей, на шаг глубже после открывающей
-    // скобки и на шаг наружу перед закрывающей. Считает документ, а не копия
-    // текста в QML (прежний typeNewline брал view.text на каждое нажатие).
+    // Enter с отступом: глубже текущего после '{' и на шаг наружу перед
+    // закрывающей скобкой. Считает документ, а не копия текста в QML (прежний
+    // typeNewline брал view.text на каждое нажатие).
     Q_INVOKABLE void insertNewline();
     Q_INVOKABLE void surroundSelection(const QString &prefix, const QString &suffix);
     Q_INVOKABLE void toggleLineComment(const QString &prefix);
@@ -117,8 +111,84 @@ public:
     Q_INVOKABLE void highlightMatches(const QString &needle, const QVariantList &hits, int current);
     Q_INVOKABLE void clearHighlights();
 
-    // Смещение в документе → строка и колонка с нуля (как в LSP). Нужно
-    // наведению: мышь даёт позицию в TextEdit, а запрос идёт в LSP-координатах.
+    // Парная скобка у каретки: {found, at, match} — позиции самих скобок.
+    // Считается по тексту в пределах файла, без дерева разбора: вложенность
+    // честная (счёт той же пары), скобки в строках и комментариях при этом
+    // считаются обычными символами.
+    Q_INVOKABLE QVariantMap bracketPairAt(int position) const;
+    // Подсветка пары фоном символов — тем же путём, что вхождения поиска.
+    // Возвращает позицию второй скобки (-1 — пары нет): по ней QML решает,
+    // есть ли куда переходить по Ctrl+M.
+    Q_INVOKABLE int highlightBracketPair(int position);
+    Q_INVOKABLE void clearBracketHighlight();
+
+    // ── Вхождения слова под кареткой (Ctrl+Shift+F7) ──────────────────────
+    // Идентификатор под позицией по границам слова ([A-Za-z0-9_], как у LSP).
+    // Пустая строка — под кареткой не идентификатор: число и пунктуация не в
+    // счёт, подсвечивать в них нечего.
+    Q_INVOKABLE QString identifierAt(int position) const;
+    // Подсветка всех вхождений слова: целым словом и с учётом регистра. Число
+    // подсвеченных (0 — все вхождения уже под чужой подсветкой) или -1, если
+    // подсвечивать нечего: прежняя подсветка при этом снимается. Фон свой —
+    // тёплый, отличный от синего фона поиска и голубой пары скобок.
+    Q_INVOKABLE int highlightOccurrencesAt(int position);
+    // То же для готового слова: после правки смещения сдвинулись, а слово под
+    // кареткой осталось прежним.
+    Q_INVOKABLE int highlightOccurrences(const QString &word);
+    Q_INVOKABLE void clearOccurrenceHighlight();
+    // Сколько вхождений подсвечено сейчас (0 — подсветки нет).
+    Q_INVOKABLE int occurrenceCount() const;
+
+    // ── Мультикурсор ───────────────────────────────────────────────────────
+    // Каретка, которой владеет TextEdit, остаётся одна (нативный ввод, IME,
+    // выделение мышью), а дополнительные живут здесь: их рисует QML, а правят
+    // документ они вместе с основной — одной записью undo-стека.
+    struct Caret
+    {
+        int anchor = 0;
+        int position = 0;
+        bool operator==(const Caret &other) const
+        {
+            return anchor == other.anchor && position == other.position;
+        }
+    };
+
+    int extraCursorCount() const { return int(m_extraCursors.size()); }
+    // Зеркало выделения TextEdit: m_selStart — каретка, m_selEnd — якорь (так
+    // их пишут pushCursor и selectNextOccurrence). QML по этим двум ставит
+    // TextEdit на место после правки из C++.
+    int caretPosition() const { return m_selStart; }
+    int anchorPosition() const { return m_selEnd; }
+
+    // Список для отрисовки: [{start, end}] в порядке текста. Зеркало
+    // (каретка, якорь) из него уже развёрнуто в (начало, конец): по нему QML
+    // считает прямоугольники полосок.
+    Q_INVOKABLE QVariantList extraCursors() const;
+    // Каретка в позиции; false — такая уже есть или позиция за текстом.
+    Q_INVOKABLE bool addCursorAt(int position);
+    // Alt+клик: TextEdit уже увёл каретку на место щелчка, поэтому вторая
+    // ставится туда, где каретка была до него (как в VS Code).
+    Q_INVOKABLE bool addCursorAtPreviousCaret();
+    // Ctrl+Alt+↑/↓: каретка на строку выше/ниже в той же колонке. Опора —
+    // крайняя каретка, поэтому повторное нажатие набирает столбик.
+    Q_INVOKABLE bool addCursorAtLineOffset(int delta);
+    // Ctrl+D: выделить слово под кареткой, а следующие нажатия — очередное
+    // вхождение после последней каретки (по кругу). false — вхождений больше
+    // нет: QML тогда ничего не меняет.
+    Q_INVOKABLE bool selectNextOccurrence();
+    Q_INVOKABLE void clearExtraCursors();
+    // Свернуть лишние каретки до одной. false — каретка и так одна.
+    Q_INVOKABLE bool dropExtraCursors();
+
+    // Правка во всех каретках — одной записью undo-стека. false — каретка
+    // одна: тогда работает нативный путь TextEdit, и QML не забирает клавишу.
+    Q_INVOKABLE bool insertTextAtCarets(const QString &text);
+    Q_INVOKABLE bool insertNewlineAtCarets();
+    Q_INVOKABLE bool deleteBackwardAtCarets();
+    Q_INVOKABLE bool deleteForwardAtCarets();
+
+    // Место каретки в LSP-координатах (строка и колонка с нуля) — по нему
+    // контроллер спрашивает сервер и сверяет ответ.
     Q_INVOKABLE QVariantMap lineColumnAt(int position) const;
 
 signals:
@@ -126,32 +196,35 @@ signals:
     void lineCountChanged();
     void contentWidthChanged();
     void contentHeightChanged();
-    // Один сигнал на оба свойства: они меняются вместе — шаг или шрифт.
     void indentChanged();
-    // Курсор сдвинулся после правки через документ — QML должен вернуть
-    // каретку TextEdit на место, иначе она откатится на старую позицию.
+    // Каретку подвинули правкой из C++: QML должен переставить её у TextEdit.
     void cursorMoved();
+    // Список дополнительных кареток изменился — QML перерисовывает полоски.
+    void caretsChanged();
 
 private:
+    // Привязать документ модели к мосту TextEdit. Зовётся на смену документа и
+    // на пересоздание QTextDocument внутри CodeDocument (перечитывание с диска).
     void applyDocument();
     void applyDocumentFont();
-
-    // Курсор правки — от самого TextEdit: он один знает и позицию каретки,
-    // и якорь выделения. Возвращает null-курсор, если sink уже отвязан.
+    // Курсор правки по зеркалу выделения: у QQuickTextDocument курсора нет.
     QTextCursor editCursor() const;
+    // Зеркалит позицию обратно в QML: после вставки TextEdit должен встать за
+    // вставленный текст.
     void pushCursor(const QTextCursor &cursor);
 
-    // QPointer: документ модели и QQuickTextDocument живут на стороне C++/QML
-    // и могут умереть раньше item (закрыли вкладку, TextEdit пересоздали).
     QPointer<CodeDocument> m_document;
-    QPointer<QQuickTextDocument> m_sink;
-    // Пустой документ-«парковка»: QRTextEdit нельзя оставлять привязанным к
-    // QTextDocument, который сейчас удалят (см. applyDocument).
+    // QQuickTextDocument принадлежит TextEdit: item только хранит указатель
+    // (и обнуляет его по destroyed — TextEdit пересоздаётся при смене visible).
+    QQuickTextDocument *m_sink = nullptr;
+    // Пустой документ-«парковка»: QQuickTextDocument::setTextDocument(nullptr)
+    // в Qt 6 роняет приложение, поэтому при закрытии вкладки мост уводится сюда.
     QTextDocument *m_park = nullptr;
     QFont m_editorFont;
     int m_indentWidth = kDefaultIndentWidth;
 
-    // Зеркало выделения TextEdit на стороне C++. Ставится setSelection().
+    // Зеркало выделения TextEdit: (каретка, якорь). Нужно перед каждой правкой —
+    // кареткой владеет QML, а курсор документа собирается здесь.
     int m_selStart = 0;
     int m_selEnd = 0;
 
@@ -165,9 +238,64 @@ private:
     // По ним highlightMatches() помечает грязными только свои блоки, а
     // clearHighlights() снимает фон только там, где он был: проход по всему
     // документу на каждый символ набора — это перерисовка файла целиком.
-    struct HighlightRange {
+    struct HighlightRange
+    {
         int start = 0;
         int end = 0;
     };
     QVector<HighlightRange> m_highlightRanges;
+
+    // Пара скобок, подсвеченная сейчас: без этих двух чисел каждое движение
+    // каретки снимало бы и ставило фон заново.
+    int m_bracketFirst = -1;
+    int m_bracketSecond = -1;
+
+    // Вхождения слова под кареткой — свой список: снятие поиска не должно
+    // гасить чужой фон и наоборот.
+    QVector<HighlightRange> m_occurrenceRanges;
+    // Наложено ли уже чужое (поиска или пары скобок) на этот диапазон: второй
+    // фон не кладём, иначе снятие одного стёрло бы другое.
+    bool coveredByOtherHighlight(int start, int end) const;
+    // Фон на диапазонах и его снятие — общий путь для подсветки вхождений.
+    void paintRanges(const QVector<HighlightRange> &ranges, const QColor &color);
+    void unpaintRanges(QVector<HighlightRange> &ranges);
+
+    // Одна правка одной каретки: [from, to) заменяется на text. owner — чья
+    // правка: -1 основная каретка, иначе номер в m_extraCursors.
+    struct CaretEdit
+    {
+        int from = 0;
+        int to = 0;
+        QString text;
+        int owner = -1;
+        // На сколько каретка встаёт левее конца вставки: после '{}' Enter
+        // оставляет её на внутренней строке, а не за закрывающей скобкой.
+        int caretBack = 0;
+    };
+
+    // Правка во всех каретках. Возвращает false, если править нечего.
+    bool applyAtCarets(const QVector<CaretEdit> &edits);
+    QVector<CaretEdit> caretEdits(const QString &text) const;
+    // Текст Enter для каретки в позиции и отступ каретки от его конца (после
+    // '{}' каретка встаёт на внутреннюю строку). Считается до правки: у двух
+    // кареток в одном блоке текст второй уже был бы другим.
+    struct NewlineEdit
+    {
+        QString text;
+        int caretBack = 0;
+    };
+    NewlineEdit newlineAt(int position, int anchor) const;
+    // Основная каретка — в списке первой; порядок остальных не меняется.
+    QVector<Caret> allCarets() const;
+    // Приводит дополнительные каретки в порядок: без дублей, без наложений на
+    // основную, в границах документа и в порядке текста.
+    void normaliseCarets();
+    bool hasCaret(int from, int to) const;
+
+    QVector<Caret> m_extraCursors;
+    // Идёт правка во всех каретках: setSelection() в это время приходит от самого
+    // TextEdit и зеркало выделения не трогает (см. applyAtCarets).
+    bool m_editing = false;
+    // Где каретка была до последнего движения — для Alt+клика.
+    int m_previousCaret = -1;
 };

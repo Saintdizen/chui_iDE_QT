@@ -244,10 +244,16 @@ QVariantList symbolsFrom(const QJsonValue &value)
 constexpr int kDocumentSymbolDetailLimit = 160;
 
 // DocumentSymbol[] → плоский список {name, kindName, container, detail, depth,
-// line, endLine}. Дерево разворачивается в порядке появления (children идут
-// после родителя), поэтому сортировать нечего — сервер и так отдаёт по местам.
-// Встречается и плоский вариант SymbolInformation (location вместо range,
-// containerName вместо parents) — он читается тем же проходом.
+// line, endLine, blockEndLine}. Дерево разворачивается в порядке появления
+// (children идут после родителя), поэтому сортировать нечего — сервер и так
+// отдаёт по местам. Встречается и плоский вариант SymbolInformation (location
+// вместо range, containerName вместо parents) — он читается тем же проходом.
+//
+// line и blockEndLine — не одно и то же: line — строка имени (selectionRange,
+// по ней палитра и агент ставят каретку), blockEndLine — конец всего
+// объявления (range, вся функция с телом). Без второго крошки над полосой
+// вкладок и закреплённая строка не знали бы, где кончается накрывающее
+// объявление: у функции это была бы строка её имени.
 void appendDocumentSymbols(const QJsonArray &level, const QString &container, int depth,
                            QVariantList *symbols)
 {
@@ -266,6 +272,11 @@ void appendDocumentSymbols(const QJsonArray &level, const QString &container, in
             range = location.value(QStringLiteral("range")).toObject();
         const QJsonObject start = range.value(QStringLiteral("start")).toObject();
         const QJsonObject end = range.value(QStringLiteral("end")).toObject();
+        // Конец всего объявления: у сервера это отдельное поле range (у SymbolInformation
+        // его нет — тогда остаётся уже выбранный диапазон).
+        QJsonObject block = symbol.value(QStringLiteral("range")).toObject();
+        if (block.isEmpty())
+            block = range;
 
         QVariantMap out;
         out.insert(QStringLiteral("name"), name);
@@ -284,6 +295,11 @@ void appendDocumentSymbols(const QJsonArray &level, const QString &container, in
         out.insert(QStringLiteral("line"), start.value(QStringLiteral("line")).toInt());
         if (!end.isEmpty())
             out.insert(QStringLiteral("endLine"), end.value(QStringLiteral("line")).toInt());
+        const QJsonObject blockEnd = block.value(QStringLiteral("end")).toObject();
+        if (!blockEnd.isEmpty()) {
+            out.insert(QStringLiteral("blockEndLine"),
+                       blockEnd.value(QStringLiteral("line")).toInt());
+        }
         symbols->append(out);
 
         const QJsonArray children = symbol.value(QStringLiteral("children")).toArray();

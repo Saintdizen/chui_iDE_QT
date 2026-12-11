@@ -1,11 +1,14 @@
 #include "app/ApplicationController.h"
 #include "ai/FileTools.h"
 #include "ai/ProjectIndex.h"
+#include "ai/Skeleton.h"
 #include "document/CodeDocument.h"
 #include "editor/CppHighlighter.h"
 #include "editor/EditorSettings.h"
+#include "editor/FormatRange.h"
 #include "lsp/LspManager.h"
 #include "lsp/LspSettings.h"
+#include "lsp/ReferencesModel.h"
 #include "project/FileTreeModel.h"
 #include "python/PythonSettings.h"
 
@@ -31,11 +34,44 @@
 // большом файле думает дольше.
 constexpr int kFormatTimeoutMs = 5000;
 
+// Как часто пишется снимок сессии. Двадцать секунд — плата за падение окна
+// в размере набранного за этот отрезок; чаще — лишние записи на диск на
+// каждую правку в буфере.
+constexpr int kSessionSnapshotMs = 20000;
+
+namespace {
+// Слово под позицией — по границам идентификатора. По нему панель подписывает,
+// про что спрашивали; сам запрос идёт по позиции, слово ему не нужно.
+QString wordAtPosition(const QString &text, int position)
+{
+    const int size = int(text.size());
+    int start = qBound(0, position, size);
+    while (start > 0) {
+        const QChar c = text.at(start - 1);
+        if (!c.isLetterOrNumber() && c != QLatin1Char('_'))
+            break;
+        --start;
+    }
+    int end = qBound(0, position, size);
+    while (end < size) {
+        const QChar c = text.at(end);
+        if (!c.isLetterOrNumber() && c != QLatin1Char('_'))
+            break;
+        ++end;
+    }
+    return text.mid(start, end - start);
+}
+} // namespace
+
 ApplicationController::ApplicationController(QObject *parent)
     : QObject(parent), m_fileTree(new FileTreeModel(this)), m_python(new PythonRunner(this)),
       m_node(new NodeRunner(this)), m_projectSearch(new ProjectSearchModel(this)),
-      m_lsp(new LspManager(this)),
-      m_diagnostics(new DiagnosticsModel(this)), m_documents(new DocumentModel(this)),
+      m_paletteSearch(new ProjectSearchModel(this)), m_filePalette(new FilePaletteModel(this)),
+      m_recent(new RecentFilesModel(this)), m_diskDiff(new DiskDiffModel(this)),
+      m_lsp(new LspManager(this)), m_diagnostics(new DiagnosticsModel(this)),
+      m_diagnosticGroups(new DiagnosticsGroupsModel(m_diagnostics, this)),
+      m_fileSymbols(new FileSymbolsModel(this)), m_references(new ReferencesModel(this)),
+      m_peek(new DefinitionPeekModel(this)), m_documents(new DocumentModel(this)),
       m_fileWatcher(new QFileSystemWatcher(this))
 {
     // Пока ничего не запускали, панель «Вывод» показывает Python: она же и
@@ -59,9 +95,40 @@ ApplicationController::ApplicationController(QObject *parent)
         // проекта не оставляет в панели совпадения прежнего.
         if (m_projectSearch)
             m_projectSearch->setRootPath(m_projectPath);
+        // У палитры своя модель того же индекса: запрос одного не должен
+        // подменять результат другого.
+        if (m_paletteSearch)
+            m_paletteSearch->setRootPath(m_projectPath);
         emit projectPathChanged();
     });
     connect(m_documents, &DocumentModel::countChanged, this, &ApplicationController::tabsChanged);
+
+    // Палитра файлов: строки файлов и поиска — ей, карта файла — сюда. `:` и `@`
+    // смотрят на активную вкладку, поэтому её путь едет в палитру сам: в QML
+    // за этим никто не следит и следить не должен.
+    m_paletteSearch->setLimit(60);
+    m_filePalette->setTree(m_fileTree);
+    m_filePalette->setSearch(m_paletteSearch);
+    connect(m_filePalette, &FilePaletteModel::symbolsNeeded, this,
+            &ApplicationController::requestPaletteSymbols);
+    connect(this, &ApplicationController::activeDocumentChanged, this, [this]() {
+        m_filePalette->setActivePath(m_activeDocument ? m_activeDocument->filePath() : QString());
+        // Карта файла — тоже на смену вкладки: крошки и закреплённая строка
+        // живут над текстом, и ждать, пока их попросят, им нечем.
+        refreshFileSymbols();
+    });
+    // Ответ сервера на карту файла — тому, кто её спрашивал, и островку:
+    // карта одна на палитру (@символ), островок, крошки и закреплённую строку.
+    // Тем же сигналом пользуется агент (file_skeleton), поэтому чужой путь
+    // отсеивается.
+    connect(m_lsp, &LspManager::documentSymbols, this,
+            [this](const QString &path, const QVariantList &items) {
+                if (path != m_symbolsPath)
+                    return;
+                if (m_filePalette->activePath() == path)
+                    m_filePalette->applySymbols(items, true);
+                m_fileSymbols->applySymbols(path, items, true);
+            });
 
     // Python-инструменты: итог прогона — одной строкой в статусбар, а файл,
     // переписанный ruff format, надо перечитать в открытой вкладке: иначе она
@@ -117,6 +184,17 @@ ApplicationController::ApplicationController(QObject *parent)
                 }
                 doc->highlighter()->setSemanticTokens(tokens);
             });
+    // Островок просмотра определения (Alt+F12) читает файл цели из открытой
+    // вкладки, а не с диска: в буфере может быть несохранённое, и превью
+    // показывало бы не тот текст, что перед глазами.
+    m_peek->setReader([this](const QString &path) {
+        if (CodeDocument *document = documentByPath(path))
+            return document->contents();
+        QFile file(path);
+        if (!file.open(QIODevice::ReadOnly))
+            return QString();
+        return QString::fromUtf8(file.readAll());
+    });
     // Наведение и переход к определению — только по активной вкладке: ответ по
     // другому файлу всплывал бы над чужим текстом.
     connect(m_lsp, &LspManager::hover, this,
@@ -124,14 +202,36 @@ ApplicationController::ApplicationController(QObject *parent)
                 if (m_activeDocument && m_activeDocument->filePath() == path)
                     emit hoverInfo(text, line, character);
             });
-    connect(m_lsp, &LspManager::definition, this,
+    // Ответ на Shift+F12: фильтр тот же, что у наведения, — панель принадлежит
+    // активной вкладке, а ответ по другому файлу всплыл бы над чужим кодом.
+    connect(m_lsp, &LspManager::references, this,
             [this](const QString &path, int line, int character, const QVariantList &locations) {
-                Q_UNUSED(line)
-                Q_UNUSED(character)
-                if (!m_activeDocument || m_activeDocument->filePath() != path ||
-                    locations.isEmpty()) {
+                if (!m_activeDocument || m_activeDocument->filePath() != path)
+                    return;
+                // Спросили про одно место, ответ пришёл про другое — это чужой
+                // ответ (Shift+F12 нажали ещё раз), и панель он бы обманул.
+                if (path != m_referencesPath || line != m_referencesLine ||
+                    character != m_referencesCharacter) {
                     return;
                 }
+                m_references->setResults(m_projectPath, m_references->symbol(), locations);
+            });
+    connect(m_lsp, &LspManager::definition, this,
+            [this](const QString &path, int line, int character, const QVariantList &locations) {
+                if (!m_activeDocument || m_activeDocument->filePath() != path)
+                    return;
+                // Alt+F12: ответ на просмотр уходит в островок, а не переходом.
+                // Место сверяется целиком: без этого запоздавший ответ на
+                // прежний Alt+F12 подменил бы уже открытую панель.
+                if (path == m_peekPath && line == m_peekLine && character == m_peekCharacter) {
+                    m_peekPath.clear();
+                    m_peekLine = -1;
+                    m_peekCharacter = -1;
+                    m_peek->setResults(m_projectPath, m_peek->symbol(), locations);
+                    return;
+                }
+                if (locations.isEmpty())
+                    return;
                 // Целей может быть несколько (объявление и определение,
                 // перегрузки): идём к первой — это та, что в самом ответе.
                 const QVariantMap target = locations.first().toMap();
@@ -174,9 +274,17 @@ ApplicationController::ApplicationController(QObject *parent)
     // поэтому ответ фильтруется по месту в finish*.
     connect(m_lsp, &LspManager::codeActions, this, &ApplicationController::finishCodeActions);
     connect(m_lsp, &LspManager::codeActionEdit, this, &ApplicationController::finishCodeActionEdit);
-    // Форматирование всего файла: ответ приходит сигналом, а молчание сервера
+    // Форматирование файла и выделения: ответ приходит сигналом (у них разные
+    // сигналы — и это же отличие отсеивает чужой ответ), а молчание сервера
     // обрывается сторожем — иначе команда осталась бы «в работе» навсегда.
-    connect(m_lsp, &LspManager::formatting, this, &ApplicationController::finishFormatting);
+    connect(m_lsp, &LspManager::formatting, this,
+            [this](const QString &path, const QVariantList &edits) {
+                finishFormatting(path, edits, false);
+            });
+    connect(m_lsp, &LspManager::rangeFormatting, this,
+            [this](const QString &path, const QVariantList &edits) {
+                finishFormatting(path, edits, true);
+            });
     m_formatTimer = new QTimer(this);
     m_formatTimer->setSingleShot(true);
     m_formatTimer->setInterval(kFormatTimeoutMs);
@@ -185,8 +293,18 @@ ApplicationController::ApplicationController(QObject *parent)
             return;
         const QString relative = relativeToProject(m_formatPath);
         m_formatPath.clear();
+        m_formatRange = false;
         postStatus(QStringLiteral("%1: сервер не ответил на форматирование").arg(relative));
     });
+
+    // Снимок сессии: падение окна не должно уносить несохранённые вкладки.
+    // Отдельный таймер, а не правка: снимок нужен и когда ничего не правят
+    // (вкладки открывают и закрывают), а содержимое сравнивается с прошлым
+    // записанным, чтобы не писать на диск одно и то же.
+    m_sessionTimer = new QTimer(this);
+    m_sessionTimer->setInterval(kSessionSnapshotMs);
+    connect(m_sessionTimer, &QTimer::timeout, this, [this]() { saveSession(); });
+    m_sessionTimer->start();
 
     loadStartingProject();
 }
@@ -294,9 +412,120 @@ void ApplicationController::requestDefinition(int position)
     const QVariantMap at = lspPosition(position);
     if (at.isEmpty())
         return;
+    // Обычный F12 отменяет ждущий ответ для просмотра: он пришёл бы тем же
+    // сигналом, и островок Alt+F12 подменил бы переход, которого ждут.
+    m_peekPath.clear();
+    m_peekLine = -1;
+    m_peekCharacter = -1;
     m_lsp->requestDefinition(at.value(QStringLiteral("path")).toString(),
                              at.value(QStringLiteral("line")).toInt(),
                              at.value(QStringLiteral("character")).toInt());
+}
+
+void ApplicationController::requestPeekDefinition(int position)
+{
+    if (!m_activeDocument) {
+        m_peek->setNote(QString(), QStringLiteral("нет активного файла"));
+        return;
+    }
+    const QVariantMap at = lspPosition(position);
+    if (at.isEmpty()) {
+        m_peek->setNote(QString(), QStringLiteral("нет активного файла"));
+        return;
+    }
+    const QString path = at.value(QStringLiteral("path")).toString();
+    const QString symbol = wordAtPosition(m_activeDocument->contents(), position);
+
+    m_peekPath.clear();
+    m_peekLine = -1;
+    m_peekCharacter = -1;
+    // Цели прошлого ответа к новому месту не относятся; слово — подпись
+    // островка, оно нужно и тогда, когда сервер ответить не сможет.
+    m_peek->clear(symbol);
+
+    if (!m_lsp->prepareDocument(path)) {
+        m_peek->setNote(
+            symbol,
+            QStringLiteral("%1: языкового сервера для файла нет").arg(relativeToProject(path)));
+        return;
+    }
+    if (m_lsp->serverState(path) == QLatin1String("starting")) {
+        m_peek->setNote(symbol, QStringLiteral("%1: сервер ещё запускается — "
+                                               "повторите через пару секунд")
+                                    .arg(relativeToProject(path)));
+        return;
+    }
+
+    m_peekPath = path;
+    m_peekLine = at.value(QStringLiteral("line")).toInt();
+    m_peekCharacter = at.value(QStringLiteral("character")).toInt();
+    // Пока ответа нет, табличка пустая: островок сам пишет «спрашиваю сервер»
+    // и не выдаёт молчание за «объявления нет».
+    m_lsp->requestDefinition(path, m_peekLine, m_peekCharacter);
+}
+
+void ApplicationController::clearPeek()
+{
+    m_peekPath.clear();
+    m_peekLine = -1;
+    m_peekCharacter = -1;
+    m_peek->clear();
+}
+
+void ApplicationController::requestReferencesAt(int position)
+{
+    if (!m_activeDocument) {
+        m_references->setNote(QString(), QStringLiteral("нет активного файла"));
+        return;
+    }
+    const QVariantMap at = lspPosition(position);
+    if (at.isEmpty()) {
+        m_references->setNote(QString(), QStringLiteral("нет активного файла"));
+        return;
+    }
+    const QString path = at.value(QStringLiteral("path")).toString();
+    const QString symbol = wordAtPosition(m_activeDocument->contents(), position);
+
+    m_referencesPath.clear();
+    m_referencesLine = -1;
+    m_referencesCharacter = -1;
+    // Строки прошлого ответа к новому вопросу не относятся; имя символа —
+    // подпись панели, оно нужно и тогда, когда сервер ответить не сможет.
+    m_references->clear(symbol);
+
+    if (!m_lsp->prepareDocument(path)) {
+        m_references->setNote(
+            symbol,
+            QStringLiteral("%1: языкового сервера для файла нет").arg(relativeToProject(path)));
+        return;
+    }
+    if (m_lsp->serverState(path) == QLatin1String("starting")) {
+        m_references->setNote(symbol, QStringLiteral("%1: сервер ещё запускается — "
+                                                     "повторите через пару секунд")
+                                          .arg(relativeToProject(path)));
+        return;
+    }
+    if (!m_lsp->supportsReferences(path)) {
+        m_references->setNote(
+            symbol,
+            QStringLiteral("%1: сервер не умеет список ссылок").arg(relativeToProject(path)));
+        return;
+    }
+
+    m_referencesPath = path;
+    m_referencesLine = at.value(QStringLiteral("line")).toInt();
+    m_referencesCharacter = at.value(QStringLiteral("character")).toInt();
+    // Пока ответа нет, заметка пустая: панель сама пишет «спрашиваю сервер»
+    // и не выдаёт молчание за «никто не использует».
+    m_lsp->requestReferences(path, m_referencesLine, m_referencesCharacter);
+}
+
+void ApplicationController::clearReferences()
+{
+    m_referencesPath.clear();
+    m_referencesLine = -1;
+    m_referencesCharacter = -1;
+    m_references->clear();
 }
 
 void ApplicationController::requestCompletion(int position)
@@ -447,21 +676,51 @@ QString ApplicationController::relativeToProject(const QString &path) const
 
 void ApplicationController::requestCodeActionsAt(int row)
 {
-    // Прежний ответ к новой строке не относится: меню могло остаться открытым,
+    const QVariantMap info = m_diagnostics ? m_diagnostics->rowInfo(row) : QVariantMap();
+    const QString path = info.value(QStringLiteral("path")).toString();
+    clearCodeActions();
+    if (path.isEmpty()) {
+        m_codeActionsNote = QStringLiteral("строка проблем пропала: список обновился");
+        emit codeActionsChanged();
+        return;
+    }
+    requestCodeActions(path, info.value(QStringLiteral("line")).toInt(),
+                       info.value(QStringLiteral("column")).toInt());
+}
+
+// Каретка в редакторе (Ctrl+.): место берётся из позиции в документе, а
+// контекст диагностики — по её строке. Диагностики на строке может не быть
+// вовсе: серверу такой контекст не мешает (список просто пустой), а refactor
+// и «извлечь функцию» работают именно так.
+void ApplicationController::requestCodeActionsAtCursor(int position)
+{
+    const QVariantMap at = lspPosition(position);
+    const QString path = at.value(QStringLiteral("path")).toString();
+    clearCodeActions();
+    if (path.isEmpty()) {
+        m_codeActionsNote = QStringLiteral("нет активного файла");
+        emit codeActionsChanged();
+        return;
+    }
+    requestCodeActions(path, at.value(QStringLiteral("line")).toInt(),
+                       at.value(QStringLiteral("character")).toInt());
+}
+
+void ApplicationController::clearCodeActions()
+{
+    // Прежний ответ к новому месту не относится: меню могло остаться открытым,
     // а список — от прошлого клика.
     m_codeActions.clear();
     m_codeActionsNote.clear();
     m_codeActionPath.clear();
     m_codeActionLine = 0;
     m_codeActionCharacter = 0;
+}
 
-    const QVariantMap info = m_diagnostics ? m_diagnostics->rowInfo(row) : QVariantMap();
-    const QString path = info.value(QStringLiteral("path")).toString();
-    if (path.isEmpty()) {
-        m_codeActionsNote = QStringLiteral("строка проблем пропала: список обновился");
-        emit codeActionsChanged();
-        return;
-    }
+// Общий путь запроса: панель «Проблемы» знает номер плоской строки, редактор —
+// позицию каретки, а дальше всё одинаково.
+void ApplicationController::requestCodeActions(const QString &path, int line, int character)
+{
     const QString relative = relativeToProject(path);
     if (!m_lsp->prepareDocument(path)) {
         m_codeActionsNote =
@@ -482,8 +741,6 @@ void ApplicationController::requestCodeActionsAt(int row)
         return;
     }
 
-    const int line = info.value(QStringLiteral("line")).toInt();
-    const int character = info.value(QStringLiteral("column")).toInt();
     m_codeActionPath = path;
     m_codeActionLine = line;
     m_codeActionCharacter = character;
@@ -799,7 +1056,7 @@ int ApplicationController::indexOf(CodeDocument *doc) const
     return m_documents->indexOfDocument(doc);
 }
 
-void ApplicationController::setActiveIndexInternal(int index)
+void ApplicationController::setActiveIndexInternal(int index, bool fromMru)
 {
     if (index < 0 || index >= m_documents->count())
         return;
@@ -809,9 +1066,42 @@ void ApplicationController::setActiveIndexInternal(int index)
     m_activeDocument = doc;
     m_activeIndex = index;
     m_documents->setActiveIndex(index);
+    // История активаций — до сигналов: тот, кто перерисует полосу, увидит уже
+    // новый порядок, и соседний Ctrl+Tab сразу пойдёт верно.
+    m_documents->noteActivated(doc, fromMru);
 
     emit activeDocumentChanged();
     emit activeIndexChanged();
+}
+
+void ApplicationController::cycleTab(int step)
+{
+    const int row = m_documents->nextMruRow(step);
+    if (row < 0)
+        return;
+    // Обход вернулся к текущей вкладке — следующий Ctrl+Tab начнёт заново.
+    if (row == m_activeIndex) {
+        m_documents->resetMruCycle();
+        return;
+    }
+    setActiveIndexInternal(row, true);
+}
+
+void ApplicationController::activateTabNumber(int number)
+{
+    if (number < 1 || number > 9)
+        return;
+    const int count = m_documents->count();
+    if (count == 0)
+        return;
+    int row = number - 1;
+    // Девятка — крайняя вкладка (VS Code): при десяти вкладках это десятая.
+    if (row >= count) {
+        if (number != 9)
+            return;
+        row = count - 1;
+    }
+    setActiveIndexInternal(row);
 }
 
 void ApplicationController::openFile(const QUrl &url)
@@ -829,6 +1119,9 @@ void ApplicationController::openPath(const QString &path)
         CodeDocument *doc = m_documents->documentAt(i);
         if (doc && doc->filePath() == abs) {
             setActiveIndexInternal(i);
+            // Открытие уже открытого — тоже «недавний»: вкладка становится
+            // текущей, и по истории к ней вернутся снова.
+            m_recent->noteOpened(abs);
             return;
         }
     }
@@ -841,16 +1134,39 @@ void ApplicationController::openPath(const QString &path)
     if (!doc->load(abs, &error)) {
         delete doc;
         postStatus(error.isEmpty() ? QStringLiteral("Не удалось открыть: %1").arg(abs) : error);
+        // Файл не открылся (двоичный, больше потолка, нет прав) — из истории его
+        // убираем: строка списка иначе вела бы в ту же ошибку.
+        m_recent->forget(abs);
         return;
     }
 
+    const int index = adoptDocument(doc);
+    setActiveIndexInternal(index);
+    postStatus(QStringLiteral("Открыт: %1").arg(abs));
+}
+
+int ApplicationController::adoptDocument(CodeDocument *doc)
+{
     m_ownedDocuments.append(doc);
+    // История сессии: файл открыт — он первый в «недавних» и больше не считается
+    // закрытым (Ctrl+Shift+E и Ctrl+Shift+U берут строки оттуда).
+    if (!doc->filePath().isEmpty())
+        m_recent->noteOpened(doc->filePath());
     const int index = m_documents->append(doc);
     connect(doc, &CodeDocument::saved, this, [this, doc]() {
-        postStatus(QStringLiteral("Сохранено: %1").arg(doc->filePath()));
+        // При автосохранении строку в статусе даёт сам проход по вкладкам:
+        // иначе каждый файл писал бы «Сохранено: …» в одиночку.
+        if (!m_autosaving)
+            postStatus(QStringLiteral("Сохранено: %1").arg(doc->filePath()));
         // QSaveFile пишет через переименование, а наблюдатель перестаёт следить
         // за переименованным файлом — возвращаем путь под наблюдение.
         watchDocument(doc);
+        // Карта файла пересобирается на сохранении: правки сдвигают строки, а
+        // крошки и закреплённая строка живут по её границам. На каждое нажатие
+        // клавиши этого не делается — разбор файла на паузе набора стоил бы
+        // столько же, сколько подсветка по дереву, и это уже было бы заметно.
+        if (doc == m_activeDocument)
+            refreshFileSymbols();
     });
     // Путь меняется при «Сохранить как…»: наблюдение идёт за новым.
     connect(doc, &CodeDocument::filePathChanged, this, [this, doc]() { watchDocument(doc); });
@@ -859,8 +1175,7 @@ void ApplicationController::openPath(const QString &path)
     watchDocument(doc);
 
     emit documentAdded(index);
-    setActiveIndexInternal(index);
-    postStatus(QStringLiteral("Открыт: %1").arg(abs));
+    return index;
 }
 
 void ApplicationController::watchDocument(CodeDocument *document)
@@ -966,6 +1281,10 @@ void ApplicationController::closeTab(int index)
     CodeDocument *doc = m_documents->takeDocument(index);
     if (!doc)
         return;
+    // В историю — до удаления документа: место каретки живёт в нём, его пишет
+    // редактор (CodeEditorView.rememberCaret) на каждое движение. Вкладка без
+    // файла не запоминается — это решает модель.
+    m_recent->noteClosed(doc->filePath(), doc->caretLine(), doc->caretColumn());
     const bool wasActive = (doc == m_activeDocument);
     // Сервер должен узнать о закрытии до того, как документ исчезнет: иначе
     // он будет держать в памяти его текст, а диагностика останется в панели.
@@ -989,6 +1308,264 @@ void ApplicationController::closeTab(int index)
         m_activeIndex = m_documents->activeIndex();
         emit activeIndexChanged();
     }
+}
+
+void ApplicationController::compareWithDisk()
+{
+    if (!m_activeDocument) {
+        m_diskDiff->clear();
+        return;
+    }
+    // Текст — из буфера (там несохранённое), файл читает модель: у неё тот же
+    // путь чтения, что у открытия (BOM снят, CRLF → \n).
+    m_diskDiff->compare(m_activeDocument->filePath(), m_activeDocument->contents());
+}
+
+bool ApplicationController::revertToDisk()
+{
+    if (!m_activeDocument)
+        return false;
+    CodeDocument *document = m_activeDocument;
+    const QString path = document->filePath();
+    if (path.isEmpty()) {
+        postStatus(QStringLiteral("Вкладка без файла: возвращать нечего"));
+        return false;
+    }
+    if (!QFileInfo::exists(path)) {
+        postStatus(QStringLiteral("Файла на диске нет: %1").arg(path));
+        return false;
+    }
+
+    // load, а не reload: у reload ошибки теряются молча, и "вернул" было бы
+    // сказано и тогда, когда файл не прочитался. undo и каретка при этом
+    // сбрасываются — это и есть цена возврата к диску.
+    QString error;
+    if (!document->load(path, &error)) {
+        postStatus(error);
+        return false;
+    }
+    // Индекс держит текст файлов в памяти, а сервер — свою версию документа.
+    ProjectIndex::invalidate(m_projectPath);
+    m_lsp->updateDocument(path, document->contents());
+    if (m_fileTree)
+        m_fileTree->refreshGitStatus();
+    // Окно больше не врёт: сравниваем заново — оно покажет «одно и то же».
+    m_diskDiff->compare(path, document->contents());
+    postStatus(QStringLiteral("%1 возвращён к состоянию на диске").arg(QFileInfo(path).fileName()));
+    return true;
+}
+
+bool ApplicationController::setActiveEol(bool crlf)
+{
+    CodeDocument *doc = m_activeDocument;
+    if (!doc) {
+        postStatus(QStringLiteral("Нет активной вкладки: перевод строки не переключить"));
+        return false;
+    }
+    if (doc->isReadOnly()) {
+        postStatus(
+            QStringLiteral("%1 только для чтения: вид записи не переключить").arg(doc->fileName()));
+        return false;
+    }
+    if (!doc->setCrlf(crlf)) {
+        postStatus(crlf ? QStringLiteral("Перевод строки уже CRLF")
+                        : QStringLiteral("Перевод строки уже LF"));
+        return false;
+    }
+    // Говорим не «переключено», а что будет на диске: до сохранения файл
+    // прежний, и обещание «уже CRLF» было бы неправдой.
+    postStatus(QStringLiteral("%1: сохранение запишет %2")
+                   .arg(doc->fileName(), crlf ? QStringLiteral("с CRLF") : QStringLiteral("с LF")));
+    return true;
+}
+
+bool ApplicationController::setActiveBom(bool on)
+{
+    CodeDocument *doc = m_activeDocument;
+    if (!doc) {
+        postStatus(QStringLiteral("Нет активной вкладки: BOM не переключить"));
+        return false;
+    }
+    if (doc->isReadOnly()) {
+        postStatus(QStringLiteral("%1 только для чтения: BOM не переключить").arg(doc->fileName()));
+        return false;
+    }
+    if (!doc->setBom(on)) {
+        postStatus(on ? QStringLiteral("BOM уже записывается")
+                      : QStringLiteral("Файл уже без BOM"));
+        return false;
+    }
+    postStatus(on ? QStringLiteral("%1: сохранение запишет файл с BOM").arg(doc->fileName())
+                  : QStringLiteral("%1: сохранение запишет файл без BOM").arg(doc->fileName()));
+    return true;
+}
+
+QVariantMap ApplicationController::reopenClosed()
+{
+    const QVariantMap entry = m_recent->takeClosed();
+    const QString path = entry.value(QStringLiteral("path")).toString();
+    if (path.isEmpty()) {
+        postStatus(QStringLiteral("Закрытых вкладок нет"));
+        return {};
+    }
+    // Файл могли удалить или переименовать снаружи, пока вкладка была закрыта:
+    // открывать нечего, а строка истории осталась бы с ошибкой навсегда.
+    if (!QFileInfo::exists(path)) {
+        m_recent->forget(path);
+        postStatus(QStringLiteral("Файл не найден: %1").arg(path));
+        return {};
+    }
+    openPath(path);
+    // Место каретки ставит Main.qml (editorPane.gotoPlace): у контроллера нет
+    // редактора, а pendingLine редактор ждёт только после привязки документа.
+    return entry;
+}
+
+SessionSnapshot::Session ApplicationController::currentSession() const
+{
+    SessionSnapshot::Session session;
+    session.projectPath = m_projectPath;
+    // Строка активной вкладки — тем же числом, что и в полосе: так
+    // восстановление найдёт её без пересчёта.
+    session.activeIndex = m_activeIndex;
+    for (int i = 0; i < m_documents->count(); ++i) {
+        CodeDocument *doc = m_documents->documentAt(i);
+        if (!doc)
+            continue;
+        SessionSnapshot::Entry entry;
+        entry.path = doc->filePath();
+        // Имя есть только у вкладки без файла: у остальных оно берётся из пути.
+        if (entry.path.isEmpty())
+            entry.displayName = doc->fileName();
+        entry.bom = doc->hasBom();
+        entry.crlf = doc->hasCrlf();
+        entry.modified = doc->isModified();
+        entry.line = doc->caretLine();
+        entry.column = doc->caretColumn();
+        if (SessionSnapshot::needsText(entry.path, entry.modified)) {
+            entry.text = doc->contents();
+            entry.hasText = true;
+        }
+        session.entries.append(entry);
+    }
+    return session;
+}
+
+QString ApplicationController::saveSession()
+{
+    // Смоук вёрстки не трогает боевой снимок: свои вкладки он открывает сам, а
+    // чужую сессию разработчика ему видеть нечего. Свой файл у сценария session
+    // есть (CHUI_SESSION_JSON), его писать можно.
+    const QString debugUi = qEnvironmentVariable("CHUI_DEBUG_UI");
+    if (!debugUi.isEmpty() && !qEnvironmentVariableIsSet("CHUI_SESSION_JSON"))
+        return {};
+
+    const SessionSnapshot::Session session = currentSession();
+    const QString json = SessionSnapshot::toJson(session);
+    // Сравнение с прошлым записанным: таймер стучит каждые двадцать секунд, а
+    // вкладки и текст между ними чаще всего те же — переписывать мегабайты
+    // незачем.
+    if (json == m_lastSessionJson)
+        return {};
+
+    QString error;
+    if (!SessionSnapshot::write(json, &error)) {
+        postStatus(error);
+        return error;
+    }
+    m_lastSessionJson = json;
+    return {};
+}
+
+void ApplicationController::restoreSession()
+{
+    // Сценарии смоука готовят своё окно сами: чужая сессия сдвигала бы им числа
+    // (вкладок, строк), а сценарий session свой снимок пишет сам — до загрузки QML.
+    const QString debugUi = qEnvironmentVariable("CHUI_DEBUG_UI");
+    if (!debugUi.isEmpty() && debugUi != QLatin1String("session"))
+        return;
+
+    SessionSnapshot::Session session;
+    QString error;
+    if (!SessionSnapshot::load(&session, &error)) {
+        if (!error.isEmpty()) {
+            postStatus(error);
+            // Испорченный снимок больше не с чем сверять: повторять ошибку на
+            // каждом старте нельзя, а пользы от него уже нет.
+            QFile::remove(SessionSnapshot::filePath());
+        }
+        return;
+    }
+    if (session.isEmpty())
+        return;
+
+    int missing = 0;
+    int lostText = 0;
+    // Строки вкладок по строкам снимка: открытые ранее вкладки (и пропущенные
+    // строки) сдвигают нумерацию, и номер активной вкладки из снимка сам по
+    // себе уже ничего не значит.
+    QVector<int> rows(session.entries.size(), -1);
+    for (int i = 0; i < session.entries.size(); ++i) {
+        const SessionSnapshot::Entry &entry = session.entries[i];
+        // Файл уже открыт — второй вкладки на тот же путь не бывает.
+        if (!entry.path.isEmpty() && documentByPath(entry.path))
+            continue;
+        // Файл удалили, пока окно было закрыто: открывать нечего.
+        if (!entry.path.isEmpty() && !QFileInfo::exists(entry.path)) {
+            ++missing;
+            continue;
+        }
+
+        auto *doc = new CodeDocument(this);
+        if (entry.hasText && (entry.modified || entry.path.isEmpty())) {
+            // Текст из снимка — и без чтения файла: на диске может быть старая
+            // версия, а в буфере несохранённое.
+            doc->restoreFromSnapshot(entry.path, entry.displayName, entry.text, entry.bom,
+                                     entry.crlf, entry.modified);
+        } else {
+            QString why;
+            if (entry.path.isEmpty() || !doc->load(entry.path, &why)) {
+                delete doc;
+                ++missing;
+                continue;
+            }
+        }
+        if (entry.textDropped)
+            ++lostText;
+        doc->noteCaret(entry.line, entry.column);
+        rows[i] = adoptDocument(doc);
+    }
+
+    int restored = 0;
+    for (int row : std::as_const(rows)) {
+        if (row >= 0)
+            ++restored;
+    }
+    if (restored == 0) {
+        // Восстанавливать было нечего: об этом стоит сказать, иначе снимок
+        // выглядит как потерянная сессия.
+        const int skipped = session.entries.size() + session.droppedEntries;
+        postStatus(
+            QStringLiteral("Снимок сессии: вкладок не восстановлено (записей: %1)").arg(skipped));
+        return;
+    }
+
+    // Активная вкладка — та, что была активной; если её файла нет — последняя.
+    const int wanted = (session.activeIndex >= 0 && session.activeIndex < rows.size())
+                           ? rows[session.activeIndex]
+                           : -1;
+    const int activeRow = wanted >= 0 ? wanted : m_documents->count() - 1;
+    setActiveIndexInternal(activeRow);
+
+    QStringList parts;
+    parts.append(QStringLiteral("Восстановлено вкладок: %1").arg(restored));
+    if (missing > 0)
+        parts.append(QStringLiteral("не найдено: %1").arg(missing));
+    if (session.droppedEntries > 0)
+        parts.append(QStringLiteral("не влезло в снимок: %1").arg(session.droppedEntries));
+    if (lostText > 0)
+        parts.append(QStringLiteral("правки не сохранены: %1").arg(lostText));
+    postStatus(parts.join(QStringLiteral("; ")));
 }
 
 void ApplicationController::setActiveIndex(int index)
@@ -1058,6 +1635,27 @@ bool ApplicationController::save()
     return true;
 }
 
+int ApplicationController::autosaveModified()
+{
+    int saved = 0;
+    // Пишутся все изменённые вкладки, а не только активная: человек мог уйти
+    // в чат или в терминал, бросив правку в другой вкладке.
+    m_autosaving = true;
+    for (CodeDocument *doc : std::as_const(m_ownedDocuments)) {
+        if (!doc || !doc->isModified() || doc->filePath().isEmpty() || doc->isReadOnly())
+            continue;
+        if (doc->save()) {
+            // QSaveFile пишет через переименование — наблюдение возвращаем.
+            watchDocument(doc);
+            ++saved;
+        }
+    }
+    m_autosaving = false;
+    if (saved > 0)
+        postStatus(QStringLiteral("Автосохранение: файлов — %1").arg(saved));
+    return saved;
+}
+
 bool ApplicationController::saveAs(const QUrl &url)
 {
     CodeDocument *doc = m_activeDocument;
@@ -1104,8 +1702,8 @@ void ApplicationController::applyPythonSettings()
 bool ApplicationController::isNodePath(const QString &path)
 {
     const QString suffix = QFileInfo(path).suffix().toLower();
-    return suffix == QLatin1String("js") || suffix == QLatin1String("mjs")
-           || suffix == QLatin1String("cjs");
+    return suffix == QLatin1String("js") || suffix == QLatin1String("mjs") ||
+           suffix == QLatin1String("cjs");
 }
 
 void ApplicationController::runActiveFile()
@@ -1118,9 +1716,10 @@ void ApplicationController::runActiveFile()
     const QString suffix = QFileInfo(path).suffix().toLower();
     // TypeScript без флагов node не разбирает: запуск был бы потоком чужих
     // синтаксических ошибок вместо ответа на F5 — говорим об этом прямо.
-    if (suffix == QLatin1String("ts") || suffix == QLatin1String("mts")
-        || suffix == QLatin1String("cts") || suffix == QLatin1String("tsx")) {
-        postStatus(QStringLiteral("TypeScript: node запускает .ts через tsx или node --experimental-strip-types"));
+    if (suffix == QLatin1String("ts") || suffix == QLatin1String("mts") ||
+        suffix == QLatin1String("cts") || suffix == QLatin1String("tsx")) {
+        postStatus(QStringLiteral(
+            "TypeScript: node запускает .ts через tsx или node --experimental-strip-types"));
         return;
     }
     // Запускается то, что на диске: несохранённая правка иначе не видна,
@@ -1231,19 +1830,88 @@ void ApplicationController::formatActive()
     m_lsp->notifyFilesChanged(QStringList{path});
 
     m_formatPath = path;
+    m_formatRange = false;
     m_formatTimer->start();
     postStatus(QStringLiteral("%1: форматируем сервером…").arg(relative));
     m_lsp->requestFormatting(path);
 }
 
-void ApplicationController::finishFormatting(const QString &path, const QVariantList &edits)
+void ApplicationController::formatSelection(int fromPosition, int toPosition)
+{
+    if (!m_activeDocument || m_activeDocument->filePath().isEmpty()) {
+        postStatus(QStringLiteral("Формат: нет активного файла"));
+        return;
+    }
+    // Что уйдёт серверу — считает FormatRange: выделение расширяется до целых
+    // строк, а конец в нулевой колонке строку под курсором не забирает.
+    const FormatRange::Range range =
+        FormatRange::fromSelection(m_activeDocument->textDocument(), fromPosition, toPosition);
+    // Выделения нет — это та же клавиша без выделения, то есть файл целиком.
+    if (!range.valid) {
+        formatActive();
+        return;
+    }
+
+    const QString path = m_activeDocument->filePath();
+    const QString relative = relativeToProject(path);
+    // ruff знает только файл целиком. Выровнять весь файл вместо выделенного
+    // куска — не то, о чём просили, а сказать «сделано» — врать: человек
+    // увидел бы чужие правки там, куда не указывал.
+    if (path.endsWith(QLatin1String(".py"))) {
+        postStatus(
+            QStringLiteral("%1: ruff форматирует файл целиком — снимите выделение").arg(relative));
+        return;
+    }
+    // Как и у файла целиком: сервер считает координаты по тому тексту, который
+    // видел, а видел он буфер после save — иначе правки легли бы не туда.
+    if (m_activeDocument->isModified() && !save())
+        return;
+
+    if (!m_lsp->prepareDocument(path)) {
+        postStatus(QStringLiteral("%1: языкового сервера нет — форматировать нечем").arg(relative));
+        return;
+    }
+    if (m_lsp->serverState(path) == QLatin1String("starting")) {
+        postStatus(QStringLiteral("%1: сервер ещё запускается — повторите через пару секунд")
+                       .arg(relative));
+        return;
+    }
+    if (!m_lsp->supportsRangeFormatting(path)) {
+        postStatus(QStringLiteral("%1: сервер не форматирует выделение — только файл целиком")
+                       .arg(relative));
+        return;
+    }
+    // Правки из редактора уходят серверу с паузой: без этой переотправки
+    // сервер посчитал бы выделение по старому тексту.
+    m_lsp->notifyFilesChanged(QStringList{path});
+
+    m_formatPath = path;
+    m_formatRange = true;
+    m_formatTimer->start();
+    postStatus(QStringLiteral("%1: форматируем выделение (строки %2–%3)…")
+                   .arg(relative)
+                   .arg(range.firstLine)
+                   .arg(range.lastLine));
+    m_lsp->requestRangeFormatting(path, range.startLine, range.startCharacter, range.endLine,
+                                  range.endCharacter);
+}
+
+void ApplicationController::finishFormatting(const QString &path, const QVariantList &edits,
+                                             bool range)
 {
     // Этим же сигналом отвечает сервер на любой свой запрос форматирования:
     // ответ по чужому файлу (или от прошлой команды) не наш.
     if (m_formatPath.isEmpty() || path != m_formatPath)
         return;
+    // Файл и выделение — разные вопросы, и ответ не взаимозаменяем: правки
+    // диапазона, принятые за правки файла (так отвечает агент после своей
+    // правки), выровняли бы только кусок и сказали бы «файл отформатирован».
+    if (range != m_formatRange)
+        return;
     m_formatTimer->stop();
     m_formatPath.clear();
+    const bool wasRange = m_formatRange;
+    m_formatRange = false;
     const QString relative = relativeToProject(path);
 
     // null или пустой список — сервер нечего менять: файл уже выровнен.
@@ -1256,8 +1924,8 @@ void ApplicationController::finishFormatting(const QString &path, const QVariant
     // быстрых правок и у агента: applyServerEdits проверяет границы проекта и
     // диапазоны и падает целиком, если они пересекаются.
     FileTools::Context context{m_projectPath, QStringLiteral("full"), {}};
-    const QVariantList files{QVariantMap{{QStringLiteral("path"), relative},
-                                          {QStringLiteral("edits"), edits}}};
+    const QVariantList files{
+        QVariantMap{{QStringLiteral("path"), relative}, {QStringLiteral("edits"), edits}}};
     const FileTools::Result result = FileTools::applyServerEdits(context, files);
     if (!result.ok) {
         postStatus(
@@ -1268,9 +1936,12 @@ void ApplicationController::finishFormatting(const QString &path, const QVariant
     // Вкладка перечитывает файл сама (наблюдатель и didChange — в
     // reloadAfterServerEdit), иначе буфер и сервер остались бы на старом тексте.
     reloadAfterServerEdit(QStringList{path});
-    postStatus(QStringLiteral("%1: отформатировано сервером (правок %2)")
-                   .arg(relative)
-                   .arg(edits.size()));
+    postStatus(wasRange ? QStringLiteral("%1: выделение отформатировано сервером (правок %2)")
+                              .arg(relative)
+                              .arg(edits.size())
+                        : QStringLiteral("%1: отформатировано сервером (правок %2)")
+                              .arg(relative)
+                              .arg(edits.size()));
 }
 
 void ApplicationController::stopPython()
@@ -1334,30 +2005,29 @@ void ApplicationController::checkPythonInterpreters()
     emit pythonChecksChanged();
 
     auto *watcher = new QFutureWatcher<PythonInterpreterCheck>(this);
-    connect(watcher, &QFutureWatcher<PythonInterpreterCheck>::finished, this,
-            [this, watcher] {
-                const QFuture<PythonInterpreterCheck> future = watcher->future();
-                QVariantList rows;
-                for (int i = 0; i < future.resultCount(); ++i) {
-                    const PythonInterpreterCheck check = future.resultAt(i);
-                    QVariantMap row;
-                    row.insert(QStringLiteral("path"), check.path);
-                    row.insert(QStringLiteral("version"), check.version);
-                    row.insert(QStringLiteral("pylsp"), check.pylsp);
-                    row.insert(QStringLiteral("pyflakes"), check.pyflakes);
-                    row.insert(QStringLiteral("pytest"), check.pytest);
-                    rows.append(row);
-                }
-                m_pythonChecks = rows;
-                m_pythonChecksRunning = false;
-                watcher->deleteLater();
-                emit pythonChecksChanged();
-            });
+    connect(watcher, &QFutureWatcher<PythonInterpreterCheck>::finished, this, [this, watcher] {
+        const QFuture<PythonInterpreterCheck> future = watcher->future();
+        QVariantList rows;
+        for (int i = 0; i < future.resultCount(); ++i) {
+            const PythonInterpreterCheck check = future.resultAt(i);
+            QVariantMap row;
+            row.insert(QStringLiteral("path"), check.path);
+            row.insert(QStringLiteral("version"), check.version);
+            row.insert(QStringLiteral("pylsp"), check.pylsp);
+            row.insert(QStringLiteral("pyflakes"), check.pyflakes);
+            row.insert(QStringLiteral("pytest"), check.pytest);
+            rows.append(row);
+        }
+        m_pythonChecks = rows;
+        m_pythonChecksRunning = false;
+        watcher->deleteLater();
+        emit pythonChecksChanged();
+    });
     // mapped, а не run: кандидаты не ждут друг друга, но пул держит два потока —
     // десяток процессов python разом не нужен ни машине, ни человеку.
-    watcher->setFuture(
-        QtConcurrent::mapped(m_pythonCheckPool, paths,
-                             [](const QString &path) { return pythonCheckInterpreter(path); }));
+    watcher->setFuture(QtConcurrent::mapped(m_pythonCheckPool, paths, [](const QString &path) {
+        return pythonCheckInterpreter(path);
+    }));
 }
 
 QVariantMap ApplicationController::pythonSettings() const
@@ -1401,6 +2071,9 @@ QVariantMap ApplicationController::editorSettings() const
     map.insert(QStringLiteral("fontSize"), settings.fontSize);
     map.insert(QStringLiteral("wrapLines"), settings.wrapLines);
     map.insert(QStringLiteral("indentWidth"), settings.indentWidth);
+    map.insert(QStringLiteral("trimTrailingWhitespace"), settings.trimTrailingWhitespace);
+    map.insert(QStringLiteral("insertFinalNewline"), settings.insertFinalNewline);
+    map.insert(QStringLiteral("autosaveSeconds"), settings.autosaveSeconds);
     map.insert(QStringLiteral("path"), EditorSettings::filePath());
     return map;
 }
@@ -1416,6 +2089,13 @@ bool ApplicationController::saveEditorSettings(const QVariantMap &values)
         settings.wrapLines = values.value(QStringLiteral("wrapLines")).toBool();
     if (values.contains(QStringLiteral("indentWidth")))
         settings.indentWidth = values.value(QStringLiteral("indentWidth")).toInt();
+    if (values.contains(QStringLiteral("trimTrailingWhitespace")))
+        settings.trimTrailingWhitespace =
+            values.value(QStringLiteral("trimTrailingWhitespace")).toBool();
+    if (values.contains(QStringLiteral("insertFinalNewline")))
+        settings.insertFinalNewline = values.value(QStringLiteral("insertFinalNewline")).toBool();
+    if (values.contains(QStringLiteral("autosaveSeconds")))
+        settings.autosaveSeconds = values.value(QStringLiteral("autosaveSeconds")).toInt();
 
     QString error;
     if (!settings.save(&error)) {
@@ -1425,15 +2105,108 @@ bool ApplicationController::saveEditorSettings(const QVariantMap &values)
     // Границы — в EditorSettings::save: из окна пришло уже обрезанное.
     const EditorSettings saved = EditorSettings::load();
     emit editorSettingsChanged();
-    postStatus(QStringLiteral("Редактор: шрифт %1 px, шаг %2")
-                   .arg(saved.fontSize)
-                   .arg(saved.indentWidth));
+    postStatus(
+        QStringLiteral("Редактор: шрифт %1 px, шаг %2").arg(saved.fontSize).arg(saved.indentWidth));
     return true;
 }
 
 QString ApplicationController::editorSettingsPath() const
 {
     return EditorSettings::filePath();
+}
+
+void ApplicationController::requestPaletteSymbols(const QString &path)
+{
+    if (path.isEmpty())
+        return;
+
+    // Своя карта — сразу: палитра не должна ждать сервер, чтобы показать
+    // символы, а у файла без сервера (Markdown, сервер молчит или его нет)
+    // другого источника и нет. Ответ сервера её потом заменит: у него точные
+    // границы, виды и detail.
+    m_filePalette->applySymbols(localFileSymbols(path), false);
+
+    // prepareDocument и поднимает сервер, и открывает документ: documentSymbol
+    // спрашивает открытый документ, а не диск.
+    if (!m_lsp->prepareDocument(path) || !m_lsp->supportsDocumentSymbol(path))
+        return;
+    m_symbolsPath = path;
+    m_lsp->requestDocumentSymbol(path);
+}
+
+void ApplicationController::requestOutlineSymbols()
+{
+    if (!m_activeDocument)
+        return;
+    // Своя карта — сразу и в обоих случаях: островок не должен ждать сервер,
+    // а у файла без сервера (Markdown, сервер молчит или не установлен)
+    // другого источника и нет.
+    refreshFileSymbols();
+    const QString path = m_activeDocument->filePath();
+    if (path.isEmpty())
+        return;
+    // prepareDocument и поднимает сервер, и открывает документ.
+    if (!m_lsp->prepareDocument(path) || !m_lsp->supportsDocumentSymbol(path))
+        return;
+    m_symbolsPath = path;
+    m_lsp->requestDocumentSymbol(path);
+}
+
+void ApplicationController::refreshFileSymbols()
+{
+    // Путь — первым: смена вкладки снимает прежнюю карту, а та же вкладка
+    // оставляет её (иначе крошки мигали бы на каждом сигнале).
+    m_fileSymbols->setPath(m_activeDocument ? m_activeDocument->filePath() : QString());
+    const QString path = m_fileSymbols->path();
+    if (path.isEmpty())
+        return;
+    m_fileSymbols->applySymbols(path, localFileSymbols(path), false);
+}
+
+QVariantList ApplicationController::localFileSymbols(const QString &path) const
+{
+    // Текст активной вкладки, а не диск: в буфере могут быть несохранённые
+    // правки, и карта должна быть от того, что человек видит.
+    QString text;
+    if (CodeDocument *document = documentByPath(path))
+        text = document->contents();
+    if (text.isEmpty()) {
+        QFile file(path);
+        if (file.open(QIODevice::ReadOnly))
+            text = QString::fromUtf8(file.readAll());
+    }
+    if (text.isEmpty())
+        return {};
+
+    const Skeleton::Symbols parsed = Skeleton::symbols(QFileInfo(path).suffix(), text, 400);
+    if (!parsed.ok)
+        return {};
+
+    QVariantList out;
+    out.reserve(parsed.items.size());
+    for (const Skeleton::Symbol &symbol : parsed.items) {
+        // Имя в своей карте — «ChatController::send»: контейнер отделяем, чтобы
+        // строка палитры подписывалась так же, как у ответа сервера.
+        QString name = symbol.name;
+        QString container;
+        const qsizetype split = name.lastIndexOf(QStringLiteral("::"));
+        if (split > 0) {
+            container = name.left(split);
+            name = name.mid(split + 2);
+        }
+        QVariantMap item;
+        item.insert(QStringLiteral("name"), name);
+        if (!container.isEmpty())
+            item.insert(QStringLiteral("container"), container);
+        item.insert(QStringLiteral("line"), symbol.startLine);
+        // Границы узла дерева разбора и глубина по именам: без них крошки
+        // над полосой вкладок и закреплённая строка не знали бы, до какой
+        // строки тянется объявление, а островок — на сколько его сдвинуть.
+        item.insert(QStringLiteral("endLine"), symbol.endLine);
+        item.insert(QStringLiteral("depth"), int(symbol.name.count(QStringLiteral("::"))));
+        out.append(item);
+    }
+    return out;
 }
 
 void ApplicationController::loadStartingProject()

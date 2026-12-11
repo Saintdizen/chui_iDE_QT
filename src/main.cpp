@@ -1,4 +1,5 @@
 #include <QApplication>
+#include <QClipboard>
 #include <QQmlApplicationEngine>
 #include <QQuickItem>
 #include <QDir>
@@ -14,6 +15,8 @@
 #include <QImage>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QTextCursor>
+#include <QTextDocument>
 #include <QTimer>
 
 #include "ai/AiSettings.h"
@@ -22,6 +25,8 @@
 #include "ai/FileHistory.h"
 #include "app/ApplicationController.h"
 #include "app/Notifier.h"
+#include "app/RecentFilesModel.h"
+#include "app/SessionSnapshot.h"
 #include "app/SystemIcons.h"
 #include "app/UiProbe.h"
 
@@ -92,15 +97,48 @@ int main(int argc, char *argv[])
     // Смоук вёрстки (CHUI_DEBUG_UI) пишет свои разговоры и снимки правок:
     // боевая история не должна мешаться с проверкой, а проверка — с ней.
     // Ставится до engine.load: ChatController читает каталог при создании.
-    if (qEnvironmentVariableIsSet("CHUI_DEBUG_UI")
-        && !qEnvironmentVariableIsSet("CHUI_HISTORY_DIR"))
+    if (qEnvironmentVariableIsSet("CHUI_DEBUG_UI") &&
+        !qEnvironmentVariableIsSet("CHUI_HISTORY_DIR"))
         qputenv("CHUI_HISTORY_DIR", "/tmp/chui_ide_debug/ui-history");
 
     // Сценарий профилей провайдеров пишет ai.ini (ключ, база и модель в
     // профилях): боевой файл с настоящим ключом смоук трогать не должен.
-    if (qEnvironmentVariableIsSet("CHUI_DEBUG_UI")
-        && !qEnvironmentVariableIsSet("CHUI_AI_INI"))
+    if (qEnvironmentVariableIsSet("CHUI_DEBUG_UI") && !qEnvironmentVariableIsSet("CHUI_AI_INI"))
         qputenv("CHUI_AI_INI", "/tmp/chui_ide_debug/ai.ini");
+
+    // Смоук снимка сессии (CHUI_DEBUG_UI=session): свой файл снимка, чтобы
+    // проверка не трогала боевой и не зависела от него. Ставится до
+    // engine.load: Main.qml зовёт restoreSession в Component.onCompleted.
+    if (qEnvironmentVariable("CHUI_DEBUG_UI") == QLatin1String("session")) {
+        const QString dirPath = QStringLiteral("/tmp/chui_ide_debug/session");
+        QDir().mkpath(dirPath);
+        SessionSnapshot::Session snapshot;
+        snapshot.projectPath = projectPath;
+        // Изменённая вкладка с CRLF и BOM: на диске лежит другое — проверяется,
+        // что восстановление не подменило буфер чтением файла.
+        SessionSnapshot::Entry edited;
+        edited.path = QDir(projectPath).absoluteFilePath(QStringLiteral("src/main.cpp"));
+        edited.text = QStringLiteral("// восстановлено из снимка\nint a;\nint b;\n");
+        edited.hasText = true;
+        edited.modified = true;
+        edited.bom = true;
+        edited.crlf = true;
+        edited.line = 2;
+        edited.column = 3;
+        snapshot.entries.append(edited);
+        // Чистая вкладка: текста в снимке нет, файл читается с диска.
+        SessionSnapshot::Entry clean;
+        clean.path = QDir(projectPath).absoluteFilePath(QStringLiteral("CMakeLists.txt"));
+        snapshot.entries.append(clean);
+        snapshot.activeIndex = 0;
+        QString error;
+        const QString sessionFile = dirPath + QStringLiteral("/session.json");
+        // Сначала путь, потом запись: save() берёт его из окружения, и без
+        // этого снимок лёг бы в боевой файл.
+        qputenv("CHUI_SESSION_JSON", QFile::encodeName(sessionFile));
+        if (!SessionSnapshot::save(snapshot, &error))
+            qWarning("UI снимок сессии не записался: %s", qUtf8Printable(error));
+    }
 
     QQmlApplicationEngine engine;
     // Контроллер уходит в QML начальным свойством корневого объекта, а не
@@ -113,6 +151,11 @@ int main(int argc, char *argv[])
 
     // Значки кнопок окна — из темы иконок системы (image://themeicon/…).
     SystemIcons::install(&engine);
+
+    // Снимок сессии пишется и на выходе: таймер мог не успеть, а закрытие окна —
+    // самый обычный конец работы.
+    QObject::connect(&app, &QCoreApplication::aboutToQuit, &controller,
+                     [&controller]() { controller.saveSession(); });
 
     // Окно frameless задаётся здесь, а не только в QML: на Wayland (KWin)
     // Qt.FramelessWindowHint из QML теряется — композитор рисует серверные
@@ -217,17 +260,37 @@ int main(int argc, char *argv[])
     // CHUI_DEBUG_CHATFIND="запрос" — поиск по переписке с готовым запросом:
     // полоска над лентой и обводка найденной строки.
     const QString debugChatFind = qEnvironmentVariable("CHUI_DEBUG_CHATFIND");
+    // CHUI_DEBUG_PALETTE="запрос" — палитра команд с готовым запросом: в
+    // offscreen его не набрать, а строки с подсказкой сочетания и подсветку
+    // выбора видно только глазами. Пустое значение — палитра без запроса.
+    const bool debugPalette = qEnvironmentVariableIsSet("CHUI_DEBUG_PALETTE");
+    const QString debugPaletteQuery = qEnvironmentVariable("CHUI_DEBUG_PALETTE");
+    // CHUI_DEBUG_FILE_PALETTE="@send" — палитра файлов с готовым запросом:
+    // префиксы `:`, `@`, `#` в offscreen не набрать, а строки режимов и
+    // подсказку в поле видно только глазами.
+    const bool debugFilePalette = qEnvironmentVariableIsSet("CHUI_DEBUG_FILE_PALETTE");
+    const QString debugFilePaletteQuery = qEnvironmentVariable("CHUI_DEBUG_FILE_PALETTE");
+    // CHUI_DEBUG_RECENT="запрос" — список недавних файлов с готовым запросом:
+    // в offscreen его не набрать, а строки истории и подпись места каретки
+    // видно только глазами.
+    const bool debugRecent = qEnvironmentVariableIsSet("CHUI_DEBUG_RECENT");
+    const QString debugRecentQuery = qEnvironmentVariable("CHUI_DEBUG_RECENT");
     // CHUI_DEBUG_SESSION=1 — открыть окно «Информация о сессии» перед снимком:
     // строки окна собираются из настроек и ответа /user/balance, а в offscreen
     // кнопку в статусбаре мышью не нажать. Кнопка та же (openSessionInfo).
     const bool debugSession = qEnvironmentVariableIsSet("CHUI_DEBUG_SESSION");
+    // CHUI_DEBUG_OUTLINE=1 — открыть островок карты файла (Ctrl+Shift+O):
+    // его вёрстка — отступы по глубине, подпись вида и пустая заметка — видна
+    // только глазами; Ctrl+Shift+O в offscreen не нажать. Кнопка та же.
+    const bool debugOutline = qEnvironmentVariableIsSet("CHUI_DEBUG_OUTLINE");
 
     // CHUI_DEBUG_SHOT=<файл.png>: снять окно после отрисовки и выйти — для
     // пиксельных проверок верстки без ручного скриншота.
     if (qEnvironmentVariableIsSet("CHUI_DEBUG_SHOT") || debugMenu || debugCtx || debugQuit ||
         debugTerminal || !debugSearch.isEmpty() || !debugReplace.isEmpty() || debugProblems ||
         debugLsp || debugSession || debugTextMenu || !debugRun.isEmpty() || debugPython ||
-        debugEditorMenu || !debugChatFind.isEmpty()) {
+        debugEditorMenu || !debugChatFind.isEmpty() || debugPalette || debugFilePalette ||
+        debugRecent || debugOutline) {
         QString shotPath = qEnvironmentVariable("CHUI_DEBUG_SHOT");
         if (shotPath.isEmpty())
             shotPath = QStringLiteral("/tmp/chui_menu.png");
@@ -330,6 +393,41 @@ int main(int argc, char *argv[])
                 }
             });
         }
+        if (debugPalette) {
+            QTimer::singleShot(900, &app, [&engine, debugPaletteQuery]() {
+                for (QObject *root : engine.rootObjects()) {
+                    if (root->metaObject()->indexOfMethod("openCommandPaletteWith(QVariant)") >= 0)
+                        QMetaObject::invokeMethod(root, "openCommandPaletteWith",
+                                                  Q_ARG(QVariant, debugPaletteQuery));
+                }
+            });
+        }
+        if (debugFilePalette) {
+            QTimer::singleShot(900, &app, [&engine, debugFilePaletteQuery]() {
+                for (QObject *root : engine.rootObjects()) {
+                    if (root->metaObject()->indexOfMethod("openFilePaletteWith(QVariant)") >= 0)
+                        QMetaObject::invokeMethod(root, "openFilePaletteWith",
+                                                  Q_ARG(QVariant, debugFilePaletteQuery));
+                }
+            });
+        }
+        if (debugRecent) {
+            QTimer::singleShot(900, &app, [&engine, debugRecentQuery]() {
+                for (QObject *root : engine.rootObjects()) {
+                    if (root->metaObject()->indexOfMethod("openRecentFilesWith(QVariant)") >= 0)
+                        QMetaObject::invokeMethod(root, "openRecentFilesWith",
+                                                  Q_ARG(QVariant, debugRecentQuery));
+                }
+            });
+        }
+        if (debugOutline) {
+            QTimer::singleShot(900, &app, [&engine]() {
+                for (QObject *root : engine.rootObjects()) {
+                    if (root->metaObject()->indexOfMethod("openOutline()") >= 0)
+                        QMetaObject::invokeMethod(root, "openOutline");
+                }
+            });
+        }
         if (!debugSearch.isEmpty()) {
             QTimer::singleShot(700, &app, [&engine, debugSearch]() {
                 for (QObject *root : engine.rootObjects()) {
@@ -355,10 +453,9 @@ int main(int argc, char *argv[])
                     if (root->metaObject()->indexOfMethod("requestQuit()") < 0)
                         continue;
                     QVariant deferred;
-                    const bool ok = QMetaObject::invokeMethod(
-                        root, "requestQuit", Q_RETURN_ARG(QVariant, deferred));
-                    qInfo("QUIT requestQuit ok=%d deferred=%d", int(ok),
-                          int(deferred.toBool()));
+                    const bool ok = QMetaObject::invokeMethod(root, "requestQuit",
+                                                              Q_RETURN_ARG(QVariant, deferred));
+                    qInfo("QUIT requestQuit ok=%d deferred=%d", int(ok), int(deferred.toBool()));
                 }
             });
         }
@@ -396,8 +493,7 @@ int main(int argc, char *argv[])
                     // панели поиска сработал: в логе видно EDITOR cursorLine=…
                     if (QObject *editor = window->findChild<QObject *>(
                             QStringLiteral("codeEditor"), Qt::FindChildrenRecursively)) {
-                        qInfo("EDITOR cursorLine=%d",
-                              editor->property("cursorLine").toInt());
+                        qInfo("EDITOR cursorLine=%d", editor->property("cursorLine").toInt());
                     }
                     const QImage shot = window->grabWindow();
                     qInfo("SHOT %s %dx%d saved=%d", qUtf8Printable(shotPath), shot.width(),
@@ -445,24 +541,24 @@ int main(int argc, char *argv[])
     const QString debugAiDump = qEnvironmentVariable("CHUI_DEBUG_AI_DUMP");
     const int debugAiDumpMs = qEnvironmentVariableIntValue("CHUI_DEBUG_AI_DUMP_MS");
     if (!debugAiDump.isEmpty()) {
-        QTimer::singleShot(debugAiDumpMs > 0 ? debugAiDumpMs : 6000, &app,
-                           [&engine, &app, debugAiDump]() {
-            QString text;
-            if (auto *chat = engine.singletonInstance<ChatController *>(
-                    QStringLiteral("ChuiIde"), QStringLiteral("ChatController")))
-                text = chat->debugDumpFeed();
-            else
-                qWarning("AI dump: ChatController singleton not found");
-            qInfo("AI FEED\n%s", qUtf8Printable(text));
-            if (debugAiDump != QLatin1String("-")) {
-                QFile file(debugAiDump);
-                if (file.open(QIODevice::WriteOnly | QIODevice::Truncate))
-                    file.write(text.toUtf8());
+        QTimer::singleShot(
+            debugAiDumpMs > 0 ? debugAiDumpMs : 6000, &app, [&engine, &app, debugAiDump]() {
+                QString text;
+                if (auto *chat = engine.singletonInstance<ChatController *>(
+                        QStringLiteral("ChuiIde"), QStringLiteral("ChatController")))
+                    text = chat->debugDumpFeed();
                 else
-                    qWarning("AI dump: не открылся %s", qUtf8Printable(debugAiDump));
-            }
-            app.quit();
-        });
+                    qWarning("AI dump: ChatController singleton not found");
+                qInfo("AI FEED\n%s", qUtf8Printable(text));
+                if (debugAiDump != QLatin1String("-")) {
+                    QFile file(debugAiDump);
+                    if (file.open(QIODevice::WriteOnly | QIODevice::Truncate))
+                        file.write(text.toUtf8());
+                    else
+                        qWarning("AI dump: не открылся %s", qUtf8Printable(debugAiDump));
+                }
+                app.quit();
+            });
     }
 
     // CHUI_DEBUG_AI_ANSWER=<текст> — ответить на ask_user без клика по карточке:
@@ -473,18 +569,17 @@ int main(int argc, char *argv[])
         auto *attempts = new int(0);
         auto *timer = new QTimer(&app);
         timer->setInterval(250);
-        QObject::connect(timer, &QTimer::timeout, &app,
-                         [&engine, timer, attempts, debugAnswer]() {
-                             auto *chat = engine.singletonInstance<ChatController *>(
-                                 QStringLiteral("ChuiIde"), QStringLiteral("ChatController"));
-                             if (chat && chat->debugAnswerPrompt(debugAnswer)) {
-                                 qInfo("AI ask_user: ответ «%s»", qUtf8Printable(debugAnswer));
-                                 timer->stop();
-                                 return;
-                             }
-                             if (++*attempts >= 60)
-                                 timer->stop(); // 15 с — вопроса так и не было
-                         });
+        QObject::connect(timer, &QTimer::timeout, &app, [&engine, timer, attempts, debugAnswer]() {
+            auto *chat = engine.singletonInstance<ChatController *>(
+                QStringLiteral("ChuiIde"), QStringLiteral("ChatController"));
+            if (chat && chat->debugAnswerPrompt(debugAnswer)) {
+                qInfo("AI ask_user: ответ «%s»", qUtf8Printable(debugAnswer));
+                timer->stop();
+                return;
+            }
+            if (++*attempts >= 60)
+                timer->stop(); // 15 с — вопроса так и не было
+        });
         timer->start();
     }
 
@@ -505,21 +600,21 @@ int main(int argc, char *argv[])
     // CHUI_DEBUG_AI_APPLY="ключ|база|модель|maxTokens|temperature" — заодно
     // применить значения, как будто их ввели руками (смоук сохранения).
     if (qEnvironmentVariableIsSet("CHUI_DEBUG_AI_SETTINGS")) {
-        const QStringList applySpec = qEnvironmentVariableIsSet("CHUI_DEBUG_AI_APPLY")
-            ? qEnvironmentVariable("CHUI_DEBUG_AI_APPLY").split(QLatin1Char('|'))
-            : QStringList();
+        const QStringList applySpec =
+            qEnvironmentVariableIsSet("CHUI_DEBUG_AI_APPLY")
+                ? qEnvironmentVariable("CHUI_DEBUG_AI_APPLY").split(QLatin1Char('|'))
+                : QStringList();
         QTimer::singleShot(700, &app, [&engine, applySpec]() {
             if (!applySpec.isEmpty()) {
                 // ChatController — QML_SINGLETON, поэтому ищем его у движка, а не у окна.
-                if (auto *chat = engine.singletonInstance<ChatController *>
-                        (QStringLiteral("ChuiIde"), QStringLiteral("ChatController"))) {
+                if (auto *chat = engine.singletonInstance<ChatController *>(
+                        QStringLiteral("ChuiIde"), QStringLiteral("ChatController"))) {
                     chat->applySettings(applySpec.value(0), applySpec.value(1),
                                         applySpec.value(2, AiSettings::kChatModel),
                                         applySpec.value(3).toInt(), applySpec.value(4).toDouble());
                     if (qEnvironmentVariableIsSet("CHUI_DEBUG_AI_TEST"))
                         chat->testConnection();
-                    qInfo("AI settings applied keylen=%d model=%s",
-                          int(applySpec.value(0).size()),
+                    qInfo("AI settings applied keylen=%d model=%s", int(applySpec.value(0).size()),
                           qUtf8Printable(applySpec.value(2)));
                 } else {
                     qWarning("AI settings: ChatController singleton not found");
@@ -577,6 +672,17 @@ int main(int argc, char *argv[])
     //                  «спрашивать по одному вызову»): шапка, две кнопки,
     //                  поле своего ответа;
     //   chat         — всё это подряд.
+    //   recent       — попап «Недавние файлы» и возврат закрытой вкладки:
+    //                  строки истории и попадание каретки на прежнее место.
+    //   disk-diff    — окно «Вкладка и диск»: колонки номеров обеих сторон,
+    //                  знаки правки и перенос длинной строки видно только
+    //                  глазами; в конце вкладка возвращается к диску.
+    //   reveal       — «показать в дереве»: раскрылись ли родители файла —
+    //                  видно по числу строк дерева, а подсказка панели —
+    //                  по строке над им.
+    //   session      — снимок сессии (hot exit): свой файл, изменённая вкладка с
+    //                  CRLF и BOM и чистая вкладка с диска — печатает числа
+    //                  восстановления (вкладки, изменённость, каретка).
     // CHUI_DEBUG_UI_NAMES="a,b" — свой список имён вместо сценарного.
     const QString debugUi = qEnvironmentVariable("CHUI_DEBUG_UI");
     if (!debugUi.isEmpty()) {
@@ -603,8 +709,7 @@ int main(int argc, char *argv[])
                 win->grabWindow();
                 QTest::qWait(150);
                 const QStringList names =
-                    allNames ? QStringList{}
-                             : (customNames.isEmpty() ? fallback : customNames);
+                    allNames ? QStringList{} : (customNames.isEmpty() ? fallback : customNames);
                 defects += UiProbe::inspect(win, names, tag);
             };
             auto openHook = [&](const char *name) {
@@ -637,14 +742,13 @@ int main(int argc, char *argv[])
                 if (!panel) {
                     qWarning("UI панель chatPanel не найдена");
                 } else if (!QMetaObject::invokeMethod(panel, "beginEditQuestion",
-                                                     Q_ARG(QVariant, QVariant(0)))) {
+                                                      Q_ARG(QVariant, QVariant(0)))) {
                     qWarning("UI beginEditQuestion не позвался");
                 }
                 QTest::qWait(400);
-                inspect("UI-EDIT", {QStringLiteral("questionEdit"),
-                                    QStringLiteral("questionRetry"),
-                                    QStringLiteral("composerEditChip"),
-                                    QStringLiteral("chatInput")});
+                inspect("UI-EDIT",
+                        {QStringLiteral("questionEdit"), QStringLiteral("questionRetry"),
+                         QStringLiteral("composerEditChip"), QStringLiteral("chatInput")});
             };
 
             // «Правки хода»: список файлов слева, readonly-дифф справа.
@@ -659,9 +763,9 @@ int main(int argc, char *argv[])
                     file.open(QIODevice::ReadOnly)) {
                     realBefore = file.read(600);
                 }
-                const QString realSnap = FileHistory::save(
-                    projectRoot, QDir(projectRoot).absoluteFilePath(realPath), realBefore, false,
-                    &error);
+                const QString realSnap =
+                    FileHistory::save(projectRoot, QDir(projectRoot).absoluteFilePath(realPath),
+                                      realBefore, false, &error);
                 if (realSnap.isEmpty())
                     qWarning("UI снимок правки не записался: %s", qUtf8Printable(error));
 
@@ -683,8 +787,9 @@ int main(int argc, char *argv[])
                     {QStringLiteral("tokens"), 1234},
                 };
                 const QJsonArray feed{
-                    QJsonObject{{QStringLiteral("kind"), QStringLiteral("user")},
-                                {QStringLiteral("text"), QStringLiteral("поправь разметку панели")}},
+                    QJsonObject{
+                        {QStringLiteral("kind"), QStringLiteral("user")},
+                        {QStringLiteral("text"), QStringLiteral("поправь разметку панели")}},
                     QJsonObject{{QStringLiteral("kind"), QStringLiteral("tool")},
                                 {QStringLiteral("text"), QString()},
                                 {QStringLiteral("tool"), QStringLiteral("edit_file")},
@@ -718,21 +823,26 @@ int main(int argc, char *argv[])
                     qWarning("UI разговор правок не открылся");
                 QTest::qWait(300);
                 openHook("openTurnWritesSheet");
-                inspect("UI-WRITES", {QStringLiteral("turnWritesSheet"),
-                                      QStringLiteral("turnWritesList"),
-                                      QStringLiteral("turnWritesPathLabel"),
-                                      QStringLiteral("turnWritesDiffPane"),
-                                      QStringLiteral("turnWritesDiff"),
-                                      QStringLiteral("turnWritesRevert")});
+                inspect("UI-WRITES",
+                        {QStringLiteral("turnWritesSheet"), QStringLiteral("turnWritesList"),
+                         QStringLiteral("turnWritesPathLabel"),
+                         QStringLiteral("turnWritesDiffPane"), QStringLiteral("turnWritesDiff"),
+                         QStringLiteral("turnWritesRevert")});
                 closeSheet("turnWritesSheet");
             };
 
-            // «Разговоры»: строки с заголовком, датой, токенами и кнопками.
+            // «Разговоры»: строки с заголовком, датой, токенами и кнопками,
+            // отбор по проекту, окно переименования.
             auto runChatThreads = [&]() {
                 QString error;
+                // Чужой корень: он есть только строкой в шапке файла, поэтому
+                // каталога не требует — проверяется подпись «проект: …».
+                const QString foreignRoot =
+                    QDir(controller.projectPath())
+                        .absoluteFilePath(QStringLiteral("../ui-probe-project"));
                 for (int i = 0; i < 4; ++i) {
                     const QString id = QStringLiteral("ui-probe-thread-%1").arg(i);
-                    const QJsonObject meta{
+                    QJsonObject meta{
                         // Первый заголовок длинный: он и проверяет обрезку.
                         {QStringLiteral("title"),
                          i == 0 ? QStringLiteral("Очень длинный заголовок разговора, который "
@@ -743,9 +853,16 @@ int main(int argc, char *argv[])
                         // Нулевой итог у второго: строка «ток.» не должна висеть.
                         {QStringLiteral("tokens"), i == 1 ? 0 : 900 * (i + 1)},
                     };
+                    // Третий — из другого проекта, у второго поля нет вовсе
+                    // (файл старше): такие видны всегда, остальные — по отбору.
+                    if (i == 2)
+                        meta.insert(QStringLiteral("project"), foreignRoot);
+                    else if (i != 1)
+                        meta.insert(QStringLiteral("project"), controller.projectPath());
                     const QJsonArray feed{
-                        QJsonObject{{QStringLiteral("kind"), QStringLiteral("user")},
-                                    {QStringLiteral("text"), QStringLiteral("вопрос %1").arg(i + 1)}},
+                        QJsonObject{
+                            {QStringLiteral("kind"), QStringLiteral("user")},
+                            {QStringLiteral("text"), QStringLiteral("вопрос %1").arg(i + 1)}},
                     };
                     if (!ChatThreads::write(id,
                                             QJsonObject{{QStringLiteral("meta"), meta},
@@ -755,14 +872,29 @@ int main(int argc, char *argv[])
                                  qUtf8Printable(error));
                 }
                 openHook("openThreadsSheet");
-                inspect("UI-THREADS", {QStringLiteral("threadsSheet"),
-                                       QStringLiteral("threadsList"),
-                                       QStringLiteral("threadTitleLabel"),
-                                       QStringLiteral("threadTokensLabel"),
-                                       QStringLiteral("threadUpdatedLabel"),
-                                       QStringLiteral("threadOpen"),
-                                       QStringLiteral("threadRemove"),
-                                       QStringLiteral("threadNew")});
+                QObject *sheet = root->findChild<QObject *>(QStringLiteral("threadsSheet"));
+                // Чужие разговоры — по кнопке «все проекты»: без неё две строки
+                // из четырёх в списке не появятся, и подпись проекта не проверить.
+                if (sheet)
+                    sheet->setProperty("allProjects", true);
+                QTest::qWait(300);
+                inspect("UI-THREADS",
+                        {QStringLiteral("threadsSheet"), QStringLiteral("threadsList"),
+                         QStringLiteral("threadTitleLabel"), QStringLiteral("threadTokensLabel"),
+                         QStringLiteral("threadUpdatedLabel"), QStringLiteral("threadProjectLabel"),
+                         QStringLiteral("threadsScope"), QStringLiteral("threadRename"),
+                         QStringLiteral("threadOpen"), QStringLiteral("threadRemove"),
+                         QStringLiteral("threadNew")});
+                // Окно переименования — та же дорожка, что у кнопки строки:
+                // поле имени с кнопкой проверяются геометрией.
+                if (sheet && !QMetaObject::invokeMethod(
+                                 sheet, "startRename",
+                                 Q_ARG(QVariant, QVariant(QStringLiteral("ui-probe-thread-3")))))
+                    qWarning("UI startRename не позвался");
+                QTest::qWait(400);
+                inspect("UI-THREADS-NAME", {QStringLiteral("threadRenameDialog"),
+                                            QStringLiteral("threadRenameField")});
+                closeSheet("threadRenameDialog");
                 closeSheet("threadsSheet");
             };
 
@@ -785,8 +917,7 @@ int main(int argc, char *argv[])
                 }
                 if (!shot.save(shotPath, "PNG"))
                     qWarning("UI картинка вложения не записалась: %s", qUtf8Printable(shotPath));
-                const QString notePath =
-                    dir.absoluteFilePath(QStringLiteral("ui-probe-notes.txt"));
+                const QString notePath = dir.absoluteFilePath(QStringLiteral("ui-probe-notes.txt"));
                 if (QFile note(notePath); note.open(QIODevice::WriteOnly))
                     note.write("// вложение-файл\n");
 
@@ -810,41 +941,44 @@ int main(int argc, char *argv[])
                     {QStringLiteral("tokens"), 640},
                     // Незавершённый ход: рабочий диалог шага уже есть (вызов и
                     // ответ инструмента), а ответа модели ещё нет.
-                    {QStringLiteral("turn"),
-                     QJsonObject{
-                         {QStringLiteral("row"), 0},
-                         {QStringLiteral("steps"),
-                          QJsonArray{
-                              QJsonObject{
-                                  {QStringLiteral("role"), QStringLiteral("assistant")},
-                                  {QStringLiteral("content"), QString()},
-                                  {QStringLiteral("tool_calls"),
-                                   QJsonArray{QJsonObject{
-                                       {QStringLiteral("id"), QStringLiteral("call_smoke")},
-                                       {QStringLiteral("type"), QStringLiteral("function")},
-                                       {QStringLiteral("function"),
-                                        QJsonObject{{QStringLiteral("name"),
-                                                     QStringLiteral("read_file")},
-                                                    {QStringLiteral("arguments"),
-                                                     QStringLiteral("{\"path\":\"notes.txt\"}")}}}}}}},
-                              QJsonObject{{QStringLiteral("role"), QStringLiteral("tool")},
-                                          {QStringLiteral("tool_call_id"),
-                                           QStringLiteral("call_smoke")},
-                                          {QStringLiteral("content"),
-                                           QStringLiteral("// вложение-файл")}},
-                          }}},
+                    {
+                        QStringLiteral("turn"),
+                        QJsonObject{
+                            {QStringLiteral("row"), 0},
+                            {QStringLiteral("steps"),
+                             QJsonArray{
+                                 QJsonObject{
+                                     {QStringLiteral("role"), QStringLiteral("assistant")},
+                                     {QStringLiteral("content"), QString()},
+                                     {QStringLiteral("tool_calls"),
+                                      QJsonArray{QJsonObject{
+                                          {QStringLiteral("id"), QStringLiteral("call_smoke")},
+                                          {QStringLiteral("type"), QStringLiteral("function")},
+                                          {QStringLiteral("function"),
+                                           QJsonObject{
+                                               {QStringLiteral("name"),
+                                                QStringLiteral("read_file")},
+                                               {QStringLiteral("arguments"),
+                                                QStringLiteral("{\"path\":\"notes.txt\"}")}}}}}}},
+                                 QJsonObject{
+                                     {QStringLiteral("role"), QStringLiteral("tool")},
+                                     {QStringLiteral("tool_call_id"), QStringLiteral("call_smoke")},
+                                     {QStringLiteral("content"),
+                                      QStringLiteral("// вложение-файл")}},
+                             }}},
                     }};
                 const QJsonArray feed{
-                    QJsonObject{{QStringLiteral("kind"), QStringLiteral("user")},
-                                {QStringLiteral("text"),
-                                 QStringLiteral("что на картинке и в заметках?")},
-                                {QStringLiteral("attachments"), attachments}},
-                    QJsonObject{{QStringLiteral("kind"), QStringLiteral("tool")},
-                                {QStringLiteral("text"), QString()},
-                                {QStringLiteral("tool"), QStringLiteral("read_file")},
-                                {QStringLiteral("toolMs"), 12},
-                                {QStringLiteral("toolOk"), true},
-                                {QStringLiteral("toolSummary"), QStringLiteral("ui-probe-notes.txt")}},
+                    QJsonObject{
+                        {QStringLiteral("kind"), QStringLiteral("user")},
+                        {QStringLiteral("text"), QStringLiteral("что на картинке и в заметках?")},
+                        {QStringLiteral("attachments"), attachments}},
+                    QJsonObject{
+                        {QStringLiteral("kind"), QStringLiteral("tool")},
+                        {QStringLiteral("text"), QString()},
+                        {QStringLiteral("tool"), QStringLiteral("read_file")},
+                        {QStringLiteral("toolMs"), 12},
+                        {QStringLiteral("toolOk"), true},
+                        {QStringLiteral("toolSummary"), QStringLiteral("ui-probe-notes.txt")}},
                 };
                 const QString id = QStringLiteral("ui-probe-attach");
                 if (!ChatThreads::write(id,
@@ -861,11 +995,10 @@ int main(int argc, char *argv[])
                     log->setProperty("contentY", 0);
                     QTest::qWait(400);
                 }
-                inspect("UI-ATTACH", {QStringLiteral("questionAttachments"),
-                                       QStringLiteral("chatResumeBanner"),
-                                       QStringLiteral("chatResumeTurn"),
-                                       QStringLiteral("chatDropResume"),
-                                       QStringLiteral("chatInput")});
+                inspect("UI-ATTACH",
+                        {QStringLiteral("questionAttachments"), QStringLiteral("chatResumeBanner"),
+                         QStringLiteral("chatResumeTurn"), QStringLiteral("chatDropResume"),
+                         QStringLiteral("chatInput")});
             };
 
             // Подтверждение вызова (доступ «спрашивать по одному вызову»): та же
@@ -882,26 +1015,23 @@ int main(int argc, char *argv[])
                 };
                 const QJsonArray feed{
                     QJsonObject{{QStringLiteral("kind"), QStringLiteral("user")},
-                                {QStringLiteral("text"),
-                                 QStringLiteral("поправь шапку панели")}},
+                                {QStringLiteral("text"), QStringLiteral("поправь шапку панели")}},
                     QJsonObject{{
-                                    {QStringLiteral("kind"), QStringLiteral("prompt")},
-                                    {QStringLiteral("text"),
-                                     QStringLiteral("Разрешить вызов? run_command · "
-                                                    "ctest --test-dir build -R TestChatController")},
-                                    {QStringLiteral("promptOptions"),
-                                     QJsonArray{QStringLiteral("Разрешить"),
-                                                QStringLiteral("Отклонить")}},
-                                    {QStringLiteral("promptApproval"), true},
-                                }},
+                        {QStringLiteral("kind"), QStringLiteral("prompt")},
+                        {QStringLiteral("text"),
+                         QStringLiteral("Разрешить вызов? run_command · "
+                                        "ctest --test-dir build -R TestChatController")},
+                        {QStringLiteral("promptOptions"),
+                         QJsonArray{QStringLiteral("Разрешить"), QStringLiteral("Отклонить")}},
+                        {QStringLiteral("promptApproval"), true},
+                    }},
                 };
                 const QString id = QStringLiteral("ui-probe-approval");
                 if (!ChatThreads::write(id,
                                         QJsonObject{{QStringLiteral("meta"), meta},
                                                     {QStringLiteral("messages"), feed}},
                                         &error))
-                    qWarning("UI разговор подтверждения не записался: %s",
-                             qUtf8Printable(error));
+                    qWarning("UI разговор подтверждения не записался: %s", qUtf8Printable(error));
                 if (!chat->openThread(id))
                     qWarning("UI разговор подтверждения не открылся");
                 QTest::qWait(300);
@@ -909,12 +1039,10 @@ int main(int argc, char *argv[])
                 // там же, где её увидит человек, когда вызов попросит разрешения.
                 // Варианты меряем по Flow (promptOptions — это Repeater: у него
                 // размера нет вовсе, и проверка геометрии дала бы 0x0).
-                inspect("UI-APPROVAL", {QStringLiteral("promptHeader"),
-                                         QStringLiteral("promptQuestion"),
-                                         QStringLiteral("promptOptionsFlow"),
-                                         QStringLiteral("promptAnswer"),
-                                         QStringLiteral("promptSubmit"),
-                                         QStringLiteral("promptSkip")});
+                inspect("UI-APPROVAL",
+                        {QStringLiteral("promptHeader"), QStringLiteral("promptQuestion"),
+                         QStringLiteral("promptOptionsFlow"), QStringLiteral("promptAnswer"),
+                         QStringLiteral("promptSubmit"), QStringLiteral("promptSkip")});
             };
 
             // Профили провайдеров (TASKS.md, P2.6): ключ, база и модель вместе.
@@ -934,13 +1062,11 @@ int main(int argc, char *argv[])
                 openHook("openAiSettings");
                 // Переключатель, подпись «куда ведёт», список профилей с двумя
                 // кнопками и поле имени — то, что иначе видно только глазом.
-                inspect("UI-AIPROFILE", {QStringLiteral("aiProfilePill"),
-                                          QStringLiteral("aiProfileSummary"),
-                                          QStringLiteral("aiProfileRow"),
-                                          QStringLiteral("aiProfileApply"),
-                                          QStringLiteral("aiProfileRemove"),
-                                          QStringLiteral("aiProfileName"),
-                                          QStringLiteral("aiProfileSave")});
+                inspect("UI-AIPROFILE",
+                        {QStringLiteral("aiProfilePill"), QStringLiteral("aiProfileSummary"),
+                         QStringLiteral("aiProfileRow"), QStringLiteral("aiProfileApply"),
+                         QStringLiteral("aiProfileRemove"), QStringLiteral("aiProfileName"),
+                         QStringLiteral("aiProfileSave")});
                 closeSheet("settingsDialog");
             };
 
@@ -952,12 +1078,12 @@ int main(int argc, char *argv[])
                 const QString url = QStringLiteral(
                     "https://example.com/very/long/path/to/an/article/that/keeps/going/and/"
                     "going/with?a=query&b=more#fragment");
-                const int row = chat->debugToolResult(
-                    QStringLiteral("web_fetch"),
-                    QStringLiteral("url: %1\nhttp/2 · text/html · 336 КБ\n\n"
-                                   "…(тело обрезано по потолку)\n")
-                        .arg(url),
-                    627, true);
+                const int row =
+                    chat->debugToolResult(QStringLiteral("web_fetch"),
+                                          QStringLiteral("url: %1\nhttp/2 · text/html · 336 КБ\n\n"
+                                                         "…(тело обрезано по потолку)\n")
+                                              .arg(url),
+                                          627, true);
                 if (row < 0)
                     qWarning("UI карточка web_fetch не добавилась");
                 QTest::qWait(300);
@@ -970,16 +1096,396 @@ int main(int argc, char *argv[])
                     QMetaObject::invokeMethod(log, "positionViewAtEnd");
                     QTest::qWait(400);
                 }
-                inspect("UI-TOOLS", {QStringLiteral("toolCardHeader"),
-                                      QStringLiteral("toolCardName"),
-                                      QStringLiteral("toolCardSummary"),
-                                      QStringLiteral("toolCardBody")});
+                inspect("UI-TOOLS",
+                        {QStringLiteral("toolCardHeader"), QStringLiteral("toolCardName"),
+                         QStringLiteral("toolCardSummary"), QStringLiteral("toolCardBody")});
+            };
+
+            // Палитра команд: поле поиска и строки с заголовком, разделом и
+            // сочетанием клавиш — обрезку и подсветку выбора видно только глазами.
+            auto runPalette = [&]() {
+                openHook("openCommandPalette");
+                QObject *palette = root->findChild<QObject *>(QStringLiteral("commandPalette"));
+                if (!palette) {
+                    qWarning("UI палитра commandPalette не найдена");
+                } else if (!QMetaObject::invokeMethod(
+                               palette, "search",
+                               Q_ARG(QVariant, QVariant(QStringLiteral("сохр"))))) {
+                    qWarning("UI search палитры не позвался");
+                }
+                QTest::qWait(400);
+                inspect("UI-PALETTE", {QStringLiteral("commandPaletteField"),
+                                       QStringLiteral("commandPaletteList")});
+            };
+
+            // Палитра файлов с префиксами: подсказка режима в поле и строки, где
+            // имя с подписью (каталог, контейнер, «файл:строка») не должны
+            // наезжать друг на друга — обрезку видно только глазами.
+            auto runFilePalette = [&]() {
+                openHook("openFilePalette");
+                // Запрос — из CHUI_DEBUG_FILE_PALETTE, чтобы тем же сценарием
+                // проверить каждый режим (:@#); по умолчанию — имя файла.
+                QString query = qEnvironmentVariable("CHUI_DEBUG_FILE_PALETTE");
+                if (query.isEmpty())
+                    query = QStringLiteral("main");
+                // `:` и `@` смотрят на активный файл: без открытого документа они
+                // только скажут, что его нет, и режим остался бы непроверенным.
+                if (query.startsWith(QLatin1Char(':')) || query.startsWith(QLatin1Char('@'))) {
+                    controller.openPath(
+                        QDir(controller.projectPath())
+                            .absoluteFilePath(QStringLiteral("src/app/FilePaletteModel.cpp")));
+                    QTest::qWait(300);
+                }
+                QObject *palette = root->findChild<QObject *>(QStringLiteral("filePalette"));
+                if (!palette) {
+                    qWarning("UI палитра filePalette не найдена");
+                } else if (!QMetaObject::invokeMethod(palette, "search",
+                                                      Q_ARG(QVariant, QVariant(query)))) {
+                    qWarning("UI search палитры файлов не позвался");
+                }
+                QTest::qWait(400);
+                if (FilePaletteModel *model = controller.filePalette()) {
+                    qInfo("UI-FILEPALETTE режим=%s строк=%d заметка=%s",
+                          qUtf8Printable(model->modeName()), model->count(),
+                          qUtf8Printable(model->note()));
+                    for (int i = 0; i < qMin(model->count(), 3); ++i)
+                        qInfo("UI-FILEPALETTE  строка %d: %s | %s", i,
+                              qUtf8Printable(
+                                  model->rowAt(i).value(QStringLiteral("name")).toString()),
+                              qUtf8Printable(
+                                  model->rowAt(i).value(QStringLiteral("dir")).toString()));
+                }
+                inspect("UI-FILEPALETTE",
+                        {QStringLiteral("filePaletteField"), QStringLiteral("filePaletteList"),
+                         QStringLiteral("filePaletteNote")});
+            };
+
+            // История сессии: недавние файлы и возврат закрытой вкладки.
+            // История набирается живыми действиями (открыть, поставить каретку,
+            // закрыть) — попап показывает строки, а возврат ставит каретку на
+            // то же место, где вкладку закрыли.
+            auto runRecent = [&]() {
+                const QString projectRoot = controller.projectPath();
+                const QStringList files{QStringLiteral("src/app/ApplicationController.cpp"),
+                                        QStringLiteral("src/app/RecentFilesModel.cpp"),
+                                        QStringLiteral("src/main.cpp")};
+                for (const QString &rel : files) {
+                    controller.openPath(QDir(projectRoot).absoluteFilePath(rel));
+                    QTest::qWait(200);
+                }
+                // Каретка — хуком Main.qml: в offscreen её не поставить ни мышью,
+                // ни клавиатурой, а без неё истории нечего помнить.
+                if (!QMetaObject::invokeMethod(root, "gotoPlace", Q_ARG(QVariant, QVariant(30)),
+                                               Q_ARG(QVariant, QVariant(7))))
+                    qWarning("UI gotoPlace не позвался");
+                QTest::qWait(300);
+
+                const QString lastName = controller.activeFileName();
+                controller.closeTab(controller.tabCount() - 1);
+                QTest::qWait(200);
+                QMetaObject::invokeMethod(root, "reopenClosedTab");
+                QTest::qWait(400);
+                // Каретка после возврата — то, ради чего место и запоминалось.
+                QString caret = QStringLiteral("нет редактора");
+                if (QObject *editor = root->findChild<QObject *>(QStringLiteral("codeEditor"))) {
+                    caret = QStringLiteral("%1:%2")
+                                .arg(editor->property("cursorLine").toInt())
+                                .arg(editor->property("cursorColumn").toInt());
+                }
+                qInfo("UI-RECENT вернули=%s (было %s) каретка=%s закрытых=%d",
+                      qUtf8Printable(controller.activeFileName()), qUtf8Printable(lastName),
+                      qUtf8Printable(caret), controller.recent()->closedCount());
+
+                // Ещё одно закрытие: попап должен показать историю целиком.
+                controller.closeTab(controller.tabCount() - 1);
+                QTest::qWait(200);
+                openHook("openRecentFiles");
+                QObject *palette = root->findChild<QObject *>(QStringLiteral("recentPalette"));
+                const QString query = qEnvironmentVariable("CHUI_DEBUG_RECENT");
+                if (!palette) {
+                    qWarning("UI попап recentPalette не найден");
+                } else if (!query.isEmpty()) {
+                    QMetaObject::invokeMethod(palette, "search", Q_ARG(QVariant, QVariant(query)));
+                }
+                QTest::qWait(300);
+                if (RecentFilesModel *model = controller.recent()) {
+                    qInfo("UI-RECENT строк=%d заметка=%s", model->count(),
+                          qUtf8Printable(model->note()));
+                    for (int i = 0; i < qMin(model->count(), 3); ++i)
+                        qInfo("UI-RECENT  строка %d: %s | %s", i,
+                              qUtf8Printable(
+                                  model->rowAt(i).value(QStringLiteral("name")).toString()),
+                              qUtf8Printable(
+                                  model->rowAt(i).value(QStringLiteral("dir")).toString()));
+                }
+                inspect("UI-RECENT", {QStringLiteral("recentPaletteField"),
+                                      QStringLiteral("recentPaletteList")});
+            };
+
+            // «Вкладка и диск»: буфер правит сам сценарий и только в памяти
+            // (на диск ничего не пишется) — в окне видны колонки номеров обеих
+            // сторон, знаки и перенос длинной строки. В конце — возврат к
+            // диску: он же и проверка, что после возврата дифф сходится.
+            auto runDiskDiff = [&]() {
+                const QString path =
+                    QDir(controller.projectPath())
+                        .absoluteFilePath(QStringLiteral("src/document/LineDiff.cpp"));
+                controller.openPath(path);
+                QTest::qWait(300);
+                if (CodeDocument *document = controller.activeDocument()) {
+                    QTextCursor cursor(document->textDocument());
+                    // Две правки в разных местах: у начала и у конца файла — в
+                    // окне должно быть два участка, а не один общий блок.
+                    cursor.setPosition(0);
+                    cursor.insertText(QStringLiteral("// строка есть только во вкладке\n"));
+                    cursor.movePosition(QTextCursor::End);
+                    cursor.insertText(QStringLiteral("// и ещё одна — тоже только в буфере\n"));
+                }
+                QTest::qWait(200);
+                if (!QMetaObject::invokeMethod(root, "openDiskDiffSheet"))
+                    qWarning("UI хук openDiskDiffSheet не найден");
+                QTest::qWait(900);
+                if (DiskDiffModel *diff = controller.diskDiff()) {
+                    qInfo("UI-DISKDIFF строк=%d +%d -%d участков=%d заметка=%s", diff->count(),
+                          diff->added(), diff->removed(), diff->hunks(),
+                          qUtf8Printable(diff->note()));
+                    for (int i = 0; i < qMin(diff->count(), 6); ++i) {
+                        const QVariantMap row = diff->rowAt(i);
+                        qInfo("UI-DISKDIFF  %s %d/%d %s",
+                              qUtf8Printable(row.value(QStringLiteral("kind")).toString()),
+                              row.value(QStringLiteral("oldLine")).toInt(),
+                              row.value(QStringLiteral("newLine")).toInt(),
+                              qUtf8Printable(row.value(QStringLiteral("text")).toString()));
+                    }
+                }
+                inspect("UI-DISKDIFF",
+                        {QStringLiteral("diskDiffPath"), QStringLiteral("diskDiffCounts"),
+                         QStringLiteral("diskDiffNote"), QStringLiteral("diskDiffPane"),
+                         QStringLiteral("diskDiffList"), QStringLiteral("diskDiffRevert")});
+                // Возврат: вкладка перечитывает файл, дифф сходится, а сам файл
+                // на диске не меняется — правка жила только в буфере.
+                if (controller.revertToDisk()) {
+                    QTest::qWait(200);
+                    qInfo("UI-DISKDIFF возврат: строк=%d заметка=%s",
+                          controller.diskDiff()->count(),
+                          qUtf8Printable(controller.diskDiff()->note()));
+                } else {
+                    qWarning("UI-DISKDIFF возврат к диску не выполнился");
+                }
+                closeSheet("diskDiffSheet");
+            };
+
+            // «Показать в дереве»: глубокий файл проекта раскрывается вместе с
+            // родителями — видны строки дерева (до и после) и нет подсказки
+            // панели; затем файл вне корня — подсказка говорит об этом словами.
+            auto runReveal = [&]() {
+                const QString projectRoot = controller.projectPath();
+                controller.openPath(
+                    QDir(projectRoot).absoluteFilePath(QStringLiteral("src/ai/FileTools.cpp")));
+                QTest::qWait(300);
+                auto rows = [&]() -> QVariant {
+                    QObject *view = root->findChild<QObject *>(QStringLiteral("treeView"));
+                    return view ? view->property("rows") : QVariant();
+                };
+                const QVariant before = rows();
+                if (!QMetaObject::invokeMethod(root, "revealActiveFile"))
+                    qWarning("UI хук revealActiveFile не найден");
+                QTest::qWait(600);
+                qInfo("UI-REVEAL строк %s -> %s", qUtf8Printable(before.toString()),
+                      qUtf8Printable(rows().toString()));
+                QObject *note = root->findChild<QObject *>(QStringLiteral("projectNote"));
+                qInfo("UI-REVEAL подсказка=%s выбрано=%s",
+                      qUtf8Printable(note ? note->property("text").toString()
+                                          : QStringLiteral("нет строки подсказки")),
+                      qUtf8Printable(controller.activeFileName()));
+
+                // Файл вне корня проекта: путь в дереве не покажется, но
+                // подсказка панели должна сказать об этом словами — длинная
+                // строка обязана переноситься, а не вылезать за панель.
+                const QString outside =
+                    QDir(QDir::tempPath()).absoluteFilePath(QStringLiteral("вне-проекта.cpp"));
+                {
+                    QFile file(outside);
+                    if (file.open(QIODevice::WriteOnly))
+                        file.write("// не проекта\n");
+                }
+                QVariant reason;
+                if (QObject *panel = root->findChild<QObject *>(QStringLiteral("projectPanel"))) {
+                    if (!QMetaObject::invokeMethod(panel, "revealPath",
+                                                   Q_RETURN_ARG(QVariant, reason),
+                                                   Q_ARG(QVariant, QVariant(outside))))
+                        qWarning("UI revealPath не позвался");
+                } else {
+                    qWarning("UI панель projectPanel не найдена");
+                }
+                QTest::qWait(300);
+                qInfo("UI-REVEAL вне корня: %s (подсказка=%s)", qUtf8Printable(reason.toString()),
+                      qUtf8Printable(note ? note->property("text").toString() : QString()));
+                QFile::remove(outside);
+
+                inspect("UI-REVEAL", {QStringLiteral("treeView"), QStringLiteral("projectNote")});
             };
 
             if (debugUi == QLatin1String("chat") || debugUi == QLatin1String("chat-edit"))
                 runChatEdit();
             if (debugUi == QLatin1String("chat") || debugUi == QLatin1String("chat-tools"))
                 runChatTools();
+            if (debugUi == QLatin1String("palette"))
+                runPalette();
+            if (debugUi == QLatin1String("file-palette"))
+                runFilePalette();
+            if (debugUi == QLatin1String("recent"))
+                runRecent();
+            if (debugUi == QLatin1String("disk-diff"))
+                runDiskDiff();
+            // Копирование пути и имени: буфер настоящий (на offscreen он живёт в памяти
+            // плагина), поэтому текст можно прочитать тем же процессом и напечатать —
+            // иначе видно только глазами при вставке.
+            auto runCopy = [&]() {
+                const QString projectRoot = controller.projectPath();
+                const QString path =
+                    QDir(projectRoot).absoluteFilePath(QStringLiteral("src/ai/FileTools.cpp"));
+                controller.openPath(path);
+                QTest::qWait(300);
+
+                auto buffer = []() {
+                    QClipboard *board = QGuiApplication::clipboard();
+                    return board ? board->text() : QString();
+                };
+                if (QClipboard *board = QGuiApplication::clipboard())
+                    board->setText(QStringLiteral("прежнее"));
+
+                // Дерево: строка выбрана — дальше те же три формы, что в меню.
+                QObject *panel = root->findChild<QObject *>(QStringLiteral("projectPanel"));
+                if (!panel) {
+                    qWarning("UI панель projectPanel не найдена");
+                } else {
+                    panel->setProperty("selectedPath", path);
+                    for (const QString &form : {QStringLiteral("relative"), QStringLiteral("path"),
+                                                QStringLiteral("name")}) {
+                        QVariant answer;
+                        if (!QMetaObject::invokeMethod(panel, "copyPath",
+                                                       Q_RETURN_ARG(QVariant, answer),
+                                                       Q_ARG(QVariant, QVariant(form))))
+                            qWarning("UI copyPath не позвался");
+                        qInfo("UI-COPY дерево %s: буфер=%s", qUtf8Printable(form),
+                              qUtf8Printable(buffer()));
+                    }
+                }
+
+                // Палитра команд (и «Правка»): путь активной вкладки.
+                for (const QString &form : {QStringLiteral("path"), QStringLiteral("name")}) {
+                    if (!QMetaObject::invokeMethod(root, "copyActivePath",
+                                                   Q_ARG(QVariant, QVariant(form))))
+                        qWarning("UI copyActivePath не позвался");
+                    qInfo("UI-COPY вкладка %s: буфер=%s", qUtf8Printable(form),
+                          qUtf8Printable(buffer()));
+                }
+                QObject *note = root->findChild<QObject *>(QStringLiteral("projectNote"));
+                qInfo("UI-COPY подсказка=%s",
+                      qUtf8Printable(note ? note->property("text").toString() : QString()));
+                inspect("UI-COPY", {QStringLiteral("projectPanel"), QStringLiteral("projectNote")});
+            };
+
+            // Карта файла: одна на три показа — островок (Ctrl+Shift+O), крошки
+            // над текстом и закреплённую строку при прокрутке. Проверяется то,
+            // что иначе видно только глазом: островок не вылез за панель и не
+            // вышел нулевым, у крошек есть высота, а закреплённая строка не
+            // занимает место, когда показывать нечего.
+            auto runOutline = [&]() {
+                const QString projectRoot = controller.projectPath();
+                const QString path =
+                    QDir(projectRoot)
+                        .absoluteFilePath(QStringLiteral("src/app/FileSymbolsModel.cpp"));
+                controller.openPath(path);
+                QTest::qWait(400);
+
+                // Карта файла: кто её собрал (сервер или свой разбор) и что в ней.
+                qInfo("UI-OUTLINE карта: символов=%d от=%s заметка=%s",
+                      controller.fileSymbols()->count(),
+                      controller.fileSymbols()->fromServer() ? "сервера" : "своего разбора",
+                      qUtf8Printable(controller.fileSymbols()->note()));
+                auto crumbsOf = [&]() {
+                    QObject *pane = root->findChild<QObject *>(QStringLiteral("editorBreadcrumbs"));
+                    return pane ? pane->property("height").toReal() : -1.0;
+                };
+                qInfo("UI-OUTLINE крошки высота=%.0f", crumbsOf());
+
+                openHook("openOutline");
+                QObject *model = root->findChild<QObject *>(QStringLiteral("outlineList"));
+                qInfo("UI-OUTLINE строк в островке=%d",
+                      model ? model->property("count").toInt() : -1);
+                // Закреплённая строка: файл прокручивается внутрь объявления,
+                // и над текстом появляется его шапка (место сверху занято).
+                if (QObject *scroller = root->findChild<QObject *>(QStringLiteral("codeEditor"))) {
+                    const QVariant view = scroller->property("view");
+                    QQuickItem *flick = nullptr;
+                    if (auto *viewItem = qobject_cast<QQuickItem *>(view.value<QObject *>())) {
+                        flick = viewItem->parentItem();
+                        while (flick && !flick->property("contentHeight").isValid())
+                            flick = flick->parentItem();
+                    }
+                    if (flick) {
+                        // Ищем положение, где шапка объявления уже над экраном:
+                        // на каком именно пикселе это случится — дело карты.
+                        QObject *sticky =
+                            root->findChild<QObject *>(QStringLiteral("editorStickyLine"));
+                        for (double y = 0; y <= 1200; y += 120) {
+                            flick->setProperty("contentY", y);
+                            QTest::qWait(80);
+                            if (scroller->property("stickyCrumbs").value<QVariantList>().size() > 0)
+                                break;
+                        }
+                        qInfo("UI-OUTLINE закреплённая строка=%d высота=%.0f",
+                              int(scroller->property("stickyCrumbs").value<QVariantList>().size()),
+                              sticky ? sticky->property("height").toReal() : -1.0);
+                        // Вернулись в начало — строка ушла, место свободно.
+                        flick->setProperty("contentY", 0.0);
+                        QTest::qWait(120);
+                        qInfo("UI-OUTLINE в начале: строка=%d высота=%.0f",
+                              int(scroller->property("stickyCrumbs").value<QVariantList>().size()),
+                              sticky ? sticky->property("height").toReal() : -1.0);
+                    }
+                }
+                inspect("UI-OUTLINE",
+                        {QStringLiteral("outlinePanel"), QStringLiteral("outlineList"),
+                         QStringLiteral("editorBreadcrumbs")});
+            };
+            // Снимок сессии: вкладки, несохранённый буфер, вид записи и место
+            // каретки после восстановления — числа, которые иначе видно только
+            // глазами. Снимок готовит main.cpp до загрузки QML, восстанавливает
+            // Main.qml в Component.onCompleted.
+            auto runSession = [&]() {
+                qInfo("UI-SESSION вкладок=%d активная=%d заметка=%s", controller.tabCount(),
+                      controller.activeIndex(), qUtf8Printable(controller.statusText()));
+                for (int i = 0; i < controller.tabCount(); ++i) {
+                    CodeDocument *doc = controller.documentAt(i);
+                    if (!doc)
+                        continue;
+                    qInfo("UI-SESSION вкладка %d: %s изменён=%d crlf=%d bom=%d строк=%d"
+                          " каретка=%d:%d",
+                          i, qUtf8Printable(doc->fileName()), doc->isModified(), doc->hasCrlf(),
+                          doc->hasBom(), doc->lineCount(), doc->caretLine(), doc->caretColumn());
+                }
+                // Текст активной вкладки: из снимка или с диска — разница видна
+                // первой же строкой.
+                if (CodeDocument *doc = controller.activeDocument())
+                    qInfo("UI-SESSION начало: %s", qUtf8Printable(doc->contents().left(40)));
+                // Файл снимка должен быть своим: боевой смоук не трогает.
+                qInfo("UI-SESSION файл: %s", qUtf8Printable(controller.sessionPath()));
+                // Полоса вкладок без objectName: смотрим то, что у неё есть, —
+                // сам редактор и крошки над текстом.
+                inspect("UI-SESSION",
+                        {QStringLiteral("codeEditor"), QStringLiteral("editorBreadcrumbs")});
+            };
+            if (debugUi == QLatin1String("session"))
+                runSession();
+            if (debugUi == QLatin1String("reveal"))
+                runReveal();
+            if (debugUi == QLatin1String("outline"))
+                runOutline();
+            if (debugUi == QLatin1String("copy"))
+                runCopy();
             if (debugUi == QLatin1String("chat") || debugUi == QLatin1String("chat-writes"))
                 runChatWrites();
             if (debugUi == QLatin1String("chat") || debugUi == QLatin1String("chat-threads"))

@@ -20,6 +20,11 @@ static int boundedIndent(int value)
     return qBound(EditorSettings::kMinIndent, value, EditorSettings::kMaxIndent);
 }
 
+static int boundedAutosave(int value)
+{
+    return qBound(0, value, EditorSettings::kMaxAutosaveSeconds);
+}
+
 QString EditorSettings::filePath()
 {
     // CHUI_EDITOR_INI — отдельный файл: тесты и портативный запуск не должны
@@ -46,6 +51,13 @@ EditorSettings EditorSettings::load()
     settings.wrapLines = ini.value(QStringLiteral("wrapLines"), settings.wrapLines).toBool();
     settings.indentWidth =
         boundedIndent(ini.value(QStringLiteral("indentWidth"), settings.indentWidth).toInt());
+    settings.trimTrailingWhitespace =
+        ini.value(QStringLiteral("trimTrailingWhitespace"), settings.trimTrailingWhitespace)
+            .toBool();
+    settings.insertFinalNewline =
+        ini.value(QStringLiteral("insertFinalNewline"), settings.insertFinalNewline).toBool();
+    settings.autosaveSeconds = boundedAutosave(
+        ini.value(QStringLiteral("autosaveSeconds"), settings.autosaveSeconds).toInt());
     ini.endGroup();
     return settings;
 }
@@ -65,6 +77,9 @@ bool EditorSettings::save(QString *error) const
     ini.setValue(QStringLiteral("fontSize"), boundedFontSize(fontSize));
     ini.setValue(QStringLiteral("wrapLines"), wrapLines);
     ini.setValue(QStringLiteral("indentWidth"), boundedIndent(indentWidth));
+    ini.setValue(QStringLiteral("trimTrailingWhitespace"), trimTrailingWhitespace);
+    ini.setValue(QStringLiteral("insertFinalNewline"), insertFinalNewline);
+    ini.setValue(QStringLiteral("autosaveSeconds"), boundedAutosave(autosaveSeconds));
     ini.endGroup();
     ini.sync();
     if (ini.status() != QSettings::NoError) {

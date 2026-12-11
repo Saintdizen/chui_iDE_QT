@@ -7,9 +7,17 @@
 #include <QVariant>
 #include <QVector>
 
+#include "app/DiskDiffModel.h"
+#include "app/FilePaletteModel.h"
+#include "app/FileSymbolsModel.h"
+#include "app/RecentFilesModel.h"
+#include "app/SessionSnapshot.h"
 #include "document/CodeDocument.h"
 #include "document/DocumentModel.h"
+#include "lsp/DefinitionPeekModel.h"
+#include "lsp/DiagnosticsGroupsModel.h"
 #include "lsp/DiagnosticsModel.h"
+#include "lsp/ReferencesModel.h"
 #include "project/FileTreeModel.h"
 #include "project/ProjectReplace.h"
 #include "project/ProjectSearchModel.h"
@@ -34,7 +42,32 @@ class ApplicationController : public QObject
     Q_OBJECT
     Q_PROPERTY(FileTreeModel *fileTree READ fileTree CONSTANT)
     Q_PROPERTY(ProjectSearchModel *projectSearch READ projectSearch CONSTANT)
+    // Палитра файлов (Ctrl+P) с префиксами `:`, `@`, `#`: разбор запроса и
+    // строки живут в FilePaletteModel, здесь — источники (дерево, поиск, карта файла).
+    Q_PROPERTY(FilePaletteModel *filePalette READ filePalette CONSTANT)
+    // История сессии: «недавние файлы» (Ctrl+Shift+E) и стек закрытых вкладок с
+    // местом каретки (Ctrl+Shift+U). Живёт в контроллере, потому что её ведут
+    // открытие и закрытие вкладок — их здесь и видно.
+    Q_PROPERTY(RecentFilesModel *recent READ recent CONSTANT)
+    // «Вкладка против диска»: строки readonly-диффа и признак «есть что
+    // возвращать». Сравнение живёт в DiskDiffModel — тесту видно без окна.
+    Q_PROPERTY(DiskDiffModel *diskDiff READ diskDiff CONSTANT)
     Q_PROPERTY(DiagnosticsModel *diagnostics READ diagnostics CONSTANT)
+    // Те же проблемы деревом: заголовки папки и файла, фильтр и шаг F8 по
+    // видимым строкам. Панель «Проблемы» показывает эту модель.
+    Q_PROPERTY(DiagnosticsGroupsModel *diagnosticGroups READ diagnosticGroups CONSTANT)
+    // Карта активного файла: одна на три показа — островок символов
+    // (Ctrl+Shift+O), строку крошек под вкладками и закреплённую строку при
+    // прокрутке. Собирает её контроллер: ответ сервера documentSymbol, а пока
+    // его нет — своя карта по разбору (Skeleton).
+    Q_PROPERTY(FileSymbolsModel *fileSymbols READ fileSymbols CONSTANT)
+    // «Кто это использует» (Shift+F12): ответ textDocument/references
+    // строками того же вида, что у поиска по проекту.
+    Q_PROPERTY(ReferencesModel *referencesModel READ referencesModel CONSTANT)
+    // «Определение в просмотре» (Alt+F12): ответ textDocument/definition
+    // островком над редактором — файл, строка и отрывок текста вокруг
+    // объявления, а не новая вкладка.
+    Q_PROPERTY(DefinitionPeekModel *definitionPeek READ definitionPeek CONSTANT)
     Q_PROPERTY(DocumentModel *documents READ documents CONSTANT)
     Q_PROPERTY(CodeDocument *activeDocument READ activeDocument NOTIFY activeDocumentChanged)
     Q_PROPERTY(QString projectPath READ projectPath NOTIFY projectPathChanged)
@@ -71,7 +104,14 @@ public:
 
     FileTreeModel *fileTree() const { return m_fileTree; }
     ProjectSearchModel *projectSearch() const { return m_projectSearch; }
+    FilePaletteModel *filePalette() const { return m_filePalette; }
+    RecentFilesModel *recent() const { return m_recent; }
+    DiskDiffModel *diskDiff() const { return m_diskDiff; }
     DiagnosticsModel *diagnostics() const { return m_diagnostics; }
+    DiagnosticsGroupsModel *diagnosticGroups() const { return m_diagnosticGroups; }
+    FileSymbolsModel *fileSymbols() const { return m_fileSymbols; }
+    ReferencesModel *referencesModel() const { return m_references; }
+    DefinitionPeekModel *definitionPeek() const { return m_peek; }
     DocumentModel *documents() const { return m_documents; }
     CodeDocument *activeDocument() const { return m_activeDocument; }
     QString projectPath() const { return m_projectPath; }
@@ -96,12 +136,50 @@ public:
     Q_INVOKABLE void openPath(const QString &path);
     Q_INVOKABLE void setProjectPath(const QString &path);
     Q_INVOKABLE void closeTab(int index);
+    // Вернуть последнюю закрытую вкладку (Ctrl+Shift+U): путь и место каретки
+    // берутся из стека, файл открывается тем же openPath. Возвращает место
+    // ({path, line, column}) — каретку ставит Main.qml, у контроллера нет
+    // редактора; пустой словарь — закрытых нет (и это уже сказано в статусе).
+    Q_INVOKABLE QVariantMap reopenClosed();
+    // Сравнить активную вкладку с файлом на диске: строки и числа — в
+    // diskDiff(). Нет активной вкладки — модель так и говорит.
+    Q_INVOKABLE void compareWithDisk();
+    // «Вернуть как на диске»: перечитать файл в вкладку (undo и каретка при
+    // этом сбрасываются — это цена возврата). true — возврат выполнен.
+    Q_INVOKABLE bool revertToDisk();
+    // Статусбар: каким будет файл после записи. Буфер всегда с \n и без BOM,
+    // поэтому переключается только запись — но вкладка становится изменённой
+    // (Ctrl+S перепишет файл в новом виде). false — менять нечего: нет вкладки,
+    // файл только на чтение или значение уже такое.
+    Q_INVOKABLE bool setActiveEol(bool crlf);
+    Q_INVOKABLE bool setActiveBom(bool on);
     Q_INVOKABLE void setActiveIndex(int index);
+    // Ctrl+Tab / Ctrl+Shift+Tab: соседняя по истории активаций вкладка.
+    Q_INVOKABLE void cycleTab(int step);
+    // Ctrl+1..9: вкладка по номеру в полосе; 9 — последняя, если их меньше.
+    Q_INVOKABLE void activateTabNumber(int number);
     Q_INVOKABLE CodeDocument *documentAt(int index) const;
     Q_INVOKABLE QString fileNameAt(int index) const;
     Q_INVOKABLE bool isModifiedAt(int index) const;
     Q_INVOKABLE void newUntitled();
+
+    // --- Снимок сессии: восстановление после падения (hot exit) ---
+    // Снимок открытых вкладок лежит в session.json (CHUI_SESSION_JSON
+    // подменяет путь): какие вкладки были открыты, у каких остались
+    // несохранённые правки, как они будут записаны (BOM и CRLF) и где стояли
+    // каретки. Пишется таймером и на выходе, читается один раз при старте.
+    // Место каретки каждой вкладки уходит в документ (noteCaret), а каретку в
+    // тексте ставит редактор, когда привяжет документ; итог виден в статусбаре.
+    Q_INVOKABLE void restoreSession();
+    // Записать снимок сейчас. Пустая строка — записано (или писать нечего,
+    // или смоук не трогает боевой файл), иначе причина для строки состояния.
+    Q_INVOKABLE QString saveSession();
+    Q_INVOKABLE QString sessionPath() const { return SessionSnapshot::filePath(); }
+
     Q_INVOKABLE bool save();
+    // Автосохранение (editor.ini): пишет все изменённые вкладки с путём.
+    // Возвращает число записанных файлов — 0 значит «нечего было писать».
+    Q_INVOKABLE int autosaveModified();
     Q_INVOKABLE bool saveAs(const QUrl &url);
     Q_INVOKABLE void quitApplication();
 
@@ -117,6 +195,11 @@ public:
     // сервера (у clangd — clang-format, у qmlls — qmllintfmt). Правки сервера
     // пишутся в файл, открытая вкладка перечитывается.
     Q_INVOKABLE void formatActive();
+    // Та же клавиша по выделению: сервер выравнивает только выделенные строки
+    // (`textDocument/rangeFormatting`), а не весь файл. fromPosition и
+    // toPosition — смещения QTextDocument (порядок любой). Пустое выделение —
+    // это команда без выделения, то есть formatActive().
+    Q_INVOKABLE void formatSelection(int fromPosition, int toPosition);
     Q_INVOKABLE void stopPython();
     // --- Node: запуск активного/указанного js-файла через node ---
     // Отдельная точка входа: F5 разбирается по расширению, а этой кнопкой
@@ -175,6 +258,25 @@ public:
     // applyCodeAction по номеру из списка. Правка сервера пишется в файлы
     // сразу: подтверждения у панели нет, как и у edit_file у агента.
     Q_INVOKABLE void requestCodeActionsAt(int row);
+    // Те же быстрые правки, но по месту каретки, а не по строке панели: сервер
+    // предлагает их и там, где диагностики нет (refactor, извлечение функции).
+    // Контекст диагностики собирается по строке каретки — без него многие
+    // серверы отвечают пустым списком (см. codeActionContext).
+    Q_INVOKABLE void requestCodeActionsAtCursor(int position);
+    // Shift+F12: кто использует слово под позицией. Слово берётся из буфера,
+    // ответ сервера ложится в referencesModel; панель открывает QML.
+    Q_INVOKABLE void requestReferencesAt(int position);
+    Q_INVOKABLE void clearReferences();
+    // Alt+F12: то же textDocument/definition, но ответ ложится в островок
+    // просмотра (definitionPeek), а не открывает вкладку. Причина, по которой
+    // ответа не будет, тоже уходит в модель — пустым отрывком молчать нельзя.
+    Q_INVOKABLE void requestPeekDefinition(int position);
+    Q_INVOKABLE void clearPeek();
+    // Карта активного файла для островка (Ctrl+Shift+O): своя сразу, ответ
+    // сервера — когда придёт (он заменяет карту в fileSymbols). Тот же путь,
+    // что у `@символ` в палитре: спрашивается один раз на файл, а не на
+    // каждую букву фильтра.
+    Q_INVOKABLE void requestOutlineSymbols();
     Q_INVOKABLE void applyCodeAction(int index);
     QVariantList codeActions() const { return m_codeActions; }
     QString codeActionsNote() const { return m_codeActionsNote; }
@@ -248,7 +350,9 @@ signals:
 
 private:
     int indexOf(CodeDocument *doc) const;
-    void setActiveIndexInternal(int index);
+    // fromMru — смена пришла от обхода истории (Ctrl+Tab): порядок обхода
+    // при этом сохраняется, иначе следующий Ctrl+Tab шагнул бы назад.
+    void setActiveIndexInternal(int index, bool fromMru = false);
     void postStatus(const QString &text);
     void loadStartingProject();
     // Документ по абсолютному пути: семантические токены и диагностика приходят
@@ -286,19 +390,44 @@ private:
     void applyDiagnostics(CodeDocument *document, const QVariantList &items);
     // Ответы сервера на быстрые правки: список действий для панели и правки,
     // которые надо записать в файлы.
+    // Общий путь запроса для панели и каретки: проверки (сервер есть, он жив,
+    // умеет правки) одни и те же, а место приходит готовым.
+    void requestCodeActions(const QString &path, int line, int character);
+    // Прежний ответ к новому месту не относится: меню могло остаться открытым.
+    void clearCodeActions();
     void finishCodeActions(const QString &path, int line, int character,
                            const QVariantList &actions);
     void finishCodeActionEdit(const QString &path, int line, int character,
                               const QVariantMap &edit);
-    // Ответ сервера на textDocument/formatting: правки — тем же путём, что у
-    // переименования и быстрых правок. Чужой ответ (тем же сигналом по языку
-    // может ответить кто угодно) отсеивается по m_formatPath.
-    void finishFormatting(const QString &path, const QVariantList &edits);
+    // Ответ сервера на textDocument/formatting или rangeFormatting: правки —
+    // тем же путём, что у переименования и быстрых правок. Чужой ответ (тем же
+    // сигналом по языку может ответить кто угодно) отсеивается по m_formatPath,
+    // а «файл против выделения» — по m_formatRange: ответ на файл, подменённый
+    // ответом на диапазон, лег бы не туда.
+    void finishFormatting(const QString &path, const QVariantList &edits, bool range);
+    // Карта файла для палитры (`@символ`): своя сразу, ответ сервера — когда
+    // придёт. Оба источника отдают один и тот же вид строки
+    // ({name, container, kindName, line}), поэтому палитра их не различает.
+    void requestPaletteSymbols(const QString &path);
+    // Карта активного файла для островка, крошек и закреплённой строки: путь
+    // вкладки в модель и своя карта сразу (Skeleton). Сервер при этом не
+    // поднимается: крошки нужны на каждое открытие файла, а clangd — это
+    // процесс и индекс; сервер спрашивает requestOutlineSymbols и палитра.
+    void refreshFileSymbols();
+    // Своя карта файла (Skeleton): нужна, когда сервера нет, он молчит или не
+    // умеет documentSymbol — палитра не должна оставаться пустой.
+    QVariantList localFileSymbols(const QString &path) const;
     // Перечитать открытые вкладки после правки сервера: буфер, индекс проекта
     // и версия документа у сервера иначе разошлись бы с файлом.
     void reloadAfterServerEdit(const QStringList &paths);
     // Путь от корня проекта — так его видно в панели и в статусбаре.
     QString relativeToProject(const QString &path) const;
+    // Общая обвязка новой вкладки: владение, история сессии, наблюдение за
+    // файлом, языковой сервер и сигнал модели. Одна на открытие файла и на
+    // восстановление снимка: две копии разъехались бы в том, что забыли.
+    int adoptDocument(CodeDocument *doc);
+    // Снимок текущих вкладок — то, что уйдёт в session.json.
+    SessionSnapshot::Session currentSession() const;
 
     FileTreeModel *m_fileTree = nullptr;
     // Python-инструменты: один процесс за раз, вывод — в нижнюю панель.
@@ -315,10 +444,42 @@ private:
     // Результаты поиска по проекту для панели Ctrl+Shift+F. Свой экземпляр на
     // контроллер: индекс общий (ProjectIndex), а строки и запрос — у панели.
     ProjectSearchModel *m_projectSearch = nullptr;
+    // Своя модель поиска для палитры: панель Ctrl+Shift+F и палитра не должны
+    // перебивать друг другу запрос — у каждой свой результат.
+    ProjectSearchModel *m_paletteSearch = nullptr;
+    FilePaletteModel *m_filePalette = nullptr;
+    RecentFilesModel *m_recent = nullptr;
+    // «Вкладка против диска»: одно сравнение на всё приложение — окно одно.
+    DiskDiffModel *m_diskDiff = nullptr;
+    // Файл, карту которого спросили у сервера: ответ по другому пути — чужой
+    // (тем же сигналом пользуется агент). Путь один на палитру и островок:
+    // спрашивают они про один и тот же активный файл.
+    QString m_symbolsPath;
+    // Идёт автосохранение: запись тихая, без строки «Сохранено: …» на файл.
+    bool m_autosaving = false;
     // Языковые серверы и их диагностика. Менеджер сам решает, есть ли сервер
     // для расширения и установлен ли он; контроллер только передаёт документы.
     LspManager *m_lsp = nullptr;
     DiagnosticsModel *m_diagnostics = nullptr;
+    // Показ тех же проблем деревом (папка → файл) и их фильтр. Создаётся после
+    // m_diagnostics: данные она берёт только оттуда.
+    DiagnosticsGroupsModel *m_diagnosticGroups = nullptr;
+    // Карта активного файла на три показа — островок, крошки, закреплённая
+    // строка. Создаётся в конструкторе рядом с палитрой: ответ сервера на неё
+    // тот же, что у `@символ` в палитре.
+    FileSymbolsModel *m_fileSymbols = nullptr;
+    ReferencesModel *m_references = nullptr;
+    // Место последнего запроса ссылок: ответ по другому месту — чужой.
+    QString m_referencesPath;
+    int m_referencesLine = -1;
+    int m_referencesCharacter = -1;
+    // Просмотр определения (Alt+F12): модель островка и место, о котором
+    // спросили. Ответ по другому месту — чужой (тем же сигналом пользуется
+    // агент и обычный F12), и стрелка в панели показала бы не то.
+    DefinitionPeekModel *m_peek = nullptr;
+    QString m_peekPath;
+    int m_peekLine = -1;
+    int m_peekCharacter = -1;
     DocumentModel *m_documents = nullptr;
     int m_activeIndex = -1;
     QString m_statusText;
@@ -342,9 +503,16 @@ private:
     QString m_codeActionPath;
     int m_codeActionLine = 0;
     int m_codeActionCharacter = 0;
-    // Форматирование всего файла сервером: путь, по которому ждём ответ, и
-    // сторож: молчащий сервер (объявил и не ответил) не должен оставлять
-    // команду «в работе» навсегда.
+    // Форматирование файла или выделения сервером: путь, по которому ждём
+    // ответ, каким запросом спросили (весь файл или диапазон) и сторож:
+    // молчащий сервер (объявил и не ответил) не должен оставлять команду «в
+    // работе» навсегда.
     QString m_formatPath;
+    bool m_formatRange = false;
     QTimer *m_formatTimer = nullptr;
+    // Снимок сессии по таймеру: падение окна не должно уносить несохранённое.
+    // Последний записанный текст — чтобы не писать на диск то же самое каждые
+    // двадцать секунд.
+    QTimer *m_sessionTimer = nullptr;
+    QString m_lastSessionJson;
 };

@@ -15,6 +15,12 @@ Rectangle {
 
     property string selectedPath: ""
     property bool selectedIsDir: false
+    // Ответ на действие панели («файл вне корня проекта»). Живёт недолго: это
+    // объяснение, а не состояние дерева.
+    property string note: ""
+    // Срок жизни подсказки — свойство, а не литерал в таймере: тест не должен
+    // ждать шесть секунд, чтобы проверить, что подсказка гаснет.
+    property int noteTimeout: 6000
 
     ColumnLayout {
         anchors.fill: parent
@@ -113,14 +119,14 @@ Rectangle {
                     text: newFolderButton.text
                     font.pixelSize: 15
                     color: !newFolderButton.enabled ? Theme.textDisabled
-                         : newFolderButton.hovered ? Theme.textHover : Theme.textSecondary
+                                                    : newFolderButton.hovered ? Theme.textHover : Theme.textSecondary
                     horizontalAlignment: Text.AlignHCenter
                     verticalAlignment: Text.AlignVCenter
                 }
                 background: Rectangle {
                     radius: Theme.radius
                     color: newFolderButton.hovered && newFolderButton.enabled
-                         ? Theme.control : "transparent"
+                           ? Theme.control : "transparent"
                 }
             }
 
@@ -145,14 +151,14 @@ Rectangle {
                     text: refreshButton.text
                     font.pixelSize: 13
                     color: !refreshButton.enabled ? Theme.textDisabled
-                         : refreshButton.hovered ? Theme.textHover : Theme.textSecondary
+                                                  : refreshButton.hovered ? Theme.textHover : Theme.textSecondary
                     horizontalAlignment: Text.AlignHCenter
                     verticalAlignment: Text.AlignVCenter
                 }
                 background: Rectangle {
                     radius: Theme.radius
                     color: refreshButton.hovered && refreshButton.enabled
-                         ? Theme.control : "transparent"
+                           ? Theme.control : "transparent"
                 }
             }
         }
@@ -172,6 +178,22 @@ Rectangle {
             HoverHandler { id: gitSummaryHover }
             ToolTip.text: qsTr("Состояние рабочего дерева git")
             ToolTip.visible: gitSummaryHover.hovered && text.length > 0
+        }
+
+        // Подсказка панели: почему «показать в дереве» не вышло и что легло в
+        // буфер после «копировать путь». Место — над деревом, где её видно и
+        // без раскрытия строк.
+        Label {
+            objectName: "projectNote"
+            Layout.fillWidth: true
+            Layout.leftMargin: 8
+            Layout.rightMargin: 8
+            Layout.bottomMargin: 2
+            visible: text.length > 0
+            text: panel.note
+            color: Theme.warning
+            font.pixelSize: 10
+            wrapMode: Text.Wrap
         }
 
         // Дерево файлов
@@ -232,7 +254,7 @@ Rectangle {
                 required property string gitStatus
 
                 readonly property bool current: filePath.length > 0
-                                                 && filePath === panel.selectedPath
+                                                && filePath === panel.selectedPath
 
                 // Подложка строки — пилюлей в стиле вкладок: скруглённая
                 // и с отступом от кромок островка.
@@ -244,7 +266,7 @@ Rectangle {
                     anchors.rightMargin: 4
                     radius: Theme.radius
                     color: rowItem.current ? Theme.selection
-                         : (rowHover.hovered ? Theme.hover : "transparent")
+                                           : (rowHover.hovered ? Theme.hover : "transparent")
                 }
 
                 RowLayout {
@@ -308,11 +330,11 @@ Rectangle {
                         visible: rowItem.gitStatus.length > 0
                         text: rowItem.gitStatus === "*" ? "•" : rowItem.gitStatus
                         color: rowItem.gitStatus === "M" ? Theme.modified
-                             : rowItem.gitStatus === "A" ? Theme.added
-                             : rowItem.gitStatus === "D" ? Theme.deleted
-                             : rowItem.gitStatus === "R" ? Theme.renamed
-                             : rowItem.gitStatus === "U" ? Theme.conflicted
-                             : Theme.textDim
+                                                         : rowItem.gitStatus === "A" ? Theme.added
+                                                                                     : rowItem.gitStatus === "D" ? Theme.deleted
+                                                                                                                 : rowItem.gitStatus === "R" ? Theme.renamed
+                                                                                                                                             : rowItem.gitStatus === "U" ? Theme.conflicted
+                                                                                                                                                                         : Theme.textDim
                         font.pixelSize: 11
                         font.bold: true
                         horizontalAlignment: Text.AlignHCenter
@@ -336,7 +358,7 @@ Rectangle {
                         const sel = panel.treeModel.indexForPath(rowItem.filePath)
                         if (sel && sel.valid)
                             treeView.selectionModel.setCurrentIndex(sel,
-                                ItemSelectionModel.Select | ItemSelectionModel.Current)
+                                                                    ItemSelectionModel.Select | ItemSelectionModel.Current)
                         if (m.button === Qt.RightButton)
                             contextMenu.popup()
                     }
@@ -375,6 +397,28 @@ Rectangle {
                 if (panel.selectedPath)
                     panel.treeModel.openPathInSystem(panel.selectedPath)
             }
+        }
+        AppMenuSeparator {}
+        // Копирование — сразу после просмотра: путь нужен чаще всего именно
+        // затем, чтобы отдать его в терминал или в чат. Три формы — три
+        // строки данных: текст и причину отказа считает C++ (PathText).
+        AppMenuItem {
+            objectName: "treeCopyPath"
+            text: qsTr("Копировать путь")
+            enabled: !!panel.selectedPath
+            onTriggered: panel.copyPath("path")
+        }
+        AppMenuItem {
+            objectName: "treeCopyRelative"
+            text: qsTr("Копировать относительный путь")
+            enabled: !!panel.selectedPath
+            onTriggered: panel.copyPath("relative")
+        }
+        AppMenuItem {
+            objectName: "treeCopyName"
+            text: qsTr("Копировать имя")
+            enabled: !!panel.selectedPath
+            onTriggered: panel.copyPath("name")
         }
         AppMenuSeparator {}
         AppMenuItem {
@@ -422,6 +466,78 @@ Rectangle {
     // (скриншот-тест стиля, мышью в offscreen-режиме не кликнуть).
     function openContextMenu() {
         contextMenu.popup()
+    }
+
+    // ------------------------------------------------------------------
+    // «Показать в дереве» (Alt+F1)
+    // ------------------------------------------------------------------
+    // Раскрыть файл в дереве: папки-родители, строка и прокрутка к ней.
+    // Какие папки раскрывать и можно ли вообще — решает модель (revealPlan):
+    // ей видна ленивая загрузка QFileSystemModel и фильтр; вид только
+    // раскрывает и прокручивает. Возвращает пустую строку при успехе и
+    // причину отказа словами (она же уходит в подсказку панели).
+    function revealPath(path) {
+        if (!treeModel)
+            return showNote(qsTr("Дерево ещё не готово"))
+        let plan = treeModel.revealPlan(path)
+        // Фильтр спрятал строку: раскрывать по отсечённому прокси-индексу
+        // нечего — снимаем фильтр и считаем план заново. И у модели, и в поле:
+        // поле могло быть пустым, а запрос — прийти извне, и тогда
+        // onTextChanged не сработал бы.
+        if (plan.ok && plan.filtered) {
+            treeModel.filterText = ""
+            filterField.text = ""
+            plan = treeModel.revealPlan(path)
+        }
+        if (!plan.ok)
+            return showNote(plan.reason)
+
+        const idx = treeModel.indexForPath(plan.path)
+        if (!idx || !idx.valid)
+            return showNote(qsTr("Дерево ещё не знает этот путь"))
+
+        // expandToIndex раскрывает всю цепочку родителей: expand(row) этого не
+        // делает, и строка с закрытым родителем осталась бы невидимой.
+        treeView.expandToIndex(idx)
+        treeView.forceLayout()
+        const row = treeView.rowAtIndex(idx)
+        if (row >= 0)
+            treeView.positionViewAtRow(row, TableView.Contain)
+        treeView.selectionModel.setCurrentIndex(idx,
+                                                ItemSelectionModel.ClearAndSelect)
+        panel.selectedPath = plan.path
+        panel.selectedIsDir = false
+        panel.note = ""
+        return ""
+    }
+
+    // ------------------------------------------------------------------
+    // Копирование пути и имени
+    // ------------------------------------------------------------------
+    // Что именно легло в буфер (абсолютный путь, путь от корня проекта или
+    // имя) решает C++: источников три — дерево, вкладка и палитра команд, —
+    // и разные правила дали бы разные строки для одного и того же файла.
+    // Корень проекта свой у дерева: панели не обязательно иметь контроллер.
+    // Подсказка показывает и текст, и причину отказа словами.
+    function copyPath(form) {
+        if (!panel.selectedPath)
+            return showNote(qsTr("Копировать нечего: строка не выбрана"))
+        const root = panel.treeModel ? panel.treeModel.rootPath : ""
+        const result = ClipboardHelper.copyPath(panel.selectedPath, form, root)
+        return showNote(result.ok ? qsTr("Скопировано: %1").arg(result.text) : result.reason)
+    }
+
+    // Подсказка гаснет сама: иначе «файл вне корня» висело бы вечно.
+    function showNote(text) {
+        panel.note = text
+        noteTimer.restart()
+        return text
+    }
+
+    Timer {
+        id: noteTimer
+        interval: panel.noteTimeout
+        onTriggered: panel.note = ""
     }
 
     // Диалоги

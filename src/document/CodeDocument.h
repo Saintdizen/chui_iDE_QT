@@ -14,7 +14,10 @@
 #include <memory>
 
 class CppHighlighter;
-namespace Ast { class Session; }
+struct EditorSettings;
+namespace Ast {
+class Session;
+}
 class QTextDocument;
 class QTimer;
 
@@ -27,6 +30,11 @@ class CodeDocument : public QObject
     Q_PROPERTY(QString fileName READ fileName NOTIFY filePathChanged)
     Q_PROPERTY(QString title READ title NOTIFY filePathChanged)
     Q_PROPERTY(bool modified READ isModified NOTIFY modifiedChanged)
+    // Как файл будет записан: перевод строки (CRLF) и BOM. В буфере всегда \n
+    // и без BOM — флаги помнит документ, и именно они возвращают байты на
+    // место при сохранении. Статусбар показывает их и переключает.
+    Q_PROPERTY(bool bom READ hasBom NOTIFY encodingChanged)
+    Q_PROPERTY(bool crlf READ hasCrlf NOTIFY encodingChanged)
     Q_PROPERTY(bool readOnly READ isReadOnly CONSTANT)
     Q_PROPERTY(QUrl fileUrl READ fileUrl NOTIFY filePathChanged)
     Q_PROPERTY(int lineCount READ lineCount NOTIFY contentsChanged)
@@ -42,12 +50,37 @@ public:
     // Имя для документа без файла на диске («Без имени N»).
     void setDisplayName(const QString &name);
 
+    // Восстановление вкладки из снимка сессии (hot exit): текст, вид записи
+    // (BOM и CRLF) и признак «есть несохранённое» приходят готовыми, а файл не
+    // читается — на диске может лежать старая версия, а в буфере несохранённое,
+    // и чтение файла молча съело бы его. Пустой filePath — вкладка без файла,
+    // её имя берётся из displayName.
+    void restoreFromSnapshot(const QString &filePath, const QString &displayName,
+                             const QString &contents, bool bom, bool crlf, bool modified);
+
+    // Место каретки в этой вкладке: строку и столбец (с единицы) пишет редактор
+    // на каждое движение (CodeEditorView.rememberCaret). Нужно «вернуть
+    // закрытую вкладку»: вкладки уже нет, а место, где человек работал, надо
+    // помнить. В файл это не попадает, «изменён» не ставит и на undo не влияет:
+    // это состояние вида, а не текста.
+    Q_INVOKABLE void noteCaret(int line, int column);
+    int caretLine() const { return m_caretLine; }
+    int caretColumn() const { return m_caretColumn; }
+
     QString filePath() const { return m_filePath; }
     QString fileName() const;
     int lineCount() const;
     QString title() const;
     bool isModified() const { return m_modified; }
     bool isReadOnly() const { return m_readOnly; }
+    bool hasBom() const { return m_bom; }
+    bool hasCrlf() const { return m_crlf; }
+    // Переключение вида записи (статусбар): текст в буфере не меняется —
+    // меняется только то, как он ляжет на диск. Поэтому документ честно
+    // помечается изменённым: без этого Ctrl+S ничего бы не записал, и выбор
+    // жил бы только на экране. true — значение действительно сменилось.
+    bool setBom(bool on);
+    bool setCrlf(bool on);
     QUrl fileUrl() const;
 
     // Документ Qt, общий для модели и редактора: подсветка и правки применяются
@@ -59,6 +92,14 @@ public:
     // Текущий текст — всегда берётся из общего QTextDocument.
     QString contents() const;
 
+    // Текст файла на диске в том же виде, что в буфере: BOM снят (bom), CRLF
+    // сведён к \n (crlf). Тот же путь, что у чтения при открытии, — иначе
+    // вкладка и диск одного файла выглядели бы разными из-за одних переводов
+    // строк. Документ не меняется: сравнение не должно трогать ни буфер, ни
+    // undo (поэтому не reload и не readDiskContents).
+    static bool readDiskText(const QString &path, QString *contents, bool *bom, bool *crlf,
+                             QString *error = nullptr);
+
     bool load(const QString &filePath, QString *error = nullptr);
     bool save(QString *error = nullptr);
     bool saveAs(const QString &filePath, QString *error = nullptr);
@@ -68,6 +109,10 @@ public:
     // собственное сохранение тоже приходит как fileChanged, а перечитывание
     // на каждое Ctrl+S сбрасывало бы undo и каретку на ровном месте.
     bool reloadIfChanged(QString *error = nullptr);
+    // Уборка текста перед записью файла (editor.ini): хвостовые пробелы и
+    // последняя строка без перевода. Правки идут одним шагом undo: Ctrl+Z
+    // после сохранения снимает всю уборку. true — текст пришлось менять.
+    bool cleanupBeforeSave(const EditorSettings &settings);
 
     // Вызывается из C++ при правке текста в редакторе.
     void setModified(bool modified);
@@ -80,6 +125,8 @@ signals:
     // перепривязать QQuickTextDocument, иначе он останется смотреть в старый.
     void textDocumentChanged();
     void modifiedChanged();
+    // Сменился вид записи (BOM или перевод строки) — для статусбара.
+    void encodingChanged();
     void contentsChanged();
     // Та же правка, но с диапазоном: position/removed — как в
     // QTextDocument::contentsChange, inserted — что встало на место удалённого
@@ -99,6 +146,9 @@ private:
     bool readDiskContents(const QString &filePath, QString *contents, QString *error);
     void initDocument();
     void onTextChanged();
+    // Смена BOM/CRLF: текст тот же, а файл на диске — другой, поэтому вкладка
+    // становится изменённой (снять это может только сохранение).
+    void markEncodingDirty();
     // Подсветка по AST: перезапускает паузу после правки (0 — сразу, как для
     // только что открытого файла) и делает сам разбор. Полный разбор на каждый
     // символ складывался бы в очередь, а на паузе 150 мс он один и тот же, что
@@ -126,4 +176,9 @@ private:
     // Файл начинался с BOM: без этого первый же Ctrl+S выкидывал бы его из
     // файла, меняя байты, которых пользователь не касался.
     bool m_bom = false;
+    // Место каретки (строка и столбец с единицы; 0 — вкладку ещё не открывали).
+    // Хранится у документа, а не у контроллера: место своё у каждой вкладки,
+    // и помнит его та, в которой работали последний раз.
+    int m_caretLine = 0;
+    int m_caretColumn = 0;
 };

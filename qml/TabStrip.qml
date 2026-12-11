@@ -17,6 +17,10 @@ Rectangle {
     property var controller: null
     // Вкладка, которую ждёт подтверждения на закрытие с потерей правок.
     property int pendingIndex: -1
+    // Вкладка, по которой щёлкнули правой кнопкой: меню копирования работает
+    // с ней, а не с активной. Правый щелчок вкладку не переключает — так же,
+    // как в дереве и в чужих IDE.
+    property string menuPath: ""
 
     ListView {
         id: tabList
@@ -38,8 +42,8 @@ Rectangle {
             required property bool modified
 
             readonly property bool current: strip.controller
-                                             ? strip.controller.activeIndex === tabItem.index
-                                             : false
+                                            ? strip.controller.activeIndex === tabItem.index
+                                            : false
 
             // Ширина по тексту, как у чипа композера: подпись не шире 150,
             // поля по 8 px и зазор 6 px до крестика.
@@ -55,7 +59,7 @@ Rectangle {
                 anchors.bottomMargin: 3
                 radius: Theme.radiusLarge
                 color: tabItem.current || tabMouse.containsMouse ? Theme.control
-                                                               : "transparent"
+                                                                 : "transparent"
             }
 
             Text {
@@ -77,9 +81,16 @@ Rectangle {
                 id: tabMouse
                 anchors.fill: parent
                 hoverEnabled: true
-                onClicked: {
-                    if (strip.controller)
-                        strip.controller.setActiveIndex(tabItem.index)
+                acceptedButtons: Qt.LeftButton | Qt.RightButton
+                onClicked: (m) => {
+                    if (!strip.controller)
+                        return
+                    if (m.button === Qt.RightButton) {
+                        const doc = strip.controller.documentAt(tabItem.index)
+                        strip.openTabMenu(doc ? doc.filePath : "")
+                        return
+                    }
+                    strip.controller.setActiveIndex(tabItem.index)
                 }
             }
 
@@ -122,6 +133,80 @@ Rectangle {
     }
 
     Shortcut { sequences: ["Ctrl+W"]; onActivated: strip.requestClose(strip.controller ? strip.controller.activeIndex : -1) }
+
+    // Переключение вкладок с клавиатуры. Ctrl+Tab идёт по истории активаций —
+    // туда, где работали, — а Ctrl+1..9 берёт номер в полосе (как в чужих IDE).
+    Shortcut {
+        sequences: ["Ctrl+Tab"]
+        autoRepeat: false
+        onActivated: if (strip.controller) strip.controller.cycleTab(1)
+    }
+    Shortcut {
+        sequences: ["Ctrl+Shift+Tab"]
+        autoRepeat: false
+        onActivated: if (strip.controller) strip.controller.cycleTab(-1)
+    }
+    Shortcut { sequences: ["Ctrl+1"]; onActivated: if (strip.controller) strip.controller.activateTabNumber(1) }
+    Shortcut { sequences: ["Ctrl+2"]; onActivated: if (strip.controller) strip.controller.activateTabNumber(2) }
+    Shortcut { sequences: ["Ctrl+3"]; onActivated: if (strip.controller) strip.controller.activateTabNumber(3) }
+    Shortcut { sequences: ["Ctrl+4"]; onActivated: if (strip.controller) strip.controller.activateTabNumber(4) }
+    Shortcut { sequences: ["Ctrl+5"]; onActivated: if (strip.controller) strip.controller.activateTabNumber(5) }
+    Shortcut { sequences: ["Ctrl+6"]; onActivated: if (strip.controller) strip.controller.activateTabNumber(6) }
+    Shortcut { sequences: ["Ctrl+7"]; onActivated: if (strip.controller) strip.controller.activateTabNumber(7) }
+    Shortcut { sequences: ["Ctrl+8"]; onActivated: if (strip.controller) strip.controller.activateTabNumber(8) }
+    Shortcut { sequences: ["Ctrl+9"]; onActivated: if (strip.controller) strip.controller.activateTabNumber(9) }
+
+    // ------------------------------------------------------------------
+    // Копирование пути и имени вкладки
+    // ------------------------------------------------------------------
+    // Меню правой кнопки. Текст и причину отказа считает C++ (PathText): те же
+    // три формы, что в меню дерева, — иначе «копировать путь» из дерева и из
+    // вкладки давало бы разные строки для одного файла.
+    function openTabMenu(path) {
+        menuPath = path
+        tabMenu.popup()
+    }
+
+    // Корень проекта — у контроллера (у вкладки "своего дерева" нет).
+    // Несохранённый буфер пути не имеет — так и говорим словами.
+    function copyPath(form) {
+        const root = strip.controller && strip.controller.projectPath
+              ? strip.controller.projectPath : ""
+        const result = ClipboardHelper.copyPath(strip.menuPath, form, root)
+        // Подтверждение — прикреплённая подсказка: она встаёт под полосой сама
+        // (координаты не угадываются) и гаснет сама, не сдвигая ни вкладки,
+        // ни текст под ними.
+        ToolTip.text = result.ok ? qsTr("Скопировано: %1").arg(result.text) : result.reason
+        ToolTip.visible = true
+    }
+
+    AppMenu {
+        id: tabMenu
+
+        AppMenuItem {
+            objectName: "tabCopyPath"
+            text: qsTr("Копировать путь")
+            enabled: strip.menuPath.length > 0
+            onTriggered: strip.copyPath("path")
+        }
+        AppMenuItem {
+            objectName: "tabCopyRelative"
+            text: qsTr("Копировать относительный путь")
+            enabled: strip.menuPath.length > 0
+            onTriggered: strip.copyPath("relative")
+        }
+        AppMenuItem {
+            objectName: "tabCopyName"
+            text: qsTr("Копировать имя")
+            enabled: strip.menuPath.length > 0
+            onTriggered: strip.copyPath("name")
+        }
+    }
+
+    // Своей строки сообщений у редактора нет: подтверждение копирования говорит
+    // подсказкой и гаснет само.
+    ToolTip.delay: 0
+    ToolTip.timeout: 2500
 
     Dialog {
         id: closeDialog

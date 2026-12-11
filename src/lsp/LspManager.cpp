@@ -324,7 +324,7 @@ LspClient *LspManager::ensureSession(const QString &language)
 
     // Каталог сборки qmlls сам не ищет: если он нужен для разбора собственных
     // QML-модулей проекта, его передают руками через CHUI_LSP_QML
-    // ("qmlls6 --no-cmake-calls -b build", см. README): автоматическая
+    // ("qmlls6 --no-cmake-calls -b build"): автоматическая
     // подстановка проверялась и результата не изменила — зато обещает больше,
     // чем делает.
     LspClient::ServerConfig config;

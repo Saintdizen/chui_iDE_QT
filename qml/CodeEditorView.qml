@@ -36,23 +36,195 @@ CodeEditorItem {
     // иначе Ctrl+F с пустым полем ничего бы не показывал.
     property bool findPanelOpened: false
     readonly property bool findOpen: findPanelOpened
+    // Поле «к строке» (Ctrl+G) — та же мысль: отдельное свойство видимости,
+    // иначе открыть поле без номера было бы нечем.
+    property bool gotoPanelOpened: false
 
     // Строка, к которой надо перейти после привязки документа. Панель поиска
     // по проекту открывает файл и сразу просит строку, а текст с новым
     // документом приходит чуть позже — ждём привязки.
     property int pendingLine: -1
+    // Столбец того же перехода (0 — в начало строки): место каретки в закрытой
+    // вкладке помнит и его.
+    property int pendingColumn: 0
 
     // ── Контекстное меню ───────────────────────────────────────────────
     // «Спросить об этом» — единственное действие меню, которое знает не только
     // редактор: что именно выделено, собирает EditorPane (ему виден документ
     // и путь файла), поэтому наружу уходит только сигнал.
     signal askRequested()
+    // Shift+F12: список ссылок на слово под кареткой. Запрос ушёл в контроллер,
+    // а панель показывает Main — редактор про нижние панели не знает.
+    signal referencesRequested()
+    // Alt+F12: определение островком. Запрос ушёл в контроллер, а островок
+    // показывает EditorPane — редактор про островки над собой не знает.
+    signal peekDefinitionRequested()
     readonly property bool hasSelection: view.selectionStart !== view.selectionEnd
+
+    function requestReferences() {
+        if (!root.controller)
+            return
+        root.controller.requestReferencesAt(view.cursorPosition)
+        root.referencesRequested()
+    }
+
+    // Shift+Alt+F по выделению: сервер выравнивает только выделенные строки, а не
+    // весь файл. Смещения уходят как есть (выделение мышью снизу вверх бывает
+    // перевёрнутым), а строки из них считает контроллер: документ и LSP-
+    // координаты — там. false — выделения нет, и Main форматирует файл целиком.
+    function formatSelection() {
+        if (!root.controller)
+            return false
+        const from = Math.min(view.selectionStart, view.selectionEnd)
+        const to = Math.max(view.selectionStart, view.selectionEnd)
+        if (from === to)
+            return false
+        root.controller.formatSelection(from, to)
+        return true
+    }
 
     // Открыть меню у мыши: правый клик в offscreen не сделать — отсюда же
     // зовёт отладочный хук.
     function openContextMenu() {
         editMenu.popup()
+    }
+
+    // ── Мультикурсор ───────────────────────────────────────────────────
+    // Каретка, которой владеет TextEdit, остаётся одна (нативный ввод, IME,
+    // выделение мышью), а дополнительные живут в C++: там же и правки — одной
+    // записью undo-стека. Здесь — только отрисовка и клавиши.
+    property var multiCarets: []
+
+    // Каретка TextEdit и список для отрисовки. Единственный путь, которым
+    // правка из C++ возвращается в TextEdit: кареткой владеет сам TextEdit и о
+    // правках через документ не знает.
+    function takeCarets() {
+        // Список — первым делом: правка уже уменьшила текст, и отрисовка,
+        // пересчитанная на изменении размеров, иначе успела бы взять старые
+        // смещения (и спросить у TextEdit место за концом текста).
+        multiCarets = extraCursors()
+        const limit = Math.max(0, view.length)
+        const a = Math.max(0, Math.min(caretPosition, limit))
+        const b = Math.max(0, Math.min(anchorPosition, limit))
+        // cursorPosition трогаем только без выделения: его установка снимает
+        // выделение (QTextCursor::setPosition двигает и якорь) — после Ctrl+D
+        // слово осталось бы с кареткой вместо рамки.
+        if (a === b)
+            view.cursorPosition = a
+        else
+            view.select(Math.min(a, b), Math.max(a, b))
+    }
+
+    // Прямоугольники кареток и их выделений — в координатах текста: TextEdit
+    // рисует только свою каретку, остальные — слой поверх (см. Repeater ниже).
+    function buildCaretRects() {
+        const list = multiCarets
+        // Зависимость от раскладки: шрифт и ширина меняют координаты символов.
+        void (view.contentWidth + view.contentHeight + indentPixels)
+        // Потолок — по тексту: смещения из списка могли быть посчитаны до
+        // последней правки, а TextEdit на позицию за концом ругается в лог.
+        const limit = Math.max(0, view.length)
+        const out = []
+        for (let i = 0; i < list.length; ++i) {
+            const from = Math.max(0, Math.min(Math.min(list[i].start, list[i].end), limit))
+            const to = Math.max(0, Math.min(Math.max(list[i].start, list[i].end), limit))
+            if (from === to) {
+                const caret = view.positionToRectangle(from)
+                out.push({ x: caret.x, y: caret.y, w: 2, h: caret.height, caret: true })
+                continue
+            }
+            // Выделение может идти на несколько строк: по прямоугольнику на
+            // строку — иначе оно легло бы косой через весь файл.
+            let pos = from
+            for (let guard = 0; pos < to && guard < 500; ++guard) {
+                const nextLine = positionAtLine(lineAt(pos) + 1)
+                const segEnd = (nextLine > pos && nextLine <= to) ? nextLine - 1 : to
+                const first = view.positionToRectangle(pos)
+                const last = view.positionToRectangle(segEnd)
+                out.push({
+                             x: first.x,
+                             y: first.y,
+                             w: Math.max(1, last.x - first.x),
+                             h: first.height,
+                             caret: false
+                         })
+                pos = segEnd + 1
+            }
+        }
+        return out
+    }
+
+    readonly property var multiCaretRects: buildCaretRects()
+
+    // ── Парная скобка ──────────────────────────────────────────────────
+    // Позиция парной скобки у каретки (-1 — пары нет): по ней Ctrl+M решает,
+    // есть ли куда переходить. Считает C++ по тексту файла, без сервера.
+    property int bracketMatch: -1
+
+    // Подсветка пары под кареткой. Зовётся на каждое движение каретки и на
+    // правку; C++ сравнивает пару со своей и не трогает формат, если она та же.
+    function refreshBracketHighlight() {
+        bracketMatch = root.highlightBracketPair(view.cursorPosition)
+    }
+
+    // Ctrl+M — каретка на парную скобку. false — пары у каретки нет.
+    function jumpToBracket() {
+        if (root.bracketMatch < 0)
+            return false
+        view.cursorPosition = root.bracketMatch
+        return true
+    }
+
+    // ── Вхождения слова под кареткой (Ctrl+Shift+F7) ─────────────────
+    // Фон кладёт C++ (тёплый, чтобы не спорить с синим фоном поиска и голубой
+    // парой скобок), а QML помнит слово и число: по ним решается, что делает
+    // повторное нажатие и когда подсветку надо снять.
+    property string occurrenceWord: ""
+    property int occurrenceHits: 0
+
+    // Снять подсветку и забыть слово — одним местом: иначе половина состояния
+    // осталась бы от прежнего слова.
+    function clearOccurrences() {
+        clearOccurrenceHighlight()
+        occurrenceWord = ""
+        occurrenceHits = 0
+    }
+
+    // Ctrl+Shift+F7 — подсветить все вхождения слова под кареткой, повторное
+    // нажатие снимает (JetBrains). false — под кареткой не идентификатор:
+    // тогда подсвечивать нечего и подсветка снимается.
+    function toggleOccurrences() {
+        if (occurrenceHits > 0) {
+            root.clearOccurrences()
+            return true
+        }
+        const caret = view.cursorPosition
+        const word = identifierAt(caret)
+        if (word.length === 0) {
+            root.clearOccurrences()
+            return false
+        }
+        occurrenceHits = highlightOccurrencesAt(caret)
+        occurrenceWord = occurrenceHits > 0 ? word : ""
+        return occurrenceHits > 0
+    }
+
+    // Пересчёт после правки: текст сдвинулся, а вхождения посчитаны по
+    // прежнему — красить заново (слово то же, поэтому оно и передаётся).
+    function refreshOccurrences() {
+        if (occurrenceHits === 0)
+            return
+        occurrenceHits = highlightOccurrences(occurrenceWord)
+        if (occurrenceHits < 0)
+            root.clearOccurrences()
+    }
+
+    // Каретка ушла из слова — подсветка больше не про это место (как в JetBrains).
+    function noteCaretForOccurrences() {
+        if (occurrenceHits === 0)
+            return
+        if (identifierAt(view.cursorPosition) !== occurrenceWord)
+            root.clearOccurrences()
     }
 
     // ── Наведение и переход к определению ───────────────────────────────
@@ -87,6 +259,18 @@ CodeEditorItem {
     function requestDefinitionAt(position) {
         if (controller && position >= 0)
             controller.requestDefinition(position)
+    }
+
+    // Alt+F12 — определение в просмотре: тот же вопрос к серверу, но ответ
+    // ложится в островок (EditorPane), а не открывает вкладку. false — спрашивать
+    // некого: у заглушки контроллера в тестах такого вызова может и не быть.
+    function peekDefinitionAt(position) {
+        if (!controller || position < 0
+                || typeof controller.requestPeekDefinition !== "function")
+            return false
+        controller.requestPeekDefinition(position)
+        root.peekDefinitionRequested()
+        return true
     }
 
     // Меню редактора: отмена/повтор и буфер обмена — через документ и через
@@ -142,6 +326,50 @@ CodeEditorItem {
             enabled: view.length > 0
             onTriggered: view.selectAll()
         }
+    }
+
+    // ── Действия сервера у каретки (Ctrl+.) ──────────────────────────────
+    // Список и заметку держит контроллер — тот же путь, что у панели
+    // «Проблемы» (`requestCodeActions`): редактор только просит по позиции
+    // каретки и показывает меню. Модель проблем здесь не участвует — сервер
+    // предлагает правки и там, где диагностики нет (refactor, извлечение).
+    // Свойства контроллера проверяются на существование: в тестах редактор
+    // собирается с заглушкой, у которой их может и не быть (как у карты файла).
+    readonly property var codeActions: controller && controller.codeActions !== undefined
+                                       ? controller.codeActions : []
+    readonly property string codeActionsNote: controller && controller.codeActionsNote !== undefined
+                                              ? controller.codeActionsNote : ""
+    property int codeActionIndex: 0
+
+    function openCodeActions() {
+        if (!controller)
+            return
+        codeActionIndex = 0
+        actionsPopup.visible = true
+        controller.requestCodeActionsAtCursor(view.cursorPosition)
+    }
+
+    function closeCodeActions() {
+        actionsPopup.visible = false
+    }
+
+    // Шаг по списку по кругу: «вниз» с последнего ведёт на первый.
+    function moveCodeAction(delta) {
+        if (codeActions.length === 0)
+            return
+        codeActionIndex = (codeActionIndex + delta + codeActions.length) % codeActions.length
+    }
+
+    // Применяет правку сервера: контроллер сам пишет файл тем же путём, что
+    // `edit_file` у агента, и перечитывает открытую вкладку.
+    function acceptCodeAction() {
+        if (codeActionIndex < 0 || codeActionIndex >= codeActions.length)
+            return
+        const action = codeActions[codeActionIndex]
+        if (action.disabled)
+            return
+        controller.applyCodeAction(action.index)
+        closeCodeActions()
     }
 
     // ── Подсказка параметров ─────────────────────────────────────────────
@@ -604,22 +832,69 @@ CodeEditorItem {
     // ставит каретку. Начало строки считает документ (positionAtLine):
     // прежний вариант копировал весь текст редактора через view.text и искал
     // переводы строк в JS.
-    function gotoLine(line) {
+    function gotoLine(line, column) {
         if (line <= 0)
             return
         pendingLine = line
+        // Столбец нужен «вернуть закрытую вкладку»: место каретки — это не только
+        // строка. Ноль — только строка (панель поиска и проблемы).
+        pendingColumn = column > 0 ? column : 0
         applyPendingLine()
+    }
+
+    // ── Переход к строке по номеру (Ctrl+G) ─────────────────
+    // Сам переход делает gotoLine; здесь — только поле ввода и зажим номера
+    // в файл, чтобы «99999» не оставляло каретку в пустоте за концом текста.
+    function openGoto() {
+        gotoPanelOpened = true
+        // Старое число не тянем: печатать с нуля привычнее, чем стирать чужое.
+        if (gotoField)
+            gotoField.text = ""
+        Qt.callLater(() => { if (gotoField) gotoField.forceActiveFocus() })
+    }
+
+    function closeGoto() {
+        gotoPanelOpened = false
+        view.forceActiveFocus()
+    }
+
+    function applyGoto(text) {
+        const line = parseInt(text, 10)
+        closeGoto()
+        if (isNaN(line) || line <= 0)
+            return
+        // lineAt() считает строки с единицы, как и gotoLine().
+        gotoLine(Math.min(line, Math.max(1, lineAt(view.length))))
     }
 
     function applyPendingLine() {
         if (pendingLine <= 0 || view.length === 0)
             return
-        const pos = positionAtLine(pendingLine)
+        const line = pendingLine
+        const column = pendingColumn
         pendingLine = -1
+        pendingColumn = 0
+        let pos = positionAtLine(line)
+        if (column > 1) {
+            // Столбец — с единицы, как и строка. За конец строки каретка не
+            // уходит: файл мог укоротиться, пока вкладка была закрыта.
+            const nextStart = positionAtLine(line + 1)
+            const lineEnd = nextStart > 0 && lineAt(nextStart) === line + 1
+                  ? nextStart - 1 : view.length
+            pos = Math.min(pos + column - 1, lineEnd)
+        }
         setSelection(pos, pos)
         view.cursorPosition = pos
         view.forceActiveFocus()
         view.followCursor()
+    }
+
+    // Место каретки уходит в документ вкладки: по нему «вернуть закрытую
+    // вкладку» (Ctrl+Shift+U) ставит каретку туда, где она была, а не в начало.
+    // Пишется на каждое движение — это два целых в C++, без копии текста.
+    function rememberCaret() {
+        if (root.document)
+            root.document.noteCaret(cursorLine, cursorColumn)
     }
 
     // ── Редактирование ──────────────────────────────────────────────────
@@ -749,9 +1024,20 @@ CodeEditorItem {
         deleteSelectedText()
     }
 
+    // Каретки изменились в C++ (добавили, убрали, подвинули правкой).
+    onCaretsChanged: root.takeCarets()
+
     // TextEdit создаётся раньше, чем приходит document из панели: в
     // onCompleted привязка ещё null. Перепривязываемся на изменение document.
     onDocumentChanged: {
+        // Место каретки этой вкладки — до сброса ниже: сброс пишет (1,1)
+        // обратно в документ через rememberCaret, и вспомнить стало бы нечего.
+        // Ноль — место неизвестно (файл только что открыли).
+        const rememberedLine = root.document ? root.document.caretLine : 0
+        const rememberedColumn = root.document ? root.document.caretColumn : 0
+        // Каретки прежнего файла к новому отношения не имеют (C++ их тоже
+        // выбросил, но списка для отрисовки это не касается).
+        multiCarets = []
         // Каретку ставим в начало до подмены документа: TextEdit один на все
         // вкладки, и позиция от прошлого файла к новому отношения не имеет.
         // Настоящую позицию задаёт applyPendingLine ниже, когда текст на месте.
@@ -760,8 +1046,18 @@ CodeEditorItem {
         setEditorFont(view.font)
         findHits = []
         findCurrent = -1
+        // Вхождения прежнего файла к новому отношения не имеют (C++ свои
+        // диапазоны тоже выбросил — см. setDocument).
+        occurrenceWord = ""
+        occurrenceHits = 0
         // Файл из панели поиска уже ждёт строку: текст появился только сейчас.
         applyPendingLine()
+        // Своего «жду номер строки» нет — возвращаем каретку туда, где она была в
+        // этой вкладке (документ помнит её на каждое движение). Так вкладка
+        // возвращается на место и при переключении вкладок, и после
+        // восстановления сессии.
+        if (pendingLine <= 0 && rememberedLine > 0)
+            gotoLine(rememberedLine, rememberedColumn)
     }
 
     // Текущая позиция каретки — строкой и столбцом (1-based), как в статусбаре IDE.
@@ -771,9 +1067,100 @@ CodeEditorItem {
     readonly property int cursorLine: lineAt(view.cursorPosition)
     readonly property int cursorColumn: columnAt(view.cursorPosition)
 
+    // ── Карта файла: закреплённая строка ────────────────────────────
+    // Первая видимая строка (с единицы) — по прокрутке, а не по каретке: по ней
+    // карта и решает, шапка какого объявления уехала вверх.
+    readonly property int topLine: fl.contentY <= 0
+                                   ? 1
+                                   : root.lineAt(view.positionAt(0, fl.contentY + 1))
+
+    // Карта из контроллера. Есть она не у всех: в тестах редактор собирается
+    // с заглушкой контроллера, у которой своих свойств может и не быть.
+    function symbolMap() {
+        if (!root.controller || root.controller.fileSymbols === undefined)
+            return null
+        return root.controller.fileSymbols
+    }
+
+    // Цепочка объявлений над первой видимой строкой. Показывается, только когда
+    // шапка самого внутреннего из них уже уехала вверх: иначе строка повторяла
+    // бы текст, который и так на экране.
+    readonly property var stickyCrumbs: {
+        const map = root.symbolMap()
+        if (!map || !root.document)
+            return []
+        // mapRevision прочитан ради связи: карта сменилась — крошки надо
+        // пересчитать, даже если строк в ней столько же.
+        if (map.mapRevision < 0 || map.path !== root.document.filePath)
+            return []
+        const chain = map.crumbs(root.topLine)
+        if (chain.length === 0 || chain[chain.length - 1].line >= root.topLine)
+            return []
+        return chain
+    }
+
+    // Клик по закреплённой строке — к объявлению, которое она называет.
+    function gotoSticky() {
+        const chain = root.stickyCrumbs
+        if (chain.length === 0)
+            return
+        root.gotoLine(chain[chain.length - 1].line)
+    }
+
+    // Закреплённая строка занимает место сверху (как sticky scroll в VS Code):
+    // текст начинается ниже неё, а не уходит под неё. Высота 0, когда
+    // показывать нечего.
+    Rectangle {
+        id: stickyBar
+        objectName: "editorStickyLine"
+        anchors.top: parent.top
+        anchors.left: parent.left
+        anchors.right: parent.right
+        height: visible ? stickyLabel.implicitHeight + 6 : 0
+        visible: root.stickyCrumbs.length > 0
+        color: Theme.islandBg
+        z: 1
+
+        Text {
+            id: stickyLabel
+            anchors.left: parent.left
+            anchors.leftMargin: 8
+            anchors.right: parent.right
+            anchors.rightMargin: 8
+            anchors.verticalCenter: parent.verticalCenter
+            text: {
+                const chain = root.stickyCrumbs
+                const names = []
+                for (let i = 0; i < chain.length; ++i)
+                    names.push(chain[i].name)
+                return names.join(" › ")
+            }
+            color: Theme.textSecondary
+            font.family: Theme.monoFont
+            font.pixelSize: Theme.editorFontSize - 1
+            elide: Text.ElideRight
+        }
+
+        Rectangle {
+            anchors.bottom: parent.bottom
+            width: parent.width
+            height: 1
+            color: Theme.border
+        }
+
+        TapHandler {
+            onTapped: root.gotoSticky()
+        }
+    }
+
     Flickable {
         id: fl
-        anchors.fill: parent
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        // Закреплённая строка отнимает место у прокрутки, а не висит над
+        // текстом: иначе строка под ней пропадала бы из виду.
+        anchors.top: stickyBar.bottom
         // Весь скролл — только здесь; клипает текст тоже Flickable.
         clip: true
         // +scrollMargin: запас справа и снизу, иначе каретка липнет к рамке
@@ -867,6 +1254,16 @@ CodeEditorItem {
                                                     view.positionAt(eventPoint.position.x, eventPoint.position.y))
             }
 
+            // Alt+клик — ещё одна каретка (VS Code). Модификатор берём у
+            // наведения, как у Ctrl+клика выше: у самого нажатия в TapHandler
+            // его может не быть. Каретку добавляем не туда, куда щёлкнули, —
+            // туда её уже увёл сам TextEdit, — а туда, где она была.
+            TapHandler {
+                acceptedButtons: Qt.LeftButton
+                enabled: (hover.point.modifiers & Qt.AltModifier) !== 0
+                onSingleTapped: root.addCursorAtPreviousCaret()
+            }
+
             // Правый клик — меню редактора. Штатного меню у TextEdit нет (оно
             // есть только у полей QtQuick.Controls), поэтому набор действий
             // свой, в стиле окна — как AppTextContextMenu у полей.
@@ -881,6 +1278,36 @@ CodeEditorItem {
             // Tab по умолчанию уводит фокус на следующий элемент: редактор
             // терял клавиатуру. Enter сохраняет отступ текущей строки.
             Keys.onPressed: (event) => {
+                // Меню действий сервера ловит клавиши первым: пока оно открыто,
+                // стрелки и Enter принадлежат ему, а не тексту.
+                if (actionsPopup.visible) {
+                    if (event.key === Qt.Key_Down) {
+                        root.moveCodeAction(1)
+                        event.accepted = true
+                        return
+                    }
+                    if (event.key === Qt.Key_Up) {
+                        root.moveCodeAction(-1)
+                        event.accepted = true
+                        return
+                    }
+                    if (event.key === Qt.Key_Escape) {
+                        root.closeCodeActions()
+                        event.accepted = true
+                        return
+                    }
+                    if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+                        root.acceptCodeAction()
+                        event.accepted = true
+                        return
+                    }
+                }
+                // Ctrl+. — действия сервера у каретки (VS Code, JetBrains).
+                if (event.key === Qt.Key_Period && (event.modifiers & Qt.ControlModifier)) {
+                    root.openCodeActions()
+                    event.accepted = true
+                    return
+                }
                 // Пока попап открыт, стрелки, Enter и Esc принадлежат ему:
                 // иначе Enter вставлял бы перевод строки вместо варианта.
                 if (root.completionOpen) {
@@ -918,6 +1345,54 @@ CodeEditorItem {
                     // Остальные клавиши идут дальше: буквы сужают список
                     // фильтром, Backspace может его и закрыть.
                 }
+                // Ctrl+D — следующее вхождение слова под кареткой: первое
+                // нажатие слово выделяет, следующие добавляют каретки (VS Code,
+                // Helix).
+                if (event.key === Qt.Key_D && (event.modifiers & Qt.ControlModifier)
+                        && (event.modifiers & Qt.AltModifier) === 0) {
+                    root.selectNextOccurrence()
+                    event.accepted = true
+                    return
+                }
+                // Ctrl+Alt+↑/↓ — каретка столбиком выше/ниже.
+                if ((event.key === Qt.Key_Up || event.key === Qt.Key_Down)
+                        && (event.modifiers & Qt.ControlModifier)
+                        && (event.modifiers & Qt.AltModifier)) {
+                    root.addCursorAtLineOffset(event.key === Qt.Key_Up ? -1 : 1)
+                    event.accepted = true
+                    return
+                }
+                // Esc — свернуть лишние каретки до одной.
+                if (event.key === Qt.Key_Escape && root.extraCursorCount > 0) {
+                    root.dropExtraCursors()
+                    event.accepted = true
+                    return
+                }
+                // Esc — снять подсветку вхождений слова (после кареток: пока
+                // их несколько, первое нажатие сворачивает именно их).
+                if (event.key === Qt.Key_Escape && root.occurrenceHits > 0) {
+                    root.clearOccurrences()
+                    event.accepted = true
+                    return
+                }
+                // Ctrl+Shift+F7 — подсветить вхождения слова под кареткой
+                // (JetBrains); повторное нажатие снимает.
+                if (event.key === Qt.Key_F7 && (event.modifiers & Qt.ControlModifier)
+                        && (event.modifiers & Qt.ShiftModifier)) {
+                    root.toggleOccurrences()
+                    event.accepted = true
+                    return
+                }
+                // Backspace/Delete при нескольких каретках — удаление в каждой.
+                // false — каретка одна, и дальше работает нативный TextEdit.
+                if (event.key === Qt.Key_Backspace && root.deleteBackwardAtCarets()) {
+                    event.accepted = true
+                    return
+                }
+                if (event.key === Qt.Key_Delete && root.deleteForwardAtCarets()) {
+                    event.accepted = true
+                    return
+                }
                 // Ctrl+Space — спросить варианты вручную.
                 if (event.key === Qt.Key_Space && (event.modifiers & Qt.ControlModifier)) {
                     root.requestCompletionNow()
@@ -937,6 +1412,28 @@ CodeEditorItem {
                     event.accepted = true
                     return
                 }
+                // Ctrl+M — к парной скобке (VS Code, JetBrains). Пара считается
+                // по тексту, поэтому работает и без языкового сервера.
+                if (event.key === Qt.Key_M && (event.modifiers & Qt.ControlModifier)) {
+                    root.jumpToBracket()
+                    event.accepted = true
+                    return
+                }
+                // Shift+F12 — список ссылок (VS Code): панель ниже, строки —
+                // те же, что у поиска по проекту.
+                if (event.key === Qt.Key_F12 && (event.modifiers & Qt.ShiftModifier)) {
+                    root.requestReferences()
+                    event.accepted = true
+                    return
+                }
+                // Alt+F12 — определение в просмотре: не переход, а островок с
+                // текстом объявления (VS Code, JetBrains). Стоит выше обычного
+                // F12: иначе та ветка забрала бы сочетание себе.
+                if (event.key === Qt.Key_F12 && (event.modifiers & Qt.AltModifier)) {
+                    root.peekDefinitionAt(view.cursorPosition)
+                    event.accepted = true
+                    return
+                }
                 // F12 — переход к определению под кареткой.
                 if (event.key === Qt.Key_F12) {
                     root.requestDefinitionAt(view.cursorPosition)
@@ -946,6 +1443,12 @@ CodeEditorItem {
                 // Ctrl+F — открыть строку поиска. Esc в поле закрывает её.
                 if (event.key === Qt.Key_F && (event.modifiers & Qt.ControlModifier)) {
                     root.openFind()
+                    event.accepted = true
+                    return
+                }
+                // Ctrl+G — переход к строке по номеру.
+                if (event.key === Qt.Key_G && (event.modifiers & Qt.ControlModifier)) {
+                    root.openGoto()
                     event.accepted = true
                     return
                 }
@@ -980,8 +1483,20 @@ CodeEditorItem {
                     // наружу. Логика в C++ (insertNewline), здесь только вызов;
                     // каретка и выделение TextEdit — зеркало для C++.
                     root.syncSelection()
-                    root.insertNewline()
+                    // Несколько кареток — Enter в каждой (одной записью undo).
+                    if (!root.insertNewlineAtCarets())
+                        root.insertNewline()
                     event.accepted = true
+                }
+                // Обычный ввод при нескольких каретках: символ вставляется в
+                // каждую. Нативный путь знает только каретку TextEdit, поэтому
+                // такой ввод перехватываем и событие забираем.
+                if (event.text.length > 0 && event.text.charCodeAt(0) >= 32
+                        && (event.modifiers
+                            & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)) === 0
+                        && root.insertTextAtCarets(event.text)) {
+                    event.accepted = true
+                    return
                 }
             }
 
@@ -1025,11 +1540,25 @@ CodeEditorItem {
                     searchTimer.restart()
                 root.textChangedForCompletion()
                 root.textChangedForSignature()
+                // Скобки могли сдвинуться или появиться — пара пересчитывается.
+                root.refreshBracketHighlight()
+                // Вхождения слова тоже сдвинулись; пересчёт — с паузой, как у
+                // поиска: проход по файлу на каждый символ набора не нужен.
+                if (root.occurrenceHits > 0)
+                    occurrenceTimer.restart()
             }
 
             // C++ не видит выделение QML-объекта — держим зеркало актуальным.
             onCursorPositionChanged: {
                 root.syncSelection()
+                // Пара скобок под кареткой — фоном на двух символах.
+                root.refreshBracketHighlight()
+                // Каретка вышла из слова, про которое спрашивали, — подсветка
+                // вхождений больше не про это место.
+                root.noteCaretForOccurrences()
+                // Место каретки — в документ вкладки: без него «вернуть
+                // закрытую вкладку» открыло бы файл с первой строки.
+                root.rememberCaret()
                 // Каретка ушла из слова, про которое спрашивали, — попап
                 // больше не про это место.
                 if (root.completionOpen && !root.completionFits())
@@ -1050,6 +1579,28 @@ CodeEditorItem {
                 // весь блок целиком, а не по символу.
             }
 
+        }
+
+        // Дополнительные каретки и их выделения. Стоят в координатах текста и
+        // поверх него: нативный TextEdit рисует только свою каретку.
+        Repeater {
+            objectName: "editorCaretRects"
+            model: root.multiCaretRects
+
+            delegate: Rectangle {
+                required property var modelData
+
+                x: modelData.x
+                y: modelData.y
+                width: modelData.w
+                height: modelData.h
+                // Каретка — цветом текста, выделение — полупрозрачным акцентом
+                // (иначе оно спорило бы с подсветкой вхождений и пары скобок).
+                color: modelData.caret ? Theme.text
+                                       : Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b,
+                                                 0.35)
+                z: 2
+            }
         }
     }
 
@@ -1089,6 +1640,13 @@ CodeEditorItem {
         id: hoverTimer
         interval: 450
         onTriggered: root.requestHoverNow()
+    }
+
+    // Пересчёт подсветки вхождений после правки — с паузой набора.
+    Timer {
+        id: occurrenceTimer
+        interval: 250
+        onTriggered: root.refreshOccurrences()
     }
 
     // Пауза перед запросом автодополнения на набор: сервер синхронизирует
@@ -1363,6 +1921,62 @@ CodeEditorItem {
         }
     }
 
+    // Поле «к строке» (Ctrl+G): одно число, Enter — переход, Esc — закрыть.
+    // Встаёт по центру верхнего края, чтобы не спорить с полосой поиска в
+    // правом углу: обе могут быть открыты одновременно.
+    Rectangle {
+        id: gotoPanel
+        visible: root.gotoPanelOpened
+        anchors.top: parent.top
+        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.topMargin: 8
+        width: Math.min(parent.width - 16, 240)
+        height: 40
+        radius: Theme.radiusLarge
+        color: Theme.surfacePopup
+        border.color: Theme.border
+        border.width: 1
+        z: 12
+
+        Text {
+            id: gotoLabel
+            anchors.left: parent.left
+            anchors.leftMargin: 10
+            anchors.verticalCenter: parent.verticalCenter
+            text: qsTr("Строка:")
+            color: Theme.textDim
+            font.family: view.font.family
+            font.pixelSize: view.font.pixelSize
+        }
+
+        TextField {
+            id: gotoField
+            anchors.left: gotoLabel.right
+            anchors.leftMargin: 8
+            anchors.right: parent.right
+            anchors.rightMargin: 8
+            anchors.verticalCenter: parent.verticalCenter
+            placeholderText: qsTr("номер")
+            selectByMouse: true
+            font.family: view.font.family
+            font.pixelSize: view.font.pixelSize
+            // Только цифры — отрицательных строк и букв в номере не бывает.
+            validator: IntValidator { bottom: 1 }
+
+            ContextMenu.menu: AppTextContextMenu { editor: gotoField }
+
+            Keys.onPressed: (event) => {
+                if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+                    root.applyGoto(text)
+                    event.accepted = true
+                } else if (event.key === Qt.Key_Escape) {
+                    root.closeGoto()
+                    event.accepted = true
+                }
+            }
+        }
+    }
+
     // Панель поиска — поверх верхнего края, а не соседний элемент: Flickable
     // занял весь root, и соседа класть некуда без сдвига текста.
     Rectangle {
@@ -1504,6 +2118,98 @@ CodeEditorItem {
                 // «Все (17)» лучше, чем диалог на каждый случай.
                 text: root.findHits.length > 1 ? qsTr("Все (%1)").arg(root.findHits.length) : qsTr("Все")
                 onClicked: root.replaceAll(replaceField.text)
+            }
+        }
+    }
+
+    // Меню действий сервера у каретки (Ctrl+.). Островок, а не Popup: фокус
+    // остаётся у TextEdit, иначе набранный текст после выбора ушёл бы в никуда.
+    // Открывается сразу и дописывается ответом — пустое меню говорит
+    // «спрашиваем», а не «правок нет»: это разные вещи.
+    Rectangle {
+        id: actionsPopup
+        objectName: "editorCodeActions"
+        readonly property int rowHeight: 24
+        visible: false
+        z: 16
+        width: 320
+        height: actionsColumn.height + 8
+        radius: Theme.radius
+        color: Theme.surfacePopup
+        border.color: Theme.border
+        border.width: 1
+        x: Math.max(4, Math.min(view.cursorRectangle.x - fl.contentX,
+                                root.width - width - 4))
+        y: {
+            const below = view.cursorRectangle.y + view.cursorRectangle.height
+                  - fl.contentY + 2
+            if (below + height + 4 <= root.height)
+                return below
+            return Math.max(4, view.cursorRectangle.y - fl.contentY - height - 2)
+        }
+
+        Column {
+            id: actionsColumn
+            x: 4
+            y: 4
+            width: parent.width - 8
+            spacing: 1
+
+            Repeater {
+                model: root.codeActions
+
+                delegate: Rectangle {
+                    id: actionRow
+                    required property var modelData
+                    required property int index
+
+                    readonly property bool usable: !modelData.disabled
+                    readonly property bool chosen: index === root.codeActionIndex
+                    width: actionsColumn.width
+                    height: actionsPopup.rowHeight
+                    radius: Theme.radiusSmall
+                    color: actionRow.chosen ? Theme.selection
+                                            : (actionHover.hovered && actionRow.usable
+                                               ? Theme.control : "transparent")
+
+                    Text {
+                        anchors.left: parent.left
+                        anchors.leftMargin: 6
+                        anchors.right: parent.right
+                        anchors.rightMargin: 6
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: String(actionRow.modelData.title)
+                        elide: Text.ElideRight
+                        // Недоступное действие сервер пометил сам: причина
+                        // в списке, и цвет отделяет его от рабочего.
+                        color: actionRow.usable
+                               ? (actionRow.chosen ? Theme.textHover : Theme.text)
+                               : Theme.textDisabled
+                        font.pixelSize: 11
+                    }
+
+                    HoverHandler { id: actionHover }
+
+                    TapHandler {
+                        enabled: actionRow.usable
+                        onTapped: {
+                            root.codeActionIndex = actionRow.index
+                            root.acceptCodeAction()
+                        }
+                    }
+                }
+            }
+
+            Text {
+                visible: root.codeActions.length === 0
+                width: actionsColumn.width - 12
+                x: 6
+                text: root.codeActionsNote.length > 0
+                      ? root.codeActionsNote
+                      : qsTr("спрашиваем сервер…")
+                color: Theme.textDim
+                font.pixelSize: 10
+                wrapMode: Text.WordWrap
             }
         }
     }

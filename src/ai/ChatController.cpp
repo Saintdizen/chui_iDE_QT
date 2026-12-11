@@ -50,6 +50,18 @@ namespace {
 // Больше контекста модели всё равно не влезет в окно, а запрос станет дорогим.
 constexpr int kContextLimit = 20000;
 
+// Потолок заголовка разговора: список разговоров — одна строка на разговор,
+// поэтому и первый вопрос, и имя, вписанное руками, обрезаются одинаково.
+constexpr int kThreadTitleLimit = 48;
+
+QString cappedThreadTitle(const QString &title)
+{
+    const QString line = title.simplified();
+    if (line.size() <= kThreadTitleLimit)
+        return line;
+    return line.left(kThreadTitleLimit - 1) + QChar(0x2026);
+}
+
 // Вложения вопроса, как их хранит строка ленты и файл треда: только то, по чему
 // запрос собирается заново — путь, имя, тип, размеры и оценка токенов. Байтов и
 // превью здесь нет: картинка читается с диска заново, а data URL в файле треда
@@ -548,7 +560,10 @@ ChatController::ChatController(QObject *parent)
     // в глобальном пуле QtConcurrent, где их мог бы вытеснить кто-то ещё.
     // Один поток: вызовы одного шага и так идут строго по очереди.
     m_agentPool = new QThreadPool(this);
-    m_agentPool->setMaxThreadCount(1);
+    // Четыре нити, а не одна: пачка независимых read-only вызовов шага
+    // (TASKS.md, P2.6) считается одновременно, а разбор markdown и правка
+    // шапки инструмента в это же время не должны вставать в очередь за ней.
+    m_agentPool->setMaxThreadCount(4);
     m_agentPool->setObjectName(QStringLiteral("agent-tools"));
 
     // Таймаут вопроса: окружение — для тестов и для тех, кому 15 минут мало
@@ -1807,6 +1822,8 @@ void ChatController::beginTurn(const QString &prompt, bool appendUser)
             // появится с отложенной записью (m_threadSaveTimer).
             if (m_threadId.isEmpty())
                 m_threadId = newThreadId();
+            // Разговор начат в открытом проекте — это же уйдёт в файл.
+            m_threadProject = m_projectRoot;
             emit threadsChanged();
         }
     }
@@ -2365,6 +2382,7 @@ void ChatController::clear()
     const QString id = m_threadId;
     m_threadId.clear();
     m_threadTitle.clear();
+    m_threadProject.clear();
     dropFeed();
     if (!id.isEmpty())
         ChatThreads::remove(id);
@@ -2419,6 +2437,7 @@ void ChatController::newThread()
     dropFeed();
     m_threadId.clear();
     m_threadTitle.clear();
+    m_threadProject.clear();
     emit threadsChanged();
 }
 
@@ -2452,6 +2471,7 @@ bool ChatController::openThread(const QString &id)
     m_threadId = id;
     if (!loadThreadJson(root)) {
         m_threadId.clear();
+        m_threadProject.clear();
         setStatus(QStringLiteral("разговор %1 не читается: в файле нет шапки").arg(id));
         return false;
     }
@@ -2493,16 +2513,48 @@ bool ChatController::removeThread(const QString &id)
     return removed;
 }
 
-QVariantList ChatController::threads() const
+// Переименование: заголовок — это первый вопрос, а разговор ищут по смыслу.
+// Открытый разговор живёт в памяти (и в его файле), закрытый — только в файле:
+// второй путь — «прочитать шапку, поменять одну строку, записать обратно».
+bool ChatController::renameThread(const QString &id, const QString &title)
 {
-    return threadRows(QString());
+    const QString clean = cappedThreadTitle(title);
+    if (id.isEmpty() || clean.isEmpty())
+        return false;
+    if (id == m_threadId) {
+        if (m_threadTitle == clean)
+            return true;
+        m_threadTitle = clean;
+        // Пустая лента на диск не пишется — это не ошибка имени (см. saveThread).
+        saveThread();
+        emit threadsChanged();
+        return true;
+    }
+    QString error;
+    QJsonObject root = ChatThreads::read(id, &error);
+    if (root.isEmpty())
+        return false;
+    QJsonObject meta = root.value(QStringLiteral("meta")).toObject();
+    meta.insert(QStringLiteral("title"), clean);
+    root.insert(QStringLiteral("meta"), meta);
+    if (!ChatThreads::write(id, root, &error)) {
+        qInfo("[ERROR] THREAD rename %s: %s", qUtf8Printable(id), qUtf8Printable(error));
+        return false;
+    }
+    emit threadsChanged();
+    return true;
 }
 
-QVariantList ChatController::searchThreads(const QString &needle) const
+QVariantList ChatController::threads(bool allProjects) const
+{
+    return threadRows(QString(), allProjects);
+}
+
+QVariantList ChatController::searchThreads(const QString &needle, bool allProjects) const
 {
     const QString query = needle.trimmed();
     // Пустой запрос — не поиск: список остаётся списком, а не «найдено всё».
-    return query.isEmpty() ? threads() : threadRows(query);
+    return query.isEmpty() ? threads(allProjects) : threadRows(query, allProjects);
 }
 
 // Один путь для списка и для поиска по разговорам: строка списка одна и та же,
@@ -2510,7 +2562,7 @@ QVariantList ChatController::searchThreads(const QString &needle) const
 // Поиск читает файлы целиком (шапка и лента лежат в одном JSON) — это дешевле,
 // чем держать индекс на десяток-другой разговоров, но дороже простого списка,
 // поэтому пустой запрос файлы не читает вовсе.
-QVariantList ChatController::threadRows(const QString &needle) const
+QVariantList ChatController::threadRows(const QString &needle, bool allProjects) const
 {
     const bool searching = !needle.isEmpty();
     QVariantList list;
@@ -2520,6 +2572,13 @@ QVariantList ChatController::threadRows(const QString &needle) const
         if (root.isEmpty())
             continue;
         const QJsonObject meta = root.value(QStringLiteral("meta")).toObject();
+        // Проект разговора: свои — только своего корня. Разговор без записанного
+        // проекта (файл старше поля) виден всегда: иначе после обновления список
+        // оказался бы пустым, а разговоры — целыми.
+        const QString project = meta.value(QStringLiteral("project")).toString();
+        const bool foreign = !project.isEmpty() && project != m_projectRoot;
+        if (foreign && !allProjects)
+            continue;
         const QString title = meta.value(QStringLiteral("title")).toString();
         QVariantMap row{
             {QStringLiteral("id"), id},
@@ -2528,6 +2587,12 @@ QVariantList ChatController::threadRows(const QString &needle) const
             {QStringLiteral("updated"),
              ChatThreads::formatStamp(meta.value(QStringLiteral("updated")).toString())},
             {QStringLiteral("current"), id == m_threadId},
+            // Имя проекта — коротко (последний каталог корня), путь целиком —
+            // в подсказке: строка списка и так тесная.
+            {QStringLiteral("project"),
+             project.isEmpty() ? QString() : QFileInfo(project).fileName()},
+            {QStringLiteral("projectPath"), project},
+            {QStringLiteral("foreign"), foreign},
             // Строка первого совпадения (−1 — совпадение в заголовке): по ней
             // открытый разговор прокручивается к найденному, а не к началу.
             {QStringLiteral("row"), -1},
@@ -2606,14 +2671,8 @@ QString ChatController::threadUsageText() const
 
 QString ChatController::titleFromPrompt(const QString &prompt) const
 {
-    const QString line = prompt.simplified();
-    if (line.isEmpty())
-        return QStringLiteral("Новый разговор");
-    // Потолок заголовка: список разговоров — одна строка на разговор.
-    constexpr int kTitleLimit = 48;
-    if (line.size() <= kTitleLimit)
-        return line;
-    return line.left(kTitleLimit - 1) + QChar(0x2026);
+    const QString line = cappedThreadTitle(prompt);
+    return line.isEmpty() ? QStringLiteral("Новый разговор") : line;
 }
 
 QString ChatController::newThreadId() const
@@ -2642,6 +2701,9 @@ bool ChatController::saveThread()
         return false;
     if (m_threadId.isEmpty())
         m_threadId = newThreadId();
+    // Записанный сейчас разговор принадлежит открытому проекту: свойство
+    // шапки (threadProject) и файл говорят одно и то же.
+    m_threadProject = m_projectRoot;
     QString error;
     if (!ChatThreads::write(m_threadId, threadJson(), &error)) {
         qInfo("[ERROR] THREAD save %s: %s", qUtf8Printable(m_threadId), qUtf8Printable(error));
@@ -2708,6 +2770,10 @@ QJsonObject ChatController::threadJson() const
          m_threadTitle.isEmpty() ? QStringLiteral("Новый разговор") : m_threadTitle},
         {QStringLiteral("updated"), QDateTime::currentDateTimeUtc().toString(Qt::ISODate)},
         {QStringLiteral("tokens"), threadTokens()},
+        // Проект разговора: по нему список показывает свои разговоры и прячет
+        // чужие. Пишется текущим корнем — разговор, продолженный в другом
+        // проекте, переезжает в него, а не остаётся в старом списке.
+        {QStringLiteral("project"), m_projectRoot},
         // Границы сжатия — часть разговора: без сводки перечитанная лента
         // отправила бы модели не то, что отправляла до перезапуска.
         {QStringLiteral("historyStart"), m_historyStart},
@@ -2724,11 +2790,12 @@ QJsonObject ChatController::threadJson() const
     // вызов уже снят из очереди (m_callIndex), а ответа инструмента ещё нет.
     // Такой диалог сервер отверг бы на «tool_calls missing», поэтому пауза
     // пишется не как граница шага, а после неё (см. runNextCall).
-    if (m_turnOpen && m_promptRow < 0 && m_callIndex >= m_calls.size()
-        && !m_stepMessages.isEmpty() && m_turnRow >= 0) {
-        meta.insert(QStringLiteral("turn"),
-                    QJsonObject{{QStringLiteral("row"), m_turnRow},
-                                {QStringLiteral("steps"), m_stepMessages}});
+    // Пачка read-only вызовов — та же дыра: номер в очереди уже сдвинут, а
+    // ответов инструментов ещё нет (parallelBusy).
+    if (m_turnOpen && m_promptRow < 0 && m_callIndex >= m_calls.size() && !parallelBusy() &&
+        !m_stepMessages.isEmpty() && m_turnRow >= 0) {
+        meta.insert(QStringLiteral("turn"), QJsonObject{{QStringLiteral("row"), m_turnRow},
+                                                        {QStringLiteral("steps"), m_stepMessages}});
     }
     return QJsonObject{{QStringLiteral("v"), 1},
                        {QStringLiteral("meta"), meta},
@@ -2790,6 +2857,9 @@ bool ChatController::loadThreadJson(const QJsonObject &root)
     m_historyStart = meta.value(QStringLiteral("historyStart")).toInt();
     m_contextSummary = meta.value(QStringLiteral("summary")).toString();
     m_threadTitle = meta.value(QStringLiteral("title")).toString();
+    // Проект, с которым работал агент в этом разговоре (пусто — файл старше
+    // поля): по нему список делит разговоры на свои и чужие.
+    m_threadProject = meta.value(QStringLiteral("project")).toString();
     // Незавершённый ход из файла: его рабочий диалог — основание для
     // «продолжить». Строка вопроса могла не дойти до файла (запись отложена) —
     // тогда продолжать некуда: ход без своего вопроса не соберётся.
@@ -2866,6 +2936,9 @@ void ChatController::cancel()
     dropPostEditCheck();
     m_calls = QJsonArray();
     m_stepMessages = QJsonArray();
+    // Считающуюся пачку отменяем вместе с шагом: её результаты придут с чужим
+    // поколением и в ленту не попадут.
+    m_parallel.clear();
     // Картинки хода — это base64 на мегабайты: после отмены держать их незачем.
     // Сами вложения остаются в строке вопроса, так что «ещё раз» их поднимет.
     m_contextImages = QJsonArray();
@@ -3485,12 +3558,22 @@ ChatUsage::Usage ChatController::addUsage(const QJsonObject &root)
     // а отношение накопленных сумм на десятке шагов и есть та поправка,
     // которую стоит внести в ChatUsage::estimateTokens (TASKS.md). Считается
     // за весь сеанс: ход — слишком короткая выборка для коэффициента.
+    //
+    // spread — разброс одиночных пар за сеанс. Он нужен вместе с cum: широкий
+    // разброс при cum у 100% значит, что веса верны, а гуляет состав шага
+    // (длинный вывод инструмента против короткой реплики), и подгонять веса по
+    // одной паре нельзя — только по накопленному отношению.
     if (est > 0 && step.prompt > 0) {
+        const int ratio = int(qint64(est) * 100 / step.prompt);
         m_calibEst += est;
         m_calibPrompt += step.prompt;
-        qInfo("[INFO] CALIB steps=%d est≈%lld prompt=%lld ratio=%lld%% cum=%lld%%", m_step + 1,
-              m_calibEst, m_calibPrompt, qint64(est) * 100 / step.prompt,
-              m_calibEst * 100 / m_calibPrompt);
+        // Первая пара задаёт обе границы: сравнивать с нулём значило бы
+        // показывать в разбросе несуществующий ноль.
+        m_calibLow = m_calibLow == 0 ? ratio : qMin(m_calibLow, ratio);
+        m_calibHigh = qMax(m_calibHigh, ratio);
+        qInfo("[INFO] CALIB steps=%d est≈%lld prompt=%lld ratio=%d%% spread=%d..%d%% cum=%d%%",
+              m_step + 1, m_calibEst, m_calibPrompt, ratio, m_calibLow, m_calibHigh,
+              calibrationPercent());
     }
     // Цена вывода инструментов по живому usage: prompt шага вырос на их
     // tool-сообщения (плюс ответ ассистента). delta и есть фактическая цена
@@ -3694,6 +3777,15 @@ int ChatController::contextTokens() const
 int ChatController::contextPercent() const
 {
     return ContextBudget::percentOf(contextTokens(), m_contextWindow);
+}
+
+// Отношение накопленных est и prompt сервера в процентах — та же цифра, что
+// cum в строке CALIB, но доступная снаружи: по ней живая сверка
+// (TestChatController::liveEditThenDiagnosticsAndTests) говорит, врёт ли
+// оценка токенов. 0 — живого счёта ещё не было, и судить не о чем.
+int ChatController::calibrationPercent() const
+{
+    return m_calibPrompt > 0 ? int(m_calibEst * 100 / m_calibPrompt) : 0;
 }
 
 QString ChatController::contextText() const
@@ -4644,6 +4736,13 @@ void ChatController::notifyLspFilesChanged(const QStringList &paths)
 // нельзя, а именно их в файле и бывает.
 QString ChatController::revertToolWrite(int row)
 {
+    return revertToolWriteImpl(row, nullptr);
+}
+
+QString ChatController::revertToolWriteImpl(int row, bool *ok)
+{
+    if (ok)
+        *ok = false;
     if (row < 0 || row >= m_messages.size())
         return {};
     Message &message = m_messages[row];
@@ -4651,6 +4750,10 @@ QString ChatController::revertToolWrite(int row)
         return {};
 
     const QString relative = message.toolUndo;
+    // Шаг назад: у файла стек снимков, и до отката надо узнать, есть ли под
+    // текущим слоем ещё один. Взять его после отката нельзя — текущий слой к
+    // тому времени уже израсходован и из стека убран.
+    const QString older = FileHistory::previous(m_projectRoot, relative, message.toolUndoSnapshot);
     QString absolute;
     QString sha1;
     // Откат перемещения трогает два пути: файл возвращается на старое место и
@@ -4664,6 +4767,8 @@ QString ChatController::revertToolWrite(int row)
         setStatus(text);
         return text;
     }
+    if (ok)
+        *ok = true;
 
     // Журнал чтения: текст в файле теперь тот, что был до правки, — по нему
     // и сверяется следующая правка без base_sha1. Удалённый файл из журнала
@@ -4678,16 +4783,24 @@ QString ChatController::revertToolWrite(int row)
     // а серверу сказать надо: откат прошёл мимо него.
     notifyLspFilesChanged(QStringList{absolute} + alsoChanged);
 
-    // Снимок израсходован: эта карточка больше не откатывается (следующая
-    // правка того же файла перезапишет снимок, и её id будет уже другим).
-    message.toolUndo.clear();
-    message.toolUndoSnapshot.clear();
-    message.toolUndoStamp.clear();
-    // Открытый дифф относится к снимку, которого больше нет.
+    // Слой израсходован — но под ним может быть ещё один: тогда карточка
+    // предлагает следующий шаг назад, и отпечатком считается то, что только
+    // что легло на диск. Файла нет — шагов назад больше нет: до правки его
+    // тоже не было, и возвращать по шагам нечего.
     message.toolDiff.clear();
-    message.toolSummary = sha1.isEmpty()
-                              ? QStringLiteral("%1 · удалён как до правки").arg(relative)
-                              : QStringLiteral("%1 · возвращено как было").arg(relative);
+    if (!older.isEmpty() && !sha1.isEmpty()) {
+        message.toolUndoSnapshot = older;
+        message.toolUndoStamp = sha1;
+        message.toolSummary =
+            QStringLiteral("%1 · возвращено как было · есть ещё шаг назад").arg(relative);
+    } else {
+        message.toolUndo.clear();
+        message.toolUndoSnapshot.clear();
+        message.toolUndoStamp.clear();
+        message.toolSummary = sha1.isEmpty()
+                                  ? QStringLiteral("%1 · удалён как до правки").arg(relative)
+                                  : QStringLiteral("%1 · возвращено как было").arg(relative);
+    }
     const QModelIndex changed = index(row, 0);
     emit dataChanged(changed, changed, {ToolUndoRole, ToolDiffRole, ToolSummaryRole});
     scheduleThreadSave();
@@ -4835,24 +4948,43 @@ QString ChatController::revertTurnWrites()
 
     // Обратный порядок: последняя правка откатывается первой. Для разных файлов
     // это не важно, а для одного — единственный порядок, в котором откат может
-    // сработать: снимок у файла один (см. ai/FileHistory.h).
+    // сработать: слои стека снимаются сверху (см. ai/FileHistory.h).
     int done = 0;
     QStringList failed;
     for (int i = rows.size() - 1; i >= 0; --i) {
         const int row = rows.at(i);
-        revertToolWrite(row);
-        if (m_messages.at(row).toolUndo.isEmpty())
+        const QString relative = m_messages.at(row).toolUndo;
+        bool reverted = false;
+        revertToolWriteImpl(row, &reverted);
+        if (reverted)
             ++done;
         else
-            failed.append(m_messages.at(row).toolUndo);
+            failed.append(relative);
+    }
+
+    // Соседняя правка того же файла могла забрать слой, на который карточка
+    // теперь показывает «шаг назад»: такого снимка уже нет — не обещаем его.
+    for (int row : rows) {
+        Message &message = m_messages[row];
+        if (message.toolUndo.isEmpty() || message.toolUndoSnapshot.isEmpty())
+            continue;
+        if (FileHistory::snapshots(m_projectRoot, message.toolUndo)
+                .contains(message.toolUndoSnapshot))
+            continue;
+        message.toolUndo.clear();
+        message.toolUndoSnapshot.clear();
+        message.toolUndoStamp.clear();
+        message.toolDiff.clear();
+        const QModelIndex changed = index(row, 0);
+        emit dataChanged(changed, changed, {ToolUndoRole, ToolDiffRole});
     }
 
     QString text = done > 0 ? QStringLiteral("вернул файлов: %1").arg(done) : QString();
     if (!failed.isEmpty()) {
         if (!text.isEmpty())
             text += QStringLiteral("; ");
-        // Честная граница: файл, правленный за ход дважды, вернётся только к
-        // последнему снимку, а изменённый после агента — не вернётся вовсе.
+        // Честная граница: изменённый после агента файл не возвращается вовсе,
+        // а правки, которых больше нет в стеке истории, вернуть нечем.
         text += QStringLiteral("не вышло вернуть: %1").arg(failed.join(QStringLiteral(", ")));
     }
     setStatus(text);
@@ -6032,6 +6164,137 @@ void ChatController::abortWeb()
 
 // Вызовы шага идут строго по очереди: следующий стартует из finished
 // предыдущего, поэтому порядок карточек совпадает с порядком calls.
+// Только чтение и только пул агента: read_file, read_files, search_text,
+// list_dir. Остальные read-only инструменты ждут общего ресурса — языкового
+// сервера (file_skeleton, diagnostics, find_references) или процесса (git_diff,
+// run_command), и два таких вызова одновременно — это гонка за один ответ.
+bool ChatController::parallelSafe(const QString &name)
+{
+    static const QSet<QString> safe{QStringLiteral("read_file"), QStringLiteral("read_files"),
+                                    QStringLiteral("search_text"), QStringLiteral("list_dir")};
+    return safe.contains(name);
+}
+
+int ChatController::parallelBatchEnd(int from) const
+{
+    int end = from;
+    while (end < m_calls.size()) {
+        const QJsonObject call = m_calls.at(end).toObject();
+        const QString name = call.value(QStringLiteral("function"))
+                                 .toObject()
+                                 .value(QStringLiteral("name"))
+                                 .toString();
+        if (!parallelSafe(name))
+            break;
+        ++end;
+    }
+    return end;
+}
+
+void ChatController::startParallelCalls(int from, int to)
+{
+    // Поколение одно на всю пачку: «стоп» или новый ход отменяют её целиком,
+    // а не по вызову (готовые результаты отбрасываются по номеру, как у одиночного).
+    const quint64 seq = ++m_toolSeq;
+    m_parallel.clear();
+    QStringList names;
+    for (int i = from; i < to; ++i) {
+        BatchCall entry;
+        entry.call = m_calls.at(i).toObject();
+        m_parallel.append(entry);
+        names.append(entry.call.value(QStringLiteral("function"))
+                         .toObject()
+                         .value(QStringLiteral("name"))
+                         .toString());
+    }
+    // Номер в очереди сдвигается сразу: новые вызовы пачкой не досылаются, а
+    // границу шага держит parallelBusy (см. threadJson).
+    m_callIndex = to;
+    setStatus(names.size() > 1
+                  ? QStringLiteral("%1 +%2 · параллельно").arg(names.first()).arg(names.size() - 1)
+                  : names.value(0));
+
+    for (int slot = 0; slot < m_parallel.size(); ++slot) {
+        const QJsonObject call = m_parallel.at(slot).call;
+        const QJsonObject function = call.value(QStringLiteral("function")).toObject();
+        const QString name = function.value(QStringLiteral("name")).toString();
+        const QJsonObject arguments =
+            QJsonDocument::fromJson(function.value(QStringLiteral("arguments")).toString().toUtf8())
+                .object();
+        // Снимок контекста, как у одиночного вызова: рабочий поток не читает
+        // поля контроллера, а журнал чтения идёт копией.
+        FileTools::Context context{m_projectRoot, m_settings.access};
+        context.readStamps = m_readStamps;
+        // Свои часы на вызов: у пачки общий старт, а в карточке должна быть
+        // длительность именно этого вызова.
+        QElapsedTimer callClock;
+        callClock.start();
+
+        auto *watcher = new QFutureWatcher<FileToolOutcome>(this);
+        connect(watcher, &QFutureWatcher<FileToolOutcome>::finished, this,
+                [this, watcher, seq, slot, call, callClock] {
+                    const FileToolOutcome outcome = watcher->result();
+                    watcher->deleteLater();
+                    // Журнал чтения — до сверки поколения: прочитанное остаётся
+                    // прочитанным и в отменённом ходе.
+                    QHash<QString, QString> stamps = outcome.stamps;
+                    if (!outcome.stampPath.isEmpty())
+                        stamps.insert(outcome.stampPath, outcome.stamp);
+                    mergeReadStamps(stamps, !stamps.isEmpty());
+                    notifyLspFilesChanged(outcome.writtenPaths);
+                    if (seq != m_toolSeq || slot >= m_parallel.size())
+                        return;
+                    const QString toolName = call.value(QStringLiteral("function"))
+                                                 .toObject()
+                                                 .value(QStringLiteral("name"))
+                                                 .toString();
+                    BatchCall &entry = m_parallel[slot];
+                    entry.output = outcome.output;
+                    entry.feed = outcome.feed;
+                    entry.ok = outcome.ok;
+                    entry.done = true;
+                    entry.elapsedMs = int(callClock.elapsed());
+                    qInfo("[INFO] TOOL %s ok=%d %dms parallel", qUtf8Printable(toolName),
+                          int(outcome.ok), entry.elapsedMs);
+                    for (const BatchCall &check : m_parallel) {
+                        if (!check.done)
+                            return;
+                    }
+                    commitParallelCalls();
+                });
+        watcher->setFuture(QtConcurrent::run(m_agentPool, runFileTool, context, name, arguments));
+    }
+}
+
+void ChatController::commitParallelCalls()
+{
+    // Порядок вызовов, а не порядок готовности: ответы инструментов обязаны идти
+    // в том же порядке, в каком объявлены tool_calls, иначе сервер отвергнет шаг.
+    const QVector<BatchCall> batch = m_parallel;
+    m_parallel.clear();
+    for (const BatchCall &entry : batch) {
+        const QString toolName = entry.call.value(QStringLiteral("function"))
+                                     .toObject()
+                                     .value(QStringLiteral("name"))
+                                     .toString();
+        if (!m_busy) {
+            // «Стоп» пришёл, пока пачка считалась: карточки остаются, иначе в
+            // ленте был бы вызов без вывода (так же поступает убитая run_command).
+            ToolFeed stopped;
+            stopped.text = QStringLiteral("```\n[остановлено]\n```");
+            stopped.blocks = Markdown::blocks(stopped.text);
+            appendToolCard(toolName.isEmpty() ? QStringLiteral("tool") : toolName, stopped,
+                           entry.elapsedMs, false);
+            continue;
+        }
+        completeCall(entry.call, entry.output, entry.feed, entry.elapsedMs, entry.ok);
+    }
+    if (m_busy)
+        runNextCall();
+    else
+        setBusy(false);
+}
+
 void ChatController::runNextCall()
 {
     if (!m_busy)
@@ -6044,6 +6307,15 @@ void ChatController::runNextCall()
     // Вызовы шага выполняются очередью: пока очередь не пуста, стадия —
     // «инструмент», даже если сам вызов уже считает чужой поток.
     setTurnPhase(QStringLiteral("tool"));
+
+    // Подряд идущие read-only вызовы считаются одновременно (TASKS.md, P2.6):
+    // два read_file ждать друг друга незачем. Правка после чтения остаётся в
+    // очереди — она идёт после ответов чтения, как и раньше.
+    const int batchEnd = parallelBatchEnd(m_callIndex);
+    if (batchEnd - m_callIndex > 1) {
+        startParallelCalls(m_callIndex, batchEnd);
+        return;
+    }
 
     const QJsonObject call = m_calls.at(m_callIndex++).toObject();
     const QJsonObject function = call.value(QStringLiteral("function")).toObject();

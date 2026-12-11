@@ -209,6 +209,12 @@ int estimateTokens(const QString &text)
     //
     // Точнее любой оценки — живой prompt_tokens сервера: пары est≈/prompt=
     // в логе USAGE и строка CALIB и есть калибровка на конкретной модели.
+    // Калибровка сведена 2026-12-10 на deepseek-flash: десять шагов двух живых
+    // ходов агента дали cum 98% (разброс пар 94–110%), а десять файлов проекта
+    // (80 тыс. символов) — +1% к живому счёту текста. Это внутри ошибки весов,
+    // поэтому они оставлены как есть: подгонка на 2% была бы шумом. Держит
+    // замер живой прогон TestChatController::liveEditThenDiagnosticsAndTests
+    // (порог 85–120% по ChatController::calibrationPercent).
     qint64 promille = 0;
     const int size = text.size();
     int i = 0;

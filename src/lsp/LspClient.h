@@ -246,9 +246,12 @@ signals:
     // Пустой список — сервер ответил «нет такого», а не промолчал: молчание
     // видно по отсутствию сигнала вовсе.
     void workspaceSymbolsResult(const QString &query, const QVariantList &items);
-    // Карта файла: {name, kindName, container, detail, depth, line, endLine} —
-    // дерево уже развёрнуто в порядке появления (глубина — в depth, контейнер
-    // собран из имён родителей). Пустой список — в файле нет объявлений.
+    // Карта файла: {name, kindName, container, detail, depth, line, endLine,
+    // blockEndLine} — дерево уже развёрнуто в порядке появления (глубина — в
+    // depth, контейнер собран из имён родителей). line — строка имени, а
+    // blockEndLine — конец всего объявления: крошки и закреплённая строка
+    // живут по второму, переход по палитре — по первому. Пустой список — в
+    // файле нет объявлений.
     void documentSymbolsResult(const QString &path, const QVariantList &items);
     // Автодополнение: {label, detail, kind, kindName, sortText, filterText,
     // newText, edit:{line, character, endLine, endCharacter, newText},

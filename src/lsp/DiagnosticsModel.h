@@ -24,6 +24,8 @@ class DiagnosticsModel : public QAbstractListModel
     Q_PROPERTY(int count READ count NOTIFY countChanged)
     Q_PROPERTY(int errorCount READ errorCount NOTIFY countChanged)
     Q_PROPERTY(int warningCount READ warningCount NOTIFY countChanged)
+    // Номер текущей проблемы (F8/Shift+F8); -1 — ещё не выбирали.
+    Q_PROPERTY(int currentRow READ currentRow NOTIFY currentRowChanged)
 
 public:
     enum Roles {
@@ -31,15 +33,15 @@ public:
         FileRole = Qt::UserRole + 1,
         // Абсолютный путь: его получает openPath() при переходе.
         PathRole,
-        LineRole,       // с нуля, как в LSP
-        ColumnRole,     // с нуля
+        LineRole,   // с нуля, как в LSP
+        ColumnRole, // с нуля
         // Конец диапазона: в панели не нужен, а редактору нужен — по нему
         // рисуется волна на всё слово, а не на один символ.
         EndLineRole,
         EndCharacterRole,
-        SeverityRole,   // 1 ошибка, 2 предупреждение, 3 информация, 4 подсказка
+        SeverityRole, // 1 ошибка, 2 предупреждение, 3 информация, 4 подсказка
         MessageRole,
-        SourceRole,     // чей это сервер: qmllint, clangd…
+        SourceRole, // чей это сервер: qmllint, clangd…
     };
     Q_ENUM(Roles)
 
@@ -60,6 +62,13 @@ public:
     void setFileDiagnostics(const QString &path, const QVariantList &items);
     void clearFile(const QString &path);
     void clearAll();
+
+    // Курсор по проблемам. Номер строки модели живёт здесь, а не в панели: по
+    // списку ходят и мышью (клик по строке), и клавиатурой (F8), а список у
+    // них один — этот. Вне списка номер не бывает (-1), поэтому проверять
+    // его на «меньше нуля» тому, кто читает, не нужно.
+    int currentRow() const { return m_currentRow; }
+    Q_INVOKABLE void setCurrentRow(int row);
 
     // Строка целиком для QML (Enter в панели): {file, path, line, column,
     // severity, message, source}.
@@ -84,6 +93,7 @@ public:
 signals:
     void rootPathChanged();
     void countChanged();
+    void currentRowChanged();
 
 private:
     struct Entry
@@ -109,4 +119,5 @@ private:
     QVector<Entry> m_entries;
     int m_errors = 0;
     int m_warnings = 0;
+    int m_currentRow = -1;
 };

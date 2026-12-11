@@ -39,6 +39,19 @@ public:
     int activeIndex() const { return m_active; }
     void setActiveIndex(int index);
 
+    // История активаций (MRU): впереди та вкладка, где работали последней.
+    // Ctrl+Tab идёт по ней, а не по порядку полосы: «предыдущая вкладка» — та,
+    // из которой пришли, а не соседняя слева. Зовётся на каждую смену активной
+    // вкладки; fromMru — когда смена пришла от самого обхода (тогда порядок
+    // обхода на время пачки нажатий сохраняется).
+    void noteActivated(CodeDocument *document, bool fromMru = false);
+    // Строка следующей вкладки по истории: step +1 — вглубь, -1 — назад;
+    // -1 — переключать нечего. Обход помнит свой снимок: без него второе
+    // нажатие Ctrl+Tab возвращало бы туда, откуда только что пришли.
+    int nextMruRow(int step);
+    // Клик, открытие или закрытие вкладки — обход начинается заново.
+    void resetMruCycle();
+
     CodeDocument *documentAt(int row) const;
     int indexOfDocument(const CodeDocument *doc) const;
 
@@ -58,7 +71,15 @@ private slots:
 
 private:
     int rowOfDocument(const CodeDocument *doc) const;
+    // Приводит историю в согласие с моделью: выкидывает закрытые документы,
+    // ставит активный впереди, недостающие добирает в конец (по полосе).
+    void normalizeMru();
 
     QVector<CodeDocument *> m_documents;
     int m_active = -1;
+    // История активаций: свежая вкладка впереди.
+    QVector<CodeDocument *> m_mru;
+    // Снимок истории на время обхода Ctrl+Tab и место в нём.
+    QVector<CodeDocument *> m_cycle;
+    int m_cyclePos = 0;
 };

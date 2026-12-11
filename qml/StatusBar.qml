@@ -1,6 +1,7 @@
 pragma ComponentBehavior: Bound
 
 import QtQuick
+import QtQuick.Controls
 import QtQuick.Layouts
 import ChuiIde
 
@@ -16,15 +17,19 @@ Rectangle {
     // только про контроллер документа, а окно — про чат и счёт провайдера.
     signal sessionInfoRequested()
 
+    // «Перечитать с диска»: спрашивать про несохранённые правки — дело окна
+    // (диалоги живут в Main), а не статусбара.
+    signal reloadRequested()
+
     // ── ход агента ───────────────────────────────────────────────────────
     // Переехало из композера: там эти строки отнимали высоту у поля ввода,
     // а состояние хода — такая же общая справка, как счётчики диагностики.
     property int turnSeconds: 0
 
     readonly property int phase: ChatController.turnPhase === "thinking" ? 0
-                                : ChatController.turnPhase === "tool" ? 1
-                                : ChatController.turnPhase === "answer" ? 2
-                                : -1
+                                                                         : ChatController.turnPhase === "tool" ? 1
+                                                                                                               : ChatController.turnPhase === "answer" ? 2
+                                                                                                                                                       : -1
     // Пауза ask_user ставит busy = false, но ход жив. А «ответ» busy гасит
     // в том же обработчике, поэтому третью стадию держит таймер.
     readonly property bool turnVisible: phase >= 0
@@ -74,8 +79,8 @@ Rectangle {
                 required property string modelData
                 kind: modelData
                 tint: index === bar.phase ? Theme.accent
-                      : index < bar.phase ? Theme.textSecondary
-                                          : Theme.textDisabled
+                                          : index < bar.phase ? Theme.textSecondary
+                                                              : Theme.textDisabled
             }
         }
     }
@@ -145,10 +150,109 @@ Rectangle {
         visible: diagnostics !== null
                  && (diagnostics.errorCount > 0 || diagnostics.warningCount > 0)
         text: diagnostics
-              ? "⛔ " + diagnostics.errorCount + "  ⚠ " + diagnostics.warningCount
+              ? "⛔ " + diagnostics.errorCount + " ⚠ " + diagnostics.warningCount
               : ""
         color: diagnostics && diagnostics.errorCount > 0 ? Theme.textError : Theme.warning
         font.pixelSize: Theme.fontSize - 1
+    }
+
+    // ── активная вкладка ─────────────────────────────────────────────────
+    // Окно без системного заголовка, поэтому имя файла с пометкой изменения
+    // живёт здесь. Рядом — вид записи: перевод строки и BOM принадлежат файлу,
+    // а не тексту, и в буфере их не видно, а при записи они всё меняют.
+    RowLayout {
+        id: rowFile
+        readonly property var fileDoc: bar.controller ? bar.controller.activeDocument : null
+
+        anchors.left: parent.left
+        anchors.leftMargin: 12
+        anchors.verticalCenter: parent.verticalCenter
+        spacing: 6
+        visible: fileDoc !== null
+
+        Text {
+            id: fileName
+            Layout.alignment: Qt.AlignVCenter
+            Layout.maximumWidth: 260
+            Layout.preferredWidth: Math.min(implicitWidth, 260)
+            text: rowFile.fileDoc
+                  ? rowFile.fileDoc.fileName + (rowFile.fileDoc.modified ? " •" : "")
+                  : ""
+            // Изменённая — обычным цветом, сохранённая — приглушённой: по цвету
+            // видно, есть ли что сохранять, не читая пометку.
+            color: rowFile.fileDoc && rowFile.fileDoc.modified ? Theme.text
+                                                               : Theme.textSecondary
+            font.family: Theme.uiFont
+            font.pixelSize: Theme.fontSize - 2
+            elide: Text.ElideMiddle
+
+            HoverHandler { id: fileHover }
+            ToolTip.text: rowFile.fileDoc ? rowFile.fileDoc.filePath : ""
+            ToolTip.visible: fileHover.hovered && ToolTip.text !== ""
+            ToolTip.delay: 700
+        }
+
+        // Перевод строки: в буфере всегда \n, поэтому важно только то, чем
+        // файл ляжет на диск — и это напишет ближайшее сохранение.
+        Chip {
+            text: rowFile.fileDoc && rowFile.fileDoc.crlf ? "CRLF" : "LF"
+            hint: rowFile.fileDoc && rowFile.fileDoc.crlf
+                  ? qsTr("Перевод строки CRLF — переключить на LF")
+                  : qsTr("Перевод строки LF — переключить на CRLF")
+            onClicked: if (bar.controller && rowFile.fileDoc)
+                           bar.controller.setActiveEol(!rowFile.fileDoc.crlf)
+        }
+
+        Chip {
+            text: rowFile.fileDoc && rowFile.fileDoc.bom ? "BOM" : "UTF-8"
+            hint: rowFile.fileDoc && rowFile.fileDoc.bom
+                  ? qsTr("Файл с BOM — писать без BOM")
+                  : qsTr("Файл без BOM — писать с BOM")
+            onClicked: if (bar.controller && rowFile.fileDoc)
+                           bar.controller.setActiveBom(!rowFile.fileDoc.bom)
+        }
+
+        // «Перечитать с диска»: у вкладки без файла читать нечего.
+        Chip {
+            text: "\u21BB"
+            hint: qsTr("Перечитать с диска")
+            visible: rowFile.fileDoc && rowFile.fileDoc.filePath !== ""
+            onClicked: bar.reloadRequested()
+        }
+    }
+
+    // Кнопка статусбара: пара символов или три буквы, высота — как у кнопки
+    // «ⓘ» справа. Отдельным компонентом, потому что таких три.
+    component Chip: Rectangle {
+        id: chip
+        property string text: ""
+        property string hint: ""
+        signal clicked()
+
+        implicitWidth: chipLabel.implicitWidth + 10
+        implicitHeight: 16
+        radius: Theme.radius
+        color: chipHover.hovered ? Theme.control : "transparent"
+        border.width: 1
+        border.color: chipHover.hovered ? Theme.borderHover : Theme.border
+
+        Text {
+            id: chipLabel
+            anchors.centerIn: parent
+            text: chip.text
+            color: chipHover.hovered ? Theme.text : Theme.textDim
+            font.family: Theme.uiFont
+            font.pixelSize: Theme.fontSize - 3
+        }
+
+        HoverHandler { id: chipHover }
+        TapHandler {
+            acceptedButtons: Qt.LeftButton
+            onTapped: chip.clicked()
+        }
+        ToolTip.text: chip.hint
+        ToolTip.visible: chipHover.hovered && chip.hint !== ""
+        ToolTip.delay: 700
     }
 
     // Кнопка «Информация о сессии»: модель, сервер, токены хода и остаток

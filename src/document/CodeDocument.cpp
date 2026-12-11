@@ -2,6 +2,7 @@
 
 #include "ast/AstTokens.h"
 #include "editor/CppHighlighter.h"
+#include "editor/EditorSettings.h"
 
 #include <QDir>
 #include <QFile>
@@ -28,8 +29,7 @@ constexpr qint64 kMaxOpenBytes = 16 * 1024 * 1024;
 constexpr int kBinaryProbeBytes = 8192;
 } // namespace
 
-CodeDocument::CodeDocument(QObject *parent)
-    : QObject(parent)
+CodeDocument::CodeDocument(QObject *parent) : QObject(parent)
 {
     initDocument();
 }
@@ -66,8 +66,7 @@ void CodeDocument::initDocument()
                     const int last = qMax(0, m_textDocument->characterCount() - 1);
                     QTextCursor cursor(m_textDocument);
                     cursor.setPosition(qBound(0, position, last));
-                    cursor.setPosition(qBound(0, position + added, last),
-                                       QTextCursor::KeepAnchor);
+                    cursor.setPosition(qBound(0, position + added, last), QTextCursor::KeepAnchor);
                     inserted = cursor.selection().toPlainText();
                     inserted.replace(QChar::ParagraphSeparator, QLatin1Char('\n'));
                 }
@@ -77,11 +76,10 @@ void CodeDocument::initDocument()
             });
     // Модифицированность считает сам документ: только он знает про откат undo
     // назад к сохранённому состоянию. Ручной флаг оставался включённым после undo.
-    connect(m_textDocument, &QTextDocument::modificationChanged, this,
-            [this](bool modified) {
-                if (!m_applyingContents)
-                    setModified(modified);
-            });
+    connect(m_textDocument, &QTextDocument::modificationChanged, this, [this](bool modified) {
+        if (!m_applyingContents)
+            setModified(modified);
+    });
     // Подсветка C/C++ живёт вместе с документом (parent = документ). Указатель
     // нужен снаружи: на неё же накладываются семантические токены LSP.
     // Второй QSyntaxHighlighter на том же документе перетирал бы форматы
@@ -128,8 +126,7 @@ void CodeDocument::onTextChanged()
     emit contentsChanged();
 }
 
-CodeDocument::CodeDocument(const QString &filePath, QObject *parent)
-    : QObject(parent)
+CodeDocument::CodeDocument(const QString &filePath, QObject *parent) : QObject(parent)
 {
     initDocument();
     load(filePath);
@@ -145,6 +142,15 @@ int CodeDocument::lineCount() const
 QString CodeDocument::contents() const
 {
     return textFrom(m_textDocument);
+}
+
+void CodeDocument::noteCaret(int line, int column)
+{
+    // Ноль и отрицательное — «не знаем»: вкладку ещё не показывали, или её
+    // закрыли с самого верха файла. Ничего не запоминаем, чтобы не придумать
+    // место, которого никто не выбирал.
+    m_caretLine = qMax(0, line);
+    m_caretColumn = qMax(0, column);
 }
 
 QString CodeDocument::fileName() const
@@ -164,7 +170,34 @@ void CodeDocument::setFileContent(const QString &filePath, const QString &conten
     m_readOnly = !filePath.isEmpty() && !QFileInfo(filePath).isWritable();
     setFilePath(filePath.isEmpty() ? QString() : QFileInfo(filePath).absoluteFilePath());
     setContents(contents);
+    // Оба флага, а не только свой: setPlainText внутри setContents помечает
+    // QTextDocument изменённым, и без сброса его флага первый же undo до
+    // начального состояния считал бы вкладку грязной.
+    m_textDocument->setModified(false);
     setModified(false);
+    emit encodingChanged();
+    emit contentsReloaded(contents);
+}
+
+void CodeDocument::restoreFromSnapshot(const QString &filePath, const QString &displayName,
+                                       const QString &contents, bool bom, bool crlf, bool modified)
+{
+    // Сначала имя: у вкладки без файла оно и есть весь заголовок, а
+    // setFilePath ниже ничего не сообщит — путь тот же (пустой).
+    if (!displayName.isEmpty())
+        setDisplayName(displayName);
+    // Вид записи из снимка, а не из файла: файл мог быть перезаписан снаружи
+    // уже после падения.
+    m_bom = bom;
+    m_crlf = crlf;
+    m_readOnly = !filePath.isEmpty() && !QFileInfo(filePath).isWritable();
+    setFilePath(filePath.isEmpty() ? QString() : QFileInfo(filePath).absoluteFilePath());
+    setContents(contents);
+    // Модифицированность — из снимка, и для QTextDocument тоже: иначе первый
+    // undo до пустой истории сразу снял бы точку с вкладки.
+    m_textDocument->setModified(modified);
+    setModified(modified);
+    emit encodingChanged();
     emit contentsReloaded(contents);
 }
 
@@ -187,18 +220,19 @@ QUrl CodeDocument::fileUrl() const
     return m_filePath.isEmpty() ? QUrl() : QUrl::fromLocalFile(m_filePath);
 }
 
-bool CodeDocument::readDiskContents(const QString &filePath, QString *contents, QString *error)
+bool CodeDocument::readDiskText(const QString &path, QString *contents, bool *bom, bool *crlf,
+                                QString *error)
 {
-    QFile file(filePath);
+    QFile file(path);
     if (!file.open(QIODevice::ReadOnly)) {
         if (error)
-            *error = QStringLiteral("Не удалось открыть %1: %2").arg(filePath, file.errorString());
+            *error = QStringLiteral("Не удалось открыть %1: %2").arg(path, file.errorString());
         return false;
     }
     if (file.size() > kMaxOpenBytes) {
         if (error)
             *error = QStringLiteral("%1 не открыт: %2 МБ больше потолка %3 МБ")
-                         .arg(filePath)
+                         .arg(path)
                          .arg(double(file.size()) / (1024.0 * 1024.0), 0, 'f', 1)
                          .arg(kMaxOpenBytes / (1024 * 1024));
         return false;
@@ -212,7 +246,7 @@ bool CodeDocument::readDiskContents(const QString &filePath, QString *contents, 
     // обратно поверх файла.
     if (raw.left(kBinaryProbeBytes).contains('\0')) {
         if (error)
-            *error = QStringLiteral("%1 не открыт: похоже на двоичный файл").arg(filePath);
+            *error = QStringLiteral("%1 не открыт: похоже на двоичный файл").arg(path);
         return false;
     }
 
@@ -222,14 +256,23 @@ bool CodeDocument::readDiskContents(const QString &filePath, QString *contents, 
     if (hadBom)
         raw.remove(0, 3);
 
-    m_bom = hadBom;
-    m_crlf = raw.contains("\r\n");
+    const bool crlfFlag = raw.contains("\r\n");
     QString text = QString::fromUtf8(raw);
-    if (m_crlf)
+    if (crlfFlag)
         text.remove(QLatin1Char('\r'));
+    if (bom)
+        *bom = hadBom;
+    if (crlf)
+        *crlf = crlfFlag;
     if (contents)
         *contents = text;
     return true;
+}
+
+bool CodeDocument::readDiskContents(const QString &filePath, QString *contents, QString *error)
+{
+    // Флаги BOM и CRLF — документа: по ним сохранение вернёт байты на место.
+    return readDiskText(filePath, contents, &m_bom, &m_crlf, error);
 }
 
 bool CodeDocument::load(const QString &filePath, QString *error)
@@ -243,6 +286,7 @@ bool CodeDocument::load(const QString &filePath, QString *error)
     setContents(contents);
     m_textDocument->setModified(false);
     setModified(false);
+    emit encodingChanged();
     emit contentsReloaded(contents);
     return true;
 }
@@ -261,13 +305,19 @@ bool CodeDocument::saveAs(const QString &filePath, QString *error)
 {
     QSaveFile file(filePath);
     if (!file.open(QIODevice::WriteOnly)) {
-        const QString msg = QStringLiteral("Не удалось записать %1: %2")
-                                .arg(filePath, file.errorString());
+        const QString msg =
+            QStringLiteral("Не удалось записать %1: %2").arg(filePath, file.errorString());
         if (error)
             *error = msg;
         emit saveFailed(msg);
         return false;
     }
+
+    // Настройки «перед сохранением»: один проход по тексту, и именно до записи.
+    // Иначе буфер после Ctrl+S чист, а на диске остались бы хвостовые пробелы
+    // и последняя строка без перевода — «вкладка против диска» врала бы сразу
+    // после сохранения.
+    cleanupBeforeSave(EditorSettings::load());
 
     QByteArray data = contents().toUtf8();
     if (m_crlf)
@@ -284,8 +334,8 @@ bool CodeDocument::saveAs(const QString &filePath, QString *error)
         return false;
     }
     if (!file.commit()) {
-        const QString msg = QStringLiteral("Ошибка сохранения %1: %2")
-                                .arg(filePath, file.errorString());
+        const QString msg =
+            QStringLiteral("Ошибка сохранения %1: %2").arg(filePath, file.errorString());
         if (error)
             *error = msg;
         emit saveFailed(msg);
@@ -306,6 +356,54 @@ void CodeDocument::reload()
 {
     if (!m_filePath.isEmpty())
         load(m_filePath);
+}
+
+bool CodeDocument::cleanupBeforeSave(const EditorSettings &settings)
+{
+    if (!m_textDocument)
+        return false;
+    if (!settings.trimTrailingWhitespace && !settings.insertFinalNewline)
+        return false;
+
+    bool changed = false;
+    // Весь проход — один шаг undo: Ctrl+Z после сохранения снимает уборку
+    // целиком, а не по строке.
+    QTextCursor batch(m_textDocument);
+    batch.beginEditBlock();
+
+    if (settings.trimTrailingWhitespace) {
+        for (QTextBlock block = m_textDocument->firstBlock(); block.isValid();
+             block = block.next()) {
+            const QString text = block.text();
+            int end = text.size();
+            while (end > 0 && (text.at(end - 1) == QLatin1Char(' ') ||
+                               text.at(end - 1) == QLatin1Char('\t'))) {
+                --end;
+            }
+            if (end == text.size())
+                continue;
+            QTextCursor cursor(block);
+            cursor.setPosition(block.position() + end);
+            cursor.setPosition(block.position() + text.size(), QTextCursor::KeepAnchor);
+            cursor.removeSelectedText();
+            changed = true;
+        }
+    }
+
+    if (settings.insertFinalNewline) {
+        // Пустой файл не трогаем: перевод строки в нём — это уже текст,
+        // которого человек не писал.
+        const QTextBlock last = m_textDocument->lastBlock();
+        if (last.isValid() && !last.text().isEmpty()) {
+            QTextCursor cursor(m_textDocument);
+            cursor.movePosition(QTextCursor::End);
+            cursor.insertText(QStringLiteral("\n"));
+            changed = true;
+        }
+    }
+
+    batch.endEditBlock();
+    return changed;
 }
 
 bool CodeDocument::reloadIfChanged(QString *error)
@@ -329,6 +427,8 @@ bool CodeDocument::reloadIfChanged(QString *error)
     setContents(contents);
     m_textDocument->setModified(false);
     setModified(false);
+    // Флаги BOM/CRLF могли смениться вместе с содержимым файла.
+    emit encodingChanged();
     emit contentsReloaded(contents);
     return true;
 }
@@ -340,6 +440,37 @@ void CodeDocument::setModified(bool modified)
     m_modified = modified;
     emit modifiedChanged();
     emit modificationChanged(modified);
+}
+
+bool CodeDocument::setBom(bool on)
+{
+    if (m_bom == on)
+        return false;
+    m_bom = on;
+    emit encodingChanged();
+    markEncodingDirty();
+    return true;
+}
+
+bool CodeDocument::setCrlf(bool on)
+{
+    if (m_crlf == on)
+        return false;
+    m_crlf = on;
+    emit encodingChanged();
+    markEncodingDirty();
+    return true;
+}
+
+void CodeDocument::markEncodingDirty()
+{
+    if (!m_textDocument)
+        return;
+    // Грязным делает сам QTextDocument: тогда флаг снимет только сохранение
+    // (undo к прежнему тексту его не тронет — на диске всё ещё другой вид),
+    // а не наш ручной setModified, который сбросил бы первый же undo.
+    m_textDocument->setModified(true);
+    setModified(true);
 }
 
 void CodeDocument::setContents(const QString &contents)

@@ -108,6 +108,10 @@ class ChatController : public QAbstractListModel
     // итог — вместе с ценой хода (turnUsageChanged).
     Q_PROPERTY(QString threadId READ threadId NOTIFY threadsChanged)
     Q_PROPERTY(QString threadTitle READ threadTitle NOTIFY threadsChanged)
+    // Проект открытого разговора (корень, с которым работал агент): по нему
+    // список разговоров делится на «свои» и чужие, а в шапке видно, откуда
+    // разговор. Пусто — разговор записан без проекта.
+    Q_PROPERTY(QString threadProject READ threadProject NOTIFY threadsChanged)
     Q_PROPERTY(QString threadUsageText READ threadUsageText NOTIFY turnUsageChanged)
     // Id моделей, которые реально ответил {base}/models — заполняется проверкой связи.
     Q_PROPERTY(QStringList availableModels READ availableModels NOTIFY availableModelsChanged)
@@ -242,13 +246,15 @@ public:
     };
 
     // «Вернуть как было» в карточке шага: файл возвращается к снимку, который
-    // сделала эта правка. Возвращает строку с итогом (она же уходит в статус).
+    // сделала эта правка. Снимки файла лежат стеком (ai/FileHistory), поэтому
+    // повторное нажатие откатывает на шаг глубже — пока снимки есть.
+    // Возвращает строку с итогом (она же уходит в статус).
     Q_INVOKABLE QString revertToolWrite(int row);
 
     // Правки последнего хода — ревизия перед тем, как верить агенту:
     // [{ row, path, summary, stamp }] по строкам ленты с живым снимком.
-    // Честная граница: файл, правленный за ход дважды, вернётся только к
-    // последнему снимку — об этом сказано в панели, а не угадывается.
+    // Честная граница: правки одного файла откатываются по одной, сверху
+    // стека, а файл, изменённый после агента, не возвращается вовсе.
     Q_INVOKABLE QVariantList turnWrites() const;
     // Дифф «что на диске сейчас» против снимка (FileTools::changedDiff):
     // панель показывает его readonly. Пустая строка — файл не менялся снимка.
@@ -256,6 +262,11 @@ public:
     // «Вернуть весь ход»: откат по одному файлу в обратном порядке правок.
     // Возвращает строку с итогом (она же уходит в статус).
     Q_INVOKABLE QString revertTurnWrites();
+
+    // Общая часть «вернуть как было» для карточки и для «вернуть весь ход»:
+    // ok — файл действительно вернулся (у откатившейся карточки снимок при
+    // этом может остаться: под ним есть ещё шаг назад).
+    QString revertToolWriteImpl(int row, bool *ok);
 
     // Дифф правки у самой карточки шага (TASKS.md, «Чат»: «дифф хода в ленте»).
     // Возвращает текст, который ленте надо показать под карточкой; пусто —
@@ -318,6 +329,11 @@ public:
     int contextTokens() const;
     int contextWindow() const { return m_contextWindow; }
     int contextPercent() const;
+    // Замер оценки токенов на живом счёте: отношение накопленных est≈ и prompt
+    // сервера в процентах (0 — живого счёта ещё не было). Ту же цифру печатает
+    // лог CALIB полем cum; по ней видно, править ли веса
+    // ChatUsage::estimateTokens (TASKS.md, P2.6).
+    int calibrationPercent() const;
     QString contextText() const;
     bool canCompact() const;
     void setModelName(const QString &model);
@@ -457,7 +473,10 @@ public:
     QString resumeHint() const;
 
     // Треды: файл на разговор (chat/<id>.json), список и переключение.
-    Q_INVOKABLE QVariantList threads() const;
+    // allProjects — показать разговоры всех проектов, а не только открытого.
+    // Разговор без записанного проекта (файл старше поля) виден всегда: иначе
+    // после обновления список оказался бы пустым.
+    Q_INVOKABLE QVariantList threads(bool allProjects = false) const;
     // Поиск по переписке: строки ленты с совпадением, по строке на совпадение
     // — { row, kind, tool, snippet, html }. Пустой запрос — пустой список:
     // искать «всё» — это не поиск.
@@ -465,9 +484,15 @@ public:
     // Поиск по разговорам: тот же список, что у threads(), но только те, где
     // совпал заголовок или текст строки. Совпадение в тексте даёт сниппет и
     // номер строки — разговор открывается сразу на нём.
-    Q_INVOKABLE QVariantList searchThreads(const QString &needle) const;
+    Q_INVOKABLE QVariantList searchThreads(const QString &needle, bool allProjects = false) const;
     QString threadId() const { return m_threadId; }
     QString threadTitle() const { return m_threadTitle; }
+    QString threadProject() const { return m_threadProject; }
+    // Переименование заголовка: первый вопрос — заголовок по умолчанию, но
+    // разговор ищут по смыслу, а не по первой фразе. Пустое имя и неизвестный
+    // id — false (заголовок не меняется). Открытый разговор пишется сразу,
+    // закрытый — перечитывается из файла и записывается обратно.
+    Q_INVOKABLE bool renameThread(const QString &id, const QString &title);
     // «тред: 1234 ток.» — сумма по всем вопросам разговора; цена текущего хода
     // остаётся в turnUsageText и с ней не складывается.
     QString threadUsageText() const;
@@ -603,8 +628,9 @@ private:
     int threadTokens() const;
     // Строки списка разговоров. Пустой запрос — все разговоры (так работает
     // threads()), непустой — только совпавшие: поиск и список идут одним
-    // путём, иначе у поиска был бы свой формат строки.
-    QVariantList threadRows(const QString &needle) const;
+    // путём, иначе у поиска был бы свой формат строки. allProjects — не
+    // отбрасывать разговоры других проектов.
+    QVariantList threadRows(const QString &needle, bool allProjects) const;
     // Уровень размышлений существует только у думающей модели: при смене на
     // быструю он возвращается в «Авто» — иначе пилюля обещала бы глубину,
     // которой у выбранной модели нет.
@@ -849,7 +875,34 @@ private:
 
     // Вызовы инструментов одного шага идут по очереди: run_command асинхронный,
     // поэтому следующий стартует уже из его finished, а UI-поток не блокируется.
+    // Исключение — пачка независимых read-only вызовов (см. parallelSafe):
+    // карточки и ответы инструментов пишутся в порядке вызовов.
     void runNextCall();
+
+    // Один вызов пачки: что запущено, что вернулось и сколько это заняло.
+    // Вывод готовится в потоке агента (ToolFeed), поэтому UI-поток только вставляет
+    // строку — так же, как у одиночного вызова.
+    struct BatchCall
+    {
+        QJsonObject call;
+        ToolFeed feed;
+        QString output; // дословный ответ инструмента для m_stepMessages
+        bool ok = true;
+        bool done = false;
+        int elapsedMs = 0;
+    };
+    // Можно ли звать инструмент одновременно с соседями: только чтение, ничего
+    // не пишется и не ждёт одного на всех ресурса (процесса, сети, сервера).
+    static bool parallelSafe(const QString &name);
+    // Конец пачки подряд идущих read-only вызовов начиная с from.
+    int parallelBatchEnd(int from) const;
+    // Запуск пачки: все вызовы — в пул агента сразу.
+    void startParallelCalls(int from, int to);
+    // Готовы все — карточки и ответы инструментов по порядку, потом шаг дальше.
+    void commitParallelCalls();
+    // Пачка ещё считается. Граница шага (threadJson) ждёт и её: иначе в файл
+    // попал бы assistant(tool_calls) без ответов инструментов.
+    bool parallelBusy() const { return !m_parallel.isEmpty(); }
     void completeCall(const QJsonObject &call, const QString &output, const ToolFeed &feed,
                       int elapsedMs, bool ok, const UndoInfo &undo = UndoInfo());
     // run_command: вывод бывает в сотни килобайт — карточка готовится в фоне,
@@ -914,6 +967,9 @@ private:
     // Очередь вызовов текущего шага и позиция в ней.
     QJsonArray m_calls;
     int m_callIndex = 0;
+    // Считающаяся сейчас пачка read-only вызовов (TASKS.md, P2.6): пусто —
+    // вызовы идут по одному, как раньше.
+    QVector<BatchCall> m_parallel;
     QElapsedTimer m_toolClock;
     // Часы шага: по ним считается длительность размышлений.
     QElapsedTimer m_stepClock;
@@ -956,6 +1012,10 @@ private:
     // ChatUsage::estimateTokens на десятке шагов, а не на одной паре (TASKS.md).
     qint64 m_calibEst = 0;
     qint64 m_calibPrompt = 0;
+    // Разброс одиночных пар за сеанс (лог CALIB, поле spread): cum у 100% при
+    // широком разбросе — признак того, что веса верны, а гуляет состав шага.
+    int m_calibLow = 0;
+    int m_calibHigh = 0;
 
     // Бюджет контекста (ai/ContextBudget.h). Окно — по id модели, а окружение
     // (CHUI_AI_CONTEXT_TOKENS) перекрывает: у локального сервера окно задано
@@ -1217,6 +1277,10 @@ private:
     // есть id, поэтому список разговоров — это список файлов.
     QString m_threadId;
     QString m_threadTitle;
+    // Проект разговора: корень, с которым работал агент (meta.project в файле).
+    // Пишется текущим корнем — разговор, продолженный в другом проекте,
+    // переезжает в него, а не остаётся в старом списке.
+    QString m_threadProject;
     QTimer *m_threadSaveTimer = nullptr;
     // Строка вопроса текущего хода: по ней видно, чей контекст (файл,
     // вложения) ещё жив при «ещё раз», и куда писать токены хода.

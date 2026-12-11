@@ -1,5 +1,7 @@
 #include "app/ClipboardHelper.h"
 
+#include "app/PathText.h"
+
 #include <QBuffer>
 #include <QClipboard>
 #include <QCoreApplication>
@@ -85,7 +87,7 @@ QImage fitForVision(const QImage &image)
     // к 32 битам делает PNG меньше и предсказуемее.
     if (result.format() != QImage::Format_RGB32 && result.format() != QImage::Format_ARGB32) {
         result = result.convertToFormat(result.hasAlphaChannel() ? QImage::Format_ARGB32
-                                                                : QImage::Format_RGB32);
+                                                                 : QImage::Format_RGB32);
     }
     return result;
 }
@@ -171,8 +173,7 @@ void purgeStaleSessions(const QString &base)
 }
 } // namespace
 
-ClipboardHelper::ClipboardHelper(QObject *parent)
-    : QObject(parent)
+ClipboardHelper::ClipboardHelper(QObject *parent) : QObject(parent)
 {
     // Прошлый запуск мог оставить скриншоты: чистим сессии с мёртвым pid,
     // чтобы каталог не рос от запуска к запуску.
@@ -181,8 +182,7 @@ ClipboardHelper::ClipboardHelper(QObject *parent)
         return;
     purgeStaleSessions(base);
 
-    const QString stamp =
-        QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-hhmmss"));
+    const QString stamp = QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-hhmmss"));
     m_sessionDir = QStringLiteral("%1/%2%3-%4")
                        .arg(base, QString::fromLatin1(kSessionPrefix),
                             QString::number(QCoreApplication::applicationPid()), stamp);
@@ -293,8 +293,8 @@ QVariantMap ClipboardHelper::optimizedImageFile(const QFileInfo &info, QString *
         return QVariantMap();
 
     const QSize original = reader.size();
-    const bool wide = original.isValid()
-                      && qMax(original.width(), original.height()) > kImageMaxSide;
+    const bool wide =
+        original.isValid() && qMax(original.width(), original.height()) > kImageMaxSide;
     // Лёгкую и неширокую картинку не перекодируем: файл на диске и так хорош.
     if (!wide && info.size() <= kImageInlineLimit)
         return QVariantMap();
@@ -324,9 +324,8 @@ QVariantMap ClipboardHelper::saveImage(const QImage &image, QString *error) cons
         return attachment;
     // Тот же скриншот при повторном Ctrl+V берётся из кэша: имя файла —
     // префикс хэша, так что путь у одинаковых картинок один и тот же.
-    if (!m_imageAttachment.isEmpty()
-            && attachment.value(QStringLiteral("path"))
-                   == m_imageAttachment.value(QStringLiteral("path"))) {
+    if (!m_imageAttachment.isEmpty() && attachment.value(QStringLiteral("path")) ==
+                                            m_imageAttachment.value(QStringLiteral("path"))) {
         return m_imageAttachment;
     }
     m_imageAttachment = attachment;
@@ -334,7 +333,7 @@ QVariantMap ClipboardHelper::saveImage(const QImage &image, QString *error) cons
 }
 
 QVariantMap ClipboardHelper::storeImage(const QImage &image, const QString &name,
-                                       QString *error) const
+                                        QString *error) const
 {
     QImage prepared = fitForVision(image);
     QByteArray png;
@@ -492,6 +491,42 @@ QVariantMap ClipboardHelper::classify() const
         setType("text");
         return result;
     }
+    return result;
+}
+
+bool ClipboardHelper::setText(const QString &text) const
+{
+    // Пустой текст — это не «скопировать пустоту», а «копировать нечего»:
+    // затирать прежнее содержимое буфера нечем.
+    if (text.isEmpty())
+        return false;
+    QClipboard *clipboard = QGuiApplication::clipboard();
+    if (!clipboard)
+        return false;
+    clipboard->setText(text);
+    return true;
+}
+
+QVariantMap ClipboardHelper::copyPath(const QString &path, const QString &form,
+                                      const QString &projectRoot) const
+{
+    const PathText::Form parsed = PathText::formFromName(form);
+    const QString copied = PathText::text(path, parsed, projectRoot);
+
+    QVariantMap result;
+    result.insert(QStringLiteral("text"), copied);
+    result.insert(QStringLiteral("ok"), false);
+    if (copied.isEmpty()) {
+        result.insert(QStringLiteral("reason"), PathText::reason(path, parsed, projectRoot));
+        return result;
+    }
+    if (!setText(copied)) {
+        result.insert(QStringLiteral("reason"),
+                      QStringLiteral("Буфер обмена недоступен — скопировать не удалось"));
+        return result;
+    }
+    result.insert(QStringLiteral("ok"), true);
+    result.insert(QStringLiteral("reason"), QString());
     return result;
 }
 

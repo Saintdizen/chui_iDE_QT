@@ -49,6 +49,9 @@ ApplicationWindow {
     // Нижняя панель «Проблемы»: диагностика языковых серверов.
     property bool problemsVisible: false
 
+    // Нижняя панель «Ссылки»: ответ textDocument/references на Shift+F12.
+    property bool referencesVisible: false
+
     // Нижняя панель «Вывод»: то, что напечатал запущенный инструмент (Python, node)
     // (файл, pytest, ruff). Открывается из меню и при запуске.
     property bool runVisible: false
@@ -75,9 +78,35 @@ ApplicationWindow {
         Theme.editorFontSize = settings.fontSize
         Theme.editorWrapLines = settings.wrapLines
         Theme.editorIndentWidth = settings.indentWidth
+        root.autosaveMs = (settings.autosaveSeconds || 0) * 1000
     }
 
-    Component.onCompleted: applyEditorSettings()
+    // Период автосохранения в миллисекундах: 0 — выключено. Считает его
+    // editor.ini (секунды), а таймер здесь — чтобы контроллер не держал ещё
+    // один QTimer ради одной строки настроек.
+    property int autosaveMs: 0
+
+    Timer {
+        interval: root.autosaveMs
+        running: root.autosaveMs > 0
+        repeat: true
+        onTriggered: if (root.ctrl) root.ctrl.autosaveModified()
+    }
+
+    Component.onCompleted: {
+        applyEditorSettings()
+        restoreSession()
+    }
+
+    // Снимок прошлой сессии (hot exit): вкладки, несохранённые буферы и вид
+    // записи восстанавливает контроллер, а место каретки — документ каждой
+    // вкладки (его читает редактор, когда привяжет документ). Восстанавливать
+    // нечего — контроллер молчит (снимка нет) или сам говорит причину в статусбар.
+    function restoreSession() {
+        if (!root.ctrl)
+            return
+        root.ctrl.restoreSession()
+    }
 
     function toggleMaximize() {
         if (root.visibility === Window.Maximized)
@@ -181,52 +210,13 @@ ApplicationWindow {
                 property bool hovered: false
                 readonly property bool active: hovered || menuPopup.visible
 
-                // Структура меню: раздел верхнего уровня (t) со своими пунктами
-                // (items). Пункт — { t: текст, k: сочетание клавиш, a: ключ
-                // действия для root.runMenuAction }; разделитель — { sep: true }.
-                // На верхнем уровне видны только разделы, их пункты — в подменю
-                // справа (menuPopup → submenuPopup).
-                readonly property var sections: [
-                    { t: qsTr("Файл"), items: [
-                            { t: qsTr("Новый файл"), k: "Ctrl+N", a: "new" },
-                            { t: qsTr("Сохранить"), k: "Ctrl+S", a: "save" },
-                            { t: qsTr("Сохранить как…"), k: "Ctrl+Shift+S", a: "saveAs" },
-                            { sep: true },
-                            { t: qsTr("Выход"), k: "", a: "quit" }
-                        ] },
-                    { t: qsTr("Вид"), items: [
-                            { t: qsTr("AI-чат"), k: "Ctrl+Shift+A", a: "chat" },
-                            { t: qsTr("Терминал"), k: "Ctrl+`", a: "terminal" },
-                            { t: qsTr("Поиск по проекту"), k: "Ctrl+Shift+F", a: "projectSearch" },
-                            { t: qsTr("Проблемы"), k: "Ctrl+Shift+M", a: "problems" },
-                            { t: qsTr("Вывод"), k: "", a: "runPanel" },
-                            { sep: true },
-                            { t: qsTr("Развернуть"), k: "", a: "maximize" }
-                        ] },
-                    // Форматирование — для любого языка: .py идёт через ruff,
-                    // остальным зовётся форматирование языкового сервера.
-                    { t: qsTr("Правка"), items: [
-                            { t: qsTr("Форматировать файл"), k: "Shift+Alt+F", a: "format" }
-                        ] },
-                    { t: qsTr("Python"), items: [
-                            { t: qsTr("Запустить файл"), k: "F5", a: "runFile" },
-                            { t: qsTr("Тесты (pytest)"), k: "Ctrl+Shift+T", a: "runTests" },
-                            { t: qsTr("Линт (ruff check)"), k: "", a: "lint" }
-                        ] },
-                    { t: qsTr("NodeJS"), items: [
-                            { t: qsTr("Запустить файл (node)"), k: "", a: "runNodeFile" },
-                            { t: qsTr("Остановить"), k: "", a: "stopRun" }
-                        ] },
-                    { t: qsTr("AI"), items: [
-                            { t: qsTr("Очистить переписку"), k: "", a: "aiClear" },
-                            { t: qsTr("Поиск по переписке"), k: "Ctrl+Shift+K", a: "aiFind" },
-                            { t: qsTr("Разговоры…"), k: "", a: "aiThreads" },
-                            { t: qsTr("Правки хода…"), k: "", a: "aiWrites" }
-                        ] },
-                    { t: qsTr("Настройки"), items: [
-                            { t: qsTr("Настройки…"), k: "Ctrl+,", a: "settings" }
-                        ] }
-                ]
+                // Меню строится из реестра команд (CommandRegistry): там же
+                // лежит список для палитры Ctrl+Shift+P, поэтому разъехаться
+                // меню и палитре нечем, а плагин объявит свою команду там же
+                // (TASKS.md, «Отложено»). Пункт несёт текст (t), сочетание (k)
+                // и ключ действия (a), разделитель — { sep: true }. На верхнем
+                // уровне видны только разделы, их пункты — в подменю справа
+                // (menuPopup → submenuPopup).
 
                 Rectangle {
                     anchors.fill: parent
@@ -265,7 +255,7 @@ ApplicationWindow {
                     }
                     // Верхний уровень — только разделы: их пункты раскроются в
                     // подменю при наведении (submenuPopup).
-                    menuPopup.items = sections
+                    menuPopup.items = CommandRegistry.menuSections()
                     const p = menuButton.mapToItem(menuPopup.parent, 0, menuButton.height)
                     menuPopup.x = Math.round(p.x)
                     menuPopup.y = Math.round(p.y)
@@ -397,12 +387,26 @@ ApplicationWindow {
         }
     }
 
-    // Действие пункта меню. Ключ a приходит из списка разделов
-    // (menuButton.sections) — список остаётся данными, а не разметкой: тем же
-    // списком объявит свои команды палитра (Ctrl+Shift+P, TASKS.md).
+    // Действие пункта меню и строки палитры: ключ a приходит из реестра команд
+    // (CommandRegistry), поэтому меню и Ctrl+Shift+P зовут одно место — и своя
+    // команда плагина попадёт в оба списка сразу.
     function runMenuAction(a) {
         switch (a) {
+        case "palette": root.openCommandPalette(); break;
         case "new": if (root.ctrl) root.ctrl.newUntitled(); break;
+        case "reopenClosed": root.reopenClosedTab(); break;
+        case "recent": root.openRecentFiles(); break;
+        case "compareDisk": root.compareWithDisk(); break;
+        case "revertDisk": root.reloadFromDisk(); break;
+        case "eol":
+            if (root.ctrl && root.ctrl.activeDocument)
+                root.ctrl.setActiveEol(!root.ctrl.activeDocument.crlf);
+            break;
+        case "bom":
+            if (root.ctrl && root.ctrl.activeDocument)
+                root.ctrl.setActiveBom(!root.ctrl.activeDocument.bom);
+            break;
+        case "reveal": root.revealActiveFile(); break;
         case "save": root.saveActive(); break;
         case "saveAs": saveDialog.open(); break;
         case "quit": root.requestQuit(); break;
@@ -411,6 +415,20 @@ ApplicationWindow {
         case "terminal": root.toggleTerminal(); break;
         case "projectSearch": root.toggleProjectSearch(); break;
         case "problems": root.toggleProblems(); break;
+        case "references": editorPane.requestReferences(); break;
+        case "nextProblem": root.stepProblem(1); break;
+        case "prevProblem": root.stepProblem(-1); break;
+        case "goto": editorPane.openGoto(); break;
+        case "outline": root.openOutline(); break;
+            // Alt+F12: тот же путь, что у клавиши в редакторе — вопрос уходит из
+            // редактора, а островок открывает EditorPane.
+        case "peek": editorPane.requestPeek(); break;
+            // Вхождения слова: та же клавиша, что Ctrl+Shift+F7 в редакторе —
+            // второй раз снимает подсветку.
+        case "occurrences": editorPane.toggleOccurrences(); break;
+        case "copyPath": root.copyActivePath("path"); break;
+        case "copyRelativePath": root.copyActivePath("relative"); break;
+        case "copyName": root.copyActivePath("name"); break;
         case "runPanel": root.runVisible = !root.runVisible; break;
         case "runFile": root.runFile(); break;
         case "runTests": root.runTests(); break;
@@ -495,6 +513,19 @@ ApplicationWindow {
         writesSheet.open()
     }
 
+    // «Сравнить с диском»: Ctrl+Shift+D, пункт меню «Файл», палитра команд и
+    // смоук-хук — один вход. Сравнение идёт до открытия окна: активный документ
+    // знает контроллер, а не модель.
+    function compareWithDisk() {
+        if (root.ctrl)
+            root.ctrl.compareWithDisk()
+        diskDiffSheet.open()
+    }
+
+    function openDiskDiffSheet() {
+        root.compareWithDisk()
+    }
+
     // Хук для скриншот-тестов (main.cpp, CHUI_DEBUG_SEARCH): открыть панель
     // поиска по проекту с готовым запросом — в offscreen мышью его не набрать.
     function openProjectSearchWith(query) {
@@ -508,6 +539,95 @@ ApplicationWindow {
     // поиска — так проверяется переход к строке без клика мышью.
     function activateFirstSearchResult() {
         projectSearchPanel.activateRow(0)
+    }
+
+    // Карта файла островком — тем же путём, что Ctrl+Shift+O и пункт меню.
+    // Функция нужна отладочному хуку CHUI_DEBUG_OUTLINE (см. main.cpp):
+    // в offscreen сочетание клавиш не нажать, а вёрстка островка — отступы по
+    // глубине, подпись вида и пустая заметка — видна только глазами.
+    function openOutline() {
+        editorPane.openOutline()
+    }
+
+    // Палитра команд: Ctrl+Shift+P, пункт меню и хук скриншот-тестов — один
+    // вход на все случаи.
+    // вход на все случаи.
+    function openCommandPalette() {
+        commandPalette.open()
+    }
+
+    // Хук (main.cpp, CHUI_DEBUG_PALETTE): палитра с готовым запросом — в
+    // offscreen его не набрать, а отфильтрованные строки и подсказку сочетания
+    // видно только глазами.
+    function openCommandPaletteWith(query) {
+        commandPalette.search(query)
+    }
+
+    // Палитра файлов: Ctrl+P и смоук-хук — один вход.
+    function openFilePalette() {
+        filePalette.open()
+    }
+
+    // Хук (main.cpp, CHUI_DEBUG_FILE_PALETTE): палитра файлов с готовым
+    // запросом — префиксы `:`, `@`, `#` в offscreen не набрать.
+    function openFilePaletteWith(query) {
+        filePalette.open()
+        filePalette.search(query)
+    }
+
+    // «Недавние файлы»: Ctrl+Shift+E и смоук-хук — один вход.
+    function openRecentFiles() {
+        recentPalette.open()
+    }
+
+    // Хук (main.cpp, CHUI_DEBUG_RECENT): список недавних с готовым запросом —
+    // в offscreen его не набрать.
+    function openRecentFilesWith(query) {
+        recentPalette.open()
+        recentPalette.search(query)
+    }
+
+    // Вернуть закрытую вкладку (Ctrl+Shift+U): путь и место каретки берёт
+    // история — файл открывает контроллер, каретку ставит редактор. Закрытых
+    // нет — контроллер сам скажет об этом в статусбар.
+    function reopenClosedTab() {
+        if (!root.ctrl || !root.ctrl.recent)
+            return
+        const entry = root.ctrl.reopenClosed()
+        if (!entry || !entry.path)
+            return
+        editorPane.gotoPlace(entry.line, entry.column)
+    }
+
+    // Хук смоук-теста (main.cpp, CHUI_DEBUG_UI=recent): поставить каретку без
+    // мыши и клавиатуры — по ней проверяется восстановление места.
+    function gotoPlace(line, column) {
+        editorPane.gotoPlace(line, column)
+    }
+
+    // «Показать в дереве» (Alt+F1, «Файл» → «Показать в дереве»): путь берёт
+    // активная вкладка, раскрытие и прокрутку делает панель проекта — она же
+    // говорит причину, если файл вне корня. Дерево скрыто панелью поиска —
+    // раскрывать в нег видном смысла нет, поэтому сначала возвращаем его.
+    function revealActiveFile() {
+        const doc = root.ctrl ? root.ctrl.activeDocument : null
+        if (!doc || !doc.filePath)
+            return
+        root.projectSearchVisible = false
+        projectPanel.revealPath(doc.filePath)
+    }
+
+    // Копирование пути активной вкладки («Правка» и палитра команд): текст и
+    // причину считает C++ (ClipboardHelper::copyPath). Сказать результат
+    // некуда, кроме подсказки панели проекта: своей строки сообщений у
+    // редактора нет, а «показать в дереве» уже говорит там же.
+    function copyActivePath(form) {
+        const doc = root.ctrl ? root.ctrl.activeDocument : null
+        const path = doc && doc.filePath ? doc.filePath : ""
+        const projectRoot = root.ctrl && root.ctrl.projectPath ? root.ctrl.projectPath : ""
+        const result = ClipboardHelper.copyPath(path, form, projectRoot)
+        projectPanel.showNote(result.ok ? qsTr("Скопировано: %1").arg(result.text)
+                                        : result.reason)
     }
 
     // Показать/скрыть терминал. Первый показ сразу поднимает оболочку,
@@ -533,6 +653,32 @@ ApplicationWindow {
         root.problemsVisible = !root.problemsVisible
         if (root.problemsVisible)
             Qt.callLater(() => problemsIsland.focusList())
+    }
+
+    // Переход по проблемам: F8/Shift+F8 и пункты меню «Вид». Курсор живёт в
+    // плоской модели диагностики, а шагает по строкам показа
+    // (diagnosticGroups): фильтр спрятал проблему — и F8 её пропускает.
+    // Main только открывает файл и ставит каретку, а подсветку строки в панели
+    // делает она сама по сигналу currentProblemChanged.
+    function stepProblem(step) {
+        if (!root.ctrl)
+            return
+        const info = root.ctrl.diagnosticGroups.stepProblem(step)
+        // Проблем нет вовсе — молчим: открывать нечего, а строка в статусбаре
+        // осталась бы от прежнего перехода.
+        if (!info || !info.path)
+            return
+        root.ctrl.openPath(info.path)
+        // Строка в LSP считается с нуля, gotoLine — с единицы.
+        editorPane.gotoLine(info.line + 1)
+    }
+
+    // Панель ссылок: Shift+F12. Сам запрос уже ушёл (редактор знает каретку),
+    // здесь только показать панель и отдать ей фокус — иначе Enter в списке
+    // пришлось бы начинать с клика мышью.
+    function showReferences() {
+        root.referencesVisible = true
+        Qt.callLater(() => referencesIsland.focusList())
     }
 
     // Панель «Вывод»: пункт меню и запуск инструментов.
@@ -573,15 +719,35 @@ ApplicationWindow {
             root.ctrl.lintActive()
     }
 
-    // «Форматировать файл»: .py — через ruff (вывод в панели), остальные —
-    // языковым сервером (textDocument/formatting), там панель не нужна: правки
-    // пишутся в файл, а итог виден в строке состояния.
+    // «Форматировать файл»: с выделением — только выделенные строки (решает
+    // контроллер: сервер выравнивает диапазон, а ruff выделение не умеет и
+    // скажет об этом), без выделения — файл целиком: .py через ruff (вывод в
+    // панели), остальные — языковым сервером (textDocument/formatting), там
+    // панель не нужна: правки пишутся в файл, а итог виден в строке состояния.
     function formatFile() {
         if (!root.ctrl)
+            return
+        if (editorPane.formatSelection())
             return
         if (root.ctrl.activeDocument && root.ctrl.activeDocument.filePath.endsWith(".py"))
             root.runVisible = true
         root.ctrl.formatActive()
+    }
+
+    // «Перечитать с диска» из статусбара — то же, что «Вернуть как на диске»
+    // в меню, но с одним отличием: если в буфере есть правки, сначала вопрос.
+    // Без файла читать нечего (такой вкладки и не видно в статусбаре).
+    function reloadFromDisk() {
+        if (!root.ctrl || !root.ctrl.activeDocument)
+            return
+        const doc = root.ctrl.activeDocument
+        if (doc.filePath === "")
+            return
+        if (doc.modified) {
+            revertDialog.open()
+            return
+        }
+        root.ctrl.revertToDisk()
     }
 
     function saveActive() {
@@ -621,6 +787,30 @@ ApplicationWindow {
         }
     }
 
+    // Перечитать вкладку с диска поверх несохранённых правок: они пропадут
+    // совсем (undo к ним не вернётся), поэтому спрашиваем, а не гасим молча.
+    AppDialog {
+        id: revertDialog
+        title: qsTr("Перечитать с диска?")
+        width: 420
+        acceptText: qsTr("Перечитать")
+        cancelText: qsTr("Отмена")
+        danger: true
+
+        contentItem: Label {
+            leftPadding: 16
+            rightPadding: 16
+            bottomPadding: 8
+            text: qsTr("В этой вкладке есть несохранённые правки. При чтении "
+                       + "файла с диска они пропадут вместе с историей отмены.")
+            color: Theme.textSecondary
+            font.pixelSize: Theme.fontSize - 1
+            wrapMode: Text.WordWrap
+        }
+
+        onAccepted: if (root.ctrl) root.ctrl.revertToDisk()
+    }
+
     // Окно настроек: разделы «Языковые серверы» (lsp.ini), «Python» (python.ini)
     // и «AI» (ai.ini). Одна точка входа в меню шапки и Ctrl+, вместо трёх шторок;
     // страницы разделов — SettingsLspPage/SettingsPythonPage/SettingsAiPage.
@@ -653,6 +843,18 @@ ApplicationWindow {
         chat: ChatController
     }
 
+    // «Вкладка и диск»: чем буфер отличается от файла на диске и «вернуть как
+    // на диске». Сравнение считается при открытии окна — оно показывает то,
+    // что на диске сейчас, а не то, что было когда-то посчитано.
+    DiskDiffSheet {
+        id: diskDiffSheet
+        model: root.ctrl ? root.ctrl.diskDiff : null
+        onRevertRequested: {
+            if (root.ctrl && root.ctrl.revertToDisk())
+                diskDiffSheet.close()
+        }
+    }
+
     FileDialog {
         id: saveDialog
         title: qsTr("Сохранить файл")
@@ -661,176 +863,47 @@ ApplicationWindow {
         onAccepted: if (root.ctrl) root.ctrl.saveAs(selectedFile)
     }
 
-    // Палитра файлов: плоский список из FileTreeModel::listFiles. Дерево для
-    // этого не годится — в нём только раскрытые узлы, и файл в свёрнутой папке
-    // ненайдётся.
-    Popup {
+    // Палитра файлов (Ctrl+P): строки и разбор префиксов — в FilePalette
+    // (src/app), здесь — только открытие файла и переход к строке. Тот же путь,
+    // что у панели «Проблемы»: `openPath` + `gotoLine`.
+    FilePalette {
         id: filePalette
-        parent: Overlay.overlay
-        anchors.centerIn: parent
-        width: Math.min(parent.width - 120, 620)
-        padding: 0
-        modal: true
-        focus: true
-        closePolicy: Popup.CloseOnEscape
-
-        property string needle: ""
-        property var rows: []
-        property int current: 0
-
-        function refresh() {
-            // Без запроса показываем меньше строк: полный обход проекта для
-            // списка, который сейчас всё равно прокрутят, — лишняя работа.
-            // trim(), а не trimmed(): QML-строка — это JS String, и qt-шных
-            // методов QString (trimmed) ни движок, ни qmllint у неё не знают.
-            rows = (root.ctrl && root.ctrl.fileTree) ? root.ctrl.fileTree.listFiles(needle, needle.trim().length > 0 ? 200 : 50) : []
-            if (current >= rows.length)
-                current = rows.length > 0 ? rows.length - 1 : 0
-        }
-
-        onNeedleChanged: {
-            // Сбиваем фокус в начало только когда фильтр поменялся: иначе
-            // после стрелки вниз следующая буква отбрасывала бы выбор наверх.
-            current = 0
-            refresh()
-        }
-
-        function open() {
-            needle = ""
-            current = 0
-            field.text = ""
-            refresh()
-            visible = true
-            field.forceActiveFocus()
-        }
-
-        function accept() {
-            if (current < 0 || current >= rows.length)
-                return
-            const path = rows[current].path
-            visible = false
-            if (root.ctrl)
+        model: root.ctrl ? root.ctrl.filePalette : null
+        onChosen: (path, line) => {
+            if (path.length > 0 && root.ctrl)
                 root.ctrl.openPath(path)
-        }
-
-        onOpened: field.forceActiveFocus()
-
-        background: Rectangle {
-            color: Theme.surfacePopup
-            border.color: Theme.border
-            radius: Theme.popupRadius
-        }
-
-        contentItem: Column {
-            spacing: 0
-
-            TextField {
-                id: field
-                width: parent.width
-                placeholderText: qsTr("Имя файла или путь…")
-                selectByMouse: true
-                font.pixelSize: 15
-                leftPadding: 12
-                rightPadding: 12
-
-                // Контекстное меню — своё, в стиле окна.
-                ContextMenu.menu: AppTextContextMenu { editor: field }
-
-                onTextChanged: {
-                    filePalette.needle = text
-                    filePalette.refresh()
-                }
-
-                Keys.onPressed: (event) => {
-                    if (event.key === Qt.Key_Down) {
-                        filePalette.current = Math.min(filePalette.current + 1, filePalette.rows.length - 1)
-                        list.positionViewAtIndex(filePalette.current, ListView.Contain)
-                        event.accepted = true
-                    } else if (event.key === Qt.Key_Up) {
-                        filePalette.current = Math.max(filePalette.current - 1, 0)
-                        list.positionViewAtIndex(filePalette.current, ListView.Contain)
-                        event.accepted = true
-                    } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
-                        filePalette.accept()
-                        event.accepted = true
-                    }
-                }
-            }
-
-            Rectangle {
-                width: parent.width
-                height: 1
-                color: Theme.border
-            }
-
-            ListView {
-                id: list
-                width: parent.width
-                // Высота по числу строк, но с потолком: иначе палитра
-                // растягивалась бы на весь экран на широком фильтре.
-                height: Math.min(contentHeight, 380)
-                clip: true
-                model: filePalette.rows
-                currentIndex: filePalette.current
-
-                delegate: Rectangle {
-                    id: fileRow
-                    required property int index
-                    required property var modelData
-
-                    width: list.width
-                    height: 40
-                    color: fileRow.index === filePalette.current ? Theme.accentFill
-                                                                 : "transparent"
-
-                    Column {
-                        anchors.left: parent.left
-                        anchors.leftMargin: 12
-                        anchors.right: parent.right
-                        anchors.rightMargin: 12
-                        anchors.verticalCenter: parent.verticalCenter
-                        spacing: 1
-
-                        Text {
-                            text: fileRow.modelData.name
-                            color: Theme.text
-                            font.pixelSize: 14
-                            elide: Text.ElideRight
-                            width: parent.width
-                        }
-
-                        Text {
-                            // Каталог — подписью: имена совпадают по всему
-                            // проекту, различает их только путь.
-                            text: fileRow.modelData.dir
-                            color: Theme.textSecondary
-                            font.pixelSize: 11
-                            elide: Text.ElideLeft
-                            width: parent.width
-                        }
-                    }
-
-                    MouseArea {
-                        anchors.fill: parent
-                        onClicked: {
-                            filePalette.current = fileRow.index
-                            filePalette.accept()
-                        }
-                    }
-                }
-            }
-
-            Text {
-                visible: filePalette.rows.length === 0
-                width: parent.width
-                height: visible ? 48 : 0
-                text: qsTr("Ничего не найдено")
-                color: Theme.textSecondary
-                horizontalAlignment: Text.AlignHCenter
-                verticalAlignment: Text.AlignVCenter
-            }
+            if (line > 0)
+                editorPane.gotoLine(line)
         }
     }
+
+    // «Недавние файлы» (Ctrl+Shift+E): тот же попап, что у палитры файлов, но строки —
+    // из истории открытого (RecentFilesModel). Недавние помнят место каретки,
+    // поэтому файл открывается там, где его закрыли.
+    FilePalette {
+        id: recentPalette
+        namePrefix: "recentPalette"
+        model: root.ctrl ? root.ctrl.recent : null
+        onChosen: (path, line) => {
+            if (path.length > 0 && root.ctrl)
+                root.ctrl.openPath(path)
+            // line = 0 — файл ни разу не закрывали, место неизвестно.
+            if (line > 0)
+                editorPane.gotoLine(line)
+        }
+    }
+
+    // Палитра команд: тот же список, что в гамбургер-меню (CommandRegistry),
+    // но с поиском и без мыши. Выбор выполняет runMenuAction — один путь на
+    // меню и палитру, поэтому новая команда видна в обоих местах сразу.
+    CommandPalette {
+        id: commandPalette
+        registry: CommandRegistry
+        onChosen: (id) => root.runMenuAction(id)
+    }
+
+    // Ctrl+Shift+P — палитра команд, как в VS Code (Ctrl+P занят списком файлов).
+    Shortcut { sequences: ["Ctrl+Shift+P"]; onActivated: root.openCommandPalette() }
 
     Shortcut { sequences: ["Ctrl+Shift+A"]; onActivated: root.chatVisible = !root.chatVisible }
     // Поиск по переписке: Ctrl+Shift+F занят поиском по проекту, Ctrl+F —
@@ -849,6 +922,15 @@ ApplicationWindow {
     Shortcut { sequences: ["Ctrl+Shift+F"]; onActivated: root.toggleProjectSearch() }
     // Диагностика языковых серверов — отдельная нижняя панель.
     Shortcut { sequences: ["Ctrl+Shift+M"]; onActivated: root.toggleProblems() }
+    // F8 / Shift+F8 — следующая и предыдущая проблема (как в VS Code). Панель
+    // при этом не открывается: переход ведёт в файл.
+    Shortcut { sequences: ["F8"]; onActivated: root.stepProblem(1) }
+    Shortcut { sequences: ["Shift+F8"]; onActivated: root.stepProblem(-1) }
+    // Ctrl+G — переход к строке по номеру: поле открывает сам редактор.
+    Shortcut { sequences: ["Ctrl+G"]; onActivated: editorPane.openGoto() }
+    // Ctrl+Shift+O — карта файла островком (как «Перейти к символу в файле»
+    // VS Code): та же карта, что у `@символ` в палитре и у крошек.
+    Shortcut { sequences: ["Ctrl+Shift+O"]; onActivated: root.openOutline() }
     // F5 — активный файл: .py идёт через python, .js/.mjs/.cjs — через node
     // (разбирается в контроллере), Ctrl+Shift+T — тесты проекта.
     Shortcut { sequences: ["F5"]; onActivated: root.runFile() }
@@ -858,7 +940,17 @@ ApplicationWindow {
     // ruff, для прочих языков — сервер.
     Shortcut { sequences: ["Shift+Alt+F"]; onActivated: root.formatFile() }
     // Палитра файлов — быстрый переход к файлу по части имени.
-    Shortcut { sequences: ["Ctrl+P"]; onActivated: filePalette.open() }
+    Shortcut { sequences: ["Ctrl+P"]; onActivated: root.openFilePalette() }
+    // История сессии: Ctrl+Shift+T и Ctrl+PageUp/PageDown заняты терминалом,
+    // поэтому «вернуть вкладку» — Ctrl+Shift+U (как отмена закрытия), а список
+    // недавних — Ctrl+Shift+E: Ctrl+E без Shift уходит оболочке в терминале.
+    Shortcut { sequences: ["Ctrl+Shift+U"]; onActivated: root.reopenClosedTab() }
+    Shortcut { sequences: ["Ctrl+Shift+E"]; onActivated: root.openRecentFiles() }
+    // «Сравнить с диском»: дифф буфера против файла и возврат к диску.
+    Shortcut { sequences: ["Ctrl+Shift+D"]; onActivated: root.compareWithDisk() }
+    // «Показать в дереве» — как в JetBrains. Панель проекта всегда на месте (её
+    // лишь сменяет поиск), поэтому ничего не раскрываем — только путь.
+    Shortcut { sequences: ["Alt+F1"]; onActivated: root.revealActiveFile() }
     // Undo/Redo живут в QTextDocument: TextEdit ловит их только при фокусе
     // целиком, а у нас фокус уходит внутрь (автодополнение, поле поиска).
     Shortcut { sequences: ["Ctrl+Z"]; onActivated: editorPane.undo() }
@@ -995,6 +1087,9 @@ ApplicationWindow {
 
                     ProjectPanel {
                         id: projectPanel
+                        // Имя — для смоук-теста: «показать в дереве» зовётся
+                        // без мыши и клавиатуры (runReveal в main.cpp).
+                        objectName: "projectPanel"
                         anchors.fill: parent
                         controller: root.ctrl
                         visible: !root.projectSearchVisible
@@ -1054,6 +1149,9 @@ ApplicationWindow {
                             root.chatVisible = true
                             chatIsland.askAboutSelection(selection)
                         }
+                        // Shift+F12 в редакторе: запрос уже ушёл, осталось показать
+                        // панель строк.
+                        onReferencesRequested: root.showReferences()
                     }
                 }
 
@@ -1131,13 +1229,36 @@ ApplicationWindow {
 
         // Диагностика серверов — своей панелью, а не в терминале: обе могут
         // быть открыты одновременно и закрываются по отдельности.
+        // «Кто это использует» (Shift+F12): строки того же вида, что у поиска
+        // по проекту; переход — тот же openPath + gotoLine.
+        ReferencesPanel {
+            id: referencesIsland
+            visible: root.referencesVisible
+            SplitView.fillWidth: true
+            SplitView.preferredHeight: 160
+            SplitView.minimumHeight: 80
+            model: root.ctrl ? root.ctrl.referencesModel : null
+            onCloseRequested: {
+                root.referencesVisible = false
+                if (root.ctrl)
+                    root.ctrl.clearReferences()
+            }
+            onActivated: (path, line) => {
+                if (root.ctrl)
+                    root.ctrl.openPath(path)
+                editorPane.gotoLine(line)
+            }
+        }
+
         DiagnosticsPanel {
             id: problemsIsland
             visible: root.problemsVisible
             SplitView.fillWidth: true
             SplitView.preferredHeight: 160
             SplitView.minimumHeight: 80
-            model: root.ctrl ? root.ctrl.diagnostics : null
+            // Модель панели — строки показа (папка → файл → строка), а не
+            // плоский список: группировку и фильтр считает она.
+            model: root.ctrl ? root.ctrl.diagnosticGroups : null
             // Быстрые правки: панель просит, контроллер спрашивает сервер и
             // пишет правку в файл — тем же путём, что инструмент агента.
             codeActions: root.ctrl ? root.ctrl.codeActions : []
@@ -1171,6 +1292,7 @@ ApplicationWindow {
         height: 24
         controller: root.ctrl
         onSessionInfoRequested: root.openSessionInfo()
+        onReloadRequested: root.reloadFromDisk()
     }
 
     Connections {

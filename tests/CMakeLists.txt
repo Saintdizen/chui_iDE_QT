@@ -4,9 +4,33 @@
 add_executable(chui_tests
     chui_tests.cpp
     ${CMAKE_SOURCE_DIR}/src/app/ClipboardHelper.cpp
+    # Текст пути для копирования (путь / относительный / имя) — чистые строки.
+    ${CMAKE_SOURCE_DIR}/src/app/PathText.cpp
     # Уведомления о ходе агента: правила «когда звонить» проверяются тестом,
     # показ подменяется — трей и D-Bus в тесте не нужны.
     ${CMAKE_SOURCE_DIR}/src/app/Notifier.cpp
+    # Реестр команд: список для меню и палитры Ctrl+Shift+P. Поиск живёт в нём же,
+    # поэтому «пустой запрос — все команды» и порядок подсказок проверяются
+    # тестом без окна.
+    ${CMAKE_SOURCE_DIR}/src/app/CommandRegistry.cpp
+    # Палитра файлов: разбор префиксов `:`, `@`, `#`, отбор строк и
+    # подсказки — без окна и без языкового сервера (дерево и поиск настоящие).
+    ${CMAKE_SOURCE_DIR}/src/app/FilePaletteModel.cpp
+    # Карта файла: одна на островок символов (Ctrl+Shift+O), крошки под вкладками
+    # и закреплённую строку при прокрутке — отбор, цепочка крошек и границы
+    # объявлений проверяются без окна и без сервера.
+    ${CMAKE_SOURCE_DIR}/src/app/FileSymbolsModel.cpp
+    # История сессии: недавние файлы и стек закрытых вкладок с местом каретки.
+    # Проверяется без окна — как и палитры.
+    ${CMAKE_SOURCE_DIR}/src/app/RecentFilesModel.cpp
+    # Снимок сессии (hot exit): формат JSON, потолки, запись и чтение файла —
+    # CHUI_SESSION_JSON уводит запись во временный каталог.
+    ${CMAKE_SOURCE_DIR}/src/app/SessionSnapshot.cpp
+    # «Вкладка против диска»: состояния (нет файла, одно и то же, отличия) и
+    # строки диффа — сравнение и чтение диска без окна и без контроллера.
+    ${CMAKE_SOURCE_DIR}/src/app/DiskDiffModel.cpp
+    # Построчный дифф (patience) — чистая функция над двумя текстами.
+    ${CMAKE_SOURCE_DIR}/src/document/LineDiff.cpp
     # Контроллер чата целиком: ask_user (карточка вопроса, ответ, таймаут)
     # проверяется на подменённом транспорте, без сети и без QML.
     ${CMAKE_SOURCE_DIR}/src/ai/ChatController.cpp
@@ -48,6 +72,15 @@ add_executable(chui_tests
     # Настройки серверов (lsp.ini): реестр языков, чтение и запись файла.
     ${CMAKE_SOURCE_DIR}/src/lsp/LspSettings.cpp
     ${CMAKE_SOURCE_DIR}/src/lsp/DiagnosticsModel.cpp
+    # «Проблемы» деревом: заголовки папки и файла, фильтр и шаг F8 по видимым
+    # строкам — без окна и без сервера.
+    ${CMAKE_SOURCE_DIR}/src/lsp/DiagnosticsGroupsModel.cpp
+    # «Кто это использует» (Shift+F12): строки ответа references — отбор,
+    # порядок, путь от корня и текст строки без сервера и без окна.
+    ${CMAKE_SOURCE_DIR}/src/lsp/ReferencesModel.cpp
+    # «Определение в просмотре» (Alt+F12): цели ответа definition, отрывок
+    # текста и причины, по которым отрывка нет — без окна и без сервера.
+    ${CMAKE_SOURCE_DIR}/src/lsp/DefinitionPeekModel.cpp
     # Python: выбор интерпретатора (venv проекта, PATH) и разбор вывода pytest —
     # файлы и строки, без запуска процессов и окна.
     ${CMAKE_SOURCE_DIR}/src/python/PythonSettings.cpp
@@ -61,12 +94,18 @@ add_executable(chui_tests
     # Документ целиком: пауза перед разбором AST и выбор языка по расширению
     # проверяются на настоящем файле во временном каталоге.
     ${CMAKE_SOURCE_DIR}/src/document/CodeDocument.cpp
+    # Вкладки: порядок активаций для Ctrl+Tab и строка по номеру — модели
+    # довольно адресов документов, поэтому проверяется без окна.
+    ${CMAKE_SOURCE_DIR}/src/document/DocumentModel.cpp
     # Шаг отступа редактора: один на Enter в C++, сдвиг выделения в QML и ширину
     # таба при рисовании. Раньше «4» стояло четырьмя копиями, а таб в файле
     # рисовался шириной Qt по умолчанию — проверяется без окна.
     ${CMAKE_SOURCE_DIR}/src/editor/CodeEditorItem.cpp
     # editor.ini: загрузка и запись с границами — через CHUI_EDITOR_INI, без окна.
     ${CMAKE_SOURCE_DIR}/src/editor/EditorSettings.cpp
+    # Выделение → диапазон для форматирования: «какие строки уйдут серверу»
+    # проверяется без окна и без clangd.
+    ${CMAKE_SOURCE_DIR}/src/editor/FormatRange.cpp
     ${CMAKE_SOURCE_DIR}/src/ai/PromptOptions.cpp
     # Схема инструментов и правила к ней: цена в токенах замеряется тестом.
     ${CMAKE_SOURCE_DIR}/src/ai/ToolSchema.cpp
@@ -154,6 +193,8 @@ set(CHUI_TEST_QML_FILES
     # панели — Island, без него модуль в тесте не соберётся.
     ${CMAKE_SOURCE_DIR}/qml/Island.qml
     ${CMAKE_SOURCE_DIR}/qml/DiagnosticsPanel.qml
+    # Панель «Ссылки» (Shift+F12): строки той же формы, что у поиска по проекту.
+    ${CMAKE_SOURCE_DIR}/qml/ReferencesPanel.qml
     # Иконка строки проводника: правила «расширение → значок» проверяются
     # экземпляром компонента (TestFileIcons), а не снимком дерева.
     ${CMAKE_SOURCE_DIR}/qml/FileIcon.qml
@@ -169,6 +210,32 @@ set(CHUI_TEST_QML_FILES
     # второй уровень, подменю раздела. Угол подменю — общий Chevron.
     ${CMAKE_SOURCE_DIR}/qml/Chevron.qml
     ${CMAKE_SOURCE_DIR}/qml/MenuList.qml
+    # Палитра команд: строки берёт из реестра (свойство registry), поэтому
+    # в тесте ей подсовывается настоящий CommandRegistry без всего окна.
+    ${CMAKE_SOURCE_DIR}/qml/CommandPalette.qml
+    # Палитра файлов: строки — из FilePaletteModel (свойство model), так что
+    # выбор строки проверяется без контроллера приложения.
+    ${CMAKE_SOURCE_DIR}/qml/FilePalette.qml
+    # Островок карты файла (Ctrl+Shift+O): строки — из FileSymbolsModel (свойство
+    # model), как у палитры файлов.
+    ${CMAKE_SOURCE_DIR}/qml/OutlinePanel.qml
+    # Островок просмотра определения (Alt+F12): строки, отрывок и выбор цели —
+    # из DefinitionPeekModel (свойство model), как у списка символов.
+    ${CMAKE_SOURCE_DIR}/qml/PeekPanel.qml
+    # Окно «Вкладка и диск»: строки списка, подпись состояния и кнопка возврата —
+    # проверяются с настоящей DiskDiffModel, как у палитры с её моделью.
+    ${CMAKE_SOURCE_DIR}/qml/DiskDiffSheet.qml
+    # Панель проекта: раскрытие файла в дереве (TestRevealInTree) меряется по
+    # строкам настоящего TreeView и настоящей FileTreeModel — иначе видно
+    # только глазами, раскрылись ли родители.
+    ${CMAKE_SOURCE_DIR}/qml/ProjectPanel.qml
+    # Полоса вкладок: контекстное меню копирования пути (TestCopyPath) —
+    # вкладка, по которой щёлкнули, а не активная.
+    ${CMAKE_SOURCE_DIR}/qml/TabStrip.qml
+    # Статусбар: имя вкладки с пометкой изменения и вид записи (TestStatusBar).
+    # Иконки стадии хода (PhaseIcon) — его второй ряд; без них модуль не соберётся.
+    ${CMAKE_SOURCE_DIR}/qml/StatusBar.qml
+    ${CMAKE_SOURCE_DIR}/qml/PhaseIcon.qml
 )
 foreach(_chui_qml IN LISTS CHUI_TEST_QML_FILES)
     get_filename_component(_chui_qml_name ${_chui_qml} NAME)

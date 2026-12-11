@@ -27,16 +27,40 @@
 #include "ai/ToolSchema.h"
 #include "ai/WebTools.h"
 #include "app/ClipboardHelper.h"
+#include "app/CommandRegistry.h"
+// «Вкладка против диска»: строки readonly-диффа и состояния окна.
+#include "app/DiskDiffModel.h"
+#include "app/FilePaletteModel.h"
+// Карта файла: островок символов (Ctrl+Shift+O), крошки и закреплённая строка.
+#include "app/FileSymbolsModel.h"
 #include "app/Notifier.h"
+// Текст пути для буфера: «копировать путь/относительный/имя» — чистые строки.
+#include "app/PathText.h"
+#include "app/RecentFilesModel.h"
+// Снимок сессии (hot exit): формат JSON, потолки, запись и чтение файла.
+#include "app/SessionSnapshot.h"
 #include "ast/AstTokens.h"
 #include "document/CodeDocument.h"
+// Вкладки и история активаций для Ctrl+Tab.
+#include "document/DocumentModel.h"
+// Построчный дифф двух версий текста — чистая функция над строками.
+#include "document/LineDiff.h"
 #include "editor/CodeEditorItem.h"
 #include "editor/EditorSettings.h"
+// Выделение → диапазон строк для «Форматировать выделение»: целые строки без
+// окна и без сервера.
+#include "editor/FormatRange.h"
 #include "editor/CppHighlighter.h"
+#include "lsp/DiagnosticsGroupsModel.h"
 #include "lsp/DiagnosticsModel.h"
 #include "lsp/LspClient.h"
 #include "lsp/LspManager.h"
 #include "lsp/LspSettings.h"
+// «Кто это использует» (Shift+F12): строки ответа references — без сервера.
+#include "lsp/ReferencesModel.h"
+// «Определение в просмотре» (Alt+F12): цели ответа definition и отрывок
+// текста вокруг объявления — без сервера и без окна.
+#include "lsp/DefinitionPeekModel.h"
 #include "node/NodeRunner.h"
 #include "project/FileTreeModel.h"
 #include "project/GitStatus.h"
@@ -85,6 +109,8 @@
 #include <QQmlComponent>
 #include <QQmlContext>
 #include <QQmlEngine>
+#include <QKeyEvent>
+
 #include <QQuickItem>
 #include <QQuickWindow>
 #include <QSignalSpy>
@@ -617,7 +643,8 @@ private slots:
     void serverEditsClampEndOfFile();
     void serverEditsNeedFullAccess();
     void editSavesSnapshotForUndo();
-    void snapshotSupersededByNextEdit();
+    // Стек снимков: вторая правка не затирает первый откат, и шаг назад повторяется.
+    void snapshotStackStepsBack();
     void snapshotRefusesChangedFile();
     void writeSnapshotDeletesCreatedFile();
     void snapshotFailureKeepsEdit();
@@ -2400,9 +2427,10 @@ void TestFileTools::editSavesSnapshotForUndo()
     QCOMPARE(sha1.size(), 40);
 }
 
-// Хранится одна версия на файл: вторая правка перезаписывает снимок, и старая
-// карточка не возвращает чужую версию — она честно говорит «устарел».
-void TestFileTools::snapshotSupersededByNextEdit()
+// Снимки одного файла лежат стеком: вторая правка не затирает первый откат, и
+// «шаг назад» повторяется — но только сверху: версию, которую перекрыли более
+// новой работой, откат по-прежнему не затирает.
+void TestFileTools::snapshotStackStepsBack()
 {
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
@@ -2422,17 +2450,35 @@ void TestFileTools::snapshotSupersededByNextEdit()
     QVERIFY(second.ok);
     QCOMPARE(readFileText(dir.filePath(QStringLiteral("a.txt"))), QStringLiteral("three\n"));
 
-    // Старый снимок израсходован второй правкой.
+    // Стек знает оба слоя и их порядок: новый -> старый.
+    const QStringList layers = FileHistory::snapshots(dir.path(), QStringLiteral("a.txt"));
+    QCOMPARE(layers, QStringList({second.snapshotId, first.snapshotId}));
+    QCOMPARE(FileHistory::previous(dir.path(), QStringLiteral("a.txt"), second.snapshotId),
+             first.snapshotId);
+    QVERIFY(FileHistory::previous(dir.path(), QStringLiteral("a.txt"), first.snapshotId).isEmpty());
+
+    // Старую версию сразу не вернуть: в файле работа, которой в том снимке нет.
     const QString stale =
         FileHistory::restore(dir.path(), QStringLiteral("a.txt"), first.snapshotId, first.stamp);
-    QVERIFY(stale.contains(QStringLiteral("устарел")));
+    QVERIFY(stale.contains(QStringLiteral("изменён после правки")));
     QCOMPARE(readFileText(dir.filePath(QStringLiteral("a.txt"))), QStringLiteral("three\n"));
 
-    // Свежий возвращает состояние до второй правки, а не пустоту.
+    // Откат верхнего слоя возвращает состояние до второй правки, а не пустоту.
     QVERIFY(
         FileHistory::restore(dir.path(), QStringLiteral("a.txt"), second.snapshotId, second.stamp)
             .isEmpty());
     QCOMPARE(readFileText(dir.filePath(QStringLiteral("a.txt"))), QStringLiteral("two\n"));
+
+    // ...и следом идёт следующий шаг назад — до первой правки.
+    QVERIFY(FileHistory::restore(dir.path(), QStringLiteral("a.txt"), first.snapshotId, first.stamp)
+                .isEmpty());
+    QCOMPARE(readFileText(dir.filePath(QStringLiteral("a.txt"))), QStringLiteral("one\n"));
+
+    // Слои израсходованы: третий шаг возвращать нечем.
+    QVERIFY(
+        !FileHistory::restore(dir.path(), QStringLiteral("a.txt"), first.snapshotId, first.stamp)
+             .isEmpty());
+    QVERIFY(FileHistory::snapshots(dir.path(), QStringLiteral("a.txt")).isEmpty());
 }
 
 // Файл, изменённый после правки агента, откатом не затирается: в нём может быть
@@ -6053,6 +6099,14 @@ private slots:
     // шагом `diagnostics`.
     void editReportsNewDiagnostics();
     void editUndoRestoresPreviousText();
+    // Стек снимков в ленте: «вернуть как было» на карточке повторяется — две
+    // правки одного файла откатываются на шаг глубже по одному нажатию.
+    void toolUndoStepsBackTwice();
+    // Параллельные read-only вызовы шага: карточки и ответы инструментов — в
+    // порядке вызовов, а шаг всё равно один.
+    void parallelReadCallsKeepOrder();
+    // Пачка рвётся на записи: правка ждёт ответов чтения того же шага.
+    void parallelBatchStopsAtWrite();
     // Правка своего вопроса и «ещё раз»: откат ленты до строки вопроса — без
     // второй пары «вопрос-ответ» в истории (rewindToQuestion).
     void editQuestionRewindsTurn();
@@ -6065,6 +6119,8 @@ private slots:
     void resumeTurnContinuesInterruptedTurn();
     // Ревизия правок хода: список файлов, дифф против снимка и «вернуть весь ход».
     void turnWritesListAndRevert();
+    // «Вернуть весь ход», когда один файл правили дважды: обе правки откатываются.
+    void revertTurnUndoesSameFileTwice();
     // Дифф у самой карточки шага и «оставить как есть».
     void toolDiffOpensAndAccepts();
     // Поиск по переписке: строки ленты, сниппет с окном и подсветкой.
@@ -6076,6 +6132,10 @@ private slots:
     void threadsSwitchAndPersist();
     // Поиск по разговорам: заголовок и текст строк, со строкой совпадения.
     void searchThreadsByText();
+    // Треды по проектам: в шапке файла лежит корень, с которым работал агент.
+    void threadsFilteredByProject();
+    // Переименование заголовка — и открытого разговора, и закрытого — переживает перечитывание.
+    void renameThreadKeepsTitle();
     void diagnosticsReachModel();
     void diagnosticsPullsFromServer();
     void webAnswerReachesModel();
@@ -6363,8 +6423,10 @@ void TestChatController::profileSwitchesProvider()
     QCOMPARE(options.at(2).toMap().value(QStringLiteral("hint")).toString(),
              QStringLiteral("127.0.0.1:11434 · qwen3:8b"));
     for (const QVariant &item : options)
-        QVERIFY(!item.toMap().value(QStringLiteral("hint")).toString().contains(
-            QStringLiteral("deepseek-key")));
+        QVERIFY(!item.toMap()
+                     .value(QStringLiteral("hint"))
+                     .toString()
+                     .contains(QStringLiteral("deepseek-key")));
 
     // Переключение — сразу всё три значения.
     f.chat->setProfile(QStringLiteral("deepseek")); // имя без регистра
@@ -6393,9 +6455,8 @@ void TestChatController::profileSwitchesProvider()
 
     // Во время хода профиль не переключается: tool_call из ответа одного сервера
     // другому не отправить (у него свои id вызовов) — отказ словами, а не 400.
-    f.network.replies = {
-        chatReply("", {askUserCall(QStringLiteral("Какой файл править?"),
-                                   {QStringLiteral("a.cpp")})})};
+    f.network.replies = {chatReply(
+        "", {askUserCall(QStringLiteral("Какой файл править?"), {QStringLiteral("a.cpp")})})};
     f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("привет")}});
     QTRY_VERIFY(f.chat->promptPending());
     f.chat->setProfile(QStringLiteral("DeepSeek"));
@@ -6578,15 +6639,13 @@ void TestChatController::streamingCallArgumentsJoin()
 
     const auto deltaLine = [](const QJsonObject &delta) {
         const QJsonObject chunk{
-            {QStringLiteral("choices"),
-             QJsonArray{QJsonObject{{QStringLiteral("delta"), delta}}}}};
-        return QStringLiteral("data: ")
-               + QString::fromUtf8(QJsonDocument(chunk).toJson(QJsonDocument::Compact))
-               + QStringLiteral("\n\n");
+            {QStringLiteral("choices"), QJsonArray{QJsonObject{{QStringLiteral("delta"), delta}}}}};
+        return QStringLiteral("data: ") +
+               QString::fromUtf8(QJsonDocument(chunk).toJson(QJsonDocument::Compact)) +
+               QStringLiteral("\n\n");
     };
     const auto callFragment = [](const QJsonObject &function, const QString &id) {
-        QJsonObject call{{QStringLiteral("index"), 0},
-                         {QStringLiteral("function"), function}};
+        QJsonObject call{{QStringLiteral("index"), 0}, {QStringLiteral("function"), function}};
         if (!id.isEmpty()) {
             call.insert(QStringLiteral("id"), id);
             call.insert(QStringLiteral("type"), QStringLiteral("function"));
@@ -6595,13 +6654,12 @@ void TestChatController::streamingCallArgumentsJoin()
     };
     FakeReplySpec spec;
     spec.chunks = {
-        deltaLine(callFragment(QJsonObject{{QStringLiteral("name"), QStringLiteral("read_file")},
-                                           {QStringLiteral("arguments"),
-                                            QStringLiteral("{\"path\":\"a")}},
-                                QStringLiteral("call_read"))),
-        deltaLine(callFragment(QJsonObject{{QStringLiteral("arguments"),
-                                            QStringLiteral(".cpp\"}")}},
-                                QString())),
+        deltaLine(callFragment(
+            QJsonObject{{QStringLiteral("name"), QStringLiteral("read_file")},
+                        {QStringLiteral("arguments"), QStringLiteral("{\"path\":\"a")}},
+            QStringLiteral("call_read"))),
+        deltaLine(callFragment(
+            QJsonObject{{QStringLiteral("arguments"), QStringLiteral(".cpp\"}")}}, QString())),
         QStringLiteral("data: {\"choices\":[{\"delta\":{},\"finish_reason\":"
                        "\"tool_calls\"}]}\n\n")};
     f.network.replies = {spec, chatReply(QStringLiteral("прочитал"))};
@@ -6631,9 +6689,8 @@ void TestChatController::streamingCallArgumentsJoin()
     // И вызов действительно отработал: текст файла ушёл модели ответом.
     const int toolRow = lastToolRow(*f.chat);
     QVERIFY(toolRow >= 0);
-    QVERIFY(f.role(toolRow, ChatController::TextRole)
-                .toString()
-                .contains(QStringLiteral("int main")));
+    QVERIFY(
+        f.role(toolRow, ChatController::TextRole).toString().contains(QStringLiteral("int main")));
 }
 
 // 503 — не «ответа нет», а «попробуем ещё»: шаг повторяется сам, а в ленте
@@ -6695,9 +6752,8 @@ void TestChatController::truncatedAnswerOffersContinue()
               QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")},
                           {QStringLiteral("content"), QStringLiteral("начало ответа")}}},
              {QStringLiteral("finish_reason"), QStringLiteral("length")}}}},
-        {QStringLiteral("usage"),
-         QJsonObject{{QStringLiteral("prompt_tokens"), 100},
-                     {QStringLiteral("completion_tokens"), 10}}}};
+        {QStringLiteral("usage"), QJsonObject{{QStringLiteral("prompt_tokens"), 100},
+                                              {QStringLiteral("completion_tokens"), 10}}}};
     f.network.replies = {QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact)),
                          chatReply(QStringLiteral("продолжение"))};
 
@@ -6716,8 +6772,7 @@ void TestChatController::truncatedAnswerOffersContinue()
     QVERIFY(f.chat->debugDumpFeed().contains(QStringLiteral("оборван")));
     // Блоки (и текст вместе с ними) пишет пул агента: досылу нужен уже
     // готовый текст строки, иначе в истории запроса была бы пустота.
-    QTRY_COMPARE(f.role(row, ChatController::TextRole).toString(),
-                 QStringLiteral("начало ответа"));
+    QTRY_COMPARE(f.role(row, ChatController::TextRole).toString(), QStringLiteral("начало ответа"));
 
     QVERIFY(f.chat->continueAnswer(row));
     QTRY_COMPARE(f.network.requests.size(), 2);
@@ -6729,11 +6784,11 @@ void TestChatController::truncatedAnswerOffersContinue()
     for (const QJsonValue &value : messages) {
         const QJsonObject message = value.toObject();
         const QString content = message.value(QStringLiteral("content")).toString();
-        if (message.value(QStringLiteral("role")).toString() == QLatin1String("assistant")
-            && content.contains(QStringLiteral("начало ответа")))
+        if (message.value(QStringLiteral("role")).toString() == QLatin1String("assistant") &&
+            content.contains(QStringLiteral("начало ответа")))
             sawPartial = true;
-        if (message.value(QStringLiteral("role")).toString() == QLatin1String("user")
-            && content.contains(QStringLiteral("продолжи")))
+        if (message.value(QStringLiteral("role")).toString() == QLatin1String("user") &&
+            content.contains(QStringLiteral("продолжи")))
             sawContinuation = true;
     }
     QVERIFY(sawPartial);
@@ -6749,7 +6804,8 @@ void TestChatController::historyWindowCountsOnlySentMessages()
     ChatFixture f;
     f.network.replies = {chatReply(QStringLiteral("первый")), chatReply(QStringLiteral("второй"))};
 
-    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("самый первый вопрос")}});
+    f.chat->sendRequest(
+        QVariantMap{{QStringLiteral("text"), QStringLiteral("самый первый вопрос")}});
     QTRY_VERIFY(!f.chat->busy());
     // Агентский ход оставляет в ленте десятки служебных строк — ровно они и
     // съедали окно истории.
@@ -6763,8 +6819,10 @@ void TestChatController::historyWindowCountsOnlySentMessages()
     bool sawFirstQuestion = false;
     const QJsonArray messages = f.lastMessages();
     for (const QJsonValue &value : messages) {
-        if (value.toObject().value(QStringLiteral("content")).toString().contains(
-                QStringLiteral("самый первый вопрос")))
+        if (value.toObject()
+                .value(QStringLiteral("content"))
+                .toString()
+                .contains(QStringLiteral("самый первый вопрос")))
             sawFirstQuestion = true;
     }
     QVERIFY(sawFirstQuestion);
@@ -7403,6 +7461,165 @@ void TestChatController::editUndoRestoresPreviousText()
     QVERIFY(f.chat->revertToolWrite(row).isEmpty());
     QCOMPARE(readFileText(path), QStringLiteral("old\n"));
 }
+// Снимки файла лежат стеком (ai/FileHistory): две правки одного файла — две
+// карточки, и верхняя откатывает на шаг назад дважды, сначала до текста перед
+// второй правкой, а потом до того, что был до первой.
+void TestChatController::toolUndoStepsBackTwice()
+{
+    ChatFixture f;
+    const QString path = f.project.filePath(QStringLiteral("s.txt"));
+    QVERIFY(writeFile(f.project, QStringLiteral("s.txt"), QByteArrayLiteral("one\n")) == path);
+
+    f.network.replies = {
+        chatReply(QString(),
+                  {toolCall(QStringLiteral("call_one"), QStringLiteral("edit_file"),
+                            QJsonObject{{QStringLiteral("path"), QStringLiteral("s.txt")},
+                                        {QStringLiteral("find"), QStringLiteral("one")},
+                                        {QStringLiteral("replace"), QStringLiteral("two")}})}),
+        chatReply(QString(),
+                  {toolCall(QStringLiteral("call_two"), QStringLiteral("edit_file"),
+                            QJsonObject{{QStringLiteral("path"), QStringLiteral("s.txt")},
+                                        {QStringLiteral("find"), QStringLiteral("two")},
+                                        {QStringLiteral("replace"), QStringLiteral("three")}})}),
+        chatReply(QStringLiteral("готово"))};
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("поправь дважды")}});
+    QTRY_VERIFY_WITH_TIMEOUT(!f.chat->busy(), 20000);
+    QCOMPARE(readFileText(path), QStringLiteral("three\n"));
+
+    // Верхняя карточка — вторая правка.
+    const int second = lastToolRow(*f.chat);
+    QVERIFY(second >= 0);
+    QCOMPARE(f.role(second, ChatController::ToolUndoRole).toString(), QStringLiteral("s.txt"));
+
+    const QString first = f.chat->revertToolWrite(second);
+    QVERIFY2(first.contains(QStringLiteral("вернул")), qPrintable(first));
+    QCOMPARE(readFileText(path), QStringLiteral("two\n"));
+    // Снимок не израсходован до конца: под ним есть ещё шаг назад.
+    QCOMPARE(f.role(second, ChatController::ToolUndoRole).toString(), QStringLiteral("s.txt"));
+    QVERIFY(f.role(second, ChatController::ToolSummaryRole)
+                .toString()
+                .contains(QStringLiteral("ещё шаг")));
+
+    const QString deeper = f.chat->revertToolWrite(second);
+    QVERIFY2(deeper.contains(QStringLiteral("вернул")), qPrintable(deeper));
+    QCOMPARE(readFileText(path), QStringLiteral("one\n"));
+    // Ниже стек пуст: третий шаг возвращать нечем, и файл не трогается.
+    QVERIFY(f.role(second, ChatController::ToolUndoRole).toString().isEmpty());
+    QVERIFY(f.chat->revertToolWrite(second).isEmpty());
+    QCOMPARE(readFileText(path), QStringLiteral("one\n"));
+}
+
+// Пачка read-only вызовов одного шага считается одновременно, но в ленту и в
+// рабочий диалог попадает в порядке вызовов: ответы инструментов обязаны идти
+// в том же порядке, в каком объявлены tool_calls, иначе сервер отверг бы шаг.
+void TestChatController::parallelReadCallsKeepOrder()
+{
+    ChatFixture f;
+    QVERIFY(!writeFile(f.project, QStringLiteral("a.txt"), QByteArrayLiteral("алфа\n")).isEmpty());
+    QVERIFY(!writeFile(f.project, QStringLiteral("b.txt"), QByteArrayLiteral("бета\n")).isEmpty());
+
+    f.network.replies = {
+        chatReply(QString(),
+                  {toolCall(QStringLiteral("call_a"), QStringLiteral("read_file"),
+                            QJsonObject{{QStringLiteral("path"), QStringLiteral("a.txt")}}),
+                   toolCall(QStringLiteral("call_b"), QStringLiteral("read_file"),
+                            QJsonObject{{QStringLiteral("path"), QStringLiteral("b.txt")}})}),
+        chatReply(QStringLiteral("готово"))};
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("прочитай оба")}});
+    QTRY_VERIFY_WITH_TIMEOUT(!f.chat->busy(), 20000);
+
+    // Обе карточки на месте, и текст в них — про свой файл.
+    QVector<int> rows;
+    for (int row = 0; row < f.chat->rowCount(); ++row) {
+        if (f.role(row, ChatController::KindRole).toString() == QLatin1String("tool"))
+            rows.append(row);
+    }
+    QCOMPARE(rows.size(), 2);
+    QVERIFY(
+        f.role(rows.at(0), ChatController::TextRole).toString().contains(QStringLiteral("алфа")));
+    QVERIFY(
+        f.role(rows.at(1), ChatController::TextRole).toString().contains(QStringLiteral("бета")));
+
+    // Модели ответы ушли в том же порядке, в каком объявлены вызовы.
+    const QJsonArray sent = f.lastMessages();
+    QStringList ids;
+    for (const QJsonValue &value : sent) {
+        const QJsonObject message = value.toObject();
+        if (message.value(QStringLiteral("role")).toString() == QLatin1String("tool"))
+            ids.append(message.value(QStringLiteral("tool_call_id")).toString());
+    }
+    QCOMPARE(ids, QStringList({QStringLiteral("call_a"), QStringLiteral("call_b")}));
+    // Шаг всё равно один: ход кончился ответом модели, а не вторым запросом на
+    // каждый вызов (два запроса — вызовы и финальный ответ).
+    QCOMPARE(f.network.requests.size(), 2);
+}
+
+// Пачка берёт только чтение: правка того же шага ждёт ответов чтения, а не
+// идёт с ними вместе — иначе модель получила бы вывод до того, как файл
+// прочитан, а порядок ответов перестал бы быть порядком вызовов.
+void TestChatController::parallelBatchStopsAtWrite()
+{
+    ChatFixture f;
+    const QString path = f.project.filePath(QStringLiteral("c.txt"));
+    QVERIFY(writeFile(f.project, QStringLiteral("c.txt"), QByteArrayLiteral("old\n")) == path);
+
+    f.network.replies = {
+        chatReply(QString(),
+                  {toolCall(QStringLiteral("call_r"), QStringLiteral("read_file"),
+                            QJsonObject{{QStringLiteral("path"), QStringLiteral("c.txt")}}),
+                   toolCall(QStringLiteral("call_w"), QStringLiteral("edit_file"),
+                            QJsonObject{{QStringLiteral("path"), QStringLiteral("c.txt")},
+                                        {QStringLiteral("find"), QStringLiteral("old")},
+                                        {QStringLiteral("replace"), QStringLiteral("new")}})}),
+        chatReply(QStringLiteral("готово"))};
+    f.chat->sendRequest(
+        QVariantMap{{QStringLiteral("text"), QStringLiteral("прочитай и поправь")}});
+    QTRY_VERIFY_WITH_TIMEOUT(!f.chat->busy(), 20000);
+    QCOMPARE(readFileText(path), QStringLiteral("new\n"));
+
+    const QJsonArray sent = f.lastMessages();
+    QStringList ids;
+    for (const QJsonValue &value : sent) {
+        const QJsonObject message = value.toObject();
+        if (message.value(QStringLiteral("role")).toString() == QLatin1String("tool"))
+            ids.append(message.value(QStringLiteral("tool_call_id")).toString());
+    }
+    QCOMPARE(ids, QStringList({QStringLiteral("call_r"), QStringLiteral("call_w")}));
+}
+
+// «Вернуть весь ход», когда один и тот же файл правили дважды: слои стека
+// снимаются в обратном порядке, поэтому возвращаются обе правки, а не только
+// последняя.
+void TestChatController::revertTurnUndoesSameFileTwice()
+{
+    ChatFixture f;
+    const QString path = f.project.filePath(QStringLiteral("t.txt"));
+    QVERIFY(writeFile(f.project, QStringLiteral("t.txt"), QByteArrayLiteral("old\n")) == path);
+
+    f.network.replies = {
+        chatReply(QString(),
+                  {toolCall(QStringLiteral("call_a"), QStringLiteral("edit_file"),
+                            QJsonObject{{QStringLiteral("path"), QStringLiteral("t.txt")},
+                                        {QStringLiteral("find"), QStringLiteral("old")},
+                                        {QStringLiteral("replace"), QStringLiteral("mid")}})}),
+        chatReply(QString(),
+                  {toolCall(QStringLiteral("call_b"), QStringLiteral("edit_file"),
+                            QJsonObject{{QStringLiteral("path"), QStringLiteral("t.txt")},
+                                        {QStringLiteral("find"), QStringLiteral("mid")},
+                                        {QStringLiteral("replace"), QStringLiteral("new")}})}),
+        chatReply(QStringLiteral("готово"))};
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("две правки")}});
+    QTRY_VERIFY_WITH_TIMEOUT(!f.chat->busy(), 20000);
+    QCOMPARE(readFileText(path), QStringLiteral("new\n"));
+    // Обе правки видны панели «Правки хода» — по строке на карточку.
+    QCOMPARE(f.chat->turnWrites().size(), 2);
+
+    const QString text = f.chat->revertTurnWrites();
+    QVERIFY2(text.contains(QStringLiteral("вернул файлов: 2")), qPrintable(text));
+    QCOMPARE(readFileText(path), QStringLiteral("old\n"));
+    QVERIFY(f.chat->turnWrites().isEmpty());
+}
+
 // Правка своего вопроса: лента откатывается до строки вопроса, текст в ней
 // заменяется, и ход начинается заново — второй пары «вопрос-ответ» в истории
 // не появляется, а модели уходит именно исправленный вопрос.
@@ -7489,8 +7706,7 @@ void TestChatController::attachmentsSurviveRestart()
     const auto imageParts = [](const QJsonArray &messages) {
         int count = 0;
         for (const QJsonValue &value : messages) {
-            const QJsonArray parts =
-                value.toObject().value(QStringLiteral("content")).toArray();
+            const QJsonArray parts = value.toObject().value(QStringLiteral("content")).toArray();
             for (const QJsonValue &part : parts) {
                 if (part.toObject().value(QStringLiteral("type")).toString() ==
                     QLatin1String("image_url"))
@@ -7500,10 +7716,9 @@ void TestChatController::attachmentsSurviveRestart()
         return count;
     };
 
-    f.network.replies = {chatReply(QStringLiteral("первый ответ")),
-                         chatReply(QStringLiteral("второй ответ")),
-                         chatReply(QStringLiteral("третий ответ")),
-                         chatReply(QStringLiteral("четвёртый ответ"))};
+    f.network.replies = {
+        chatReply(QStringLiteral("первый ответ")), chatReply(QStringLiteral("второй ответ")),
+        chatReply(QStringLiteral("третий ответ")), chatReply(QStringLiteral("четвёртый ответ"))};
     const QVariantMap attachment{{QStringLiteral("name"), QStringLiteral("shot.png")},
                                  {QStringLiteral("path"), imagePath},
                                  {QStringLiteral("type"), QStringLiteral("image")},
@@ -7511,13 +7726,13 @@ void TestChatController::attachmentsSurviveRestart()
                                  {QStringLiteral("height"), 64},
                                  {QStringLiteral("tokens"), 1200}};
     f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("что на картинке")},
-                                    {QStringLiteral("attachments"),
-                                     QVariantList{attachment}}});
+                                    {QStringLiteral("attachments"), QVariantList{attachment}}});
     QTRY_VERIFY(!f.chat->busy());
     QCOMPARE(imageParts(f.lastMessages()), 1);
 
     // Второй вопрос без вложений: строка первого вопроса перестала быть последней.
-    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("а теперь без картинки")}});
+    f.chat->sendRequest(
+        QVariantMap{{QStringLiteral("text"), QStringLiteral("а теперь без картинки")}});
     QTRY_VERIFY(!f.chat->busy());
     QCOMPARE(imageParts(f.lastMessages()), 0);
 
@@ -7554,8 +7769,8 @@ void TestChatController::attachmentsSurviveRestart()
     const QVariantMap chip = chips.first().toMap();
     QCOMPARE(chip.value(QStringLiteral("name")).toString(), QStringLiteral("shot.png"));
     QVERIFY(chip.value(QStringLiteral("image")).toBool());
-    QVERIFY(chip.value(QStringLiteral("previewUrl")).toString().startsWith(
-        QStringLiteral("file://")));
+    QVERIFY(
+        chip.value(QStringLiteral("previewUrl")).toString().startsWith(QStringLiteral("file://")));
     QVERIFY(f.chat->retryQuestion(0));
     QTRY_VERIFY(!f.chat->busy());
     QCOMPARE(imageParts(f.lastMessages()), 1);
@@ -7581,20 +7796,19 @@ void TestChatController::resumeTurnContinuesInterruptedTurn()
     QString threadId;
     {
         ChatFixture f;
-        QVERIFY(!writeFile(f.project, QStringLiteral("a.txt"), QByteArrayLiteral("hello\n"))
-                     .isEmpty());
+        QVERIFY(
+            !writeFile(f.project, QStringLiteral("a.txt"), QByteArrayLiteral("hello\n")).isEmpty());
         // Первый шаг — вызов инструмента, второй запрос висит: так выглядит
         // оборванный ход (аналог падения — процесса-владельца больше нет).
         FakeReplySpec hang;
         hang.hang = true;
-        f.network.replies = {chatReply(QString(),
-                                       {toolCall(QStringLiteral("call_read"),
-                                                 QStringLiteral("read_file"),
-                                                 QJsonObject{{QStringLiteral("path"),
-                                                              QStringLiteral("a.txt")}})}),
-                             hang};
-        f.chat->sendRequest(QVariantMap{{QStringLiteral("text"),
-                                         QStringLiteral("прочитай a.txt")}});
+        f.network.replies = {
+            chatReply(QString(),
+                      {toolCall(QStringLiteral("call_read"), QStringLiteral("read_file"),
+                                QJsonObject{{QStringLiteral("path"), QStringLiteral("a.txt")}})}),
+            hang};
+        f.chat->sendRequest(
+            QVariantMap{{QStringLiteral("text"), QStringLiteral("прочитай a.txt")}});
         // Второй запрос ушёл — первый шаг закрыт целиком (вызов и ответ на него).
         QTRY_COMPARE(f.network.requests.size(), 2);
         QVERIFY(lastToolRow(*f.chat) > 0);
@@ -7620,8 +7834,7 @@ void TestChatController::resumeTurnContinuesInterruptedTurn()
     // Модели ушёл тот же рабочий диалог: её вызов и ответ инструмента — без
     // второго вопроса и без повторного чтения файла.
     const QJsonArray sent = g.lastMessages();
-    const QJsonObject tool = findMessage(sent, QStringLiteral("tool"),
-                                         QStringLiteral("call_read"));
+    const QJsonObject tool = findMessage(sent, QStringLiteral("tool"), QStringLiteral("call_read"));
     QVERIFY(!tool.isEmpty());
     QVERIFY(tool.value(QStringLiteral("content")).toString().contains(QStringLiteral("hello")));
     bool callBack = false;
@@ -7751,7 +7964,8 @@ void TestChatController::toolDiffOpensAndAccepts()
     QVERIFY2(f.chat->acceptToolWrite(row).contains(QStringLiteral("оставил")), "нет итога");
     QCOMPARE(f.role(row, ChatController::ToolUndoRole).toString(), QString());
     QCOMPARE(f.role(row, ChatController::ToolDiffRole).toString(), QString());
-    QVERIFY(f.role(row, ChatController::ToolSummaryRole).toString()
+    QVERIFY(f.role(row, ChatController::ToolSummaryRole)
+                .toString()
                 .contains(QStringLiteral("оставлено")));
     QCOMPARE(readFileText(path), QStringLiteral("new\n"));
     QVERIFY(f.chat->turnWrites().isEmpty());
@@ -7789,8 +8003,8 @@ void TestChatController::searchFindsMessagesInFeed()
     // Отступы срезаны, совпадение — внутри строки, а не в её начале.
     QCOMPARE(first.value(QStringLiteral("snippet")).toString(),
              QStringLiteral("int Broken(void) { return 1; }"));
-    QVERIFY(first.value(QStringLiteral("html")).toString()
-                .contains(QStringLiteral("<b>Broken</b>")));
+    QVERIFY(
+        first.value(QStringLiteral("html")).toString().contains(QStringLiteral("<b>Broken</b>")));
 
     // «<» в тексте экранируется: подсветка не должна превращаться в разметку
     // из чужого ответа.
@@ -7802,9 +8016,9 @@ void TestChatController::searchFindsMessagesInFeed()
 
     // Длинная строка обрезается окном вокруг совпадения: в минифицированном
     // коде начало строки совпадения не показывает.
-    f.chat->debugAppend(QStringLiteral("tool"),
-                        QString(200, QLatin1Char('a')) + QStringLiteral("Needle")
-                            + QString(200, QLatin1Char('b')));
+    f.chat->debugAppend(QStringLiteral("tool"), QString(200, QLatin1Char('a')) +
+                                                    QStringLiteral("Needle") +
+                                                    QString(200, QLatin1Char('b')));
     const QVariantList longHits = f.chat->searchMessages(QStringLiteral("needle"));
     QCOMPARE(longHits.size(), 1);
     const QString snippet = longHits.first().toMap().value(QStringLiteral("snippet")).toString();
@@ -7947,8 +8161,8 @@ void TestChatController::searchThreadsByText()
     const QVariantMap textHit = byText.first().toMap();
     QCOMPARE(textHit.value(QStringLiteral("id")).toString(), firstId);
     QCOMPARE(textHit.value(QStringLiteral("row")).toInt(), 1);
-    QVERIFY(textHit.value(QStringLiteral("snippet")).toString()
-                .contains(QStringLiteral("полимер")));
+    QVERIFY(
+        textHit.value(QStringLiteral("snippet")).toString().contains(QStringLiteral("полимер")));
 
     // Совпадение в тексте первого вопроса второго разговора — тоже строка 0.
     const QVariantList byPrompt = f.chat->searchThreads(QStringLiteral("второй"));
@@ -7960,9 +8174,9 @@ void TestChatController::searchThreadsByText()
     // от первого вопроса, а строка уже другая. Тогда разговор находится по
     // заголовку, и строки для перехода нет (−1) — открывается начало.
     QVERIFY(f.chat->openThread(firstId));
-    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"),
-                                     QStringLiteral("совсем другой вопрос")},
-                                    {QStringLiteral("rewindRow"), 0}});
+    f.chat->sendRequest(
+        QVariantMap{{QStringLiteral("text"), QStringLiteral("совсем другой вопрос")},
+                    {QStringLiteral("rewindRow"), 0}});
     QTRY_VERIFY(!f.chat->busy());
     QTRY_VERIFY(!f.role(1, ChatController::TextRole).toString().isEmpty());
     QVERIFY(f.chat->saveThread());
@@ -7971,8 +8185,181 @@ void TestChatController::searchThreadsByText()
     const QVariantMap titleHit = byTitle.first().toMap();
     QCOMPARE(titleHit.value(QStringLiteral("id")).toString(), firstId);
     QCOMPARE(titleHit.value(QStringLiteral("row")).toInt(), -1);
-    QVERIFY(titleHit.value(QStringLiteral("snippet")).toString()
-                .contains(QStringLiteral("заголовке")));
+    QVERIFY(
+        titleHit.value(QStringLiteral("snippet")).toString().contains(QStringLiteral("заголовке")));
+
+    if (savedDir.isEmpty())
+        qunsetenv("CHUI_HISTORY_DIR");
+    else
+        qputenv("CHUI_HISTORY_DIR", savedDir);
+}
+
+// Проект разговора — часть шапки файла (meta.project): по нему список
+// показывает свои разговоры и прячет чужие. Файл без поля (разговор записан
+// до обновления) виден всегда: иначе после обновления список был бы пустым.
+void TestChatController::threadsFilteredByProject()
+{
+    QTemporaryDir history;
+    QVERIFY(history.isValid());
+    const QByteArray savedDir = qgetenv("CHUI_HISTORY_DIR");
+    qputenv("CHUI_HISTORY_DIR", QFile::encodeName(history.path()));
+
+    ChatFixture f;
+    f.network.replies = {chatReply(QStringLiteral("ответ один")),
+                         chatReply(QStringLiteral("ответ два")),
+                         chatReply(QStringLiteral("ответ три"))};
+
+    // Первый разговор — в проекте фикстуры.
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("в своём проекте")}});
+    QTRY_VERIFY(!f.chat->busy());
+    QVERIFY(f.chat->saveThread());
+    const QString ownId = f.chat->threadId();
+    QCOMPARE(f.chat->threadProject(), QDir(f.project.path()).absolutePath());
+
+    // Второй — в другом проекте: корень подменяется, как при открытии папки.
+    QTemporaryDir other;
+    QVERIFY(other.isValid());
+    f.chat->newThread();
+    f.chat->setProjectRoot(other.path());
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("в другом проекте")}});
+    QTRY_VERIFY(!f.chat->busy());
+    QVERIFY(f.chat->saveThread());
+    const QString otherId = f.chat->threadId();
+    QCOMPARE(f.chat->threadProject(), QDir(other.path()).absolutePath());
+
+    // Файл без поля project — как у разговоров, записанных до обновления.
+    const QString legacyId = QStringLiteral("legacy-thread");
+    QVERIFY(ChatThreads::write(
+        legacyId,
+        QJsonObject{{QStringLiteral("meta"),
+                     QJsonObject{{QStringLiteral("title"), QStringLiteral("старый")},
+                                 {QStringLiteral("updated"),
+                                  QDateTime::currentDateTimeUtc().toString(Qt::ISODate)}}},
+                    {QStringLiteral("messages"), QJsonArray{}}},
+        nullptr));
+
+    // Свой проект — открытый: разговор из другого проекта спрятан, а файл без
+    // поля остался (его проект неизвестен — прятать его не за что).
+    const QVariantList current = f.chat->threads();
+    QCOMPARE(current.size(), 2);
+    bool otherSeen = false;
+    bool legacySeen = false;
+    for (const QVariant &value : current) {
+        const QVariantMap row = value.toMap();
+        const QString id = row.value(QStringLiteral("id")).toString();
+        if (id == otherId) {
+            otherSeen = true;
+            QCOMPARE(row.value(QStringLiteral("project")).toString(),
+                     QFileInfo(other.path()).fileName());
+            QVERIFY(!row.value(QStringLiteral("foreign")).toBool());
+        } else if (id == legacyId) {
+            legacySeen = true;
+            QCOMPARE(row.value(QStringLiteral("project")).toString(), QString());
+            QVERIFY(!row.value(QStringLiteral("foreign")).toBool());
+        }
+    }
+    QVERIFY(otherSeen);
+    QVERIFY(legacySeen);
+
+    // «Все проекты»: прежний разговор возвращается в список — уже как чужой.
+    const QVariantList all = f.chat->threads(true);
+    QCOMPARE(all.size(), 3);
+    for (const QVariant &value : all) {
+        const QVariantMap row = value.toMap();
+        if (row.value(QStringLiteral("id")).toString() != ownId)
+            continue;
+        QVERIFY(row.value(QStringLiteral("foreign")).toBool());
+        QCOMPARE(row.value(QStringLiteral("project")).toString(),
+                 QFileInfo(f.project.path()).fileName());
+    }
+
+    // Поиск идёт тем же отбором: чужой разговор не находится, пока не
+    // включены все проекты.
+    QCOMPARE(f.chat->searchThreads(QStringLiteral("в своём проекте")).size(), 0);
+    QCOMPARE(f.chat->searchThreads(QStringLiteral("в своём проекте"), true).size(), 1);
+
+    // Продолжение в другом проекте переписывает шапку: разговор переезжает в
+    // текущий проект, а не остаётся в старом списке.
+    QVERIFY(f.chat->openThread(ownId));
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("продолжим")}});
+    QTRY_VERIFY(!f.chat->busy());
+    QVERIFY(f.chat->saveThread());
+    QCOMPARE(f.chat->threadProject(), QDir(other.path()).absolutePath());
+    QCOMPARE(f.chat->threads().size(), 3);
+
+    if (savedDir.isEmpty())
+        qunsetenv("CHUI_HISTORY_DIR");
+    else
+        qputenv("CHUI_HISTORY_DIR", savedDir);
+}
+
+// Заголовок — не приговор первого вопроса: имя правится (renameThread) и у
+// открытого разговора, и у закрытого, переживает перечитывание файла, а
+// пустое имя — отказ.
+void TestChatController::renameThreadKeepsTitle()
+{
+    QTemporaryDir history;
+    QVERIFY(history.isValid());
+    const QByteArray savedDir = qgetenv("CHUI_HISTORY_DIR");
+    qputenv("CHUI_HISTORY_DIR", QFile::encodeName(history.path()));
+
+    ChatFixture f;
+    f.network.replies = {chatReply(QStringLiteral("ответ один")),
+                         chatReply(QStringLiteral("ответ два"))};
+
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("первый вопрос")}});
+    QTRY_VERIFY(!f.chat->busy());
+    QVERIFY(f.chat->saveThread());
+    const QString firstId = f.chat->threadId();
+    QCOMPARE(f.chat->threadTitle(), QStringLiteral("первый вопрос"));
+
+    // Открытый разговор: имя меняется сразу, лишние пробелы снимаются, а файл
+    // пишется тем же путём, что и отложенная запись.
+    QVERIFY(f.chat->renameThread(firstId, QStringLiteral("  про панель  ")));
+    QCOMPARE(f.chat->threadTitle(), QStringLiteral("про панель"));
+    QCOMPARE(f.chat->threads().first().toMap().value(QStringLiteral("title")).toString(),
+             QStringLiteral("про панель"));
+
+    // Пустое имя и неизвестный id — отказ: заголовок остаётся прежним.
+    QVERIFY(!f.chat->renameThread(firstId, QStringLiteral("   ")));
+    QCOMPARE(f.chat->threadTitle(), QStringLiteral("про панель"));
+    QVERIFY(!f.chat->renameThread(QStringLiteral("нет-такого"), QStringLiteral("имя")));
+
+    // Перечитывание с диска: имя берётся из шапки, а не из первого вопроса.
+    f.chat->newThread();
+    QVERIFY(f.chat->openThread(firstId));
+    QCOMPARE(f.chat->threadTitle(), QStringLiteral("про панель"));
+
+    // Закрытый разговор: имя пишется мимо памяти — только в файл. Второй
+    // разговор заводится с нуля: вопрос в открытом остался бы его же строкой,
+    // а нужен именно отдельный файл.
+    f.chat->newThread();
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("второй вопрос")}});
+    QTRY_VERIFY(!f.chat->busy());
+    QVERIFY(f.chat->saveThread());
+    const QString secondId = f.chat->threadId();
+    QVERIFY(secondId != firstId);
+    QVERIFY(f.chat->openThread(firstId));
+    QVERIFY(f.chat->renameThread(secondId, QStringLiteral("второй, названный")));
+    bool renamed = false;
+    for (const QVariant &value : f.chat->threads()) {
+        const QVariantMap row = value.toMap();
+        if (row.value(QStringLiteral("id")).toString() != secondId)
+            continue;
+        renamed = true;
+        QCOMPARE(row.value(QStringLiteral("title")).toString(),
+                 QStringLiteral("второй, названный"));
+    }
+    QVERIFY(renamed);
+    // Лента переименованного разговора цела: правка идёт в шапку, а не в тело.
+    QVERIFY(f.chat->openThread(secondId));
+    QCOMPARE(f.chat->threadTitle(), QStringLiteral("второй, названный"));
+    QCOMPARE(f.role(0, ChatController::TextRole).toString(), QStringLiteral("второй вопрос"));
+
+    // Потолок заголовка тот же, что у первого вопроса: список — одна строка.
+    QVERIFY(f.chat->renameThread(secondId, QString(80, QChar(0x044F))));
+    QCOMPARE(f.chat->threadTitle().size(), 48);
+    QVERIFY(f.chat->threadTitle().endsWith(QChar(0x2026)));
 
     if (savedDir.isEmpty())
         qunsetenv("CHUI_HISTORY_DIR");
@@ -8819,11 +9206,10 @@ void TestChatController::confirmModeAsksBeforeWrite()
     QCOMPARE(f.network.requests.size(), 1);
 
     QStringList schemaNames;
-    for (const QJsonValue &value :
-         QJsonDocument::fromJson(f.network.requests.first())
-             .object()
-             .value(QStringLiteral("tools"))
-             .toArray())
+    for (const QJsonValue &value : QJsonDocument::fromJson(f.network.requests.first())
+                                       .object()
+                                       .value(QStringLiteral("tools"))
+                                       .toArray())
         schemaNames.append(value.toObject()
                                .value(QStringLiteral("function"))
                                .toObject()
@@ -8849,7 +9235,8 @@ void TestChatController::confirmModeAsksBeforeWrite()
     QCOMPARE(readFileText(path), QStringLiteral("привет\n"));
     const int toolRow = lastToolRow(*f.chat);
     QVERIFY(toolRow >= 0);
-    QCOMPARE(f.role(toolRow, ChatController::ToolNameRole).toString(), QStringLiteral("write_file"));
+    QCOMPARE(f.role(toolRow, ChatController::ToolNameRole).toString(),
+             QStringLiteral("write_file"));
     QCOMPARE(f.role(toolRow, ChatController::ToolOkRole).toBool(), true);
     // Карточка закрыта ответом, а шаг продолжился: модель получила вывод вызова.
     QCOMPARE(f.role(f.promptRow(), ChatController::PromptAnsweredRole).toBool(), true);
@@ -8947,10 +9334,9 @@ void TestChatController::confirmModeTimeoutDeniesCall()
     QVERIFY(!QFile::exists(path));
     const int toolRow = lastToolRow(*f.chat);
     QVERIFY(toolRow >= 0);
-    QVERIFY2(f.role(toolRow, ChatController::TextRole)
-                 .toString()
-                 .contains(QStringLiteral("отклонён")),
-             qPrintable(f.role(toolRow, ChatController::TextRole).toString()));
+    QVERIFY2(
+        f.role(toolRow, ChatController::TextRole).toString().contains(QStringLiteral("отклонён")),
+        qPrintable(f.role(toolRow, ChatController::TextRole).toString()));
 }
 
 // Таймаут закрывает вызов, а не шаг: ответа нет вовсе, а ход доходит до ответа
@@ -9642,7 +10028,13 @@ void TestChatController::liveEditThenDiagnosticsAndTests()
     chat.sendRequest(QVariantMap{
         {QStringLiteral("text"),
          QStringLiteral("В файле build/live-rule-edit.cpp функция liveRuleValue возвращает "
-                        "1 — пусть возвращает 2. Больше в проекте ничего не меняй.")}});
+                        "1 — пусть возвращает 2. Больше в проекте ничего не меняй. "
+                        // Правило «после правки .cpp — diagnostics, потом
+                        // test_command» уже в system (ToolSchema::rules), но
+                        // живая модель один раз закончила ход чтением файла
+                        // обратно (2026-12-10) — а проверка тут про конвейер
+                        // «правка → диагностика → тесты», а не про её память.
+                        "После правки вызови diagnostics и test_command.")}});
     QTRY_VERIFY_WITH_TIMEOUT(chat.busy(), 15000);
 
     // Ход живой: чтение файла, правка, диагностика и тесты. Дедлайн щедрый,
@@ -9667,6 +10059,19 @@ void TestChatController::liveEditThenDiagnosticsAndTests()
     }
     const QString trace = tools.join(QStringLiteral(" → "));
     qInfo().noquote() << "живой ход:" << trace;
+
+    // Калибровка оценки токенов: за этот же ход контроллер копит est≈ и живой
+    // prompt (лог CALIB), а cum — их отношение. Замер 2026-12-10 — два живых
+    // хода, десять шагов: cum 98%, разброс пар 94..110%; по десяти файлам
+    // проекта (80 тыс. символов) оценка текста разошлась с живой на +1%.
+    // Поэтому веса ChatUsage::estimateTokens по этим числам не правились:
+    // правка внутри шума сделала бы бюджет хуже, а не лучше. Порог держит
+    // попадание оценки в живой счёт, а не подгонку: до сверки обвязки
+    // (ContextBudget::kRequestOverhead) отношение было 70–80%.
+    const int calib = chat.calibrationPercent();
+    qInfo().noquote() << "калибровка оценки:" << calib << "%";
+    QVERIFY2(calib >= 85 && calib <= 120,
+             qPrintable(QStringLiteral("оценка токенов разошлась с живым prompt: %1%").arg(calib)));
 
     int written = tools.indexOf(QStringLiteral("edit_file"));
     const int wrote = tools.indexOf(QStringLiteral("write_file"));
@@ -14358,13 +14763,13 @@ void TestLsp::liveCssCodeAction()
             {QStringLiteral("range"),
              QVariantMap{
                  {QStringLiteral("start"),
-                  QVariantMap{{QStringLiteral("line"), item.value(QStringLiteral("line"))},
-                              {QStringLiteral("character"),
-                               item.value(QStringLiteral("character"))}}},
+                  QVariantMap{
+                      {QStringLiteral("line"), item.value(QStringLiteral("line"))},
+                      {QStringLiteral("character"), item.value(QStringLiteral("character"))}}},
                  {QStringLiteral("end"),
-                  QVariantMap{{QStringLiteral("line"), item.value(QStringLiteral("endLine"))},
-                              {QStringLiteral("character"),
-                               item.value(QStringLiteral("endCharacter"))}}}}},
+                  QVariantMap{
+                      {QStringLiteral("line"), item.value(QStringLiteral("endLine"))},
+                      {QStringLiteral("character"), item.value(QStringLiteral("endCharacter"))}}}}},
             {QStringLiteral("severity"), item.value(QStringLiteral("severity"))},
             {QStringLiteral("message"), item.value(QStringLiteral("message"))},
             {QStringLiteral("code"), item.value(QStringLiteral("code"))},
@@ -14385,7 +14790,7 @@ void TestLsp::liveCssCodeAction()
                     .arg(action.value(QStringLiteral("title")).toString(),
                          action.value(QStringLiteral("kind")).toString(),
                          action.value(QStringLiteral("hasEdit")).toBool() ? QStringLiteral("да")
-                                                                         : QStringLiteral("нет"),
+                                                                          : QStringLiteral("нет"),
                          action.value(QStringLiteral("command")).toString());
     }
     qInfo("[INFO] LSP live=css codeActions=%d: %s", int(actions.size()),
@@ -14531,7 +14936,7 @@ void TestLsp::liveJsonIncrementalChanges()
     const int counted = source.indexOf(QLatin1Char('1'));
     QVERIFY(counted > 0);
     client.changeDocument(path, QVector<LspClient::TextChange>{
-                                     LspClient::TextChange{counted, 1, QStringLiteral("1,")}});
+                                    LspClient::TextChange{counted, 1, QStringLiteral("1,")}});
     int before = pullSpy.count();
     client.requestDiagnostics(path);
     QTRY_VERIFY_WITH_TIMEOUT(pullSpy.count() > before, 60000);
@@ -14547,8 +14952,8 @@ void TestLsp::liveJsonIncrementalChanges()
     QCOMPARE(broken.first().toMap().value(QStringLiteral("line")).toInt(), 1);
 
     // Обратная дельта убирает запятую — сервер обязан увидеть и это.
-    client.changeDocument(path, QVector<LspClient::TextChange>{
-                                     LspClient::TextChange{counted + 1, 1, QString()}});
+    client.changeDocument(
+        path, QVector<LspClient::TextChange>{LspClient::TextChange{counted + 1, 1, QString()}});
     before = pullSpy.count();
     client.requestDiagnostics(path);
     QTRY_VERIFY_WITH_TIMEOUT(pullSpy.count() > before, 60000);
@@ -15438,6 +15843,14 @@ private slots:
     void keepsRangeForEditor();
     void codeActionContextIsLspShaped();
     void panelAsksForFixesByRow();
+    // Дерево панели: папка → файл → строка, счётчики по ветке и фильтр.
+    void groupsByFolderAndFile();
+    void filterNarrowsRows();
+    void copiesRowText();
+    // F8/Shift+F8: курсор по видимым проблемам и переход по кругу.
+    void stepsOverVisibleProblems();
+    void panelFollowsCurrentProblem();
+    void panelGroupsFilterAndCopy();
 };
 
 void TestDiagnostics::groupsByFileAndCounts()
@@ -15549,6 +15962,355 @@ void TestDiagnostics::codeActionContextIsLspShaped()
     QVERIFY(model.codeActionContext(QStringLiteral("/tmp/chui-actions/c.cpp"), 4).isEmpty());
 }
 
+// Дерево панели: те же проблемы, что у плоской модели, но разложенные по
+// папкам и файлам. Заголовки считают суммы по ветке сами — панель пишет их
+// рядом с именем, не читая весь список.
+void TestDiagnostics::groupsByFolderAndFile()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(QDir(dir.path()).mkpath(QStringLiteral("src/app")));
+    const QString appFile =
+        QFileInfo(dir.filePath(QStringLiteral("src/app/a.cpp"))).absoluteFilePath();
+    const QString srcFile = QFileInfo(dir.filePath(QStringLiteral("src/b.cpp"))).absoluteFilePath();
+    const QString rootFile = QFileInfo(dir.filePath(QStringLiteral("top.py"))).absoluteFilePath();
+
+    DiagnosticsModel model;
+    model.setRootPath(dir.path());
+
+    auto item = [](int line, int severity, const QString &message, const QString &source) {
+        return QVariantMap{{QStringLiteral("line"), line},
+                           {QStringLiteral("character"), 0},
+                           {QStringLiteral("severity"), severity},
+                           {QStringLiteral("message"), message},
+                           {QStringLiteral("source"), source}};
+    };
+    model.setFileDiagnostics(
+        appFile, {item(2, 1, QStringLiteral("нет ;"), QStringLiteral("clangd")),
+                  item(6, 2, QStringLiteral("не используется"), QStringLiteral("clangd"))});
+    model.setFileDiagnostics(srcFile,
+                             {item(0, 1, QStringLiteral("плохо"), QStringLiteral("clangd"))});
+    model.setFileDiagnostics(rootFile, {item(1, 3, QStringLiteral("мелочь"), QString())});
+    // Плоский список идёт по пути и строке: a.cpp:2, a.cpp:6, b.cpp:0, top.py:1.
+    QCOMPARE(model.count(), 4);
+
+    DiagnosticsGroupsModel groups(&model);
+    // Строки: папка «.» (файл в корне) со своим файлом и проблемой, затем
+    // «src» с b.cpp и «src/app» с a.cpp. Заголовки — два уровня на ветку, а
+    // группировка по ближней папке файла: вложенность видно строками.
+    QCOMPARE(groups.count(), 10);
+    QCOMPARE(groups.data(groups.index(0), DiagnosticsGroupsModel::KindRole).toInt(),
+             int(DiagnosticsGroupsModel::FolderKind));
+    QCOMPARE(groups.data(groups.index(0), DiagnosticsGroupsModel::LabelRole).toString(),
+             QStringLiteral("."));
+    QCOMPARE(groups.data(groups.index(0), DiagnosticsGroupsModel::DepthRole).toInt(), 0);
+    // Счётчики ветки: «мелочь» — замечание, а не ошибка и не предупреждение.
+    QCOMPARE(groups.data(groups.index(0), DiagnosticsGroupsModel::ProblemsRole).toInt(), 1);
+    QCOMPARE(groups.data(groups.index(0), DiagnosticsGroupsModel::ErrorsRole).toInt(), 0);
+    QCOMPARE(groups.data(groups.index(0), DiagnosticsGroupsModel::WarningsRole).toInt(), 0);
+
+    // Файл под папкой: имя без пути, вложенность — глубина строки.
+    QCOMPARE(groups.data(groups.index(1), DiagnosticsGroupsModel::KindRole).toInt(),
+             int(DiagnosticsGroupsModel::FileKind));
+    QCOMPARE(groups.data(groups.index(1), DiagnosticsGroupsModel::LabelRole).toString(),
+             QStringLiteral("top.py"));
+    QCOMPARE(groups.data(groups.index(1), DiagnosticsGroupsModel::DepthRole).toInt(), 1);
+    // Проблема хранит путь к плоской строке: по нему ходят F8 и быстрые правки.
+    QCOMPARE(groups.data(groups.index(2), DiagnosticsGroupsModel::ProblemRowRole).toInt(), 3);
+    QCOMPARE(groups.data(groups.index(2), DiagnosticsGroupsModel::FileRole).toString(),
+             QStringLiteral("top.py"));
+    QCOMPARE(groups.data(groups.index(2), DiagnosticsGroupsModel::DepthRole).toInt(), 2);
+    QCOMPARE(groups.viewRowForProblem(3), 2);
+
+    // Папка собирает суммы своих файлов: у «src» — ошибка из b.cpp.
+    QCOMPARE(groups.data(groups.index(3), DiagnosticsGroupsModel::LabelRole).toString(),
+             QStringLiteral("src"));
+    QCOMPARE(groups.data(groups.index(3), DiagnosticsGroupsModel::ProblemsRole).toInt(), 1);
+    QCOMPARE(groups.data(groups.index(3), DiagnosticsGroupsModel::ErrorsRole).toInt(), 1);
+    QCOMPARE(groups.data(groups.index(3), DiagnosticsGroupsModel::WarningsRole).toInt(), 0);
+    QCOMPARE(groups.data(groups.index(4), DiagnosticsGroupsModel::LabelRole).toString(),
+             QStringLiteral("b.cpp"));
+    QCOMPARE(groups.data(groups.index(4), DiagnosticsGroupsModel::FileRole).toString(),
+             QStringLiteral("src/b.cpp"));
+    // Вложенная папка — своя ветка: две проблемы a.cpp, одна из них ошибка.
+    QCOMPARE(groups.data(groups.index(6), DiagnosticsGroupsModel::LabelRole).toString(),
+             QStringLiteral("src/app"));
+    QCOMPARE(groups.data(groups.index(6), DiagnosticsGroupsModel::ProblemsRole).toInt(), 2);
+    QCOMPARE(groups.data(groups.index(6), DiagnosticsGroupsModel::ErrorsRole).toInt(), 1);
+    QCOMPARE(groups.data(groups.index(6), DiagnosticsGroupsModel::WarningsRole).toInt(), 1);
+    QCOMPARE(groups.data(groups.index(8), DiagnosticsGroupsModel::ProblemRowRole).toInt(), 0);
+
+    // Счётчики показа — по видимым строкам; фильтра нет, поэтому совпадают.
+    QCOMPARE(groups.problems(), 4);
+    QCOMPARE(groups.totalProblems(), 4);
+    QCOMPARE(groups.errorCount(), 2);
+    QCOMPARE(groups.warningCount(), 1);
+
+    // Строка целиком для QML — теми же полями, что и у делегата.
+    const QVariantMap info = groups.rowInfo(8);
+    QCOMPARE(info.value(QStringLiteral("kind")).toInt(), int(DiagnosticsGroupsModel::ProblemKind));
+    QCOMPARE(info.value(QStringLiteral("problemRow")).toInt(), 0);
+    QCOMPARE(info.value(QStringLiteral("line")).toInt(), 2);
+    QCOMPARE(info.value(QStringLiteral("message")).toString(), QStringLiteral("нет ;"));
+    QVERIFY(groups.rowInfo(99).isEmpty());
+    QCOMPARE(groups.viewRowForProblem(-1), -1);
+}
+
+// Фильтр — про показ, а не про список: у плоской модели он ничего не меняет
+// (F8 и агент видят всё), у панели остаются только подходящие строки вместе
+// с их заголовками.
+void TestDiagnostics::filterNarrowsRows()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(QDir(dir.path()).mkpath(QStringLiteral("src/app")));
+    const QString appFile =
+        QFileInfo(dir.filePath(QStringLiteral("src/app/a.cpp"))).absoluteFilePath();
+    const QString srcFile = QFileInfo(dir.filePath(QStringLiteral("src/b.cpp"))).absoluteFilePath();
+
+    DiagnosticsModel model;
+    model.setRootPath(dir.path());
+    model.setFileDiagnostics(appFile,
+                             {QVariantMap{{QStringLiteral("line"), 1},
+                                          {QStringLiteral("character"), 4},
+                                          {QStringLiteral("severity"), 1},
+                                          {QStringLiteral("message"), QStringLiteral("нет ;")},
+                                          {QStringLiteral("source"), QStringLiteral("clangd")}}});
+    model.setFileDiagnostics(srcFile,
+                             {QVariantMap{{QStringLiteral("line"), 0},
+                                          {QStringLiteral("character"), 0},
+                                          {QStringLiteral("severity"), 2},
+                                          {QStringLiteral("message"), QStringLiteral("unused")},
+                                          {QStringLiteral("source"), QStringLiteral("qmllint")}}});
+
+    DiagnosticsGroupsModel groups(&model);
+    const int allRows = groups.count();
+    QCOMPARE(allRows, 6); // папка src, два файла, две проблемы
+
+    // Путь файла: остаётся одна ветка вместе с заголовками.
+    groups.setFilter(QStringLiteral("B.CPP"));
+    QCOMPARE(groups.filter(), QStringLiteral("B.CPP"));
+    QCOMPARE(groups.count(), 3);
+    QCOMPARE(groups.problems(), 1);
+    QCOMPARE(groups.totalProblems(), 2);
+    QCOMPARE(groups.errorCount(), 0);
+    QCOMPARE(groups.warningCount(), 1);
+    // Спрятанной проблемы нет и в строках: F8 её не увидит.
+    QCOMPARE(groups.viewRowForProblem(0), -1);
+    QCOMPARE(groups.viewRowForProblem(1), 2);
+
+    // Текст сообщения и имя сервера — та же подстрока без учёта регистра.
+    groups.setFilter(QStringLiteral("нет"));
+    QCOMPARE(groups.problems(), 1);
+    QCOMPARE(groups.viewRowForProblem(0), 2);
+    groups.setFilter(QStringLiteral("QMLLINT"));
+    QCOMPARE(groups.viewRowForProblem(1), 2);
+
+    // Пробелы вокруг запроса ничего не значат, пустой фильтр возвращает всё.
+    groups.setFilter(QStringLiteral("  "));
+    QCOMPARE(groups.count(), allRows);
+    QCOMPARE(groups.problems(), 2);
+
+    // Ничего не подошло — строк нет, но «всего проблем» не ноль: это разные
+    // новости, и панель говорит их по-разному.
+    groups.setFilter(QStringLiteral("чужое"));
+    QCOMPARE(groups.count(), 0);
+    QCOMPARE(groups.problems(), 0);
+    QCOMPARE(groups.totalProblems(), 2);
+}
+
+// «Копировать»: «путь:строка:колонка: текст (сервер)» — номера с единицы.
+void TestDiagnostics::copiesRowText()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(QDir(dir.path()).mkpath(QStringLiteral("src/app")));
+    const QString path =
+        QFileInfo(dir.filePath(QStringLiteral("src/app/a.cpp"))).absoluteFilePath();
+
+    DiagnosticsModel model;
+    model.setRootPath(dir.path());
+    model.setFileDiagnostics(path,
+                             {QVariantMap{{QStringLiteral("line"), 3},
+                                          {QStringLiteral("character"), 2},
+                                          {QStringLiteral("severity"), 1},
+                                          {QStringLiteral("message"), QStringLiteral("нет ;")},
+                                          {QStringLiteral("source"), QStringLiteral("clangd")}}});
+
+    DiagnosticsGroupsModel groups(&model);
+    const int row = groups.viewRowForProblem(0);
+    QCOMPARE(row, 2);
+    QCOMPARE(groups.problemText(row), QStringLiteral("src/app/a.cpp:4:3: нет ; (clangd)"));
+    QCOMPARE(groups.allProblemsText(), QStringLiteral("src/app/a.cpp:4:3: нет ; (clangd)"));
+
+    // Заголовки папки и файла текста не дают: копировать там нечего.
+    QCOMPARE(groups.problemText(0), QString());
+    QCOMPARE(groups.problemText(1), QString());
+    QCOMPARE(groups.problemText(-1), QString());
+    QCOMPARE(groups.problemText(99), QString());
+
+    // Фильтр спрятал строку — и «копировать всё» её не берёт: копируют видимое.
+    groups.setFilter(QStringLiteral("чужое"));
+    QCOMPARE(groups.allProblemsText(), QString());
+}
+
+// Переход по проблемам (F8/Shift+F8) считает модель строк панели, а не она
+// сама: Main.qml только открывает файл и ставит каретку. Поэтому проверяется
+// без окна — вызовами stepProblem и счётом сигналов.
+void TestDiagnostics::stepsOverVisibleProblems()
+{
+    DiagnosticsModel model;
+    DiagnosticsGroupsModel groups(&model);
+    QSignalSpy moved(&groups, &DiagnosticsGroupsModel::currentProblemChanged);
+    QVERIFY(moved.isValid());
+
+    // Пустой список — шагать некуда, и это не ошибка: клавиша просто молчит.
+    QVERIFY(groups.stepProblem(1).isEmpty());
+    QVERIFY(groups.stepProblem(-1).isEmpty());
+    QCOMPARE(model.currentRow(), -1);
+    QCOMPARE(moved.count(), 0);
+
+    auto problem = [](int line, int severity, const QString &message) {
+        return QVariantMap{{QStringLiteral("line"), line},
+                           {QStringLiteral("character"), 0},
+                           {QStringLiteral("severity"), severity},
+                           {QStringLiteral("message"), message}};
+    };
+    const QString first = QStringLiteral("/tmp/chui-step/a.cpp");
+    const QString second = QStringLiteral("/tmp/chui-step/b.cpp");
+    model.setFileDiagnostics(first, {problem(1, 1, QStringLiteral("ошибка")),
+                                     problem(9, 2, QStringLiteral("предупреждение"))});
+    model.setFileDiagnostics(second, {problem(4, 1, QStringLiteral("ошибка"))});
+    // Порядок — по пути и строке: a.cpp:1, a.cpp:9, b.cpp:4.
+    QCOMPARE(model.count(), 3);
+
+    // Первый шаг — с начала списка: раньше мы не ходили.
+    QVariantMap info = groups.stepProblem(1);
+    QCOMPARE(model.currentRow(), 0);
+    QCOMPARE(info.value(QStringLiteral("path")).toString(), first);
+    QCOMPARE(info.value(QStringLiteral("line")).toInt(), 1);
+    QVERIFY(moved.count() > 0);
+
+    info = groups.stepProblem(1);
+    QCOMPARE(info.value(QStringLiteral("line")).toInt(), 9);
+    info = groups.stepProblem(1);
+    QCOMPARE(info.value(QStringLiteral("path")).toString(), second);
+    QCOMPARE(model.currentRow(), 2);
+    // С последней — на первую: иначе F8 в конце списка молча перестал бы работать.
+    info = groups.stepProblem(1);
+    QCOMPARE(model.currentRow(), 0);
+    QCOMPARE(info.value(QStringLiteral("path")).toString(), first);
+
+    // Назад — в другую сторону и так же по кругу.
+    QCOMPARE(groups.stepProblem(-1).value(QStringLiteral("path")).toString(), second);
+    QCOMPARE(model.currentRow(), 2);
+    QCOMPARE(groups.stepProblem(-1).value(QStringLiteral("line")).toInt(), 9);
+
+    // Выбор мышью ставит тот же номер; вне списка — «выбранного нет».
+    groups.setCurrentProblem(0);
+    QCOMPARE(model.currentRow(), 0);
+    groups.setCurrentProblem(3);
+    QCOMPARE(model.currentRow(), -1);
+    // С «ничего не выбрано» Shift+F8 встаёт на последнюю, а не на первую.
+    QCOMPARE(groups.stepProblem(-1).value(QStringLiteral("path")).toString(), second);
+
+    // Сервер переслал короткий список — номер зажимается, а не сбрасывается:
+    // повторный приход той же диагностики не должен сбивать с строки.
+    groups.setCurrentProblem(2);
+    model.setFileDiagnostics(second, {});
+    QCOMPARE(model.count(), 2);
+    QCOMPARE(model.currentRow(), 1);
+
+    // Фильтр: спрятанная проблема выходит из кольца F8, и шаг с неё уводит
+    // к видимой, а не к соседней по плоскому списку.
+    groups.setFilter(QStringLiteral("предупреждение"));
+    QCOMPARE(groups.problems(), 1);
+    groups.setCurrentProblem(0);
+    QCOMPARE(model.currentRow(), 0);
+    QCOMPARE(groups.stepProblem(1).value(QStringLiteral("line")).toInt(), 9);
+    QCOMPARE(model.currentRow(), 1);
+    // И по кругу: единственная видимая — та же самая.
+    QCOMPARE(groups.stepProblem(1).value(QStringLiteral("line")).toInt(), 9);
+
+    // Совсем опустело — курсора нет.
+    groups.setFilter(QString());
+    model.clearAll();
+    QCOMPARE(model.currentRow(), -1);
+    QVERIFY(groups.stepProblem(1).isEmpty());
+}
+
+// Панель подсвечивает ту же строку, что выбрал F8, и прокручивает к ней: клик
+// мышью и клавиатура идут через один номер в модели.
+void TestDiagnostics::panelFollowsCurrentProblem()
+{
+    QQmlEngine engine;
+    QQmlComponent component(&engine);
+    component.setData(QByteArrayLiteral("import QtQuick\n"
+                                        "import ChuiIde\n"
+                                        "DiagnosticsPanel {\n"
+                                        "    width: 400; height: 200;\n"
+                                        "}\n"),
+                      QUrl());
+    QScopedPointer<QObject> panel(component.create());
+    QVERIFY2(panel, qPrintable(component.errorString()));
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = QFileInfo(dir.filePath(QStringLiteral("a.cpp"))).absoluteFilePath();
+    DiagnosticsModel model;
+    model.setRootPath(dir.path());
+    model.setFileDiagnostics(path,
+                             {QVariantMap{{QStringLiteral("line"), 1},
+                                          {QStringLiteral("character"), 0},
+                                          {QStringLiteral("severity"), 1},
+                                          {QStringLiteral("message"), QStringLiteral("раз")}},
+                              QVariantMap{{QStringLiteral("line"), 7},
+                                          {QStringLiteral("character"), 0},
+                                          {QStringLiteral("severity"), 2},
+                                          {QStringLiteral("message"), QStringLiteral("два")}}});
+    DiagnosticsGroupsModel groups(&model);
+    panel->setProperty("model", QVariant::fromValue(static_cast<QObject *>(&groups)));
+
+    QQuickWindow window;
+    window.resize(400, 200);
+    if (auto *item = qobject_cast<QQuickItem *>(panel.data()))
+        item->setParentItem(window.contentItem());
+    window.show();
+
+    // Список панели ищем по его же свойству: objectName у него нет.
+    QObject *list = nullptr;
+    for (QObject *child : panel->findChildren<QObject *>()) {
+        if (child->property("currentIndex").isValid() && child->property("count").isValid()) {
+            list = child;
+            break;
+        }
+    }
+    QVERIFY2(list, "в панели нет списка проблем");
+    // Заголовки папки и файла тоже строки списка: первая проблема — третья.
+    QCOMPARE(list->property("count").toInt(), 4);
+
+    // F8 нажимает Main.qml — здесь тот же вызов модели; панель обязана встать
+    // на ту же строку, а не на её плоский номер.
+    groups.stepProblem(1);
+    QTRY_COMPARE(list->property("currentIndex").toInt(), 2);
+    groups.stepProblem(1);
+    QTRY_COMPARE(list->property("currentIndex").toInt(), 3);
+    groups.stepProblem(-1);
+    QTRY_COMPARE(list->property("currentIndex").toInt(), 2);
+
+    // Обратный путь: клик мышью (тот же selectRow) ставит номер в модели.
+    QVERIFY(QMetaObject::invokeMethod(panel.data(), "selectRow", Q_ARG(QVariant, QVariant(3))));
+    QCOMPARE(model.currentRow(), 1);
+
+    // Фильтр, спрятавший выбранную проблему, снимает подсветку: строки,
+    // которой нет в списке, текущей быть не может. Снятый фильтр возвращает
+    // подсветку на ту же проблему — номер в модели не потерялся.
+    groups.setFilter(QStringLiteral("раз"));
+    QTRY_COMPARE(list->property("currentIndex").toInt(), -1);
+    groups.setFilter(QString());
+    QTRY_COMPARE(list->property("currentIndex").toInt(), 3);
+}
+
 // Панель «Проблемы» сама в LSP не ходит: она спрашивает строку сигналом
 // (контроллер знает сервер), а номер выбранного действия отдаёт наружу.
 void TestDiagnostics::panelAsksForFixesByRow()
@@ -15570,14 +16332,18 @@ void TestDiagnostics::panelAsksForFixesByRow()
 
     // Модель — настоящая (роли строк читает делегат панели): одна ошибка в
     // файле, по ней и спрашиваем правки.
-    const QString path = QStringLiteral("/tmp/chui-panel/a.cpp");
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = QFileInfo(dir.filePath(QStringLiteral("a.cpp"))).absoluteFilePath();
     DiagnosticsModel model;
+    model.setRootPath(dir.path());
     model.setFileDiagnostics(path,
                              {QVariantMap{{QStringLiteral("line"), 3},
                                           {QStringLiteral("character"), 1},
                                           {QStringLiteral("severity"), 1},
                                           {QStringLiteral("message"), QStringLiteral("нет ;")}}});
-    panel->setProperty("model", QVariant::fromValue(static_cast<QObject *>(&model)));
+    DiagnosticsGroupsModel groups(&model);
+    panel->setProperty("model", QVariant::fromValue(static_cast<QObject *>(&groups)));
 
     // Popup без окна не открывается — даём панели настоящее (offscreen) окно.
     QQuickWindow window;
@@ -15586,17 +16352,98 @@ void TestDiagnostics::panelAsksForFixesByRow()
         item->setParentItem(window.contentItem());
     window.show();
 
-    QVERIFY(QMetaObject::invokeMethod(panel.data(), "requestFixes", Q_ARG(QVariant, QVariant(0))));
+    // Спрашиваем у строки проблемы, а контроллеру уезжает плоский номер: у
+    // него и у F8 адрес один и тот же.
+    QVERIFY(QMetaObject::invokeMethod(panel.data(), "requestFixes", Q_ARG(QVariant, QVariant(2))));
     QCOMPARE(panel->property("askedRow").toInt(), 0);
 
-    // Список уже обновился и такой строки нет — не спрашиваем вовсе: иначе
-    // меню открылось бы над чужой ошибкой.
-    QVERIFY(QMetaObject::invokeMethod(panel.data(), "requestFixes", Q_ARG(QVariant, QVariant(5))));
+    // Заголовок папки — не проблема: правок у него не спрашивают вовсе,
+    // иначе меню открылось бы над чужим местом.
+    QVERIFY(QMetaObject::invokeMethod(panel.data(), "requestFixes", Q_ARG(QVariant, QVariant(0))));
     QCOMPARE(panel->property("askedRow").toInt(), 0);
 
     // Обратный путь — тоже сигналом: номер действия панель не применяет сама.
     QVERIFY(panel->metaObject()->indexOfSignal("codeActionChosen(int)") >= 0);
     QVERIFY(panel->metaObject()->indexOfSignal("codeActionsRequested(int)") >= 0);
+}
+
+// Панель целиком: дерево в списке, фильтр через поле шапки и «копировать» в
+// буфер обмена — то, что иначе видно только глазами.
+void TestDiagnostics::panelGroupsFilterAndCopy()
+{
+    QQmlEngine engine;
+    QQmlComponent component(&engine);
+    component.setData(QByteArrayLiteral("import QtQuick\n"
+                                        "import ChuiIde\n"
+                                        "DiagnosticsPanel {\n"
+                                        "    width: 400; height: 200\n"
+                                        "}\n"),
+                      QUrl());
+    QScopedPointer<QObject> panel(component.create());
+    QVERIFY2(panel, qPrintable(component.errorString()));
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(QDir(dir.path()).mkpath(QStringLiteral("src")));
+    const QString first = QFileInfo(dir.filePath(QStringLiteral("src/a.cpp"))).absoluteFilePath();
+    const QString second = QFileInfo(dir.filePath(QStringLiteral("src/b.cpp"))).absoluteFilePath();
+
+    DiagnosticsModel model;
+    model.setRootPath(dir.path());
+    model.setFileDiagnostics(first,
+                             {QVariantMap{{QStringLiteral("line"), 3},
+                                          {QStringLiteral("character"), 2},
+                                          {QStringLiteral("severity"), 1},
+                                          {QStringLiteral("message"), QStringLiteral("нет ;")},
+                                          {QStringLiteral("source"), QStringLiteral("clangd")}}});
+    model.setFileDiagnostics(second,
+                             {QVariantMap{{QStringLiteral("line"), 0},
+                                          {QStringLiteral("character"), 0},
+                                          {QStringLiteral("severity"), 2},
+                                          {QStringLiteral("message"), QStringLiteral("unused")},
+                                          {QStringLiteral("source"), QStringLiteral("qmllint")}}});
+    DiagnosticsGroupsModel groups(&model);
+    panel->setProperty("model", QVariant::fromValue(static_cast<QObject *>(&groups)));
+
+    QQuickWindow window;
+    window.resize(400, 200);
+    if (auto *item = qobject_cast<QQuickItem *>(panel.data()))
+        item->setParentItem(window.contentItem());
+    window.show();
+
+    QObject *list = nullptr;
+    for (QObject *child : panel->findChildren<QObject *>()) {
+        if (child->property("currentIndex").isValid() && child->property("count").isValid()) {
+            list = child;
+            break;
+        }
+    }
+    QVERIFY2(list, "в панели нет списка проблем");
+    QTRY_COMPARE(list->property("count").toInt(), groups.count());
+
+    // Фильтр панели — тот же, что у модели: поле шапки только передаёт текст.
+    QVERIFY(QMetaObject::invokeMethod(panel.data(), "applyFilter",
+                                      Q_ARG(QVariant, QVariant(QStringLiteral("b.cpp")))));
+    QCOMPARE(groups.filter(), QStringLiteral("b.cpp"));
+    QTRY_COMPARE(list->property("count").toInt(), 3);
+    QCOMPARE(panel->property("filterText").toString(), QStringLiteral("b.cpp"));
+
+    // «Копировать» кладёт в буфер строку видимой проблемы.
+    QClipboard *clipboard = QGuiApplication::clipboard();
+    QVERIFY(clipboard);
+    clipboard->setText(QStringLiteral("прежнее"));
+    const int row = groups.viewRowForProblem(1);
+    QVERIFY(row >= 0);
+    QVERIFY(QMetaObject::invokeMethod(panel.data(), "copyRow", Q_ARG(QVariant, QVariant(row))));
+    QCOMPARE(clipboard->text(), QStringLiteral("src/b.cpp:1:1: unused (qmllint)"));
+    // «Копировать всё» — тоже видимое: фильтр не обманывает ожидания.
+    QVERIFY(QMetaObject::invokeMethod(panel.data(), "copyAll"));
+    QCOMPARE(clipboard->text(), QStringLiteral("src/b.cpp:1:1: unused (qmllint)"));
+
+    // Снятый фильтр возвращает полный список, а закрытие панели — чистое поле.
+    QVERIFY(QMetaObject::invokeMethod(panel.data(), "clearFilter"));
+    QCOMPARE(groups.filter(), QString());
+    QTRY_COMPARE(list->property("count").toInt(), groups.count());
 }
 
 // Иконка строки проводника: тип выбирается по имени файла, поэтому правила
@@ -15616,8 +16463,7 @@ private slots:
 
 // Экземпляр FileIcon из того же QML-модуля, что поднимает приложение:
 // свойство iconFile — ровно то, что уходит в Image.source.
-static QString iconFileForFileIcon(const QString &name, bool isDir = false,
-                                   bool expanded = false)
+static QString iconFileForFileIcon(const QString &name, bool isDir = false, bool expanded = false)
 {
     QQmlEngine engine;
     QQmlComponent component(&engine);
@@ -15649,8 +16495,7 @@ void TestFileIcons::iconsByExtension()
     QCOMPARE(iconFileForFileIcon(QStringLiteral("Main.qml")), QStringLiteral("file-qml.svg"));
     QCOMPARE(iconFileForFileIcon(QStringLiteral("CodeDocument.cpp")),
              QStringLiteral("file-cpp.svg"));
-    QCOMPARE(iconFileForFileIcon(QStringLiteral("CodeDocument.h")),
-             QStringLiteral("file-h.svg"));
+    QCOMPARE(iconFileForFileIcon(QStringLiteral("CodeDocument.h")), QStringLiteral("file-h.svg"));
     QCOMPARE(iconFileForFileIcon(QStringLiteral("tool.c")), QStringLiteral("file-c.svg"));
     QCOMPARE(iconFileForFileIcon(QStringLiteral("README.md")), QStringLiteral("file-md.svg"));
     QCOMPARE(iconFileForFileIcon(QStringLiteral("run.sh")), QStringLiteral("file-sh.svg"));
@@ -15666,8 +16511,7 @@ void TestFileIcons::specialNamesBeatExtension()
     QCOMPARE(iconFileForFileIcon(QStringLiteral("CMakeLists.txt")),
              QStringLiteral("file-cmake.svg"));
     QCOMPARE(iconFileForFileIcon(QStringLiteral("Makefile")), QStringLiteral("file-cmake.svg"));
-    QCOMPARE(iconFileForFileIcon(QStringLiteral("LICENSE.md")),
-             QStringLiteral("file-license.svg"));
+    QCOMPARE(iconFileForFileIcon(QStringLiteral("LICENSE.md")), QStringLiteral("file-license.svg"));
     QCOMPARE(iconFileForFileIcon(QStringLiteral("COPYING")), QStringLiteral("file-license.svg"));
     QCOMPARE(iconFileForFileIcon(QStringLiteral(".gitignore")), QStringLiteral("file-git.svg"));
     QCOMPARE(iconFileForFileIcon(QStringLiteral("README")), QStringLiteral("file-md.svg"));
@@ -16003,6 +16847,15 @@ private slots:
     void reloadOnlyWhenChanged();
     void refusesBinary();
     void refusesHugeFile();
+    // Уборка перед записью: хвостовые пробелы и перевод строки в конце файла.
+    void cleanupBeforeSaveFollowsSettings();
+    // Вид записи из статусбара: CRLF и BOM меняют только то, как файл ляжет
+    // на диск, а вкладку делают изменённой.
+    void switchesEolAndBom();
+    // Подсветка (в том числе токены дерева разбора) не делает вкладку
+    // изменённой: иначе каждый открытый .h показывал бы точку и попадал в снимок
+    // сессии как несохранённый.
+    void highlightDoesNotDirtyDocument();
 };
 
 void TestDocumentIO::keepsBomAndCrlf()
@@ -16072,6 +16925,1215 @@ void TestDocumentIO::refusesHugeFile()
     QVERIFY2(error.contains(QStringLiteral("потолк")), qPrintable(error));
 }
 
+void TestDocumentIO::cleanupBeforeSaveFollowsSettings()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    // Файл настроек — во временный каталог: уборку задаёт именно editor.ini.
+    const QByteArray savedIni = qgetenv("CHUI_EDITOR_INI");
+    qputenv("CHUI_EDITOR_INI", QFile::encodeName(dir.path() + QStringLiteral("/editor.ini")));
+
+    EditorSettings settings;
+    settings.trimTrailingWhitespace = true;
+    settings.insertFinalNewline = true;
+    QVERIFY(settings.save());
+
+    const QString path =
+        writeFile(dir, QStringLiteral("a.txt"), QByteArrayLiteral("int a;   \nint b;\t\nint c;"));
+    QVERIFY(!path.isEmpty());
+
+    CodeDocument document;
+    QVERIFY(document.load(path));
+    QVERIFY(document.save());
+    // Буфер и диск — одно и то же: уборка не должна оставлять дифф на ровном месте.
+    QCOMPARE(document.contents(), QStringLiteral("int a;\nint b;\nint c;\n"));
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    QCOMPARE(file.readAll(), QByteArrayLiteral("int a;\nint b;\nint c;\n"));
+    file.close();
+
+    // Вся уборка — один шаг отмены: Ctrl+Z возвращает текст до сохранения.
+    document.textDocument()->undo();
+    QCOMPARE(document.contents(), QStringLiteral("int a;   \nint b;\t\nint c;"));
+
+    // Настройки выключены — Ctrl+S пишет текст как есть (прежнее поведение).
+    settings.trimTrailingWhitespace = false;
+    settings.insertFinalNewline = false;
+    QVERIFY(settings.save());
+    QVERIFY(document.save());
+    QFile again(path);
+    QVERIFY(again.open(QIODevice::ReadOnly));
+    QCOMPARE(again.readAll(), QByteArrayLiteral("int a;   \nint b;\t\nint c;"));
+    again.close();
+
+    qputenv("CHUI_EDITOR_INI", savedIni);
+}
+
+void TestDocumentIO::switchesEolAndBom()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = writeFile(dir, QStringLiteral("a.txt"), QByteArrayLiteral("int a;\n"));
+    QVERIFY(!path.isEmpty());
+
+    CodeDocument document;
+    QVERIFY(document.load(path));
+    // Открыт LF без BOM — именно это покажет статусбар.
+    QCOMPARE(document.hasCrlf(), false);
+    QCOMPARE(document.hasBom(), false);
+    QVERIFY(!document.isModified());
+
+    // Переключение меняет только запись: в буфере те же переводы строк,
+    // зато вкладка грязная — иначе Ctrl+S не переписал бы файл.
+    QVERIFY(document.setCrlf(true));
+    QCOMPARE(document.contents(), QStringLiteral("int a;\n"));
+    QVERIFY(document.isModified());
+    QVERIFY(document.textDocument()->isModified());
+    // Повторно — менять нечего; статусбар скажет об этом прямо.
+    QCOMPARE(document.setCrlf(true), false);
+
+    QVERIFY(document.save());
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    QCOMPARE(file.readAll(), QByteArrayLiteral("int a;\r\n"));
+    file.close();
+    QVERIFY(!document.isModified());
+    QVERIFY(document.hasCrlf());
+    // Флаг пережил запись: перечитывать файл ради этого не пришлось.
+    QCOMPARE(document.contents(), QStringLiteral("int a;\n"));
+
+    // BOM — то же самое: буквы те же, байты другие.
+    QVERIFY(document.setBom(true));
+    QVERIFY(document.isModified());
+    QVERIFY(document.save());
+    QFile withBom(path);
+    QVERIFY(withBom.open(QIODevice::ReadOnly));
+    QCOMPARE(withBom.readAll(), QByteArray("\xEF\xBB\xBFint a;\r\n"));
+    withBom.close();
+
+    // И обратно в LF без BOM: тем же путём, без перечитывания файла.
+    QVERIFY(document.setCrlf(false));
+    QVERIFY(document.setBom(false));
+    QVERIFY(document.save());
+    QFile plain(path);
+    QVERIFY(plain.open(QIODevice::ReadOnly));
+    QCOMPARE(plain.readAll(), QByteArrayLiteral("int a;\n"));
+}
+
+void TestDocumentIO::highlightDoesNotDirtyDocument()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    // .h — расширение с грамматикой: разбор идёт и ставит токены подсветки.
+    const QString path = writeFile(dir, QStringLiteral("a.h"),
+                                   QByteArrayLiteral("#include <QString>\nstruct A { int x; };\n"));
+    QVERIFY(!path.isEmpty());
+
+    CodeDocument document;
+    QVERIFY(document.load(path));
+    QVERIFY(!document.isModified());
+    // Пауза разбора — 150 мс; после неё подсветка уже разложена по документу.
+    QTest::qWait(400);
+    QVERIFY2(!document.isModified(), "подсветка пометила вкладку изменённой");
+    QVERIFY(!document.textDocument()->isModified());
+}
+
+// Снимок сессии (hot exit): какие вкладки были открыты, у каких остались
+// несохранённые правки и как эти правки лягут на диск. Формат, потолки, запись
+// файла и восстановление документа проверяются без окна и без контроллера.
+class TestSessionSnapshot : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void keepsTabsAndUnsavedBuffers();
+    void dropsBuffersThatDoNotFit();
+    void refusesBrokenAndForeignSnapshots();
+    void writesAndReadsFile();
+    void restoresDocumentFromSnapshot();
+};
+
+void TestSessionSnapshot::keepsTabsAndUnsavedBuffers()
+{
+    // Текст в снимок попадает только там, где его больше нигде нет: у вкладки
+    // без файла и у изменённой. Чистая восстанавливается чтением с диска.
+    QCOMPARE(SessionSnapshot::needsText(QString(), false), true);
+    QCOMPARE(SessionSnapshot::needsText(QStringLiteral("/tmp/a.cpp"), true), true);
+    QCOMPARE(SessionSnapshot::needsText(QStringLiteral("/tmp/a.cpp"), false), false);
+
+    SessionSnapshot::Session session;
+    session.projectPath = QStringLiteral("/проект");
+    SessionSnapshot::Entry clean;
+    clean.path = QStringLiteral("/проект/a.cpp");
+    clean.crlf = true;
+    clean.line = 12;
+    clean.column = 4;
+    session.entries.append(clean);
+
+    SessionSnapshot::Entry edited;
+    edited.path = QStringLiteral("/проект/b.cpp");
+    edited.text = QStringLiteral("int a;\nint b;  \n");
+    edited.hasText = true;
+    edited.modified = true;
+    edited.bom = true;
+    edited.crlf = true;
+    edited.line = 3;
+    session.entries.append(edited);
+
+    SessionSnapshot::Entry untitled;
+    untitled.displayName = QStringLiteral("Без имени 2");
+    untitled.text = QStringLiteral("заметка");
+    untitled.hasText = true;
+    untitled.modified = true;
+    session.entries.append(untitled);
+    session.activeIndex = 1;
+
+    SessionSnapshot::Session parsed;
+    QString error;
+    QVERIFY2(SessionSnapshot::fromJson(SessionSnapshot::toJson(session), &parsed, &error),
+             qPrintable(error));
+    QCOMPARE(parsed.projectPath, session.projectPath);
+    QCOMPARE(parsed.activeIndex, 1);
+    QCOMPARE(parsed.entries.size(), 3);
+    QCOMPARE(parsed.droppedEntries, 0);
+    // Чистая вкладка: текста нет, а вид записи и место каретки — есть.
+    QCOMPARE(parsed.entries.at(0).hasText, false);
+    QCOMPARE(parsed.entries.at(0).crlf, true);
+    QCOMPARE(parsed.entries.at(0).bom, false);
+    QCOMPARE(parsed.entries.at(0).line, 12);
+    QCOMPARE(parsed.entries.at(0).column, 4);
+    // Изменённая: текст целиком и все флаги — иначе восстановление потеряло бы
+    // и правки, и вид записи.
+    QCOMPARE(parsed.entries.at(1).text, edited.text);
+    QCOMPARE(parsed.entries.at(1).modified, true);
+    QCOMPARE(parsed.entries.at(1).bom, true);
+    QCOMPARE(parsed.entries.at(1).crlf, true);
+    QCOMPARE(parsed.entries.at(1).line, 3);
+    // Вкладка без файла: имя и текст — всё, что у неё есть.
+    QCOMPARE(parsed.entries.at(2).path, QString());
+    QCOMPARE(parsed.entries.at(2).displayName, QStringLiteral("Без имени 2"));
+    QCOMPARE(parsed.entries.at(2).text, QStringLiteral("заметка"));
+}
+
+void TestSessionSnapshot::dropsBuffersThatDoNotFit()
+{
+    SessionSnapshot::Session session;
+    for (int i = 0; i < 4; ++i) {
+        SessionSnapshot::Entry entry;
+        entry.path = QStringLiteral("/проект/файл%1.cpp").arg(i);
+        entry.text = QStringLiteral("0123456789");
+        entry.hasText = true;
+        entry.modified = true;
+        session.entries.append(entry);
+    }
+
+    SessionLimits limits;
+    limits.maxEntries = 3;     // четвёртая вкладка не влезает
+    limits.maxTextBytes = 10;  // ровно один буфер
+    limits.maxTotalBytes = 15; // второй уже не влезает
+    SessionSnapshot::Session parsed;
+    QVERIFY(SessionSnapshot::fromJson(SessionSnapshot::toJson(session, limits), &parsed));
+    // Вкладка за потолком не теряется молча: число сказано отдельно.
+    QCOMPARE(parsed.entries.size(), 3);
+    QCOMPARE(parsed.droppedEntries, 1);
+    // Первый буфер влез, остальные — нет: вкладка остаётся, текст помечен.
+    QCOMPARE(parsed.entries.at(0).hasText, true);
+    QCOMPARE(parsed.entries.at(0).text, QStringLiteral("0123456789"));
+    QCOMPARE(parsed.entries.at(0).textDropped, false);
+    QCOMPARE(parsed.entries.at(1).hasText, false);
+    QCOMPARE(parsed.entries.at(1).textDropped, true);
+    QCOMPARE(parsed.entries.at(2).textDropped, true);
+}
+
+void TestSessionSnapshot::refusesBrokenAndForeignSnapshots()
+{
+    SessionSnapshot::Session parsed;
+    QString error;
+    // Пусто и мусор — не снимок.
+    QCOMPARE(SessionSnapshot::fromJson(QString(), &parsed, &error), false);
+    QVERIFY(!error.isEmpty());
+    error.clear();
+    QCOMPARE(SessionSnapshot::fromJson(QStringLiteral("{не json"), &parsed, &error), false);
+    QVERIFY(!error.isEmpty());
+    // Снимок другой версии не разбирается: лучше не восстановить вкладки, чем
+    // восстановить их неправильно.
+    error.clear();
+    QCOMPARE(SessionSnapshot::fromJson(QStringLiteral("{\"version\": 99, \"entries\": []}"),
+                                       &parsed, &error),
+             false);
+    QVERIFY2(error.contains(QStringLiteral("версии")), qPrintable(error));
+
+    // Строка без пути, имени и текста — не вкладка, а след испорченного файла.
+    QVERIFY(SessionSnapshot::fromJson(
+        QStringLiteral(
+            "{\"version\": 1, \"active\": 7, \"entries\": [{}, {\"path\": \"/a.cpp\"}]}"),
+        &parsed));
+    QCOMPARE(parsed.entries.size(), 1);
+    QCOMPARE(parsed.entries.at(0).path, QStringLiteral("/a.cpp"));
+    // Активная вкладка за пределами списка: открываем первую, а не ничего.
+    QCOMPARE(parsed.activeIndex, 0);
+}
+
+void TestSessionSnapshot::writesAndReadsFile()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QByteArray saved = qgetenv("CHUI_SESSION_JSON");
+    qputenv("CHUI_SESSION_JSON", QFile::encodeName(dir.path() + QStringLiteral("/session.json")));
+
+    // Снимка нет — это не ошибка: восстанавливать просто нечего.
+    SessionSnapshot::Session session;
+    QString error;
+    QCOMPARE(SessionSnapshot::load(&session, &error), false);
+    QVERIFY(error.isEmpty());
+
+    session.projectPath = QStringLiteral("/проект");
+    SessionSnapshot::Entry entry;
+    entry.path = QStringLiteral("/tmp/a.cpp");
+    entry.text = QStringLiteral("строка\n");
+    entry.hasText = true;
+    entry.modified = true;
+    entry.crlf = true;
+    session.entries.append(entry);
+    session.activeIndex = 0;
+    QVERIFY2(SessionSnapshot::save(session, &error), qPrintable(error));
+
+    SessionSnapshot::Session read;
+    QVERIFY2(SessionSnapshot::load(&read, &error), qPrintable(error));
+    QCOMPARE(read.entries.size(), 1);
+    QCOMPARE(read.entries.at(0).text, QStringLiteral("строка\n"));
+    QCOMPARE(read.entries.at(0).crlf, true);
+    QCOMPARE(read.activeIndex, 0);
+
+    // Файл есть, но испорчен — это уже ошибка с причиной: приложение покажет её
+    // и уберёт файл, иначе ошибка повторялась бы на каждом старте.
+    QFile file(SessionSnapshot::filePath());
+    QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    file.write("{");
+    file.close();
+    error.clear();
+    QCOMPARE(SessionSnapshot::load(&read, &error), false);
+    QVERIFY2(!error.isEmpty(), "испорченный снимок должен объяснить себя");
+
+    qputenv("CHUI_SESSION_JSON", saved);
+}
+
+void TestSessionSnapshot::restoresDocumentFromSnapshot()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    // На диске — старое содержимое и LF: читать его восстановление не должно.
+    const QString path = writeFile(dir, QStringLiteral("a.cpp"), QByteArrayLiteral("старое\n"));
+    QVERIFY(!path.isEmpty());
+
+    CodeDocument document;
+    document.restoreFromSnapshot(path, QString(), QStringLiteral("новое\nвторое\n"), true, true,
+                                 true);
+    QCOMPARE(document.contents(), QStringLiteral("новое\nвторое\n"));
+    // Вид записи — из снимка: без этих флагов Ctrl+S переписал бы файл в LF.
+    QCOMPARE(document.hasBom(), true);
+    QCOMPARE(document.hasCrlf(), true);
+    QVERIFY(document.isModified());
+    QVERIFY(document.textDocument()->isModified());
+    QCOMPARE(document.fileName(), QStringLiteral("a.cpp"));
+
+    QVERIFY(document.save());
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    QCOMPARE(file.readAll(),
+             QByteArray("\xEF\xBB\xBF") + QStringLiteral("новое\r\nвторое\r\n").toUtf8());
+    file.close();
+    QVERIFY(!document.isModified());
+
+    // Вкладка без файла: имя из снимка, путь пустой, «изменена» — как в снимке.
+    CodeDocument untitled;
+    untitled.restoreFromSnapshot(QString(), QStringLiteral("Без имени 4"), QStringLiteral("x"),
+                                 false, false, true);
+    QCOMPARE(untitled.filePath(), QString());
+    QCOMPARE(untitled.fileName(), QStringLiteral("Без имени 4"));
+    QCOMPARE(untitled.contents(), QStringLiteral("x"));
+    QVERIFY(untitled.isModified());
+}
+
+// Порядок вкладок с клавиатуры: Ctrl+Tab идёт по истории активаций (MRU), а
+// Ctrl+1..9 — по номеру в полосе. История живёт в модели вкладок, поэтому
+// проверяется без окна и без контроллера.
+class TestDocumentModel : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void mruCycleFollowsActivationOrder();
+    void stripClickRestartsCycle();
+    void closeDropsDocumentFromHistory();
+};
+
+namespace {
+// Три документа на стеке: модели нужны только адреса строк, а текст — чтобы
+// у вкладок были имена.
+struct TabDocs
+{
+    CodeDocument first;
+    CodeDocument second;
+    CodeDocument third;
+
+    TabDocs()
+    {
+        first.setFileContent(QStringLiteral("/p/first.cpp"), QStringLiteral("// 1\n"));
+        second.setFileContent(QStringLiteral("/p/second.cpp"), QStringLiteral("// 2\n"));
+        third.setFileContent(QStringLiteral("/p/third.cpp"), QStringLiteral("// 3\n"));
+    }
+};
+} // namespace
+
+void TestDocumentModel::mruCycleFollowsActivationOrder()
+{
+    TabDocs docs;
+    DocumentModel model;
+    model.append(&docs.first);
+    model.append(&docs.second);
+    model.append(&docs.third);
+
+    // Работали сначала в первой, потом во второй. По полосе сосед второй —
+    // третья, а Ctrl+Tab должен вести туда, откуда пришли, — в первую.
+    model.setActiveIndex(0);
+    model.noteActivated(&docs.first);
+    model.setActiveIndex(1);
+    model.noteActivated(&docs.second);
+    QCOMPARE(model.nextMruRow(1), 0);
+
+    // Пришли в первую — обход продолжился, а не вернулся во вторую.
+    model.setActiveIndex(0);
+    model.noteActivated(&docs.first, true);
+    QCOMPARE(model.nextMruRow(1), 2);
+
+    // И назад: с третьей — в первую.
+    model.setActiveIndex(2);
+    model.noteActivated(&docs.third, true);
+    QCOMPARE(model.nextMruRow(-1), 0);
+
+    // Одна вкладка — переключать нечего.
+    DocumentModel single;
+    single.append(&docs.first);
+    single.setActiveIndex(0);
+    single.noteActivated(&docs.first);
+    QCOMPARE(single.nextMruRow(1), -1);
+}
+
+void TestDocumentModel::stripClickRestartsCycle()
+{
+    TabDocs docs;
+    DocumentModel model;
+    model.append(&docs.first);
+    model.append(&docs.second);
+    model.append(&docs.third);
+
+    model.setActiveIndex(2);
+    model.noteActivated(&docs.third);
+    model.setActiveIndex(0);
+    model.noteActivated(&docs.first);
+    QVERIFY(model.nextMruRow(1) >= 0);
+
+    // Щелчок по вкладке: порядок обхода начат заново — следующий шаг снова
+    // самый недавний, а не продолжение прежнего снимка.
+    model.setActiveIndex(1);
+    model.noteActivated(&docs.second);
+    QCOMPARE(model.nextMruRow(1), 0);
+}
+
+void TestDocumentModel::closeDropsDocumentFromHistory()
+{
+    TabDocs docs;
+    DocumentModel model;
+    model.append(&docs.first);
+    model.append(&docs.second);
+    model.append(&docs.third);
+
+    model.setActiveIndex(0);
+    model.noteActivated(&docs.first);
+    model.setActiveIndex(1);
+    model.noteActivated(&docs.second);
+
+    // Закрыли первую (историю обхода тоже): строка не должна указывать в неё.
+    model.takeDocument(0);
+    QCOMPARE(model.count(), 2);
+    const int row = model.nextMruRow(1);
+    QCOMPARE(row, 1);
+    QVERIFY(model.documentAt(row) == &docs.third);
+}
+
+// Список ссылок (Shift+F12): ответ textDocument/references сворачивается в
+// строки той же формы, что у поиска по проекту, — путь от корня, строка с
+// единицы и текст строки файла. Считать его без сервера можно: модель получает
+// готовые места.
+class TestReferences : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void rowsFollowLocations();
+    void emptyAnswerAndNotes();
+    void panelActivatesRow();
+};
+
+void TestReferences::rowsFollowLocations()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = dir.path();
+    QVERIFY(QDir(root).mkpath(QStringLiteral("src")));
+    const QString first = writeFile(dir, QStringLiteral("src/first.cpp"),
+                                    QByteArrayLiteral("int value = 1;\nint other = value;\n"));
+    const QString second = writeFile(dir, QStringLiteral("src/second.cpp"),
+                                     QByteArrayLiteral("void f() { value(); }\n"));
+    QVERIFY(!first.isEmpty());
+    QVERIFY(!second.isEmpty());
+
+    ReferencesModel model;
+    // Порядок ответа — порядок обхода сервером: модель выправляет его по файлу
+    // и строке, чтобы один и тот же ответ всегда читался одинаково.
+    const QVariantList locations{
+        QVariantMap{{QStringLiteral("path"), second},
+                    {QStringLiteral("line"), 0},
+                    {QStringLiteral("character"), 11}},
+        QVariantMap{{QStringLiteral("path"), first},
+                    {QStringLiteral("line"), 1},
+                    {QStringLiteral("character"), 10}},
+        QVariantMap{{QStringLiteral("path"), first},
+                    {QStringLiteral("line"), 0},
+                    {QStringLiteral("character"), 4}},
+    };
+    model.setResults(root, QStringLiteral("value"), locations);
+    QCOMPARE(model.count(), 3);
+    QCOMPARE(model.symbol(), QStringLiteral("value"));
+    QVERIFY(model.note().contains(QStringLiteral("3")));
+
+    // Строка — с единицы: LSP считает с нуля, панель — как «Проблемы».
+    const QVariantMap top = model.rowInfo(0);
+    QCOMPARE(top.value(QStringLiteral("file")).toString(), QStringLiteral("src/first.cpp"));
+    QCOMPARE(top.value(QStringLiteral("line")).toInt(), 1);
+    QCOMPARE(top.value(QStringLiteral("text")).toString(), QStringLiteral("int value = 1;"));
+    QCOMPARE(model.rowInfo(1).value(QStringLiteral("line")).toInt(), 2);
+    QCOMPARE(model.rowInfo(2).value(QStringLiteral("file")).toString(),
+             QStringLiteral("src/second.cpp"));
+    // Текст строки читается с диска: видно, что за ссылка, не открывая её.
+    QCOMPARE(model.rowInfo(2).value(QStringLiteral("text")).toString(),
+             QStringLiteral("void f() { value(); }"));
+
+    // Файл вне корня остаётся абсолютным: сокращать его до «..» бессмысленно.
+    QTemporaryDir outside;
+    QVERIFY(outside.isValid());
+    const QString alien = outside.path() + QStringLiteral("/a.cpp");
+    model.setResults(root, QStringLiteral("value"),
+                     {QVariantMap{{QStringLiteral("path"), alien}, {QStringLiteral("line"), 0}}});
+    QCOMPARE(model.count(), 1);
+    QCOMPARE(model.rowInfo(0).value(QStringLiteral("file")).toString(), alien);
+}
+
+void TestReferences::emptyAnswerAndNotes()
+{
+    ReferencesModel model;
+    // Сервер ответил, но мест нет — это «ничего не найдено», а не причина.
+    model.setResults(QString(), QStringLiteral("value"), {});
+    QCOMPARE(model.count(), 0);
+    QVERIFY(model.note().contains(QStringLiteral("ничего не найдено")));
+
+    // Списка нет по другой причине: панель говорит её словами, а не молчит.
+    model.setNote(QStringLiteral("value"), QStringLiteral("a.cpp: сервер не умеет список ссылок"));
+    QCOMPARE(model.count(), 0);
+    QCOMPARE(model.symbol(), QStringLiteral("value"));
+    QCOMPARE(model.note(), QStringLiteral("a.cpp: сервер не умеет список ссылок"));
+
+    // Новый запрос: строки прошлого ответа сняты, имя символа новое.
+    model.clear(QStringLiteral("other"));
+    QCOMPARE(model.count(), 0);
+    QCOMPARE(model.symbol(), QStringLiteral("other"));
+    QVERIFY(model.note().isEmpty());
+}
+
+void TestReferences::panelActivatesRow()
+{
+    const QString path = QStringLiteral("/tmp/proj/src/main.cpp");
+    ReferencesModel model;
+    model.setResults(QStringLiteral("/tmp/proj"), QStringLiteral("value"),
+                     {QVariantMap{{QStringLiteral("path"), path},
+                                  {QStringLiteral("line"), 6},
+                                  {QStringLiteral("character"), 2}}});
+
+    QQmlEngine engine;
+    QQmlComponent component(&engine);
+    component.setData(QByteArrayLiteral("import QtQuick\n"
+                                        "import ChuiIde\n"
+                                        "Window {\n"
+                                        "    width: 500; height: 200\n"
+                                        "    visible: true\n"
+                                        "    ReferencesPanel { id: panel }\n"
+                                        "    property alias panelAlias: panel\n"
+                                        "}\n"),
+                      QUrl());
+    std::unique_ptr<QObject> window(component.create());
+    QVERIFY2(window, qUtf8Printable(component.errorString()));
+
+    QObject *panel = window->property("panelAlias").value<QObject *>();
+    QVERIFY(panel);
+    panel->setProperty("model", QVariant::fromValue(static_cast<QObject *>(&model)));
+
+    // Enter и клик идут одним путём: строка — из rowInfo, место — наружу
+    // сигналом (файл открывает и каретку ставит Main).
+    QSignalSpy activated(panel, SIGNAL(activated(QString, int)));
+    QVERIFY(QMetaObject::invokeMethod(panel, "activateRow", Q_ARG(QVariant, 0)));
+    QCOMPARE(activated.count(), 1);
+    const QList<QVariant> args = activated.takeFirst();
+    QCOMPARE(args.at(0).toString(), path);
+    QCOMPARE(args.at(1).toInt(), 7);
+}
+
+// «Определение в просмотре» (Alt+F12): ответ textDocument/definition не
+// открывается вкладкой, а показывается островком — цели, отрывок текста и
+// выбор одной из них. Модель проверяется без сервера и без окна, панель — на
+// настоящем QML-файле.
+class TestDefinitionPeek : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void targetsAndPreview();
+    void notesWhenNothingToShow();
+    void panelOpensTarget();
+};
+
+void TestDefinitionPeek::targetsAndPreview()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = dir.path();
+    QVERIFY(QDir(root).mkpath(QStringLiteral("src")));
+
+    QStringList lines;
+    for (int i = 1; i <= 30; ++i)
+        lines.append(QStringLiteral("// %1").arg(i));
+    // Объявление на 13-й строке с телом до 15-й: сервер (LocationLink) отдаёт
+    // конец диапазона, и отрывок должен показать объявление целиком.
+    lines[12] = QStringLiteral("int target() {");
+    lines[13] = QStringLiteral("    return 1;");
+    lines[14] = QStringLiteral("}");
+    const QString first = writeFile(dir, QStringLiteral("src/first.cpp"),
+                                    (lines.join(QLatin1Char('\n')) + QLatin1Char('\n')).toUtf8());
+    QVERIFY(!first.isEmpty());
+    const QString second =
+        writeFile(dir, QStringLiteral("src/second.cpp"),
+                  QByteArrayLiteral("int target();\nint target() { return 2; }\n"));
+    QVERIFY(!second.isEmpty());
+
+    DefinitionPeekModel model;
+    // Порядок сервера — порядок его обхода; последнее место — тот же адрес, что
+    // и второе (объявление и определение приходят двумя Location).
+    model.setResults(root, QStringLiteral("target"),
+                     {QVariantMap{{QStringLiteral("path"), second},
+                                  {QStringLiteral("line"), 1},
+                                  {QStringLiteral("character"), 4}},
+                      QVariantMap{{QStringLiteral("path"), first},
+                                  {QStringLiteral("line"), 12},
+                                  {QStringLiteral("character"), 4},
+                                  {QStringLiteral("endLine"), 14}},
+                      QVariantMap{{QStringLiteral("path"), first},
+                                  {QStringLiteral("line"), 12},
+                                  {QStringLiteral("character"), 4}}});
+    // Дубль одного и того же места — одна строка: выбирать между ними нечего.
+    QCOMPARE(model.count(), 2);
+    QCOMPARE(model.symbol(), QStringLiteral("target"));
+    QVERIFY(model.note().contains(QStringLiteral("2")));
+
+    // Первая цель — по файлу и строке; строка — с единицы (как gotoLine).
+    QCOMPARE(model.current(), 0);
+    QCOMPARE(model.file(), QStringLiteral("src/first.cpp"));
+    QCOMPARE(model.line(), 13);
+    const QVariantMap target = model.targets().at(0).toMap();
+    QCOMPARE(target.value(QStringLiteral("path")).toString(), first);
+    QCOMPARE(target.value(QStringLiteral("text")).toString(), QStringLiteral("int target() {"));
+
+    // Отрывок: пара строк выше объявления и до конца объявления из ответа,
+    // строка объявления помечена — её и подсвечивает панель.
+    const QVariantList preview = model.preview();
+    QCOMPARE(preview.first().toMap().value(QStringLiteral("number")).toInt(), 11);
+    QCOMPARE(preview.last().toMap().value(QStringLiteral("number")).toInt(), 15);
+    int marked = 0;
+    for (const QVariant &row : preview) {
+        if (!row.toMap().value(QStringLiteral("target")).toBool())
+            continue;
+        ++marked;
+        QCOMPARE(row.toMap().value(QStringLiteral("number")).toInt(), 13);
+    }
+    QCOMPARE(marked, 1);
+    QVERIFY(model.previewNote().isEmpty());
+
+    // Стрелка — следующая цель, и отрывок перечитывается под неё. Конца
+    // объявления сервер не дал — окно вниз от строки объявления.
+    model.step(1);
+    QCOMPARE(model.current(), 1);
+    QCOMPARE(model.file(), QStringLiteral("src/second.cpp"));
+    QCOMPARE(model.line(), 2);
+    QCOMPARE(model.preview().first().toMap().value(QStringLiteral("number")).toInt(), 1);
+    QCOMPARE(model.preview().size(), 2);
+    // За края список не выходит: стрелка на последней цели ничего не меняет.
+    model.step(1);
+    QCOMPARE(model.current(), 1);
+    model.step(-5);
+    QCOMPARE(model.current(), 0);
+
+    // Вне корня путь остаётся абсолютным: сокращать его до «..» бессмысленно.
+    QTemporaryDir outside;
+    QVERIFY(outside.isValid());
+    const QString alien =
+        writeFile(outside, QStringLiteral("a.cpp"), QByteArrayLiteral("int a;\n"));
+    QVERIFY(!alien.isEmpty());
+    model.setResults(root, QStringLiteral("a"),
+                     {QVariantMap{{QStringLiteral("path"), alien}, {QStringLiteral("line"), 0}}});
+    QCOMPARE(model.file(), alien);
+}
+
+void TestDefinitionPeek::notesWhenNothingToShow()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString shortFile =
+        writeFile(dir, QStringLiteral("short.cpp"), QByteArrayLiteral("// 1\n// 2\n// 3\n"));
+    QVERIFY(!shortFile.isEmpty());
+
+    DefinitionPeekModel model;
+    // Сервер ответил, но мест нет: «объявление не найдено», а не пустая панель.
+    model.setResults(QString(), QStringLiteral("target"), {});
+    QCOMPARE(model.count(), 0);
+    QCOMPARE(model.current(), -1);
+    QCOMPARE(model.note(), QStringLiteral("объявление не найдено"));
+    QVERIFY(model.preview().isEmpty());
+
+    // Причина, по которой сервер не спросили, — словами.
+    model.setNote(QStringLiteral("target"),
+                  QStringLiteral("a.cpp: языкового сервера для файла нет"));
+    QCOMPARE(model.count(), 0);
+    QCOMPARE(model.symbol(), QStringLiteral("target"));
+    QCOMPARE(model.note(), QStringLiteral("a.cpp: языкового сервера для файла нет"));
+
+    // Файл цели удалили: отрывка нет, и это сказано — иначе пустота читалась бы
+    // как «объявления нет».
+    model.setResults(
+        QString(), QStringLiteral("target"),
+        {QVariantMap{{QStringLiteral("path"), dir.filePath(QStringLiteral("gone.cpp"))},
+                     {QStringLiteral("line"), 0}}});
+    QCOMPARE(model.count(), 1);
+    QVERIFY(model.preview().isEmpty());
+    QCOMPARE(model.previewNote(), QStringLiteral("файл не читается"));
+
+    // Строка за концом файла: ответ устарел (файл успели сократить) — панель
+    // говорит об этом, а не показывает соседнюю строку.
+    model.setResults(
+        QString(), QStringLiteral("target"),
+        {QVariantMap{{QStringLiteral("path"), shortFile}, {QStringLiteral("line"), 40}}});
+    QVERIFY(model.preview().isEmpty());
+    QVERIFY(model.previewNote().contains(QStringLiteral("41")));
+
+    // Новый запрос: цели прошлого ответа сняты, слово новое, ответа ещё нет.
+    model.clear(QStringLiteral("other"));
+    QCOMPARE(model.count(), 0);
+    QCOMPARE(model.symbol(), QStringLiteral("other"));
+    QVERIFY(model.note().isEmpty());
+}
+
+void TestDefinitionPeek::panelOpensTarget()
+{
+    const QString first = QStringLiteral("/tmp/proj/src/first.cpp");
+    const QString second = QStringLiteral("/tmp/proj/src/second.cpp");
+
+    DefinitionPeekModel model;
+    // Превью берёт текст у того, кто его отдал: в приложении это открытые
+    // вкладки, в тесте — строки ниже.
+    model.setReader([first, second](const QString &path) {
+        if (path == first)
+            return QStringLiteral("int a;\nint b;\nint c;\n");
+        if (path == second)
+            return QStringLiteral("int d;\n");
+        return QString();
+    });
+    model.setResults(QStringLiteral("/tmp/proj"), QStringLiteral("a"),
+                     {QVariantMap{{QStringLiteral("path"), second}, {QStringLiteral("line"), 0}},
+                      QVariantMap{{QStringLiteral("path"), first}, {QStringLiteral("line"), 1}}});
+    QCOMPARE(model.count(), 2);
+
+    QQmlEngine engine;
+    QQmlComponent component(&engine);
+    // Корень — окно: Esc проверяется настоящим нажатием, а событие клавиши
+    // идёт в окно.
+    component.setData(QByteArrayLiteral("import QtQuick\n"
+                                        "import ChuiIde\n"
+                                        "Window {\n"
+                                        "    width: 600; height: 400\n"
+                                        "    visible: true\n"
+                                        "    PeekPanel { id: peek; anchors.fill: parent }\n"
+                                        "    property alias peekAlias: peek\n"
+                                        "}\n"),
+                      QUrl());
+    QScopedPointer<QObject> root(component.create());
+    QVERIFY2(root, qUtf8Printable(component.errorString()));
+    auto *window = qobject_cast<QQuickWindow *>(root.data());
+    QVERIFY2(window, "корень не окно");
+    window->show();
+
+    QObject *panel = root->property("peekAlias").value<QObject *>();
+    QVERIFY(panel);
+    panel->setProperty("model", QVariant::fromValue(static_cast<QObject *>(&model)));
+    QCOMPARE(panel->property("visible").toBool(), false);
+
+    QSignalSpy chosen(panel, SIGNAL(chosen(QString, int)));
+    QVERIFY(chosen.isValid());
+    QSignalSpy closed(panel, SIGNAL(closed()));
+    QVERIFY(closed.isValid());
+
+    QVERIFY(QMetaObject::invokeMethod(panel, "open"));
+    QCOMPARE(panel->property("visible").toBool(), true);
+
+    // Enter открывает выбранную цель: путь и строка — из модели, файл открывает
+    // уже тот, кто слушает сигнал.
+    QVERIFY(QMetaObject::invokeMethod(panel, "accept"));
+    QCOMPARE(chosen.count(), 1);
+    QList<QVariant> args = chosen.takeFirst();
+    QCOMPARE(args.at(0).toString(), first);
+    QCOMPARE(args.at(1).toInt(), 2);
+    // Панель закрыта и сказала об этом: клавиатура возвращается редактору.
+    QCOMPARE(panel->property("visible").toBool(), false);
+    QCOMPARE(closed.count(), 1);
+
+    // Стрелка листает цели: следующая цель — другой файл.
+    QVERIFY(QMetaObject::invokeMethod(panel, "open"));
+    QVERIFY(QMetaObject::invokeMethod(panel, "step", Q_ARG(QVariant, 1)));
+    QCOMPARE(model.current(), 1);
+    QVERIFY(QMetaObject::invokeMethod(panel, "accept"));
+    QCOMPARE(chosen.count(), 1);
+    args = chosen.takeFirst();
+    QCOMPARE(args.at(0).toString(), second);
+    QCOMPARE(args.at(1).toInt(), 1);
+
+    // Esc закрывает островок и говорит об этом — по этому сигналу клавиатура
+    // возвращается редактору.
+    QVERIFY(QMetaObject::invokeMethod(panel, "open"));
+    QCOMPARE(panel->property("visible").toBool(), true);
+    QTest::keyClick(window, Qt::Key_Escape);
+    QTRY_COMPARE(panel->property("visible").toBool(), false);
+    QCOMPARE(closed.count(), 3);
+
+    // Пустой ответ: Enter ничего не открывает, а не открывает чужое место.
+    model.setResults(QStringLiteral("/tmp/proj"), QStringLiteral("a"), {});
+    QVERIFY(QMetaObject::invokeMethod(panel, "open"));
+    QVERIFY(QMetaObject::invokeMethod(panel, "accept"));
+    QCOMPARE(chosen.count(), 0);
+}
+
+namespace {
+
+// Карта файла в том виде, в каком её отдаёт сервер documentSymbol: line — строка
+// имени, blockEndLine — конец всего объявления (вся функция с телом). Одна на
+// несколько проверок: островок, крошки и закреплённая строка живут по одной
+// карте, поэтому и образец у них один.
+QVariantList fileSymbolsSample()
+{
+    return {
+        QVariantMap{{QStringLiteral("name"), QStringLiteral("ChatController")},
+                    {QStringLiteral("kindName"), QStringLiteral("класс")},
+                    {QStringLiteral("depth"), 0},
+                    {QStringLiteral("line"), 0},
+                    {QStringLiteral("blockEndLine"), 20}},
+        QVariantMap{{QStringLiteral("name"), QStringLiteral("send")},
+                    {QStringLiteral("kindName"), QStringLiteral("метод")},
+                    {QStringLiteral("container"), QStringLiteral("ChatController")},
+                    {QStringLiteral("depth"), 1},
+                    {QStringLiteral("line"), 3},
+                    {QStringLiteral("blockEndLine"), 8}},
+        QVariantMap{{QStringLiteral("name"), QStringLiteral("helper")},
+                    {QStringLiteral("kindName"), QStringLiteral("метод")},
+                    {QStringLiteral("container"), QStringLiteral("ChatController")},
+                    {QStringLiteral("depth"), 1},
+                    {QStringLiteral("line"), 11},
+                    {QStringLiteral("blockEndLine"), 15}},
+        QVariantMap{{QStringLiteral("name"), QStringLiteral("freeFunction")},
+                    {QStringLiteral("kindName"), QStringLiteral("функция")},
+                    {QStringLiteral("depth"), 0},
+                    {QStringLiteral("line"), 24},
+                    {QStringLiteral("blockEndLine"), 28}},
+    };
+}
+
+// Документ на 40 строк: карте нужны только номера строк, текст — чтобы
+// редактору было куда ставить каретку.
+QString numberedLines(int count)
+{
+    QStringList lines;
+    lines.reserve(count);
+    for (int i = 1; i <= count; ++i)
+        lines.append(QStringLiteral("// %1").arg(i));
+    return lines.join(QLatin1Char('\n')) + QLatin1Char('\n');
+}
+
+} // namespace
+
+// Карта файла — одна на три показа: островок символов (Ctrl+Shift+O), крошки
+// над текстом и закреплённую строку при прокрутке. Отбор, цепочка крошек и
+// номер строки проверяются без окна (как палитра и «Проблемы»), а сами показы —
+// на настоящих QML-файлах с заглушкой контроллера.
+class TestFileSymbols : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void rowsAndFilterFromSymbols();
+    void serverAnswerWinsOverOwnMap();
+    // Крошки: цепочка строится по границам объявлений, а не по дереву разбора.
+    void crumbsFollowNesting();
+    // Ctrl+Shift+O: список объявлений, фильтр в поле и переход к символу.
+    void outlineJumpsToSymbol();
+    // Крошки над текстом и закреплённая строка — обе из той же карты.
+    void breadcrumbsAndStickyFollowCaret();
+};
+
+void TestFileSymbols::rowsAndFilterFromSymbols()
+{
+    const QString path = QStringLiteral("/tmp/proj/src/chat.cpp");
+    FileSymbolsModel map;
+    map.setPath(path);
+    map.applySymbols(path, fileSymbolsSample(), true);
+    QVERIFY(map.fromServer());
+    QCOMPARE(map.count(), 4);
+
+    // Строка островка: имя, подпись и номер строки — с единицы (как gotoLine),
+    // глубина — из карты (по ней список сдвигается вправо).
+    const QVariantMap top = map.rows().at(0).toMap();
+    QCOMPARE(top.value(QStringLiteral("name")).toString(), QStringLiteral("ChatController"));
+    QCOMPARE(top.value(QStringLiteral("line")).toInt(), 1);
+    QCOMPARE(top.value(QStringLiteral("depth")).toInt(), 0);
+    QCOMPARE(top.value(QStringLiteral("dir")).toString(), QStringLiteral("класс"));
+    // Одинаковые имена методов разных классов различает контейнер.
+    QCOMPARE(map.rows().at(1).toMap().value(QStringLiteral("dir")).toString(),
+             QStringLiteral("ChatController · метод"));
+    QCOMPARE(map.lineAt(3), 25);
+
+    // Фильтр — подстрока без учёта регистра по имени, контейнеру и виду.
+    map.setQuery(QStringLiteral("HELP"));
+    QCOMPARE(map.count(), 1);
+    QCOMPARE(map.lineAt(0), 12);
+    map.setQuery(QStringLiteral("ChatController"));
+    QCOMPARE(map.count(), 3);
+    map.setQuery(QStringLiteral("класс"));
+    QCOMPARE(map.count(), 1);
+    // Пустой результат по фильтру — «ничего не найдено», а не «объявлений нет»:
+    // это разные состояния, и путать их нельзя.
+    map.setQuery(QStringLiteral("щщ"));
+    QCOMPARE(map.count(), 0);
+    QCOMPARE(map.note(), QStringLiteral("Ничего не найдено"));
+    map.setQuery(QString());
+    QCOMPARE(map.count(), 4);
+    QVERIFY(map.note().isEmpty());
+    // Номер строки за пределами списка — 0, а не соседняя строка.
+    QCOMPARE(map.lineAt(-1), 0);
+    QCOMPARE(map.lineAt(map.count()), 0);
+}
+
+void TestFileSymbols::serverAnswerWinsOverOwnMap()
+{
+    const QString path = QStringLiteral("/tmp/proj/src/chat.cpp");
+    FileSymbolsModel map;
+    map.setPath(path);
+    // Своя карта (Skeleton): вида и конца объявления в отдельном поле нет,
+    // границы — endLine узла разбора.
+    const QVariantList own{
+        QVariantMap{{QStringLiteral("name"), QStringLiteral("ChatController")},
+                    {QStringLiteral("line"), 0},
+                    {QStringLiteral("endLine"), 4},
+                    {QStringLiteral("depth"), 0}},
+    };
+    map.applySymbols(path, own, false);
+    QVERIFY(!map.fromServer());
+    QCOMPARE(map.count(), 1);
+    // Без вида подпись строки остаётся пустой, а не выдумывает «функция».
+    QCOMPARE(map.rows().at(0).toMap().value(QStringLiteral("dir")).toString(), QString());
+    QCOMPARE(map.crumbs(5).size(), 1);
+    QCOMPARE(map.crumbs(6).size(), 0);
+
+    // Ответ сервера заменяет свою карту, и это видно по счётчику правок: иначе
+    // связь QML не пересчитала бы крошки при том же числе строк.
+    const int before = map.mapRevision();
+    map.applySymbols(path, fileSymbolsSample(), true);
+    QVERIFY(map.fromServer());
+    QCOMPARE(map.count(), 4);
+    QVERIFY(map.mapRevision() > before);
+
+    // Пустой ответ сервера (индекс ещё греется) не стирает карту: «объявлений
+    // нет» было бы неправдой там, где они есть.
+    map.applySymbols(path, {}, true);
+    QCOMPARE(map.count(), 4);
+    // Своя карта, пришедшая после сервера, тоже ничего не затирает.
+    map.applySymbols(path, own, false);
+    QCOMPARE(map.count(), 4);
+    // Карта чужого файла не показывается вовсе.
+    map.applySymbols(QStringLiteral("/tmp/proj/src/other.cpp"), own, false);
+    QCOMPARE(map.count(), 4);
+
+    // Активной стала другая вкладка: прежняя карта снята, и список честно
+    // говорит, что объявлений не нашлось, а не показывает чужие строки.
+    map.setPath(QStringLiteral("/tmp/proj/src/other.cpp"));
+    QCOMPARE(map.path(), QStringLiteral("/tmp/proj/src/other.cpp"));
+    QCOMPARE(map.count(), 0);
+    QCOMPARE(map.note(), QStringLiteral("Объявлений в файле не нашлось"));
+    // Вкладок нет вовсе — и это другое состояние.
+    map.setPath(QString());
+    QCOMPARE(map.note(), QStringLiteral("Нет открытого файла"));
+}
+
+void TestFileSymbols::crumbsFollowNesting()
+{
+    const QString path = QStringLiteral("/tmp/proj/src/chat.cpp");
+    FileSymbolsModel map;
+    map.setPath(path);
+    map.applySymbols(path, fileSymbolsSample(), true);
+
+    // Строка класса — одна крошка; внутри метода — две, от внешнего к внутреннему.
+    QVariantList chain = map.crumbs(1);
+    QCOMPARE(chain.size(), 1);
+    QCOMPARE(chain.at(0).toMap().value(QStringLiteral("name")).toString(),
+             QStringLiteral("ChatController"));
+    chain = map.crumbs(5);
+    QCOMPARE(chain.size(), 2);
+    QCOMPARE(chain.at(1).toMap().value(QStringLiteral("name")).toString(), QStringLiteral("send"));
+    // Строка крошки — с единицы: по ней ставится каретка.
+    QCOMPARE(chain.at(1).toMap().value(QStringLiteral("line")).toInt(), 4);
+
+    // Между методами остаётся только класс: send кончился на строке 9.
+    QCOMPARE(map.crumbs(10).size(), 1);
+    // Соседний метод накрывает свою строку, а не чужую.
+    chain = map.crumbs(13);
+    QCOMPARE(chain.size(), 2);
+    QCOMPARE(chain.at(1).toMap().value(QStringLiteral("name")).toString(),
+             QStringLiteral("helper"));
+    // Вне объявлений — пусто, а не последняя крошка.
+    QCOMPARE(map.crumbs(22).size(), 0);
+    chain = map.crumbs(25);
+    QCOMPARE(chain.size(), 1);
+    QCOMPARE(chain.at(0).toMap().value(QStringLiteral("name")).toString(),
+             QStringLiteral("freeFunction"));
+
+    // Фильтр островка крошки не сужает: карта одна, а список показа — её часть.
+    map.setQuery(QStringLiteral("helper"));
+    QCOMPARE(map.count(), 1);
+    QCOMPARE(map.crumbs(5).size(), 2);
+
+    // Ноль и отрицательная строка — пустая цепочка, а не первая попавшаяся.
+    QCOMPARE(map.crumbs(0).size(), 0);
+    QCOMPARE(map.crumbs(-3).size(), 0);
+}
+
+void TestFileSymbols::outlineJumpsToSymbol()
+{
+    const QString path = QStringLiteral("/tmp/chui-outline.cpp");
+    CodeDocument document(path);
+    document.setFileContent(path, numberedLines(40));
+
+    FileSymbolsModel map;
+    map.setPath(path);
+    map.applySymbols(path, fileSymbolsSample(), true);
+
+    QQmlEngine engine;
+    QQmlComponent component(&engine);
+    component.setData(QByteArrayLiteral("import QtQuick\n"
+                                        "import ChuiIde\n"
+                                        "EditorPane {\n"
+                                        "    id: pane\n"
+                                        // Размер явно: крошки и закреплённая строка
+                                        // живут по геометрии, а не только по тексту.
+                                        "    width: 600; height: 400\n"
+                                        "    property var doc: null\n"
+                                        "    property var map: null\n"
+                                        "    controller: QtObject {\n"
+                                        "        property var activeDocument: pane.doc\n"
+                                        "        property var fileSymbols: pane.map\n"
+                                        "        property int tabCount: 1\n"
+                                        // Счётчик: Ctrl+Shift+O должен спросить карту
+                                        // заново, а не показать старую.
+                                        "        property int outlineRequests: 0\n"
+                                        "        function requestOutlineSymbols() {\n"
+                                        "            outlineRequests += 1\n"
+                                        "        }\n"
+                                        "    }\n"
+                                        "}\n"),
+                      QUrl());
+    QScopedPointer<QObject> pane(component.create());
+    QVERIFY2(pane, qUtf8Printable(component.errorString()));
+    pane->setProperty("doc", QVariant::fromValue(static_cast<QObject *>(&document)));
+    pane->setProperty("map", QVariant::fromValue(static_cast<QObject *>(&map)));
+
+    QQuickWindow window;
+    window.resize(600, 400);
+    auto *item = qobject_cast<QQuickItem *>(pane.data());
+    QVERIFY(item);
+    item->setParentItem(window.contentItem());
+    window.show();
+
+    QObject *editor = pane->findChild<QObject *>(QStringLiteral("codeEditor"));
+    QVERIFY2(editor, "в панели нет редактора");
+    QObject *view = nullptr;
+    for (QObject *child : pane->findChildren<QObject *>()) {
+        if (child->property("cursorPosition").isValid() &&
+            child->property("tabStopDistance").isValid()) {
+            view = child;
+            break;
+        }
+    }
+    QVERIFY2(view, "в редакторе нет TextEdit");
+    QTRY_COMPARE(view->property("text").toString(), document.contents());
+
+    QObject *panel = pane->findChild<QObject *>(QStringLiteral("outlinePanel"));
+    QVERIFY2(panel, "в панели редактора нет островка карты файла");
+    QCOMPARE(panel->property("visible").toBool(), false);
+
+    QObject *controller = pane->property("controller").value<QObject *>();
+    QVERIFY(controller);
+    QVERIFY(QMetaObject::invokeMethod(pane.data(), "openOutline"));
+    QCOMPARE(controller->property("outlineRequests").toInt(), 1);
+    QCOMPARE(panel->property("visible").toBool(), true);
+
+    // Строки островка — те же, что у карты: панель своей копии не держит.
+    QObject *list = pane->findChild<QObject *>(QStringLiteral("outlineList"));
+    QVERIFY(list);
+    QCOMPARE(list->property("count").toInt(), 4);
+
+    // Фильтр в поле сужает карту (и список вместе с ней).
+    QObject *field = pane->findChild<QObject *>(QStringLiteral("outlineField"));
+    QVERIFY2(field, "в островке нет поля фильтра");
+    field->setProperty("text", QStringLiteral("helper"));
+    QCOMPARE(map.count(), 1);
+    QCOMPARE(list->property("count").toInt(), 1);
+
+    // Enter (accept и есть Enter в поле) — к строке символа; островок закрылся.
+    int expected = -1;
+    QVERIFY(QMetaObject::invokeMethod(editor, "positionAtLine", Q_RETURN_ARG(int, expected),
+                                      Q_ARG(int, 12)));
+    QVERIFY(QMetaObject::invokeMethod(panel, "accept"));
+    QCOMPARE(panel->property("visible").toBool(), false);
+    QCOMPARE(view->property("cursorPosition").toInt(), expected);
+
+    // Esc закрывает островок, ничего не переставляя.
+    QVERIFY(QMetaObject::invokeMethod(pane.data(), "openOutline"));
+    QCOMPARE(panel->property("visible").toBool(), true);
+    QVERIFY(QMetaObject::invokeMethod(panel, "close"));
+    QCOMPARE(panel->property("visible").toBool(), false);
+    QCOMPARE(view->property("cursorPosition").toInt(), expected);
+}
+
+void TestFileSymbols::breadcrumbsAndStickyFollowCaret()
+{
+    const QString path = QStringLiteral("/tmp/chui-crumbs.cpp");
+    CodeDocument document(path);
+    document.setFileContent(path, numberedLines(40));
+
+    FileSymbolsModel map;
+    map.setPath(path);
+    map.applySymbols(path, fileSymbolsSample(), true);
+
+    QQmlEngine engine;
+    QQmlComponent component(&engine);
+    component.setData(QByteArrayLiteral("import QtQuick\n"
+                                        "import ChuiIde\n"
+                                        "EditorPane {\n"
+                                        "    id: pane\n"
+                                        // Размер явно: закреплённая строка зависит от
+                                        // прокрутки, а прокрутка — от высоты панели.
+                                        "    width: 600; height: 400\n"
+                                        "    property var doc: null\n"
+                                        "    property var map: null\n"
+                                        "    controller: QtObject {\n"
+                                        "        property var activeDocument: pane.doc\n"
+                                        "        property var fileSymbols: pane.map\n"
+                                        "        property int tabCount: 1\n"
+                                        "    }\n"
+                                        "}\n"),
+                      QUrl());
+    QScopedPointer<QObject> pane(component.create());
+    QVERIFY2(pane, qUtf8Printable(component.errorString()));
+    pane->setProperty("doc", QVariant::fromValue(static_cast<QObject *>(&document)));
+    pane->setProperty("map", QVariant::fromValue(static_cast<QObject *>(&map)));
+
+    QQuickWindow window;
+    window.resize(600, 400);
+    auto *item = qobject_cast<QQuickItem *>(pane.data());
+    QVERIFY(item);
+    item->setParentItem(window.contentItem());
+    window.show();
+
+    QObject *editor = pane->findChild<QObject *>(QStringLiteral("codeEditor"));
+    QVERIFY2(editor, "в панели нет редактора");
+    QObject *view = nullptr;
+    for (QObject *child : pane->findChildren<QObject *>()) {
+        if (child->property("cursorPosition").isValid() &&
+            child->property("tabStopDistance").isValid()) {
+            view = child;
+            break;
+        }
+    }
+    QVERIFY2(view, "в редакторе нет TextEdit");
+    QTRY_COMPARE(view->property("text").toString(), document.contents());
+
+    auto positionOfLine = [editor](int line) {
+        int position = -1;
+        QMetaObject::invokeMethod(editor, "positionAtLine", Q_RETURN_ARG(int, position),
+                                  Q_ARG(int, line));
+        return position;
+    };
+
+    // Каретка в первой строке класса — одна крошка, и это класс.
+    view->setProperty("cursorPosition", positionOfLine(1));
+    QTRY_COMPARE(pane->property("crumbs").value<QVariantList>().size(), 1);
+    QCOMPARE(pane->property("crumbs")
+                 .value<QVariantList>()
+                 .at(0)
+                 .toMap()
+                 .value(QStringLiteral("name"))
+                 .toString(),
+             QStringLiteral("ChatController"));
+
+    // Каретка внутри метода — цепочка из двух, от внешнего к внутреннему.
+    view->setProperty("cursorPosition", positionOfLine(5));
+    QTRY_COMPARE(pane->property("crumbs").value<QVariantList>().size(), 2);
+    const QVariantList chain = pane->property("crumbs").value<QVariantList>();
+    QCOMPARE(chain.at(1).toMap().value(QStringLiteral("name")).toString(), QStringLiteral("send"));
+
+    // Щелчок по крошке — к её объявлению (строка из карты, с единицы).
+    QVERIFY(QMetaObject::invokeMethod(pane.data(), "gotoCrumb", Q_ARG(QVariant, 0)));
+    QCOMPARE(view->property("cursorPosition").toInt(), positionOfLine(1));
+
+    // Строка вне объявлений — крошек нет, полоса пустая (но место под неё
+    // остаётся: иначе текст прыгал бы при движении каретки).
+    view->setProperty("cursorPosition", positionOfLine(22));
+    QTRY_COMPARE(pane->property("crumbs").value<QVariantList>().size(), 0);
+
+    QQuickItem *viewItem = qobject_cast<QQuickItem *>(view);
+    QVERIFY(viewItem);
+    // Прокрутка — не прямой родитель текста: дети Flickable живут внутри его
+    // contentItem, а у того contentY — уже не свойство прокрутки.
+    QQuickItem *flick = viewItem->parentItem();
+    while (flick && !flick->property("contentHeight").isValid())
+        flick = flick->parentItem();
+    QVERIFY2(flick, "у текста нет прокрутки");
+    flick->setProperty("contentY", 160.0);
+    QTRY_VERIFY(editor->property("topLine").toInt() > 1);
+    // Шапка класса и шапка метода уже над экраном — закреплённая строка их называет.
+    QTRY_VERIFY(editor->property("stickyCrumbs").value<QVariantList>().size() > 0);
+    QObject *sticky = editor->findChild<QObject *>(QStringLiteral("editorStickyLine"));
+    QVERIFY2(sticky, "в редакторе нет закреплённой строки");
+    QVERIFY(sticky->property("height").toReal() > 0);
+
+    // Вернулись в начало файла — показывать нечего, и место не занято.
+    flick->setProperty("contentY", 0.0);
+    QTRY_COMPARE(editor->property("stickyCrumbs").value<QVariantList>().size(), 0);
+    QTRY_COMPARE(sticky->property("height").toReal(), 0.0);
+}
+
 // Шаг отступа редактора: одно свойство (CodeEditorItem::indentWidth) и три
 // потребителя — Enter в C++, сдвиг выделения в QML и ширина таба при рисовании
 // (TextEdit.tabStopDistance). До этого «4» стояло четырьмя копиями, а таб из
@@ -16088,6 +18150,50 @@ private slots:
     // Контекстное меню редактора: «Спросить об этом» — только по выделению,
     // и выделение уходит сигналом наружу (в чат), а не в файл.
     void contextMenuAsksAboutSelection();
+    // Ctrl+G: поле номера — в самом редакторе (зажим в последнюю строку нужен
+    // документ), поэтому проверяется по каретке TextEdit.
+    void gotoFieldMovesCursor();
+    // Парная скобка: вложенность считается по тексту, скобка справа и слева
+    // от каретки равноправны, непарная — просто без пары.
+    void bracketPairFindsMatch();
+    // Ctrl+.: действия сервера у каретки — тот же путь, что у панели
+    // «Проблемы», но без её модели.
+    void codeActionsAtCaret();
+    // Alt+F12: определение островком — тот же вопрос, но другим вызовом, а
+    // обычный F12 остаётся переходом. Соседние ветки клавиши не должны
+    // перехватывать чужое сочетание.
+    void altF12AsksForPeek();
+    // Shift+Alt+F по выделению: редактор отдаёт смещения контроллеру (строки
+    // считает он — у него документ и LSP-координаты), а без выделения говорит
+    // false, чтобы Main форматировал файл целиком.
+    void formatSelectionAsksForLines();
+    // Привязка документа к редактору не делает вкладку изменённой: рамку
+    // документа QTextDocument считает правкой, а человек ничего не правил.
+    void bindingDocumentDoesNotDirtyIt();
+    // Мультикурсор: Ctrl+D и ввод во всех каретках — одной записью undo-стека,
+    // плюс столбик Ctrl+Alt+↓ и Backspace в каждой.
+    void caretListEditsOnce();
+    // То же в настоящем редакторе настоящими клавишами: Ctrl+D и ввод.
+    void ctrlDAndTypingAtCarets();
+    // Ctrl+Shift+F7: вхождения слова под кареткой — целым словом и с учётом
+    // регистра; поиск и пара скобок при этом не теряют свой фон.
+    void occurrencesOfWordUnderCaret();
+    // То же настоящими клавишами: повторное нажатие снимает, Esc тоже, а уход
+    // каретки из слова гасит подсветку сам.
+    void ctrlShiftF7TogglesOccurrences();
+};
+
+// Выделение → диапазон для форматирования: чистая арифметика по документу.
+// Проверяется без окна и без сервера — важно только, какие строки уйдут
+// серверу: иначе Shift+Home выровнял бы и строку под курсором.
+class TestFormatRange : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void wholeLinesFromSelection();
+    void endAtLineStartKeepsPreviousLine();
+    void emptyAndBrokenSelectionsAskNothing();
 };
 
 // Поиск по переписке и чип выделения живут в панели чата: проверяются без
@@ -16112,8 +18218,7 @@ void TestCodeEditor::enterUsesIndentWidth()
     QCOMPARE(CodeEditorItem::kDefaultIndentWidth, 4);
 
     CodeDocument document;
-    document.setFileContent(QStringLiteral("/tmp/chui-indent.cpp"),
-                            QStringLiteral("void f() {}"));
+    document.setFileContent(QStringLiteral("/tmp/chui-indent.cpp"), QStringLiteral("void f() {}"));
     CodeEditorItem editor;
     editor.setDocument(&document);
     QCOMPARE(editor.indentWidth(), CodeEditorItem::kDefaultIndentWidth);
@@ -16133,6 +18238,746 @@ void TestCodeEditor::enterUsesIndentWidth()
     QCOMPARE(editor.indentWidth(), 8);
 }
 
+void TestCodeEditor::bracketPairFindsMatch()
+{
+    CodeDocument document;
+    const QString text = QStringLiteral("void f()\n{\n    if (a) { b(); }\n}\n");
+    document.setFileContent(QStringLiteral("/tmp/chui-brackets.cpp"), text);
+    CodeEditorItem editor;
+    editor.setDocument(&document);
+
+    // Каретка перед '{' функции: пара — последняя '}' файла, а не вложенная.
+    const int open = text.indexOf(QLatin1Char('{'));
+    const int close = text.lastIndexOf(QLatin1Char('}'));
+    QVariantMap pair = editor.bracketPairAt(open);
+    QCOMPARE(pair.value(QStringLiteral("found")).toBool(), true);
+    QCOMPARE(pair.value(QStringLiteral("at")).toInt(), open);
+    QCOMPARE(pair.value(QStringLiteral("match")).toInt(), close);
+
+    // Каретка сразу после скобки — та же пара: смотрим и символ слева.
+    pair = editor.bracketPairAt(open + 1);
+    QCOMPARE(pair.value(QStringLiteral("at")).toInt(), open);
+
+    // Закрывающая ищет назад: у вложенной '}' пара — вложенная '{'.
+    const int innerOpen = text.indexOf(QLatin1Char('{'), open + 1);
+    const int innerClose = text.indexOf(QLatin1Char('}'), innerOpen);
+    QVERIFY(innerOpen > open);
+    pair = editor.bracketPairAt(innerClose);
+    QCOMPARE(pair.value(QStringLiteral("at")).toInt(), innerClose);
+    QCOMPARE(pair.value(QStringLiteral("match")).toInt(), innerOpen);
+
+    // Подсветка возвращает позицию пары — по ней Ctrl+M и решает, куда идти.
+    QCOMPARE(editor.highlightBracketPair(open), close);
+    // Повторный вызов на той же паре — ничего не меняет и не падает.
+    QCOMPARE(editor.highlightBracketPair(open), close);
+
+    // Не скобка — пары нет, и подсветка снимается.
+    QCOMPARE(editor.bracketPairAt(text.indexOf(QStringLiteral("void")))
+                 .value(QStringLiteral("found"))
+                 .toBool(),
+             false);
+    QCOMPARE(editor.highlightBracketPair(text.indexOf(QStringLiteral("void"))), -1);
+
+    // Непарная скобка: пара не находится, но это не ошибка.
+    document.setFileContent(QStringLiteral("/tmp/chui-unbalanced.cpp"),
+                            QStringLiteral("void f() {"));
+    const int lonely = document.contents().indexOf(QLatin1Char('{'));
+    QCOMPARE(editor.bracketPairAt(lonely).value(QStringLiteral("found")).toBool(), false);
+    QCOMPARE(editor.highlightBracketPair(lonely), -1);
+}
+
+// Ctrl+. в редакторе спрашивает действия сервера по месту каретки, а не по
+// строке панели «Проблемы»: модель проблем в этом пути не участвует, и сервер
+// отвечает правками и там, где диагностики нет (refactor). Список и заметку
+// держит контроллер, поэтому в тесте его роль играет заглушка с теми же
+// свойствами и методами.
+void TestCodeEditor::codeActionsAtCaret()
+{
+    CodeDocument document;
+    document.setFileContent(QStringLiteral("/tmp/chui-actions.cpp"),
+                            QStringLiteral("int main()\n{\n    return 1;\n}\n"));
+
+    QQmlEngine engine;
+    QQmlComponent component(&engine);
+    component.setData(QByteArrayLiteral("import QtQuick\n"
+                                        "import ChuiIde\n"
+                                        "CodeEditorView {\n"
+                                        "    width: 400; height: 200\n"
+                                        "    controller: QtObject {\n"
+                                        "        property var codeActions: []\n"
+                                        "        property string codeActionsNote: ''\n"
+                                        "        property int askedPosition: -1\n"
+                                        "        property int appliedIndex: -1\n"
+                                        "        function requestCodeActionsAtCursor(pos) {\n"
+                                        "            askedPosition = pos\n"
+                                        "            codeActions = [{index: 1,"
+                                        "                            title: 'Заменить 1 на 0',"
+                                        "                            disabled: ''}]\n"
+                                        "        }\n"
+                                        "        function applyCodeAction(index) {\n"
+                                        "            appliedIndex = index\n"
+                                        "        }\n"
+                                        "    }\n"
+                                        "    function putCaret(pos) { view.cursorPosition = pos }\n"
+                                        "    function focusMe() { view.forceActiveFocus() }\n"
+                                        "}\n"),
+                      QUrl());
+    QScopedPointer<QObject> editor(component.create());
+    QVERIFY2(editor, qPrintable(component.errorString()));
+    editor->setProperty("document", QVariant::fromValue(static_cast<QObject *>(&document)));
+
+    QQuickWindow window;
+    window.resize(500, 300);
+    auto *item = qobject_cast<QQuickItem *>(editor.data());
+    QVERIFY(item);
+    item->setParentItem(window.contentItem());
+    window.show();
+    QVERIFY(QMetaObject::invokeMethod(editor.data(), "focusMe"));
+
+    // Каретка в конце второй строки: сервер должен получить именно это место.
+    const int caret = document.contents().indexOf(QStringLiteral("main")) + 4;
+    QVERIFY(QMetaObject::invokeMethod(editor.data(), "putCaret", Q_ARG(QVariant, QVariant(caret))));
+
+    QObject *controller = editor->property("controller").value<QObject *>();
+    QVERIFY(controller);
+    // Настоящее нажатие Ctrl+.: иначе сочетание осталось бы функцией, которую
+    // никто не зовёт.
+    QTest::keyClick(&window, Qt::Key_Period, Qt::ControlModifier);
+    QTRY_COMPARE(controller->property("askedPosition").toInt(), caret);
+
+    // Меню открыто и показывает ответ сервера: пустое оно только пока его нет.
+    auto *popup = editor->findChild<QObject *>(QStringLiteral("editorCodeActions"));
+    QVERIFY2(popup, "в редакторе нет меню действий сервера");
+    QCOMPARE(popup->property("visible").toBool(), true);
+    QCOMPARE(editor->property("codeActions").value<QVariantList>().size(), 1);
+
+    // Стрелка вниз по одному пункту замыкается на него же, Enter применяет
+    // правку её номером — так же, как пункт меню панели.
+    QVERIFY(
+        QMetaObject::invokeMethod(editor.data(), "moveCodeAction", Q_ARG(QVariant, QVariant(1))));
+    QCOMPARE(editor->property("codeActionIndex").toInt(), 0);
+    QVERIFY(QMetaObject::invokeMethod(editor.data(), "acceptCodeAction"));
+    QCOMPARE(controller->property("appliedIndex").toInt(), 1);
+    QCOMPARE(popup->property("visible").toBool(), false);
+}
+
+// Привязка документа — событие показа, а не правки: рамку документа
+// QTextDocument считает правкой формата корневой рамки, и без сброса флага
+// каждый открытый файл выглядел бы несохранённым (а снимок сессии — держал бы
+// его текст как несохранённый).
+void TestCodeEditor::bindingDocumentDoesNotDirtyIt()
+{
+    CodeDocument document;
+    document.setFileContent(QStringLiteral("/tmp/chui-clean.cpp"),
+                            QStringLiteral("int main()\n{\n    return 1;\n}\n"));
+    QVERIFY(!document.isModified());
+
+    QQmlEngine engine;
+    QQmlComponent component(&engine);
+    component.setData(QByteArrayLiteral("import QtQuick\n"
+                                        "import ChuiIde\n"
+                                        "CodeEditorView {\n"
+                                        "    width: 400; height: 200\n"
+                                        "    controller: QtObject {\n"
+                                        "        property var activeDocument: null\n"
+                                        "        property int tabCount: 1\n"
+                                        "    }\n"
+                                        "}\n"),
+                      QUrl());
+    QScopedPointer<QObject> editor(component.create());
+    QVERIFY2(editor, qPrintable(component.errorString()));
+    editor->setProperty("document", QVariant::fromValue(static_cast<QObject *>(&document)));
+
+    QQuickWindow window;
+    window.resize(500, 300);
+    auto *item = qobject_cast<QQuickItem *>(editor.data());
+    QVERIFY(item);
+    item->setParentItem(window.contentItem());
+    window.show();
+    // Документ действительно привязан и рамка снята — иначе проверка ниже
+    // прошла бы и без правки.
+    QTRY_VERIFY(document.textDocument()->documentMargin() == 0);
+    item->forceActiveFocus();
+    QTest::qWait(200);
+
+    QVERIFY2(!document.isModified(), "показ файла пометил вкладку изменённой");
+    QVERIFY(!document.textDocument()->isModified());
+    // И отмена ничего не откатывает: правка рамки в undo-стек не попала.
+    document.textDocument()->undo();
+    QCOMPARE(document.contents(), QStringLiteral("int main()\n{\n    return 1;\n}\n"));
+}
+
+// Alt+F12 — определение в просмотре (VS Code, JetBrains): тот же вопрос к
+// серверу, но ответ ложится в островок, а не открывает вкладку. Проверяется
+// настоящим нажатием: ошибка в порядке веток F12/SF12/Alt+F12 иначе видна
+// только руками.
+void TestCodeEditor::altF12AsksForPeek()
+{
+    CodeDocument document;
+    const QString text =
+        QStringLiteral("int target() { return 1; }\nint main()\n{\n    return target();\n}\n");
+    document.setFileContent(QStringLiteral("/tmp/chui-peek.cpp"), text);
+
+    QQmlEngine engine;
+    QQmlComponent component(&engine);
+    component.setData(QByteArrayLiteral("import QtQuick\n"
+                                        "import ChuiIde\n"
+                                        "CodeEditorView {\n"
+                                        "    width: 400; height: 200\n"
+                                        "    controller: QtObject {\n"
+                                        "        property int peekPosition: -1\n"
+                                        "        property int definitionPosition: -1\n"
+                                        "        function requestPeekDefinition(pos) {\n"
+                                        "            peekPosition = pos\n"
+                                        "        }\n"
+                                        "        function requestDefinition(pos) {\n"
+                                        "            definitionPosition = pos\n"
+                                        "        }\n"
+                                        "    }\n"
+                                        "    function putCaret(pos) { view.cursorPosition = pos }\n"
+                                        "    function focusMe() { view.forceActiveFocus() }\n"
+                                        "}\n"),
+                      QUrl());
+    QScopedPointer<QObject> editor(component.create());
+    QVERIFY2(editor, qPrintable(component.errorString()));
+    editor->setProperty("document", QVariant::fromValue(static_cast<QObject *>(&document)));
+
+    QQuickWindow window;
+    window.resize(500, 300);
+    auto *item = qobject_cast<QQuickItem *>(editor.data());
+    QVERIFY(item);
+    item->setParentItem(window.contentItem());
+    window.show();
+    QVERIFY(QMetaObject::invokeMethod(editor.data(), "focusMe"));
+
+    // Каретка на вызове target(): именно про это место и спрашиваем.
+    const int caret = text.indexOf(QStringLiteral("target();"));
+    QVERIFY(caret > 0);
+    QVERIFY(QMetaObject::invokeMethod(editor.data(), "putCaret", Q_ARG(QVariant, QVariant(caret))));
+
+    QObject *controller = editor->property("controller").value<QObject *>();
+    QVERIFY(controller);
+    QSignalSpy peekAsked(editor.data(), SIGNAL(peekDefinitionRequested()));
+    QVERIFY(peekAsked.isValid());
+
+    QTest::keyClick(&window, Qt::Key_F12, Qt::AltModifier);
+    QTRY_COMPARE(controller->property("peekPosition").toInt(), caret);
+    // Островок показывает EditorPane — редактор только говорит, что пора.
+    QCOMPARE(peekAsked.count(), 1);
+    QCOMPARE(controller->property("definitionPosition").toInt(), -1);
+
+    // Обычный F12 остался переходом, а не вторым просмотром.
+    QTest::keyClick(&window, Qt::Key_F12, Qt::NoModifier);
+    QTRY_COMPARE(controller->property("definitionPosition").toInt(), caret);
+    QCOMPARE(peekAsked.count(), 1);
+}
+
+// Shift+Alt+F по выделению: какие строки выравнивать — решает контроллер (у него
+// документ и LSP-координаты), редактор отдаёт только смещения. Без выделения он
+// говорит false — тогда Main форматирует файл целиком, как раньше.
+void TestCodeEditor::formatSelectionAsksForLines()
+{
+    CodeDocument document;
+    const QString text = QStringLiteral("int a=1;\nint b = 2;\nint c = 3;\n");
+    document.setFileContent(QStringLiteral("/tmp/chui-format-selection.cpp"), text);
+
+    QQmlEngine engine;
+    QQmlComponent component(&engine);
+    component.setData(QByteArrayLiteral("import QtQuick\n"
+                                        "import ChuiIde\n"
+                                        "CodeEditorView {\n"
+                                        "    width: 400; height: 200\n"
+                                        "    controller: QtObject {\n"
+                                        // Список действий сервера редактор читает всегда:
+                                        // без этих двух свойств QML ругается в лог.
+                                        "        property var codeActions: []\n"
+                                        "        property string codeActionsNote: ''\n"
+                                        "        property int from: -1\n"
+                                        "        property int to: -1\n"
+                                        "        function formatSelection(a, b) {\n"
+                                        "            from = a\n"
+                                        "            to = b\n"
+                                        "        }\n"
+                                        "    }\n"
+                                        "    function selectRange(a, b) { view.select(a, b) }\n"
+                                        "    function ask() { return formatSelection() }\n"
+                                        "}\n"),
+                      QUrl());
+    QScopedPointer<QObject> editor(component.create());
+    QVERIFY2(editor, qPrintable(component.errorString()));
+    editor->setProperty("document", QVariant::fromValue(static_cast<QObject *>(&document)));
+
+    QObject *controller = editor->property("controller").value<QObject *>();
+    QVERIFY(controller);
+
+    // Выделение с середины второй строки до середины третьей: наружу уходят
+    // ровно смещения выделения — целые строки из них делает FormatRange.
+    const int from = text.indexOf(QStringLiteral("b ="));
+    const int to = text.indexOf(QStringLiteral("3;"));
+    QVERIFY(from > 0 && to > from);
+    QVERIFY(QMetaObject::invokeMethod(editor.data(), "selectRange", Q_ARG(QVariant, QVariant(from)),
+                                      Q_ARG(QVariant, QVariant(to))));
+
+    QVariant asked;
+    QVERIFY(QMetaObject::invokeMethod(editor.data(), "ask", Q_RETURN_ARG(QVariant, asked)));
+    QCOMPARE(asked.toBool(), true);
+    QCOMPARE(controller->property("from").toInt(), from);
+    QCOMPARE(controller->property("to").toInt(), to);
+
+    // Каретка без выделения: это не «путь выделения», а команда без него —
+    // false отдаёт решение Main (файл целиком), и контроллер не дёргается.
+    QVERIFY(QMetaObject::invokeMethod(editor.data(), "selectRange", Q_ARG(QVariant, QVariant(from)),
+                                      Q_ARG(QVariant, QVariant(from))));
+    QVERIFY(QMetaObject::invokeMethod(editor.data(), "ask", Q_RETURN_ARG(QVariant, asked)));
+    QCOMPARE(asked.toBool(), false);
+    QCOMPARE(controller->property("to").toInt(), to);
+}
+
+// Мультикурсор в C++: Ctrl+D собирает каретки на вхождения слова, ввод идёт в
+// каждую, а Ctrl+Z снимает всю группу одной записью — иначе откат возвращал бы
+// по одному символу, а позиции кареток разъехались бы с текстом.
+void TestCodeEditor::caretListEditsOnce()
+{
+    CodeDocument document;
+    const QString text = QStringLiteral("int foo = 1;\nint bar = foo;\nint baz = foo + foo;\n");
+    document.setFileContent(QStringLiteral("/tmp/chui-multi.cpp"), text);
+    CodeEditorItem editor;
+    editor.setDocument(&document);
+
+    const int first = text.indexOf(QStringLiteral("foo"));
+    QVERIFY(first > 0);
+    editor.setSelection(first, first);
+
+    // Первое нажатие только выделяет слово под кареткой — правки ещё нет.
+    QVERIFY(editor.selectNextOccurrence());
+    QCOMPARE(editor.anchorPosition(), first);
+    QCOMPARE(editor.caretPosition(), first + 3);
+    QCOMPARE(editor.extraCursorCount(), 0);
+
+    // Следующие — каретка на каждое вхождение: всего их в файле четыре.
+    QVERIFY(editor.selectNextOccurrence());
+    QCOMPARE(editor.extraCursorCount(), 1);
+    QVERIFY(editor.selectNextOccurrence());
+    QCOMPARE(editor.extraCursorCount(), 2);
+    QVERIFY(editor.selectNextOccurrence());
+    QCOMPARE(editor.extraCursorCount(), 3);
+    // Больше вхождений нет — второе нажатие на то же место ничего не добавит.
+    QVERIFY(!editor.selectNextOccurrence());
+    QCOMPARE(editor.extraCursorCount(), 3);
+
+    // Список для отрисовки — в порядке документа, без дублей.
+    const QVariantList carets = editor.extraCursors();
+    QCOMPARE(carets.size(), 3);
+    for (int i = 1; i < carets.size(); ++i) {
+        QVERIFY(carets.at(i).toMap().value(QStringLiteral("start")).toInt() >
+                carets.at(i - 1).toMap().value(QStringLiteral("start")).toInt());
+    }
+
+    // Ввод — сразу во всех четырёх каретках.
+    QVERIFY(editor.insertTextAtCarets(QStringLiteral("x")));
+    QCOMPARE(document.contents(), QStringLiteral("int x = 1;\nint bar = x;\nint baz = x + x;\n"));
+    // Каретка основной — сразу за вставленной буквой (слово из трёх букв
+    // заменено одной), а не на прежнем месте конца слова.
+    QCOMPARE(editor.caretPosition(), first + 1);
+
+    // Один Ctrl+Z снимает всю группу: четыре правки — одна запись.
+    editor.undo();
+    QCOMPARE(document.contents(), text);
+    // Позиции кареток после отката неизвестны — сворачиваем до одной.
+    QCOMPARE(editor.extraCursorCount(), 0);
+
+    // Столбик: Ctrl+Alt+↓ добавляет каретку на строку ниже в той же колонке,
+    // опираясь на крайнюю — так повторное нажатие набирает столбик.
+    const int column = text.indexOf(QStringLiteral(" ="), first) + 1;
+    editor.setSelection(column, column);
+    QVERIFY(editor.addCursorAtLineOffset(1));
+    QCOMPARE(editor.extraCursorCount(), 1);
+    QVERIFY(editor.addCursorAtLineOffset(1));
+    QCOMPARE(editor.extraCursorCount(), 2);
+    // Каждая каретка — на своей строке и в той же колонке.
+    const QVariantList stack = editor.extraCursors();
+    QCOMPARE(stack.size(), 2);
+    QCOMPARE(editor.lineAt(stack.at(0).toMap().value(QStringLiteral("start")).toInt()), 2);
+    QCOMPARE(editor.lineAt(stack.at(1).toMap().value(QStringLiteral("start")).toInt()), 3);
+
+    // Backspace в каждой каретке: у всех трёх удаляется пробел перед '=' —
+    // по одному символу слева от своей каретки.
+    QVERIFY(editor.deleteBackwardAtCarets());
+    QCOMPARE(document.contents(),
+             QStringLiteral("int foo= 1;\nint bar= foo;\nint baz= foo + foo;\n"));
+    // Удаление есть — каретки не сворачиваются, их по-прежнему три.
+    QCOMPARE(editor.extraCursorCount(), 2);
+
+    // Каретка в заданное место — и повтор не дубль: две каретки в одном месте
+    // вставили бы текст дважды.
+    editor.clearExtraCursors();
+    QCOMPARE(editor.extraCursorCount(), 0);
+    QVERIFY(editor.addCursorAt(text.indexOf(QStringLiteral("bar"))));
+    QVERIFY(!editor.addCursorAt(text.indexOf(QStringLiteral("bar"))));
+    QCOMPARE(editor.extraCursorCount(), 1);
+
+    // Alt+клик: TextEdit уже увёл каретку на место щелчка, поэтому каретка
+    // добавляется туда, где она была до него (как в VS Code: место щелчка —
+    // основной, прежнее остаётся второй).
+    editor.clearExtraCursors();
+    editor.setSelection(8, 8);
+    editor.setSelection(17, 17);
+    QVERIFY(editor.addCursorAtPreviousCaret());
+    QCOMPARE(editor.extraCursorCount(), 1);
+    QCOMPARE(editor.extraCursors().first().toMap().value(QStringLiteral("start")).toInt(), 8);
+    // Ещё один такой щелчок: место каретки снова сменилось — прежние лишние
+    // каретки сняты, а старая каретка добавилась заново.
+    editor.setSelection(30, 30);
+    QCOMPARE(editor.extraCursorCount(), 0);
+    QVERIFY(editor.addCursorAtPreviousCaret());
+    QCOMPARE(editor.extraCursors().first().toMap().value(QStringLiteral("start")).toInt(), 17);
+
+    // Смена документа каретки прежнего файла не сохраняет.
+    document.setFileContent(QStringLiteral("/tmp/chui-multi-2.cpp"), QStringLiteral("int a;\n"));
+    editor.setDocument(&document);
+    QCOMPARE(editor.extraCursorCount(), 0);
+}
+
+// Ctrl+D и ввод в настоящем редакторе — настоящими нажатиями. Нативный TextEdit
+// правит только свою каретку, поэтому ввод при нескольких каретках идёт через
+// CodeEditorItem::insertTextAtCarets, а событие забирается у TextEdit.
+void TestCodeEditor::ctrlDAndTypingAtCarets()
+{
+    CodeDocument document;
+    const QString text = QStringLiteral("int foo = 1;\nint bar = foo;\n");
+    document.setFileContent(QStringLiteral("/tmp/chui-multi-qml.cpp"), text);
+
+    QQmlEngine engine;
+    QQmlComponent component(&engine);
+    component.setData(
+        QByteArrayLiteral("import QtQuick\n"
+                          "import ChuiIde\n"
+                          "CodeEditorView {\n"
+                          "    width: 400; height: 200\n"
+                          "    function putCaret(pos) { view.cursorPosition = pos }\n"
+                          "    function focusMe() { view.forceActiveFocus() }\n"
+                          "    function caret() { return view.cursorPosition }\n"
+                          "    function selectionFrom() { return view.selectionStart }\n"
+                          "    function selectionTo() { return view.selectionEnd }\n"
+                          "    function posAt(x, y) { return view.positionAt(x, y) }\n"
+                          "}\n"),
+        QUrl());
+    QScopedPointer<QObject> editor(component.create());
+    QVERIFY2(editor, qPrintable(component.errorString()));
+    editor->setProperty("document", QVariant::fromValue(static_cast<QObject *>(&document)));
+
+    QQuickWindow window;
+    window.resize(500, 300);
+    auto *item = qobject_cast<QQuickItem *>(editor.data());
+    QVERIFY(item);
+    item->setParentItem(window.contentItem());
+    window.show();
+    QVERIFY(QMetaObject::invokeMethod(editor.data(), "focusMe"));
+
+    const int first = text.indexOf(QStringLiteral("foo"));
+    QVERIFY(first > 0);
+    QVERIFY(
+        QMetaObject::invokeMethod(editor.data(), "putCaret", Q_ARG(QVariant, QVariant(first + 1))));
+
+    // Первый Ctrl+D — слово выделено, кареток пока одна (вторая — в TextEdit).
+    QTest::keyClick(&window, Qt::Key_D, Qt::ControlModifier);
+    QTRY_COMPARE(editor->property("extraCursorCount").toInt(), 0);
+    QVariant from;
+    QVariant to;
+    QVERIFY(
+        QMetaObject::invokeMethod(editor.data(), "selectionFrom", Q_RETURN_ARG(QVariant, from)));
+    QVERIFY(QMetaObject::invokeMethod(editor.data(), "selectionTo", Q_RETURN_ARG(QVariant, to)));
+    QCOMPARE(from.toInt(), first);
+    QCOMPARE(to.toInt(), first + 3);
+
+    // Второй — вторая каретка на второе вхождение и два прямоугольника в
+    // отрисовке (по одному на каждое выделение).
+    QTest::keyClick(&window, Qt::Key_D, Qt::ControlModifier);
+    QTRY_COMPARE(editor->property("extraCursorCount").toInt(), 1);
+    // Прямоугольник для отрисовки — ровно один (у выделения одна полоска):
+    // список берётся у самого редактора — по нему Repeater и рисует. Смотрим и
+    // сам слой: связка «список → нарисованные полоски» иначе видна только
+    // глазами.
+    QCOMPARE(editor->property("multiCaretRects").toList().size(), 1);
+    auto *caretLayer = editor->findChild<QObject *>(QStringLiteral("editorCaretRects"));
+    QVERIFY2(caretLayer, "в редакторе нет слоя кареток");
+    QTRY_COMPARE(caretLayer->property("count").toInt(), 1);
+    QQuickItem *drawnCaret = nullptr;
+    QVERIFY(QMetaObject::invokeMethod(caretLayer, "itemAt", Q_RETURN_ARG(QQuickItem *, drawnCaret),
+                                      Q_ARG(int, 0)));
+    QVERIFY(drawnCaret);
+    // Размер — по настоящему месту символов: полоска на строку, а не точка в
+    // углу.
+    QVERIFY(drawnCaret->width() > 0);
+    QVERIFY(drawnCaret->height() > 0);
+
+    // Ввод идёт в обе каретки и остаётся одной записью undo-стека.
+    // QTest::keyClicks с окном нет (только с виджетом), а keyClick текст символа
+    // не передаёт — набираем событием с текстом, как его шлёт клавиатура.
+    QKeyEvent typeEvent(QEvent::KeyPress, Qt::Key_Q, Qt::NoModifier, QStringLiteral("Q"));
+    QCoreApplication::sendEvent(&window, &typeEvent);
+    QTRY_COMPARE(document.contents(), QStringLiteral("int Q = 1;\nint bar = Q;\n"));
+
+    QTest::keyClick(&window, Qt::Key_Z, Qt::ControlModifier);
+    QTRY_COMPARE(document.contents(), text);
+    QCOMPARE(editor->property("extraCursorCount").toInt(), 0);
+
+    // Esc сворачивает лишние каретки, не трогая текст. Каретку — снова внутрь
+    // слова: после отката она там, где кончилась прежняя правка, а это уже не
+    // слово.
+    QVERIFY(
+        QMetaObject::invokeMethod(editor.data(), "putCaret", Q_ARG(QVariant, QVariant(first + 1))));
+    QTest::keyClick(&window, Qt::Key_D, Qt::ControlModifier);
+    QTest::keyClick(&window, Qt::Key_D, Qt::ControlModifier);
+    QTRY_COMPARE(editor->property("extraCursorCount").toInt(), 1);
+    QTest::keyClick(&window, Qt::Key_Escape);
+    QTRY_COMPARE(editor->property("extraCursorCount").toInt(), 0);
+    QCOMPARE(editor->property("multiCaretRects").toList().size(), 0);
+
+    // Каретку подвинул сам TextEdit (стрелка, клик, буфер обмена) — лишние
+    // каретки сворачиваются без отдельной клавиши: место, куда они указывали,
+    // больше не то, где каретка.
+    QTest::keyClick(&window, Qt::Key_D, Qt::ControlModifier);
+    QTest::keyClick(&window, Qt::Key_D, Qt::ControlModifier);
+    QTRY_COMPARE(editor->property("extraCursorCount").toInt(), 1);
+    QTest::keyClick(&window, Qt::Key_Right);
+    QTRY_COMPARE(editor->property("extraCursorCount").toInt(), 0);
+
+    // Обычный клик ставит каретку силами самого TextEdit, а лишние каретки
+    // сворачиваются: место каретки поменял не C++ (см. setSelection). Alt+клик
+    // здесь не проверить — модификаторы щелчка до TapHandler в тесте не доходят
+    // (он берёт их у наведения) — его механика проверена в caretListEditsOnce.
+    QVariant clicked;
+    QVERIFY(QMetaObject::invokeMethod(editor.data(), "posAt", Q_RETURN_ARG(QVariant, clicked),
+                                      Q_ARG(QVariant, QVariant(60)),
+                                      Q_ARG(QVariant, QVariant(24))));
+    QTest::mouseClick(&window, Qt::LeftButton, Qt::NoModifier, QPoint(60, 24));
+    QTRY_COMPARE(editor->property("extraCursorCount").toInt(), 0);
+    QVariant caretAfterClick;
+    QVERIFY(
+        QMetaObject::invokeMethod(editor.data(), "caret", Q_RETURN_ARG(QVariant, caretAfterClick)));
+    QCOMPARE(caretAfterClick.toInt(), clicked.toInt());
+}
+
+// Ctrl+Shift+F7: вхождения слова под кареткой. Границы идентификатора — слово
+// целиком («foo» не цепляет «foobar» и «my_foo»), регистр важен («Foo» —
+// другое имя), а число и пунктуация не подсвечиваются вовсе.
+void TestCodeEditor::occurrencesOfWordUnderCaret()
+{
+    CodeDocument document;
+    const QString text =
+        QStringLiteral("int foo = 42;\nint foo2 = foo + foobar;\nint my_foo = Foo;\n");
+    document.setFileContent(QStringLiteral("/tmp/chui-occurrences.cpp"), text);
+    CodeEditorItem editor;
+    editor.setDocument(&document);
+    QTextDocument *doc = document.textDocument();
+    QVERIFY(doc);
+
+    const int first = text.indexOf(QStringLiteral("foo"));
+    QVERIFY(first > 0);
+    // Слово под кареткой — и когда она в начале его, и когда в конце: так же
+    // его считает Ctrl+D (см. wordRangeAt).
+    QCOMPARE(editor.identifierAt(first), QStringLiteral("foo"));
+    QCOMPARE(editor.identifierAt(first + 3), QStringLiteral("foo"));
+    // Число и знак — не идентификаторы: подсвечивать в них нечего.
+    QCOMPARE(editor.identifierAt(text.indexOf(QStringLiteral("42"))), QString());
+    QCOMPARE(editor.identifierAt(text.indexOf(QLatin1Char('='))), QString());
+
+    // Вхождений ровно два: объявление и сложение. «foo2», «foobar» и «my_foo» —
+    // другие имена, «Foo» — другой регистр.
+    QCOMPARE(editor.highlightOccurrencesAt(first), 2);
+    QCOMPARE(editor.occurrenceCount(), 2);
+
+    // Фон лёг именно на них — и только фоном: цвет букв от подсветки синтаксиса
+    // и семантических токенов не тронут.
+    const auto backgroundAt = [doc](int pos) {
+        QTextCursor cursor(doc);
+        cursor.setPosition(pos);
+        cursor.setPosition(pos + 1, QTextCursor::KeepAnchor);
+        return cursor.charFormat().background().style();
+    };
+    QCOMPARE(backgroundAt(first), Qt::SolidPattern);
+    QCOMPARE(backgroundAt(text.indexOf(QStringLiteral("= foo")) + 2), Qt::SolidPattern);
+    QCOMPARE(backgroundAt(text.indexOf(QStringLiteral("foobar"))), Qt::NoBrush);
+    QCOMPARE(backgroundAt(text.indexOf(QStringLiteral("my_foo"))), Qt::NoBrush);
+    QCOMPARE(backgroundAt(text.indexOf(QStringLiteral("Foo"))), Qt::NoBrush);
+
+    // Повторный вызов на не-идентификаторе снимает прежнюю подсветку: старые
+    // диапазоны к новому слову уже не относятся.
+    QCOMPARE(editor.highlightOccurrencesAt(first), 2);
+    QCOMPARE(editor.highlightOccurrencesAt(text.indexOf(QLatin1Char('='))), -1);
+    QCOMPARE(editor.occurrenceCount(), 0);
+    QCOMPARE(backgroundAt(first), Qt::NoBrush);
+
+    // Подсветка поиска — чужой фон: вхождения под неё не лезут и своим
+    // снятием её не гасят (иначе поиск терял бы подсветку от одной клавиши).
+    editor.highlightMatches(QStringLiteral("foo"), editor.findMatches(QStringLiteral("foo")), -1);
+    QCOMPARE(editor.highlightOccurrencesAt(first), 0);
+    editor.clearOccurrenceHighlight();
+    QCOMPARE(backgroundAt(first), Qt::SolidPattern);
+    editor.clearHighlights();
+    QCOMPARE(backgroundAt(first), Qt::NoBrush);
+
+    // Смена документа: подсветка прежнего файла к новому отношения не имеет.
+    QCOMPARE(editor.highlightOccurrencesAt(first), 2);
+    CodeDocument other;
+    other.setFileContent(QStringLiteral("/tmp/chui-occurrences-2.cpp"), QStringLiteral("int a;\n"));
+    editor.setDocument(&other);
+    QCOMPARE(editor.occurrenceCount(), 0);
+}
+
+// Та же подсветка настоящими нажатиями: Ctrl+Shift+F7 включает и выключает,
+// Esc снимает, а уход каретки из слова гасит её сам — иначе фон висел бы на
+// словах, о которых уже никто не спрашивал.
+void TestCodeEditor::ctrlShiftF7TogglesOccurrences()
+{
+    CodeDocument document;
+    const QString text = QStringLiteral("int foo = 1;\nint bar = foo;\n");
+    document.setFileContent(QStringLiteral("/tmp/chui-occurrences-qml.cpp"), text);
+
+    QQmlEngine engine;
+    QQmlComponent component(&engine);
+    component.setData(QByteArrayLiteral("import QtQuick\n"
+                                        "import ChuiIde\n"
+                                        "CodeEditorView {\n"
+                                        "    width: 400; height: 200\n"
+                                        "    function putCaret(pos) { view.cursorPosition = pos }\n"
+                                        "    function focusMe() { view.forceActiveFocus() }\n"
+                                        "    function hits() { return occurrenceHits }\n"
+                                        "    function word() { return occurrenceWord }\n"
+                                        "}\n"),
+                      QUrl());
+    QScopedPointer<QObject> editor(component.create());
+    QVERIFY2(editor, qPrintable(component.errorString()));
+    editor->setProperty("document", QVariant::fromValue(static_cast<QObject *>(&document)));
+
+    QQuickWindow window;
+    window.resize(500, 300);
+    auto *item = qobject_cast<QQuickItem *>(editor.data());
+    QVERIFY(item);
+    item->setParentItem(window.contentItem());
+    window.show();
+    QVERIFY(QMetaObject::invokeMethod(editor.data(), "focusMe"));
+
+    const int first = text.indexOf(QStringLiteral("foo"));
+    QVERIFY(first > 0);
+    QVERIFY(
+        QMetaObject::invokeMethod(editor.data(), "putCaret", Q_ARG(QVariant, QVariant(first + 1))));
+
+    // Ctrl+Shift+F7 — оба вхождения слова под кареткой.
+    QTest::keyClick(&window, Qt::Key_F7, Qt::ControlModifier | Qt::ShiftModifier);
+    QTRY_COMPARE(editor->property("occurrenceHits").toInt(), 2);
+    QCOMPARE(editor->property("occurrenceWord").toString(), QStringLiteral("foo"));
+
+    // Второе нажатие снимает (JetBrains), а не добавляет.
+    QTest::keyClick(&window, Qt::Key_F7, Qt::ControlModifier | Qt::ShiftModifier);
+    QTRY_COMPARE(editor->property("occurrenceHits").toInt(), 0);
+    QCOMPARE(editor->property("occurrenceWord").toString(), QString());
+
+    // Esc снимает подсветку тоже.
+    QTest::keyClick(&window, Qt::Key_F7, Qt::ControlModifier | Qt::ShiftModifier);
+    QTRY_COMPARE(editor->property("occurrenceHits").toInt(), 2);
+    QTest::keyClick(&window, Qt::Key_Escape);
+    QTRY_COMPARE(editor->property("occurrenceHits").toInt(), 0);
+
+    // Каретка ушла из слова — подсветка больше не про это место.
+    QTest::keyClick(&window, Qt::Key_F7, Qt::ControlModifier | Qt::ShiftModifier);
+    QTRY_COMPARE(editor->property("occurrenceHits").toInt(), 2);
+    QVERIFY(QMetaObject::invokeMethod(
+        editor.data(), "putCaret", Q_ARG(QVariant, QVariant(text.indexOf(QStringLiteral("bar"))))));
+    QTest::keyClick(&window, Qt::Key_Right);
+    QTRY_COMPARE(editor->property("occurrenceHits").toInt(), 0);
+
+    // Под кареткой не идентификатор (знак равенства): подсвечивать нечего, и
+    // клавиша не оставляет после себя чужой подсветки.
+    QVERIFY(QMetaObject::invokeMethod(editor.data(), "putCaret",
+                                      Q_ARG(QVariant, QVariant(text.indexOf(QLatin1Char('='))))));
+    QTest::keyClick(&window, Qt::Key_F7, Qt::ControlModifier | Qt::ShiftModifier);
+    QTRY_COMPARE(editor->property("occurrenceHits").toInt(), 0);
+    QCOMPARE(editor->property("occurrenceWord").toString(), QString());
+}
+
+// Выделение с середины строки до середины строки — это целые строки: сервер
+// выравнивает строки, а не столбцы, и «половина строки» у разных серверов
+// значит разное. Конец диапазона — колонка «до конца строки»: LSP такого
+// значения не знает, а kLineEndCharacter его заменяет.
+void TestFormatRange::wholeLinesFromSelection()
+{
+    QTextDocument document;
+    const QString text = QStringLiteral("int a=1;\nint b = 2;\nint c = 3;\n");
+    document.setPlainText(text);
+
+    // С середины второй строки до середины третьей.
+    const int from = text.indexOf(QStringLiteral("b ="));
+    const int to = text.indexOf(QStringLiteral("3;"));
+    QVERIFY(from > 0 && to > from);
+    const FormatRange::Range range = FormatRange::fromSelection(&document, from, to);
+    QCOMPARE(range.valid, true);
+    QCOMPARE(range.startLine, 1);
+    QCOMPARE(range.startCharacter, 0);
+    QCOMPARE(range.endLine, 2);
+    QCOMPARE(range.endCharacter, FormatRange::kLineEndCharacter);
+    // Человеку — те же строки с единицы: в статусбаре пишут «строки 2–3».
+    QCOMPARE(range.firstLine, 2);
+    QCOMPARE(range.lastLine, 3);
+
+    // Выделение мышью снизу вверх приходит перевёрнутым — диапазон тот же.
+    const FormatRange::Range backward = FormatRange::fromSelection(&document, to, from);
+    QCOMPARE(backward.startLine, range.startLine);
+    QCOMPARE(backward.endLine, range.endLine);
+
+    // Выделение внутри одной строки — одна строка целиком, а не её кусок.
+    const FormatRange::Range oneLine = FormatRange::fromSelection(&document, from, from + 3);
+    QCOMPARE(oneLine.valid, true);
+    QCOMPARE(oneLine.startLine, 1);
+    QCOMPARE(oneLine.endLine, 1);
+    QCOMPARE(oneLine.firstLine, 2);
+    QCOMPARE(oneLine.lastLine, 2);
+}
+
+// Shift+Home и Shift+↓, доведший выделение до начала следующей строки: строка
+// под курсором не выделена, и выравнивать её — значит выровнять лишнее.
+void TestFormatRange::endAtLineStartKeepsPreviousLine()
+{
+    QTextDocument document;
+    const QString text = QStringLiteral("int a=1;\nint b = 2;\nint c = 3;\n");
+    document.setPlainText(text);
+
+    const int from = text.indexOf(QStringLiteral("b ="));
+    const int lineStart = document.findBlockByNumber(2).position();
+    QVERIFY(from > 0 && lineStart > from);
+    const FormatRange::Range range = FormatRange::fromSelection(&document, from, lineStart);
+    QCOMPARE(range.valid, true);
+    QCOMPARE(range.startLine, 1);
+    QCOMPARE(range.endLine, 1);
+    QCOMPARE(range.endCharacter, FormatRange::kLineEndCharacter);
+    QCOMPARE(range.firstLine, 2);
+    QCOMPARE(range.lastLine, 2);
+}
+
+void TestFormatRange::emptyAndBrokenSelectionsAskNothing()
+{
+    QTextDocument document;
+    document.setPlainText(QStringLiteral("int a=1;\nint b = 2;\n"));
+
+    // Нет документа — нет и запроса.
+    QCOMPARE(FormatRange::fromSelection(nullptr, 0, 5).valid, false);
+    // Каретка без выделения: это команда без выделения, решает вызывающий.
+    QCOMPARE(FormatRange::fromSelection(&document, 3, 3).valid, false);
+    QCOMPARE(FormatRange::fromSelection(&document, 0, 0).valid, false);
+
+    // Смещения за пределами документа зажимаются: последний абзац пустой, и
+    // «до конца файла» не должно давать строку за последней.
+    const FormatRange::Range tail = FormatRange::fromSelection(&document, 2, 10000);
+    QCOMPARE(tail.valid, true);
+    QCOMPARE(tail.firstLine, 1);
+    QCOMPARE(tail.lastLine, 2);
+    // Отрицательное смещение — тоже не повод падать.
+    const FormatRange::Range head = FormatRange::fromSelection(&document, -10, 3);
+    QCOMPARE(head.valid, true);
+    QCOMPARE(head.firstLine, 1);
+}
+
 void TestCodeEditor::tabStopFollowsIndentWidth()
 {
     QQmlEngine engine;
@@ -16147,8 +18992,7 @@ void TestCodeEditor::tabStopFollowsIndentWidth()
     // и wrapMode вместе есть только у TextEdit.
     QObject *text = nullptr;
     for (QObject *child : item->findChildren<QObject *>()) {
-        if (child->property("tabStopDistance").isValid()
-            && child->property("wrapMode").isValid()) {
+        if (child->property("tabStopDistance").isValid() && child->property("wrapMode").isValid()) {
             text = child;
             break;
         }
@@ -16175,6 +19019,84 @@ void TestCodeEditor::tabStopFollowsIndentWidth()
 // текста: прежний toPlainText() копировал файл целиком на каждый вызов, а вызов
 // идёт и на каждый символ набора, и на каждую правку в редакторе. Снаружи
 // проверяется то, что видит QML: позиции вхождений, регистр и потолок.
+void TestCodeEditor::gotoFieldMovesCursor()
+{
+    QQmlEngine engine;
+    QQmlComponent component(&engine);
+    component.setData(QByteArrayLiteral("import QtQuick\n"
+                                        "import ChuiIde\n"
+                                        "EditorPane {\n"
+                                        "    id: pane\n"
+                                        "    property var doc: null\n"
+                                        "    controller: QtObject {\n"
+                                        "        property var activeDocument: pane.doc\n"
+                                        "        property int tabCount: 1\n"
+                                        "    }\n"
+                                        "}\n"),
+                      QUrl());
+    QScopedPointer<QObject> pane(component.create());
+    QVERIFY2(pane, qUtf8Printable(component.errorString()));
+
+    const QString text = QStringLiteral("int a = 1;\nint b = 2;\nint c = 3;\n");
+    CodeDocument document(QStringLiteral("/tmp/chui-goto.cpp"));
+    document.setFileContent(QStringLiteral("/tmp/chui-goto.cpp"), text);
+    pane->setProperty("doc", QVariant::fromValue(static_cast<QObject *>(&document)));
+
+    QObject *editor = pane->findChild<QObject *>(QStringLiteral("codeEditor"));
+    QVERIFY2(editor, "в панели нет редактора");
+
+    // Каретку смотрим у TextEdit: переход — это и есть перестановка каретки.
+    // tabStopDistance в условии — чтобы не спутать его с полями ввода панелей:
+    // cursorPosition есть и у них.
+    QObject *view = nullptr;
+    for (QObject *child : pane->findChildren<QObject *>()) {
+        if (child->property("cursorPosition").isValid() &&
+            child->property("tabStopDistance").isValid()) {
+            view = child;
+            break;
+        }
+    }
+    QVERIFY2(view, "в редакторе нет TextEdit");
+    QTRY_COMPARE(view->property("text").toString(), text);
+
+    auto positionOfLine = [editor](int line) {
+        int position = -1;
+        const bool ok = QMetaObject::invokeMethod(editor, "positionAtLine",
+                                                  Q_RETURN_ARG(int, position), Q_ARG(int, line));
+        return ok ? position : -1;
+    };
+
+    // Ctrl+G открывает поле (пустым — печатать с нуля привычнее).
+    QVERIFY(QMetaObject::invokeMethod(pane.data(), "openGoto"));
+    QCOMPARE(editor->property("gotoPanelOpened").toBool(), true);
+
+    // Номер — в начало строки; поле закрывается, чтобы не закрывать его Esc.
+    QVERIFY(QMetaObject::invokeMethod(editor, "applyGoto",
+                                      Q_ARG(QVariant, QVariant(QStringLiteral("3")))));
+    QCOMPARE(editor->property("gotoPanelOpened").toBool(), false);
+    QCOMPARE(view->property("cursorPosition").toInt(), positionOfLine(3));
+    QCOMPARE(view->property("selectionStart").toInt(), view->property("selectionEnd").toInt());
+
+    // Номер за концом файла зажимается в последнюю строку — ту, где кончается
+    // текст (трейлинг-перевод строки даёт пустую последнюю, это и есть конец).
+    int lastLine = 0;
+    QVERIFY(QMetaObject::invokeMethod(editor, "lineAt", Q_RETURN_ARG(int, lastLine),
+                                      Q_ARG(int, text.size())));
+    QCOMPARE(lastLine, 4);
+    QVERIFY(QMetaObject::invokeMethod(pane.data(), "openGoto"));
+    QVERIFY(QMetaObject::invokeMethod(editor, "applyGoto",
+                                      Q_ARG(QVariant, QVariant(QStringLiteral("99999")))));
+    QCOMPARE(view->property("cursorPosition").toInt(), positionOfLine(lastLine));
+
+    // Мусор и пустое поле — никуда не едем (каретка где была), поле закрыто.
+    const int before = view->property("cursorPosition").toInt();
+    QVERIFY(QMetaObject::invokeMethod(pane.data(), "openGoto"));
+    QVERIFY(QMetaObject::invokeMethod(editor, "applyGoto",
+                                      Q_ARG(QVariant, QVariant(QStringLiteral("abc")))));
+    QCOMPARE(view->property("cursorPosition").toInt(), before);
+    QCOMPARE(editor->property("gotoPanelOpened").toBool(), false);
+}
+
 void TestCodeEditor::findMatchesWithoutTextCopy()
 {
     const QString text = QStringLiteral("alpha beta alpha\nAlpha gamma alpha_end\n");
@@ -16282,16 +19204,15 @@ void TestCodeEditor::contextMenuAsksAboutSelection()
     // Выделение «a = 1»: те же свойства, что у TextEdit после Shift+стрелок.
     QObject *text = nullptr;
     for (QObject *child : pane->findChildren<QObject *>()) {
-        if (child->property("selectionStart").isValid()
-            && child->property("tabStopDistance").isValid()) {
+        if (child->property("selectionStart").isValid() &&
+            child->property("tabStopDistance").isValid()) {
             text = child;
             break;
         }
     }
     QVERIFY2(text, "в редакторе нет TextEdit");
     // Документ подсаживается в TextEdit после привязки — ждём его текст.
-    QTRY_COMPARE(text->property("text").toString(),
-                 QStringLiteral("int a = 1;\nint b = 2;\n"));
+    QTRY_COMPARE(text->property("text").toString(), QStringLiteral("int a = 1;\nint b = 2;\n"));
     // selectionStart/selectionEnd у TextEdit — только чтение: выделение
     // ставится его же функцией select(), как после Shift+стрелок.
     QVERIFY(QMetaObject::invokeMethod(text, "select", Q_ARG(int, 4), Q_ARG(int, 9)));
@@ -16387,8 +19308,7 @@ void TestChatFind::diagnosticBecomesPinnedSelection()
                                       Q_ARG(QVariant, QVariant::fromValue(info))));
 
     // Строка — с единицы: чип говорит то же, что и панель «Проблемы».
-    QCOMPARE(panel->property("selectionChipLabel").toString(),
-             QStringLiteral("выделено: a.cpp:7"));
+    QCOMPARE(panel->property("selectionChipLabel").toString(), QStringLiteral("выделено: a.cpp:7"));
     const QVariantMap pinned = panel->property("pinnedSelection").toMap();
     QCOMPARE(pinned.value(QStringLiteral("diagnostic")).toString(),
              QStringLiteral("ошибка (clangd): expected ';'"));
@@ -16416,23 +19336,26 @@ void TestChatFind::diagnosticsPanelAsksAboutRow()
     error.insert(QStringLiteral("source"), QStringLiteral("clangd"));
     model.setFileDiagnostics(path, {error});
 
+    // Панель показывает дерево: строка 0 — папка, строка 1 — файл, строка 2 —
+    // сама проблема. В чат едет она.
+    DiagnosticsGroupsModel groups(&model);
+
     QQmlEngine engine;
     QQmlComponent component(&engine);
     component.setData(QByteArrayLiteral("import ChuiIde\nDiagnosticsPanel {}\n"), QUrl());
     std::unique_ptr<QObject> panel(component.create());
     QVERIFY2(panel, qUtf8Printable(component.errorString()));
-    panel->setProperty("model", QVariant::fromValue(static_cast<QObject *>(&model)));
+    panel->setProperty("model", QVariant::fromValue(static_cast<QObject *>(&groups)));
 
     QSignalSpy asked(panel.get(), SIGNAL(askRequested(QString, int, QString)));
     QVERIFY(asked.isValid());
-    QVERIFY(QMetaObject::invokeMethod(panel.get(), "askRow", Q_ARG(QVariant, QVariant(0))));
+    QVERIFY(QMetaObject::invokeMethod(panel.get(), "askRow", Q_ARG(QVariant, QVariant(2))));
     QCOMPARE(asked.count(), 1);
     const QList<QVariant> args = asked.at(0);
     QCOMPARE(args.at(0).toString(), path);
     // Строка — с единицы (LSP считает с нуля).
     QCOMPARE(args.at(1).toInt(), 4);
-    QCOMPARE(args.at(2).toString(),
-             QStringLiteral("ошибка (clangd): expected ';'"));
+    QCOMPARE(args.at(2).toString(), QStringLiteral("ошибка (clangd): expected ';'"));
 }
 
 // editor.ini: умолчания, запись-чтение и границы. Путь подменяется
@@ -16459,6 +19382,11 @@ void TestEditorSettings::defaultsWithoutFile()
     QCOMPARE(settings.fontSize, 13);
     QCOMPARE(settings.wrapLines, false);
     QCOMPARE(settings.indentWidth, 4);
+    // Уборка текста и автосохранение по умолчанию выключены: Ctrl+S не должен
+    // молча переписывать файл, а таймер — писать его без спроса.
+    QCOMPARE(settings.trimTrailingWhitespace, false);
+    QCOMPARE(settings.insertFinalNewline, false);
+    QCOMPARE(settings.autosaveSeconds, 0);
     qputenv("CHUI_EDITOR_INI", savedIni);
 }
 
@@ -16473,12 +19401,18 @@ void TestEditorSettings::roundTripAndBounds()
     settings.fontSize = 17;
     settings.wrapLines = true;
     settings.indentWidth = 2;
+    settings.trimTrailingWhitespace = true;
+    settings.insertFinalNewline = true;
+    settings.autosaveSeconds = 30;
     QString error;
     QVERIFY2(settings.save(&error), qPrintable(error));
     const EditorSettings loaded = EditorSettings::load();
     QCOMPARE(loaded.fontSize, 17);
     QCOMPARE(loaded.wrapLines, true);
     QCOMPARE(loaded.indentWidth, 2);
+    QCOMPARE(loaded.trimTrailingWhitespace, true);
+    QCOMPARE(loaded.insertFinalNewline, true);
+    QCOMPARE(loaded.autosaveSeconds, 30);
 
     // Из файла может прийти что угодно (правили руками) — значения зажимаются:
     // иначе шрифт в 1 px или шаг в 40 развалили бы раскладку редактора.
@@ -16837,13 +19771,14 @@ struct SettingsWindow
         // страницы), и без него страницы показывают пустые черновики — именно
         // то, что нужно тесту разделов: ни lsp.ini, ни python.ini не читаются.
         QQmlComponent component(&engine);
-        component.setData(QByteArrayLiteral("import QtQuick\n"
-                                           "import ChuiIde\n"
-                                           "Item {\n"
-                                           "    width: 900; height: 700\n"
-                                           "    SettingsDialog { objectName: \"settingsDialog\" }\n"
-                                           "}\n"),
-                          QUrl());
+        component.setData(
+            QByteArrayLiteral("import QtQuick\n"
+                              "import ChuiIde\n"
+                              "Item {\n"
+                              "    width: 900; height: 700\n"
+                              "    SettingsDialog { objectName: \"settingsDialog\" }\n"
+                              "}\n"),
+            QUrl());
         QQuickItem *root = qobject_cast<QQuickItem *>(component.create());
         if (!root) {
             qWarning("SettingsDialog: %s", qUtf8Printable(component.errorString()));
@@ -16875,8 +19810,7 @@ struct SettingsWindow
 
     bool openSection(const QString &key)
     {
-        const bool ok = QMetaObject::invokeMethod(dialog, "openSection",
-                                                 Q_ARG(QVariant, key));
+        const bool ok = QMetaObject::invokeMethod(dialog, "openSection", Q_ARG(QVariant, key));
         QCoreApplication::processEvents();
         return ok;
     }
@@ -17024,6 +19958,1881 @@ void TestMenuList::rowsComeFromItems()
     // (root.runMenuAction в Main.qml), подменю раскрывает тоже он.
     QVERIFY(object->metaObject()->indexOfSignal("activated(QString)") >= 0);
     QVERIFY(object->metaObject()->indexOfSignal("submenuRequested(QVariant,QQuickItem*)") >= 0);
+}
+
+// Реестр команд — данные для гамбургер-меню и палитры Ctrl+Shift+P. Проверяется
+// без окна: состав, разделы меню, поиск и сигнал выбора. Палитра проверяется
+// отдельно — ей подсовывается этот же реестр.
+class TestCommandRegistry : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void menuSectionsFollowCommands();
+    void filterNarrowsAndScores();
+    void triggerEmitsId();
+    void registerCommandAddsRow();
+    void paletteFiltersAndChooses();
+};
+
+// Меню и палитра берут один список: разделы в порядке объявления, пункты с
+// ключом действия, разделители — там, где их видели в меню раньше.
+void TestCommandRegistry::menuSectionsFollowCommands()
+{
+    CommandRegistry registry;
+    const QVariantList sections = registry.menuSections();
+
+    QStringList titles;
+    for (const QVariant &section : sections)
+        titles.append(section.toMap().value(QStringLiteral("t")).toString());
+    QCOMPARE(titles,
+             QStringList({QStringLiteral("Файл"), QStringLiteral("Вид"), QStringLiteral("Правка"),
+                          QStringLiteral("Python"), QStringLiteral("NodeJS"), QStringLiteral("AI"),
+                          QStringLiteral("Настройки")}));
+
+    // «Файл»: десять команд и разделитель перед выходом. История сессии (вернуть
+    // закрытую вкладку и недавние файлы), сравнение с диском, перечитывание и
+    // вид записи стоят рядом с сохранением: это тоже про файлы, а не про вид.
+    const QVariantList file = sections.at(0).toMap().value(QStringLiteral("items")).toList();
+    QCOMPARE(file.size(), 11);
+    QCOMPARE(file.at(1).toMap().value(QStringLiteral("a")).toString(), QStringLiteral("save"));
+    QCOMPARE(file.at(2).toMap().value(QStringLiteral("k")).toString(),
+             QStringLiteral("Ctrl+Shift+S"));
+    QCOMPARE(file.at(3).toMap().value(QStringLiteral("a")).toString(),
+             QStringLiteral("reopenClosed"));
+    QCOMPARE(file.at(3).toMap().value(QStringLiteral("k")).toString(),
+             QStringLiteral("Ctrl+Shift+U"));
+    QCOMPARE(file.at(4).toMap().value(QStringLiteral("a")).toString(), QStringLiteral("recent"));
+    QCOMPARE(file.at(5).toMap().value(QStringLiteral("a")).toString(),
+             QStringLiteral("compareDisk"));
+    QCOMPARE(file.at(5).toMap().value(QStringLiteral("k")).toString(),
+             QStringLiteral("Ctrl+Shift+D"));
+    // «Перечитать с диска» и вид записи (CRLF/BOM) — без сочетаний: в статусбаре
+    // они одним щелчком, а сочетания расходятся с Ctrl+S и Ctrl+Shift+D.
+    QCOMPARE(file.at(6).toMap().value(QStringLiteral("a")).toString(),
+             QStringLiteral("revertDisk"));
+    QCOMPARE(file.at(7).toMap().value(QStringLiteral("a")).toString(), QStringLiteral("eol"));
+    QCOMPARE(file.at(8).toMap().value(QStringLiteral("a")).toString(), QStringLiteral("bom"));
+    QVERIFY(file.at(9).toMap().value(QStringLiteral("sep")).toBool());
+    QCOMPARE(file.at(10).toMap().value(QStringLiteral("a")).toString(), QStringLiteral("quit"));
+
+    // Каждая строка несёт ключ действия: его выполняет runMenuAction в Main.qml.
+    int rows = 0;
+    for (const QVariant &section : sections) {
+        const QVariantList items = section.toMap().value(QStringLiteral("items")).toList();
+        for (const QVariant &item : items) {
+            const QVariantMap row = item.toMap();
+            if (row.value(QStringLiteral("sep")).toBool())
+                continue;
+            ++rows;
+            QVERIFY(!row.value(QStringLiteral("a")).toString().isEmpty());
+            QVERIFY(!row.value(QStringLiteral("t")).toString().isEmpty());
+        }
+    }
+    // Палитра без запроса показывает все команды — их же, без разделителей.
+    QCOMPARE(registry.count(), rows);
+
+    // Палитра объявлена в меню («Вид») — сама себя она тоже показывает.
+    registry.setQuery(QStringLiteral("палитра"));
+    QCOMPARE(registry.count(), 1);
+    QCOMPARE(registry.commandAt(0).value(QStringLiteral("shortcut")).toString(),
+             QStringLiteral("Ctrl+Shift+P"));
+}
+
+void TestCommandRegistry::filterNarrowsAndScores()
+{
+    CommandRegistry registry;
+    const int all = registry.count();
+    QVERIFY(all > 20);
+
+    // Пустой запрос и запрос из пробелов — весь список.
+    registry.setQuery(QStringLiteral("   "));
+    QCOMPARE(registry.count(), all);
+    QCOMPARE(registry.query(), QStringLiteral("   "));
+
+    // Регистр не важен; из двух совпадений первым идёт то, что начинается с
+    // запроса, а второе — «Сохранить как…» (порядок объявления внутри ранга).
+    registry.setQuery(QStringLiteral("СОХР"));
+    QCOMPARE(registry.count(), 2);
+    QCOMPARE(registry.commandAt(0).value(QStringLiteral("id")).toString(), QStringLiteral("save"));
+    QCOMPARE(registry.commandAt(1).value(QStringLiteral("id")).toString(),
+             QStringLiteral("saveAs"));
+
+    // Слова запроса ищутся вразбивку: подряд их в заголовке нет.
+    registry.setQuery(QStringLiteral("формат файл"));
+    QCOMPARE(registry.count(), 1);
+    QCOMPARE(registry.commandAt(0).value(QStringLiteral("id")).toString(),
+             QStringLiteral("format"));
+
+    // Совпадение по разделу — ниже совпадения по заголовку: «файл» приносит
+    // команды с этим словом (первыми), а потом весь раздел «Файл».
+    registry.setQuery(QStringLiteral("файл"));
+    // Шесть строк с «файл» в заголовке (в порядке объявления: новый, недавние,
+    // символ в файле, формат, запуск, запуск через node), потом раздел «Файл»
+    // целиком, кроме тех, что уже выше; перечитывание и вид записи — из него.
+    QCOMPARE(registry.count(), 14);
+    QCOMPARE(registry.commandAt(0).value(QStringLiteral("id")).toString(), QStringLiteral("new"));
+    QCOMPARE(registry.commandAt(1).value(QStringLiteral("id")).toString(),
+             QStringLiteral("recent"));
+    QCOMPARE(registry.commandAt(2).value(QStringLiteral("id")).toString(),
+             QStringLiteral("outline"));
+    QCOMPARE(registry.commandAt(5).value(QStringLiteral("id")).toString(),
+             QStringLiteral("runNodeFile"));
+    QCOMPARE(registry.commandAt(6).value(QStringLiteral("id")).toString(), QStringLiteral("save"));
+
+    // Запрос по разделу целиком: «вид» — весь раздел, 11 команд («показать в
+    // дереве» стоит рядом с поиском по проекту, «ссылки» — рядом с проблемами).
+    registry.setQuery(QStringLiteral("вид"));
+    QCOMPARE(registry.count(), 11);
+
+    // Ничего не нашлось — пустой список, а не весь.
+    registry.setQuery(QStringLiteral("щщщ"));
+    QCOMPARE(registry.count(), 0);
+    QVERIFY(registry.commandAt(0).isEmpty());
+
+    // Номер строки за пределами списка — пустая карта, а не соседняя строка.
+    registry.setQuery(QString());
+    QCOMPARE(registry.count(), all);
+    QVERIFY(registry.commandAt(-1).isEmpty());
+    QVERIFY(registry.commandAt(all).isEmpty());
+}
+
+void TestCommandRegistry::triggerEmitsId()
+{
+    CommandRegistry registry;
+    QSignalSpy fired(&registry, &CommandRegistry::triggered);
+    QVERIFY(fired.isValid());
+
+    // Выбор отдаётся сигналом: действие выполняет тот, кто его знает
+    // (Main.qml, runMenuAction), а не реестр.
+    registry.setQuery(QStringLiteral("тесты"));
+    QCOMPARE(registry.count(), 1);
+    QCOMPARE(registry.trigger(0), QStringLiteral("runTests"));
+    QCOMPARE(fired.count(), 1);
+    QCOMPARE(fired.first().first().toString(), QStringLiteral("runTests"));
+    // Строки нет — сигнала нет: палитра не выполнит чужую команду, если
+    // список успел сузиться между показом и Enter.
+    QCOMPARE(registry.trigger(-1), QString());
+    QCOMPARE(registry.trigger(5), QString());
+    QCOMPARE(fired.count(), 1);
+}
+
+void TestCommandRegistry::registerCommandAddsRow()
+{
+    CommandRegistry registry;
+    const int before = registry.count();
+
+    // Команда плагина — теми же данными, что у своих: попадает и в палитру,
+    // и в меню (своим разделом в конце).
+    QVariantMap command;
+    command.insert(QStringLiteral("id"), QStringLiteral("pluginRun"));
+    command.insert(QStringLiteral("title"), QStringLiteral("Моя команда"));
+    command.insert(QStringLiteral("section"), QStringLiteral("Плагины"));
+    command.insert(QStringLiteral("shortcut"), QStringLiteral("Ctrl+Alt+1"));
+    QVERIFY(registry.registerCommand(command));
+    QCOMPARE(registry.count(), before + 1);
+    QCOMPARE(registry.commandAt(before).value(QStringLiteral("id")).toString(),
+             QStringLiteral("pluginRun"));
+    const QVariantList sections = registry.menuSections();
+    QCOMPARE(sections.last().toMap().value(QStringLiteral("t")).toString(),
+             QStringLiteral("Плагины"));
+
+    // Повтор id и пустой заголовок отклоняются: ключ действия один, а строка
+    // без текста — не строка.
+    QVERIFY(!registry.registerCommand(command));
+    QVariantMap broken;
+    broken.insert(QStringLiteral("id"), QStringLiteral("noTitle"));
+    QVERIFY(!registry.registerCommand(broken));
+    QVERIFY(!registry.registerCommand(QVariantMap{}));
+    QCOMPARE(registry.count(), before + 1);
+
+    // Поиск видит и её, вместе с сочетанием клавиш.
+    registry.setQuery(QStringLiteral("моя"));
+    QCOMPARE(registry.count(), 1);
+    QCOMPARE(registry.commandAt(0).value(QStringLiteral("shortcut")).toString(),
+             QStringLiteral("Ctrl+Alt+1"));
+}
+
+// Палитра показывает строки реестра и возвращает выбор сигналом chosen:
+// ни фильтра, ни выполнения команд в ней нет — их проверяют тесты реестра.
+void TestCommandRegistry::paletteFiltersAndChooses()
+{
+    QQmlEngine engine;
+    QQmlComponent component(&engine);
+    component.setData(QByteArrayLiteral("import QtQuick\n"
+                                        "import ChuiIde\n"
+                                        "Window {\n"
+                                        "    width: 400; height: 300\n"
+                                        "    visible: true\n"
+                                        "    CommandPalette { id: palette }\n"
+                                        "    property alias paletteAlias: palette\n"
+                                        "}\n"),
+                      QUrl());
+    QScopedPointer<QObject> window(component.create());
+    QVERIFY2(window, qPrintable(component.errorString()));
+
+    QObject *palette = window->property("paletteAlias").value<QObject *>();
+    QVERIFY(palette);
+    CommandRegistry registry;
+    palette->setProperty("registry", QVariant::fromValue(static_cast<QObject *>(&registry)));
+
+    // Открытие начинается с целого списка: прошлый запрос не напоминает о себе.
+    registry.setQuery(QStringLiteral("сохр"));
+    QVERIFY(QMetaObject::invokeMethod(palette, "open"));
+    QCOMPARE(registry.query(), QString());
+    // 39 строк: к «Правке» добавились три формы копирования пути и имени,
+    // карта файла (Ctrl+Shift+O), просмотр определения (Alt+F12) и подсветка
+    // вхождений (Ctrl+Shift+F7), к «Виду» — «Ссылки» (Shift+F12), к «Файлу» —
+    // перечитать с диска, перевод строки и BOM.
+    QCOMPARE(registry.count(), 39);
+
+    // Поле поиска — единственное с подсказкой в палитре.
+    QObject *field = nullptr;
+    for (QObject *child : palette->findChildren<QObject *>()) {
+        if (child->property("placeholderText").isValid()) {
+            field = child;
+            break;
+        }
+    }
+    QVERIFY2(field, "в палитре нет поля поиска");
+
+    // Набор в поле — это запрос реестра: своего фильтра у палитры нет.
+    field->setProperty("text", QStringLiteral("сохр"));
+    QCOMPARE(registry.query(), QStringLiteral("сохр"));
+    QCOMPARE(registry.count(), 2);
+
+    // Стрелки не выходят за края списка, Enter отдаёт ключ действия наружу.
+    QVERIFY(QMetaObject::invokeMethod(palette, "step", Q_ARG(QVariant, -1)));
+    QCOMPARE(palette->property("current").toInt(), 0);
+    QSignalSpy chosen(palette, SIGNAL(chosen(QString)));
+    QVERIFY(chosen.isValid());
+    QVERIFY(QMetaObject::invokeMethod(palette, "step", Q_ARG(QVariant, 1)));
+    QCOMPARE(palette->property("current").toInt(), 1);
+    QVERIFY(QMetaObject::invokeMethod(palette, "accept"));
+    QCOMPARE(chosen.count(), 1);
+    QCOMPARE(chosen.first().first().toString(), QStringLiteral("saveAs"));
+    // Палитра закрыта: попап поверх окна после выбора не висит.
+    QCOMPARE(palette->property("visible").toBool(), false);
+}
+
+// Палитра файлов с префиксами (`:`, `@`, `#`). Проверяется без окна и без
+// языкового сервера: карту файла ей отдаёт applySymbols (в приложении — сервер
+// или своя Skeleton), а дерево и поиск — настоящие модели.
+class TestFilePalette : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void parsesPrefixes();
+    void fileRowsAndActivation();
+    void lineModeMovesToLine();
+    void symbolsFilterLocallyAndServerWins();
+    void textModeSearchesProject();
+    void resetClearsState();
+    void paletteViewChoosesRow();
+};
+
+void TestFilePalette::parsesPrefixes()
+{
+    FilePaletteModel palette;
+    // Без запроса — файлы, и подсказка говорит, какие есть префиксы.
+    QCOMPARE(palette.modeName(), QStringLiteral("files"));
+    QVERIFY(palette.hint().contains(QStringLiteral("@")));
+    QVERIFY(palette.note().contains(QStringLiteral("Ничего не найдено")));
+
+    // Префикс — не только режим, но и отсечённый запрос.
+    palette.setQuery(QStringLiteral(":42"));
+    QCOMPARE(palette.modeName(), QStringLiteral("line"));
+    palette.setQuery(QStringLiteral("@send"));
+    QCOMPARE(palette.modeName(), QStringLiteral("symbol"));
+    palette.setQuery(QStringLiteral("#таймаут"));
+    QCOMPARE(palette.modeName(), QStringLiteral("text"));
+    QCOMPARE(palette.query(), QStringLiteral("#таймаут"));
+
+    // Пустой запрос возвращает режим файлов: префикса больше нет.
+    palette.setQuery(QString());
+    QCOMPARE(palette.modeName(), QStringLiteral("files"));
+
+    // Файл с «префиксным» именем — не повод менять режим: символ должен быть
+    // первым, а `a:b` в начале запроса его не даёт.
+    palette.setQuery(QStringLiteral("a:b"));
+    QCOMPARE(palette.modeName(), QStringLiteral("files"));
+    // Подсказка у каждого режима своя — по ней видно, что делает префикс.
+    palette.setQuery(QStringLiteral(":"));
+    QVERIFY(palette.hint().contains(QStringLiteral("строки")));
+    palette.setQuery(QStringLiteral("@"));
+    QVERIFY(palette.hint().contains(QStringLiteral("Символ")));
+    palette.setQuery(QStringLiteral("#"));
+    QVERIFY(palette.hint().contains(QStringLiteral("проект")));
+}
+
+void TestFilePalette::fileRowsAndActivation()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = dir.path();
+    QVERIFY(QDir(root).mkpath(QStringLiteral("src/editor")));
+    QVERIFY(!writeFile(dir, QStringLiteral("src/editor/CodeEditorItem.cpp"),
+                       QByteArrayLiteral("// код\n"))
+                 .isEmpty());
+    QVERIFY(!writeFile(dir, QStringLiteral("src/main.cpp"), QByteArrayLiteral("int main() {}\n"))
+                 .isEmpty());
+
+    FileTreeModel tree;
+    tree.setRootPath(root);
+
+    FilePaletteModel palette;
+    palette.setTree(&tree);
+
+    // Список файлов — у дерева (обход один на проект), палитра его не повторяет.
+    palette.setQuery(QStringLiteral("editoritem"));
+    QCOMPARE(palette.modeName(), QStringLiteral("files"));
+    QCOMPARE(palette.count(), 1);
+    QCOMPARE(palette.rows().value(0).toMap().value(QStringLiteral("name")).toString(),
+             QStringLiteral("CodeEditorItem.cpp"));
+    QVERIFY(palette.note().isEmpty());
+
+    // Enter: путь уходит наружу, строки нет (только открыть).
+    QSignalSpy activated(&palette, &FilePaletteModel::activated);
+    QVERIFY(activated.isValid());
+    palette.activate(0);
+    QCOMPARE(activated.count(), 1);
+    QCOMPARE(activated.first().at(0).toString(),
+             root + QStringLiteral("/src/editor/CodeEditorItem.cpp"));
+    QCOMPARE(activated.first().at(1).toInt(), 0);
+    // Строки нет — сигнала нет: палитра не откроет чужой файл, если список
+    // успел сузиться между показом и Enter.
+    palette.activate(5);
+    QCOMPARE(activated.count(), 1);
+
+    palette.setQuery(QStringLiteral("нет-такого-файла"));
+    QCOMPARE(palette.count(), 0);
+    QVERIFY(palette.note().contains(QStringLiteral("Ничего не найдено")));
+}
+
+void TestFilePalette::lineModeMovesToLine()
+{
+    FilePaletteModel palette;
+    // Активного файла нет — переходить некуда, и это сказано словами.
+    palette.setQuery(QStringLiteral(":"));
+    QCOMPARE(palette.count(), 0);
+    QVERIFY(palette.note().contains(QStringLiteral("Активного файла нет")));
+
+    palette.setActivePath(QStringLiteral("/tmp/project/src/main.cpp"));
+    palette.setQuery(QStringLiteral(":"));
+    QVERIFY(palette.note().contains(QStringLiteral("main.cpp")));
+
+    // Число — одна строка списка: имя, файл и номер для перехода.
+    palette.setQuery(QStringLiteral(":42"));
+    QCOMPARE(palette.count(), 1);
+    const QVariantMap row = palette.rows().value(0).toMap();
+    QCOMPARE(row.value(QStringLiteral("name")).toString(), QStringLiteral("Строка 42"));
+    QCOMPARE(row.value(QStringLiteral("dir")).toString(), QStringLiteral("main.cpp"));
+    QCOMPARE(row.value(QStringLiteral("line")).toInt(), 42);
+    QCOMPARE(row.value(QStringLiteral("path")).toString(),
+             QStringLiteral("/tmp/project/src/main.cpp"));
+
+    QSignalSpy activated(&palette, &FilePaletteModel::activated);
+    palette.activate(0);
+    QCOMPARE(activated.count(), 1);
+    QCOMPARE(activated.first().at(1).toInt(), 42);
+
+    // Не число — подсказка вместо строки, и Enter ничего не сделает.
+    palette.setQuery(QStringLiteral(":abc"));
+    QCOMPARE(palette.count(), 0);
+    QVERIFY(palette.note().contains(QStringLiteral("число")));
+    palette.setQuery(QStringLiteral(":0"));
+    QCOMPARE(palette.count(), 0);
+}
+
+void TestFilePalette::symbolsFilterLocallyAndServerWins()
+{
+    FilePaletteModel palette;
+    const QString path = QStringLiteral("/tmp/project/src/main.cpp");
+    palette.setActivePath(path);
+
+    // Вход в режим @ просит карту файла — один раз, а не на каждую букву.
+    QSignalSpy needed(&palette, &FilePaletteModel::symbolsNeeded);
+    QVERIFY(needed.isValid());
+    palette.setQuery(QStringLiteral("@"));
+    QCOMPARE(needed.count(), 1);
+    QCOMPARE(needed.first().first().toString(), path);
+    // Карты ещё нет — палитра говорит, что ждёт, а не «ничего не найдено».
+    QCOMPARE(palette.count(), 0);
+    QVERIFY(palette.busy());
+    QVERIFY(palette.note().contains(QStringLiteral("Ждём")));
+
+    // Своя карта (Skeleton): имена и строки с нуля, как их отдаёт разбор.
+    QVariantList local;
+    QVariantMap send;
+    send.insert(QStringLiteral("name"), QStringLiteral("send"));
+    send.insert(QStringLiteral("container"), QStringLiteral("ChatController"));
+    send.insert(QStringLiteral("line"), 41);
+    local.append(send);
+    QVariantMap close;
+    close.insert(QStringLiteral("name"), QStringLiteral("close"));
+    close.insert(QStringLiteral("container"), QStringLiteral("ChatController"));
+    close.insert(QStringLiteral("line"), 7);
+    local.append(close);
+    palette.applySymbols(local, false);
+
+    QCOMPARE(palette.count(), 2);
+    QVERIFY(!palette.busy());
+    // Строки сервера и Skeleton считаются с нуля, а gotoLine — с единицы.
+    QCOMPARE(palette.rows().value(0).toMap().value(QStringLiteral("line")).toInt(), 42);
+    QCOMPARE(palette.rows().value(0).toMap().value(QStringLiteral("dir")).toString(),
+             QStringLiteral("ChatController"));
+
+    // Набор после @ фильтрует уже полученную карту — сервер не дёргается.
+    palette.setQuery(QStringLiteral("@clo"));
+    QCOMPARE(needed.count(), 1);
+    QCOMPARE(palette.count(), 1);
+    QCOMPARE(palette.rows().value(0).toMap().value(QStringLiteral("name")).toString(),
+             QStringLiteral("close"));
+
+    // Совпадение по контейнеру: «@Chat» находит оба символа.
+    palette.setQuery(QStringLiteral("@chat"));
+    QCOMPARE(palette.count(), 2);
+
+    // Ответ сервера заменяет свою карту и приносит вид символа.
+    QVariantList server;
+    QVariantMap method;
+    method.insert(QStringLiteral("name"), QStringLiteral("send"));
+    method.insert(QStringLiteral("container"), QStringLiteral("ChatController"));
+    method.insert(QStringLiteral("kindName"), QStringLiteral("метод"));
+    method.insert(QStringLiteral("line"), 41);
+    server.append(method);
+    palette.setQuery(QStringLiteral("@send"));
+    palette.applySymbols(server, true);
+    QCOMPARE(palette.count(), 1);
+    QCOMPARE(palette.rows().value(0).toMap().value(QStringLiteral("dir")).toString(),
+             QStringLiteral("ChatController · метод"));
+
+    // Своя карта, пришедшая после ответа сервера, уже не подменяет точную.
+    palette.applySymbols(local, false);
+    QCOMPARE(palette.count(), 1);
+    QCOMPARE(palette.rows().value(0).toMap().value(QStringLiteral("dir")).toString(),
+             QStringLiteral("ChatController · метод"));
+
+    // Пустой ответ сервера не стирает уже собранную карту: индекс сервера
+    // может быть ещё холодным, а символы в файле есть.
+    palette.applySymbols(QVariantList{}, true);
+    QCOMPARE(palette.count(), 1);
+    QVERIFY(!palette.busy());
+
+    // Смена активного файла сбрасывает карту: чужие символы не остаются.
+    palette.setActivePath(QStringLiteral("/tmp/project/src/other.cpp"));
+    QCOMPARE(needed.count(), 2);
+    QCOMPARE(needed.last().first().toString(), QStringLiteral("/tmp/project/src/other.cpp"));
+    QCOMPARE(palette.count(), 0);
+    QVERIFY(palette.busy());
+
+    // А здесь своей карты нет — пустой ответ сервера и есть «не нашёл».
+    palette.applySymbols(QVariantList{}, true);
+    QCOMPARE(palette.count(), 0);
+    QVERIFY(!palette.busy());
+    QVERIFY(palette.note().contains(QStringLiteral("не нашёл")));
+}
+
+void TestFilePalette::textModeSearchesProject()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(!writeFile(dir, QStringLiteral("a.cpp"), QByteArrayLiteral("int alpha;\nint beta;\n"))
+                 .isEmpty());
+    QVERIFY(
+        !writeFile(dir, QStringLiteral("b.cpp"), QByteArrayLiteral("// alpha here\n")).isEmpty());
+
+    ProjectIndex::invalidate();
+    ProjectSearchModel search;
+    search.setRootPath(dir.path());
+
+    FilePaletteModel palette;
+    palette.setSearch(&search);
+
+    // Пустой `#` — приглашение, а не поиск по всему проекту.
+    palette.setQuery(QStringLiteral("#"));
+    QCOMPARE(palette.count(), 0);
+    QVERIFY(palette.note().contains(QStringLiteral("Наберите")));
+
+    // Запрос уходит в модель с паузой: строки появляются, когда ответил индекс.
+    palette.setQuery(QStringLiteral("#alpha"));
+    QTRY_COMPARE_WITH_TIMEOUT(palette.count(), 2, 10000);
+    QCOMPARE(palette.modeName(), QStringLiteral("text"));
+    // Порядок строк даёт индекс (он не алфавитный), поэтому ищем свою: подпись
+    // строки — «файл:строка», ею же различаются одинаковые тексты.
+    int row = -1;
+    for (int i = 0; i < palette.count(); ++i) {
+        if (palette.rows().value(i).toMap().value(QStringLiteral("dir")).toString() ==
+            QStringLiteral("a.cpp:1")) {
+            row = i;
+            break;
+        }
+    }
+    QVERIFY2(row >= 0, "среди строк поиска нет a.cpp:1");
+    const QVariantMap hit = palette.rows().value(row).toMap();
+    QCOMPARE(hit.value(QStringLiteral("name")).toString(), QStringLiteral("int alpha;"));
+    QCOMPARE(hit.value(QStringLiteral("line")).toInt(), 1);
+    QCOMPARE(hit.value(QStringLiteral("path")).toString(),
+             QFileInfo(dir.filePath(QStringLiteral("a.cpp"))).absoluteFilePath());
+
+    // Enter ведёт на строку совпадения: номер из индекса уже с единицы.
+    QSignalSpy activated(&palette, &FilePaletteModel::activated);
+    palette.activate(row);
+    QCOMPARE(activated.count(), 1);
+    QCOMPARE(activated.first().at(1).toInt(), 1);
+    QCOMPARE(activated.first().at(0).toString(),
+             QFileInfo(dir.filePath(QStringLiteral("a.cpp"))).absoluteFilePath());
+
+    // Ничего не нашлось — своя подпись, а не пустой список без слов.
+    // Ждём именно итог поиска: сразу после набора список уже пуст (строки
+    // прошлого запроса сброшены), но ответа ещё нет — «Ищем…», а не «не нашли».
+    palette.setQuery(QStringLiteral("#щщщ"));
+    QVERIFY(palette.note().contains(QStringLiteral("Ищем")));
+    QTRY_VERIFY_WITH_TIMEOUT(palette.note().contains(QStringLiteral("Ничего не найдено")), 10000);
+    QCOMPARE(palette.count(), 0);
+    ProjectIndex::invalidate();
+}
+
+void TestFilePalette::resetClearsState()
+{
+    FilePaletteModel palette;
+    palette.setActivePath(QStringLiteral("/tmp/project/src/main.cpp"));
+    palette.setQuery(QStringLiteral("@send"));
+
+    QVariantList local;
+    QVariantMap send;
+    send.insert(QStringLiteral("name"), QStringLiteral("send"));
+    send.insert(QStringLiteral("line"), 41);
+    local.append(send);
+    palette.applySymbols(local, false);
+    QCOMPARE(palette.count(), 1);
+
+    // Открытие палитры начинается с целого списка: прежний запрос и карта
+    // прежнего файла не напоминают о себе.
+    QSignalSpy needed(&palette, &FilePaletteModel::symbolsNeeded);
+    palette.reset();
+    QCOMPARE(palette.query(), QString());
+    QCOMPARE(palette.modeName(), QStringLiteral("files"));
+    QVERIFY(palette.note().contains(QStringLiteral("Ничего не найдено")));
+
+    // Карта сброшена: вход в @ спросит файл заново.
+    palette.setQuery(QStringLiteral("@"));
+    QCOMPARE(needed.count(), 1);
+    QCOMPARE(palette.count(), 0);
+}
+
+// Попап палитры: строки берёт у модели, а выбор отдаёт сигналом chosen — файл
+// открывает Main.qml. Проверяется связка «поле → список → activate → chosen»,
+// которую иначе видно только глазами.
+void TestFilePalette::paletteViewChoosesRow()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(QDir(dir.path()).mkpath(QStringLiteral("src/editor")));
+    QVERIFY(!writeFile(dir, QStringLiteral("src/editor/CodeEditorItem.cpp"),
+                       QByteArrayLiteral("// код\n"))
+                 .isEmpty());
+
+    FileTreeModel tree;
+    tree.setRootPath(dir.path());
+    FilePaletteModel model;
+    model.setTree(&tree);
+
+    QQmlEngine engine;
+    QQmlComponent component(&engine);
+    component.setData(QByteArrayLiteral("import QtQuick\n"
+                                        "import ChuiIde\n"
+                                        "Window {\n"
+                                        "    width: 400; height: 300\n"
+                                        "    visible: true\n"
+                                        "    FilePalette { id: palette }\n"
+                                        "    property alias paletteAlias: palette\n"
+                                        "}\n"),
+                      QUrl());
+    QScopedPointer<QObject> window(component.create());
+    QVERIFY2(window, qPrintable(component.errorString()));
+
+    QObject *palette = window->property("paletteAlias").value<QObject *>();
+    QVERIFY(palette);
+    palette->setProperty("model", QVariant::fromValue(static_cast<QObject *>(&model)));
+
+    QSignalSpy chosen(palette, SIGNAL(chosen(QString, int)));
+    QVERIFY(chosen.isValid());
+    // Открытие — пустой запрос: прошлый поиск не напоминает о себе.
+    QVERIFY(QMetaObject::invokeMethod(palette, "open"));
+    QCOMPARE(palette->property("visible").toBool(), true);
+    QCOMPARE(model.query(), QString());
+
+    // Поле запроса — единственное с подсказкой модели (в режиме файлов она
+    // рассказывает про префиксы).
+    QObject *field = nullptr;
+    for (QObject *child : palette->findChildren<QObject *>()) {
+        if (child->property("placeholderText").isValid()) {
+            field = child;
+            break;
+        }
+    }
+    QVERIFY2(field, "в палитре нет поля запроса");
+    QCOMPARE(field->property("placeholderText").toString(), model.hint());
+
+    // Набор в поле — запрос модели, Enter — выбор строки.
+    field->setProperty("text", QStringLiteral("editoritem"));
+    QCOMPARE(model.count(), 1);
+    QVERIFY(QMetaObject::invokeMethod(palette, "accept"));
+    QCOMPARE(chosen.count(), 1);
+    QCOMPARE(chosen.first().at(0).toString(),
+             QFileInfo(dir.filePath(QStringLiteral("src/editor/CodeEditorItem.cpp")))
+                 .absoluteFilePath());
+    QCOMPARE(chosen.first().at(1).toInt(), 0);
+    // Палитра закрыта: попап поверх окна после выбора не висит.
+    QCOMPARE(palette->property("visible").toBool(), false);
+}
+
+// История сессии: «недавние» (MRU без удаления) и «закрытые» (стек с местом
+// каретки). Проверяется без окна: строки, потолки, повторы и подписи — то, что
+// иначе видно только щелчками по меню.
+class TestRecentFiles : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void recentMovesToFrontWithoutRepeats();
+    void recentFilterAndNotes();
+    void closedStackKeepsPlace();
+    void openingForgetsClosed();
+    void forgetDropsPathEverywhere();
+    void documentRemembersCaret();
+    void popupChoosesRecentFile();
+};
+
+void TestRecentFiles::recentMovesToFrontWithoutRepeats()
+{
+    RecentFilesModel recent;
+    // Пустая история говорит словами, а не пустым списком без объяснений.
+    QCOMPARE(recent.count(), 0);
+    QVERIFY(recent.note().contains(QStringLiteral("Недавних файлов нет")));
+
+    recent.noteOpened(QStringLiteral("/tmp/project/a.cpp"));
+    recent.noteOpened(QStringLiteral("/tmp/project/b.cpp"));
+    QCOMPARE(recent.count(), 2);
+    // Свежий — сверху: к нему и возвращаются чаще.
+    QCOMPARE(recent.rowAt(0).value(QStringLiteral("name")).toString(), QStringLiteral("b.cpp"));
+
+    // Повторное открытие не плодит строку, а поднимает существующую.
+    recent.noteOpened(QStringLiteral("/tmp/project/a.cpp"));
+    QCOMPARE(recent.count(), 2);
+    QCOMPARE(recent.rowAt(0).value(QStringLiteral("name")).toString(), QStringLiteral("a.cpp"));
+
+    // Вкладка без файла: пути нет — запоминать нечего, строка не появляется.
+    recent.noteOpened(QString());
+    QCOMPARE(recent.count(), 2);
+
+    // Потолок: список без конца бесполезен, а память растёт.
+    for (int i = 0; i < RecentFilesModel::kMaxRecent + 5; ++i)
+        recent.noteOpened(QStringLiteral("/tmp/project/file%1.cpp").arg(i));
+    QCOMPARE(recent.count(), RecentFilesModel::kMaxRecent);
+    // Старейший вытеснен, свежий — наверху.
+    QCOMPARE(recent.rowAt(0).value(QStringLiteral("name")).toString(),
+             QStringLiteral("file%1.cpp").arg(RecentFilesModel::kMaxRecent + 4));
+}
+
+void TestRecentFiles::recentFilterAndNotes()
+{
+    RecentFilesModel recent;
+    recent.noteOpened(QStringLiteral("/tmp/project/src/app/FilePaletteModel.cpp"));
+    recent.noteOpened(QStringLiteral("/tmp/project/tests/chui_tests.cpp"));
+
+    // Фильтр — по пути целиком: «src/app» находит папку, а не имя файла.
+    recent.setQuery(QStringLiteral("src/app"));
+    QCOMPARE(recent.count(), 1);
+    QVERIFY(recent.hint().contains(QStringLiteral("недавним")));
+    QVERIFY(recent.note().isEmpty());
+
+    // Регистр не важен — как в палитрах.
+    recent.setQuery(QStringLiteral("CHUI_TESTS"));
+    QCOMPARE(recent.count(), 1);
+
+    recent.setQuery(QStringLiteral("щщщ"));
+    QCOMPARE(recent.count(), 0);
+    QVERIFY(recent.note().contains(QStringLiteral("Ничего не найдено")));
+
+    // Открытие попапа начинается с целого списка.
+    recent.reset();
+    QCOMPARE(recent.query(), QString());
+    QCOMPARE(recent.count(), 2);
+    QVERIFY(recent.hint().contains(QStringLiteral("Недавние")));
+}
+
+void TestRecentFiles::closedStackKeepsPlace()
+{
+    RecentFilesModel recent;
+    // Закрывать было нечего — пустая карта, а не мнимая вкладка.
+    QCOMPARE(recent.closedCount(), 0);
+    QVERIFY(recent.takeClosed().isEmpty());
+
+    recent.noteOpened(QStringLiteral("/tmp/project/a.cpp"));
+    recent.noteOpened(QStringLiteral("/tmp/project/b.cpp"));
+    recent.noteClosed(QStringLiteral("/tmp/project/a.cpp"), 40, 7);
+
+    QCOMPARE(recent.closedCount(), 1);
+    QVariantMap entry = recent.takeClosed();
+    QCOMPARE(entry.value(QStringLiteral("path")).toString(), QStringLiteral("/tmp/project/a.cpp"));
+    // Место каретки — строка и столбец: оно и восстанавливается.
+    QCOMPARE(entry.value(QStringLiteral("line")).toInt(), 40);
+    QCOMPARE(entry.value(QStringLiteral("column")).toInt(), 7);
+    // Верхушку сняли — стек пуст, второй раз то же не вернётся.
+    QCOMPARE(recent.closedCount(), 0);
+    QVERIFY(recent.takeClosed().isEmpty());
+
+    // Вкладка без файла не запоминается: возвращать нечего.
+    recent.noteClosed(QString(), 10, 1);
+    QCOMPARE(recent.closedCount(), 0);
+
+    // Стек: последняя закрытая возвращается первой.
+    recent.noteClosed(QStringLiteral("/tmp/project/a.cpp"), 3, 1);
+    recent.noteClosed(QStringLiteral("/tmp/project/b.cpp"), 9, 2);
+    QCOMPARE(recent.takeClosed().value(QStringLiteral("path")).toString(),
+             QStringLiteral("/tmp/project/b.cpp"));
+
+    // Дважды один путь в стеке не нужен: закрыли, открыли, закрыли — важно
+    // последнее место.
+    recent.noteClosed(QStringLiteral("/tmp/project/a.cpp"), 11, 4);
+    recent.noteClosed(QStringLiteral("/tmp/project/a.cpp"), 12, 5);
+    QCOMPARE(recent.closedCount(), 1);
+    QCOMPARE(recent.takeClosed().value(QStringLiteral("line")).toInt(), 12);
+
+    // Потолок стека: старые закрытия никто уже не вернёт.
+    for (int i = 0; i < RecentFilesModel::kMaxClosed + 3; ++i)
+        recent.noteClosed(QStringLiteral("/tmp/project/f%1.cpp").arg(i), 1, 1);
+    QCOMPARE(recent.closedCount(), RecentFilesModel::kMaxClosed);
+    QCOMPARE(recent.takeClosed().value(QStringLiteral("path")).toString(),
+             QStringLiteral("/tmp/project/f%1.cpp").arg(RecentFilesModel::kMaxClosed + 2));
+}
+
+void TestRecentFiles::openingForgetsClosed()
+{
+    RecentFilesModel recent;
+    const QString path = QStringLiteral("/tmp/project/a.cpp");
+    recent.noteOpened(path);
+    recent.noteClosed(path, 20, 3);
+    QCOMPARE(recent.closedCount(), 1);
+
+    // Файл открыли сами — закрытым он больше не числится, иначе «вернуть»
+    // просто переключило бы на уже открытую вкладку.
+    recent.noteOpened(path);
+    QCOMPARE(recent.closedCount(), 0);
+    // Место при этом не теряется: в списке недавних видно, где файл закрыли.
+    QCOMPARE(recent.count(), 1);
+    QCOMPARE(recent.rowAt(0).value(QStringLiteral("line")).toInt(), 20);
+    QVERIFY(recent.rowAt(0)
+                .value(QStringLiteral("dir"))
+                .toString()
+                .contains(QStringLiteral("строка 20")));
+
+    QSignalSpy activated(&recent, &RecentFilesModel::activated);
+    QVERIFY(activated.isValid());
+    recent.activate(0);
+    QCOMPARE(activated.count(), 1);
+    QCOMPARE(activated.first().at(0).toString(), path);
+    QCOMPARE(activated.first().at(1).toInt(), 20);
+    // Строки нет — сигнала нет: попап не откроет чужой файл.
+    recent.activate(5);
+    QCOMPARE(activated.count(), 1);
+}
+
+void TestRecentFiles::forgetDropsPathEverywhere()
+{
+    RecentFilesModel recent;
+    recent.noteOpened(QStringLiteral("/tmp/project/a.cpp"));
+    recent.noteOpened(QStringLiteral("/tmp/project/b.cpp"));
+    recent.noteClosed(QStringLiteral("/tmp/project/a.cpp"), 5, 1);
+
+    // Файл удалили или он не открылся: строка и стек ведут в никуда.
+    recent.forget(QStringLiteral("/tmp/project/a.cpp"));
+    QCOMPARE(recent.count(), 1);
+    QCOMPARE(recent.rowAt(0).value(QStringLiteral("name")).toString(), QStringLiteral("b.cpp"));
+    QCOMPARE(recent.closedCount(), 0);
+    // Чужой и пустой путь ничего не ломают.
+    recent.forget(QStringLiteral("/tmp/project/zzz.cpp"));
+    recent.forget(QString());
+    QCOMPARE(recent.count(), 1);
+}
+
+void TestRecentFiles::documentRemembersCaret()
+{
+    CodeDocument document;
+    document.setFileContent(QString(), QStringLiteral("int a;\nint b;\n"));
+    // Вкладку ещё не показывали — места нет, и придумывать его не надо.
+    QCOMPARE(document.caretLine(), 0);
+    QCOMPARE(document.caretColumn(), 0);
+
+    document.noteCaret(2, 4);
+    QCOMPARE(document.caretLine(), 2);
+    QCOMPARE(document.caretColumn(), 4);
+    // «Место каретки» — состояние вида: файл от него не становится изменённым.
+    QVERIFY(!document.isModified());
+
+    // Отрицательное — то же «не знаем».
+    document.noteCaret(-3, -1);
+    QCOMPARE(document.caretLine(), 0);
+    QCOMPARE(document.caretColumn(), 0);
+
+    // Перечитывание и правка текста места не сбрасывают: оно про вкладку, а не
+    // про содержимое.
+    document.noteCaret(7, 2);
+    document.setContents(QStringLiteral("int c;\n"));
+    QCOMPARE(document.caretLine(), 7);
+}
+
+// Попап у недавних тот же, что у палитры файлов: проверяется связка
+// «поле → список → activate → chosen» и собственный objectName — иначе два
+// попапа спорили бы в смоук-проверке вёрстки.
+void TestRecentFiles::popupChoosesRecentFile()
+{
+    RecentFilesModel model;
+    model.noteOpened(QStringLiteral("/tmp/project/src/app/RecentFilesModel.cpp"));
+    model.noteOpened(QStringLiteral("/tmp/project/src/main.cpp"));
+    model.noteClosed(QStringLiteral("/tmp/project/src/main.cpp"), 30, 7);
+
+    QQmlEngine engine;
+    QQmlComponent component(&engine);
+    component.setData(
+        QByteArrayLiteral("import QtQuick\n"
+                          "import ChuiIde\n"
+                          "Window {\n"
+                          "    width: 400; height: 300\n"
+                          "    visible: true\n"
+                          "    FilePalette { id: palette; namePrefix: \"recentPalette\" }\n"
+                          "    property alias paletteAlias: palette\n"
+                          "}\n"),
+        QUrl());
+    QScopedPointer<QObject> window(component.create());
+    QVERIFY2(window, qPrintable(component.errorString()));
+
+    QObject *palette = window->property("paletteAlias").value<QObject *>();
+    QVERIFY(palette);
+    palette->setProperty("model", QVariant::fromValue(static_cast<QObject *>(&model)));
+    // Свой префикс имени: два попапа на одном objectName неразличимы.
+    QCOMPARE(palette->property("objectName").toString(), QStringLiteral("recentPalette"));
+
+    QSignalSpy chosen(palette, SIGNAL(chosen(QString, int)));
+    QVERIFY(chosen.isValid());
+    // Открытие — пустой запрос и целый список.
+    model.setQuery(QStringLiteral("main"));
+    QVERIFY(QMetaObject::invokeMethod(palette, "open"));
+    QCOMPARE(model.query(), QString());
+    QCOMPARE(model.count(), 2);
+
+    QObject *field = nullptr;
+    for (QObject *child : palette->findChildren<QObject *>()) {
+        if (child->property("placeholderText").isValid()) {
+            field = child;
+            break;
+        }
+    }
+    QVERIFY2(field, "в попапе нет поля запроса");
+    QCOMPARE(field->property("placeholderText").toString(), model.hint());
+
+    // Набор в поле — запрос модели, Enter — выбор строки с местом каретки.
+    field->setProperty("text", QStringLiteral("main.cpp"));
+    QCOMPARE(model.count(), 1);
+    QVERIFY(QMetaObject::invokeMethod(palette, "accept"));
+    QCOMPARE(chosen.count(), 1);
+    QCOMPARE(chosen.first().at(0).toString(), QStringLiteral("/tmp/project/src/main.cpp"));
+    QCOMPARE(chosen.first().at(1).toInt(), 30);
+    QCOMPARE(palette->property("visible").toBool(), false);
+}
+
+// Вкладка против диска: построчный дифф (LineDiff) и модель окна
+// (DiskDiffModel). Проверяется то, что иначе видно только глазами: номера
+// строк обеих сторон, склейка участков и честные числа по всему файлу.
+class TestDiskDiff : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void identicalTextHasNoRows();
+    void oneHunkShowsBothSides();
+    void closeChangesMergeAndDistantDoNot();
+    void insertAndDeleteOnly();
+    void deletionHeaderNamesDiskLines();
+    void rowsAreCappedButCountsAreWhole();
+    void modelStatesSpeakForThemselves();
+    void crlfAndBomReadLikeBuffer();
+    void revertBringsBackDiskText();
+    void sheetShowsRowsAndAsksToRevert();
+};
+
+void TestDiskDiff::identicalTextHasNoRows()
+{
+    const LineDiff::Result same =
+        LineDiff::compare(QStringLiteral("a\nb\n"), QStringLiteral("a\nb\n"));
+    QVERIFY(same.identical);
+    // Совпадение — это ответ, а не пустой список без объяснения.
+    QCOMPARE(int(same.rows.size()), 0);
+    QCOMPARE(same.added, 0);
+    QCOMPARE(same.removed, 0);
+    QCOMPARE(same.hunks, 0);
+}
+
+void TestDiskDiff::oneHunkShowsBothSides()
+{
+    // Изменена одна строка в середине: участок — правка плюс три строки вокруг.
+    const QString disk = QStringLiteral("a\nb\nc\nd\ne\nf\ng\nh\ni\n");
+    const QString buffer = QStringLiteral("a\nb\nc\nd\nE\nf\ng\nh\ni\n");
+    const LineDiff::Result result = LineDiff::compare(disk, buffer);
+
+    QVERIFY(!result.identical);
+    QCOMPARE(result.added, 1);
+    QCOMPARE(result.removed, 1);
+    QCOMPARE(result.hunks, 1);
+
+    // Заголовок — по вкладке: читают её.
+    QCOMPARE(result.rows.first().kind, LineDiff::Kind::Hunk);
+    QCOMPARE(result.rows.first().text, QStringLiteral("@@ во вкладке 2–8"));
+    // 1 заголовок + контекст со 2-й по 4-ю + правка + контекст с 6-й по 8-ю.
+    QCOMPARE(int(result.rows.size()), 9);
+
+    // Первая строка участка — контекст: номера обеих сторон идут вместе.
+    QCOMPARE(result.rows.at(1).kind, LineDiff::Kind::Context);
+    QCOMPARE(result.rows.at(1).text, QStringLiteral("b"));
+    QCOMPARE(result.rows.at(1).oldLine, 2);
+    QCOMPARE(result.rows.at(1).newLine, 2);
+
+    // Удалённая строка есть только на диске, добавленная — только во вкладке.
+    int removedRow = -1;
+    int addedRow = -1;
+    for (int i = 0; i < int(result.rows.size()); ++i) {
+        if (result.rows.at(i).kind == LineDiff::Kind::Removed)
+            removedRow = i;
+        if (result.rows.at(i).kind == LineDiff::Kind::Added)
+            addedRow = i;
+    }
+    QVERIFY(removedRow >= 0 && addedRow >= 0);
+    QCOMPARE(result.rows.at(removedRow).text, QStringLiteral("e"));
+    QCOMPARE(result.rows.at(removedRow).oldLine, 5);
+    QCOMPARE(result.rows.at(removedRow).newLine, 0);
+    QCOMPARE(result.rows.at(addedRow).text, QStringLiteral("E"));
+    QCOMPARE(result.rows.at(addedRow).oldLine, 0);
+    QCOMPARE(result.rows.at(addedRow).newLine, 5);
+}
+
+void TestDiskDiff::closeChangesMergeAndDistantDoNot()
+{
+    // Две правки через пять строк — один участок: контексты по три строки
+    // смыкаются, а два заголовка подряд с парой строк между ними читать нечего.
+    const LineDiff::Result merged = LineDiff::compare(QStringLiteral("a\nb\nc\nd\ne\nf\ng\n"),
+                                                      QStringLiteral("A\nb\nc\nd\ne\nf\nG\n"));
+    QCOMPARE(merged.hunks, 1);
+    QCOMPARE(merged.added, 2);
+    QCOMPARE(merged.removed, 2);
+
+    // Те же две правки через десять строк — два участка.
+    const LineDiff::Result far =
+        LineDiff::compare(QStringLiteral("1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n"),
+                          QStringLiteral("one\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\nlast\n"));
+    QCOMPARE(far.hunks, 2);
+}
+
+void TestDiskDiff::insertAndDeleteOnly()
+{
+    // Добавили строку: перевод строки в конце файла — не отдельная правка.
+    const LineDiff::Result added =
+        LineDiff::compare(QStringLiteral("a\nb\n"), QStringLiteral("a\nb\nc\n"));
+    QCOMPARE(added.removed, 0);
+    QCOMPARE(added.added, 1);
+
+    // Удалили строку: она есть только на диске.
+    const LineDiff::Result removed =
+        LineDiff::compare(QStringLiteral("a\nb\nc\n"), QStringLiteral("a\nc\n"));
+    QCOMPARE(removed.removed, 1);
+    QCOMPARE(removed.added, 0);
+    bool seesDiskLine = false;
+    for (const LineDiff::Row &row : removed.rows) {
+        if (row.kind != LineDiff::Kind::Removed)
+            continue;
+        QCOMPARE(row.text, QStringLiteral("b"));
+        QCOMPARE(row.oldLine, 2);
+        seesDiskLine = true;
+    }
+    QVERIFY(seesDiskLine);
+}
+
+void TestDiskDiff::deletionHeaderNamesDiskLines()
+{
+    // Без контекста во вкладке строк нет вовсе: заголовок говорит, что номер —
+    // с диска, иначе «во вкладке 0» выглядело бы ошибкой.
+    const LineDiff::Result result =
+        LineDiff::compare(QStringLiteral("a\nb\nc\n"), QStringLiteral("a\nc\n"), 0);
+    QCOMPARE(result.hunks, 1);
+    QCOMPARE(result.rows.first().kind, LineDiff::Kind::Hunk);
+    QCOMPARE(result.rows.first().text, QStringLiteral("@@ на диске 2 (строки удалены)"));
+}
+
+void TestDiskDiff::rowsAreCappedButCountsAreWhole()
+{
+    // Файл, где разошлась каждая строка: строк в окне — потолок, а числа
+    // добавленных и удалённых — по всему файлу, а не по видимой части.
+    QStringList disk;
+    QStringList buffer;
+    for (int i = 0; i < 2000; ++i) {
+        disk.append(QStringLiteral("old line %1").arg(i));
+        buffer.append(QStringLiteral("new line %1").arg(i));
+    }
+    const LineDiff::Result result =
+        LineDiff::compare(disk.join(QLatin1Char('\n')), buffer.join(QLatin1Char('\n')));
+    QCOMPARE(result.added, 2000);
+    QCOMPARE(result.removed, 2000);
+    QCOMPARE(int(result.rows.size()), LineDiff::kMaxRows + 1);
+    QCOMPARE(result.rows.last().kind, LineDiff::Kind::Note);
+    QVERIFY(result.rows.last().text.contains(QStringLiteral("ещё")));
+}
+
+void TestDiskDiff::modelStatesSpeakForThemselves()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("code.cpp"));
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    file.write("int a = 1;\nint b = 2;\n");
+    file.close();
+
+    DiskDiffModel model;
+    // Ничего не сравнивали — об этом сказано словами.
+    QCOMPARE(model.state(), DiskDiffModel::Empty);
+    QVERIFY(model.note().contains(QStringLiteral("активной вкладки")));
+
+    // Вкладка без файла: на диске его нет по определению.
+    model.compare(QString(), QStringLiteral("text"));
+    QCOMPARE(model.state(), DiskDiffModel::Untitled);
+    QCOMPARE(model.count(), 0);
+    QCOMPARE(model.canRevert(), false);
+    QVERIFY(model.note().contains(QStringLiteral("без файла")));
+
+    // Путь есть, файла нет: вкладку не сохраняли или файл удалили.
+    model.compare(dir.filePath(QStringLiteral("gone.cpp")), QStringLiteral("text"));
+    QCOMPARE(model.state(), DiskDiffModel::Missing);
+    QCOMPARE(model.canRevert(), false);
+    QVERIFY(model.note().contains(QStringLiteral("на диске нет")));
+
+    // Текст совпал: правки нет, возвращать нечего.
+    model.compare(path, QStringLiteral("int a = 1;\nint b = 2;\n"));
+    QCOMPARE(model.state(), DiskDiffModel::Same);
+    QCOMPARE(model.count(), 0);
+    QCOMPARE(model.canRevert(), false);
+
+    // Разошлись — есть строки, числа и что возвращать.
+    model.compare(path, QStringLiteral("int a = 1;\nint b = 3;\n"));
+    QCOMPARE(model.state(), DiskDiffModel::Differs);
+    QVERIFY(model.count() > 0);
+    QCOMPARE(model.added(), 1);
+    QCOMPARE(model.removed(), 1);
+    QCOMPARE(model.canRevert(), true);
+    QCOMPARE(model.rowAt(0).value(QStringLiteral("kind")).toString(), QStringLiteral("hunk"));
+    QCOMPARE(model.rowAt(900).isEmpty(), true);
+
+    // Роли отдают те же поля, что rowAt: делегат читает те же данные.
+    QCOMPARE(model.index(0).data(DiskDiffModel::TextRole).toString(),
+             model.rowAt(0).value(QStringLiteral("text")).toString());
+
+    model.clear();
+    QCOMPARE(model.state(), DiskDiffModel::Empty);
+}
+
+void TestDiskDiff::crlfAndBomReadLikeBuffer()
+{
+    // Файл на диске с BOM и CRLF, буфер — обычный текст: сравнивать надо
+    // нормализованное, иначе одинаковый файл выглядел бы разным целиком.
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("crlf.txt"));
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    file.write("\xEF\xBB\xBF"
+               "one\r\ntwo\r\n");
+    file.close();
+
+    QString text;
+    bool bom = false;
+    bool crlf = false;
+    QString error;
+    QVERIFY2(CodeDocument::readDiskText(path, &text, &bom, &crlf, &error), qUtf8Printable(error));
+    QCOMPARE(text, QStringLiteral("one\ntwo\n"));
+    QCOMPARE(bom, true);
+    QCOMPARE(crlf, true);
+
+    // И само окно это видит: текст буфера совпадает с диском после нормализации.
+    DiskDiffModel model;
+    model.compare(path, QStringLiteral("one\ntwo\n"));
+    QCOMPARE(model.state(), DiskDiffModel::Same);
+}
+
+void TestDiskDiff::revertBringsBackDiskText()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("doc.txt"));
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    file.write("one\ntwo\n");
+    file.close();
+
+    CodeDocument document;
+    QString error;
+    QVERIFY2(document.load(path, &error), qUtf8Printable(error));
+
+    // Правка в буфере, как из редактора: документ становится изменённым.
+    QTextCursor cursor(document.textDocument());
+    cursor.movePosition(QTextCursor::End);
+    cursor.insertText(QStringLiteral("three"));
+    QVERIFY(document.isModified());
+
+    DiskDiffModel model;
+    model.compare(document.filePath(), document.contents());
+    QCOMPARE(model.state(), DiskDiffModel::Differs);
+    QVERIFY(model.canRevert());
+
+    // Возврат к диску — тот же load, что у контроллера (revertToDisk).
+    QVERIFY2(document.load(path, &error), qUtf8Printable(error));
+    QCOMPARE(document.isModified(), false);
+    model.compare(document.filePath(), document.contents());
+    QCOMPARE(model.state(), DiskDiffModel::Same);
+    QCOMPARE(model.count(), 0);
+}
+
+void TestDiskDiff::sheetShowsRowsAndAsksToRevert()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("code.cpp"));
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    file.write("one\ntwo\nthree\n");
+    file.close();
+
+    DiskDiffModel model;
+    model.compare(path, QStringLiteral("one\nTWO\nthree\n"));
+    // Заголовок участка, контекст по краям и сама правка («-» и «+»).
+    QCOMPARE(model.count(), 6);
+
+    QQmlEngine engine;
+    QQmlComponent component(&engine);
+    component.setData(QByteArrayLiteral("import QtQuick\n"
+                                        "import ChuiIde\n"
+                                        "Window {\n"
+                                        "    width: 900; height: 600\n"
+                                        "    visible: true\n"
+                                        "    DiskDiffSheet { id: sheet }\n"
+                                        "    property alias sheetAlias: sheet\n"
+                                        "}\n"),
+                      QUrl());
+    std::unique_ptr<QObject> window(component.create());
+    QVERIFY2(window, qUtf8Printable(component.errorString()));
+
+    QObject *sheet = window->property("sheetAlias").value<QObject *>();
+    QVERIFY(sheet);
+    sheet->setProperty("model", QVariant::fromValue(static_cast<QObject *>(&model)));
+
+    // Путь и заметка — данные модели, а не текст в разметке.
+    QCOMPARE(sheet->property("hasDiff").toBool(), true);
+    auto *pathLabel = sheet->findChild<QObject *>(QStringLiteral("diskDiffPath"));
+    QVERIFY2(pathLabel, "в окне нет строки пути");
+    QCOMPARE(pathLabel->property("text").toString(), path);
+    auto *noteLabel = sheet->findChild<QObject *>(QStringLiteral("diskDiffNote"));
+    QVERIFY2(noteLabel, "в окне нет подписи состояния");
+    QCOMPARE(noteLabel->property("text").toString(), model.note());
+
+    // Кнопка возврата — только когда есть что возвращать.
+    auto *revert = sheet->findChild<QObject *>(QStringLiteral("diskDiffRevert"));
+    QVERIFY2(revert, "в окне нет кнопки возврата");
+    QCOMPARE(revert->property("enabled").toBool(), true);
+
+    QSignalSpy requested(sheet, SIGNAL(revertRequested()));
+    QVERIFY(requested.isValid());
+    // Кнопка жмётся сигналом clicked — так же, как мышью; сам возврат делает
+    // Main.qml (у модели нет ни вкладок, ни редактора).
+    QMetaObject::invokeMethod(revert, "clicked");
+    QCOMPARE(requested.count(), 1);
+
+    // Совпало — кнопка гаснет, а список пуст и объясняет почему.
+    model.compare(path, QStringLiteral("one\ntwo\nthree\n"));
+    QCOMPARE(revert->property("enabled").toBool(), false);
+    QCOMPARE(sheet->property("hasDiff").toBool(), false);
+    auto *empty = sheet->findChild<QObject *>(QStringLiteral("diskDiffEmpty"));
+    QVERIFY2(empty, "в окне нет подписи пустого списка");
+    QCOMPARE(empty->property("text").toString(), model.note());
+}
+
+// «Показать в дереве» (Alt+F1): раскрытие файла в дереве проекта. Решение —
+// какие папки раскрывать, что делать с фильтром и что сказать, если файла в
+// дереве нет, — принимает модель (FileTreeModel::revealPlan); вид только
+// раскрывает и прокручивает. Поэтому и проверяется без окна — кроме самого
+// раскрытия, которое меряется строками настоящего TreeView.
+class TestRevealInTree : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void planWalksAncestors();
+    void outsideRootSaysSo();
+    void filterIsReported();
+    void panelRevealsAndSelects();
+};
+
+void TestRevealInTree::planWalksAncestors()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = dir.path();
+    QVERIFY(QDir(root).mkpath(QStringLiteral("src/app")));
+    const QString path =
+        writeFile(dir, QStringLiteral("src/app/Main.cpp"), QByteArrayLiteral("// код\n"));
+    QVERIFY(!path.isEmpty());
+
+    FileTreeModel tree;
+    tree.setRootPath(root);
+
+    const QVariantMap plan = tree.revealPlan(path);
+    QCOMPARE(plan.value(QStringLiteral("ok")).toBool(), true);
+    QCOMPARE(plan.value(QStringLiteral("filtered")).toBool(), false);
+    QVERIFY(plan.value(QStringLiteral("reason")).toString().isEmpty());
+    // Путь отдаётся абсолютным: вкладка вправе звать с относительным.
+    QCOMPARE(plan.value(QStringLiteral("path")).toString(), QFileInfo(path).absoluteFilePath());
+    // Родители — от первого уровня проекта вниз, без самого корня: он и есть
+    // rootIndex дерева, раскрывать его нечего.
+    QCOMPARE(plan.value(QStringLiteral("ancestors")).toStringList(),
+             QStringList({root + QStringLiteral("/src"), root + QStringLiteral("/src/app")}));
+
+    // Файл у корня: раскрывать нечего, но план годен.
+    const QString top = writeFile(dir, QStringLiteral("README.md"), QByteArrayLiteral("ok\n"));
+    QVERIFY(!top.isEmpty());
+    const QVariantMap topPlan = tree.revealPlan(top);
+    QCOMPARE(topPlan.value(QStringLiteral("ok")).toBool(), true);
+    QVERIFY(topPlan.value(QStringLiteral("ancestors")).toStringList().isEmpty());
+}
+
+void TestRevealInTree::outsideRootSaysSo()
+{
+    QTemporaryDir project;
+    QTemporaryDir elsewhere;
+    QVERIFY(project.isValid());
+    QVERIFY(elsewhere.isValid());
+    QVERIFY(QDir(project.path()).mkpath(QStringLiteral("src")));
+    const QString path =
+        writeFile(elsewhere, QStringLiteral("чужой.cpp"), QByteArrayLiteral("// не проекта\n"));
+    QVERIFY(!path.isEmpty());
+
+    FileTreeModel tree;
+    tree.setRootPath(project.path());
+
+    // Файл вне корня: в дереве такого узла нет и не будет — говорим словами.
+    const QVariantMap plan = tree.revealPlan(path);
+    QCOMPARE(plan.value(QStringLiteral("ok")).toBool(), false);
+    QVERIFY(plan.value(QStringLiteral("reason")).toString().contains(QStringLiteral("вне корня")));
+    QVERIFY(plan.value(QStringLiteral("ancestors")).toStringList().isEmpty());
+
+    // Нечего раскрывать и по другим причинам: пустой путь и файла нет на диске.
+    QVERIFY(!tree.revealPlan(QString()).value(QStringLiteral("reason")).toString().isEmpty());
+    QVERIFY(tree.revealPlan(project.filePath(QStringLiteral("нет.cpp")))
+                .value(QStringLiteral("reason"))
+                .toString()
+                .contains(QStringLiteral("нет на диске")));
+
+    // Проект не открыт — тоже причина, а не пустой экран без объяснений.
+    FileTreeModel empty;
+    QVERIFY(empty.revealPlan(path)
+                .value(QStringLiteral("reason"))
+                .toString()
+                .contains(QStringLiteral("Проект не открыт")));
+}
+
+void TestRevealInTree::filterIsReported()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = dir.path();
+    QVERIFY(QDir(root).mkpath(QStringLiteral("src/app")));
+    const QString path =
+        writeFile(dir, QStringLiteral("src/app/Main.cpp"), QByteArrayLiteral("// код\n"));
+    QVERIFY(!path.isEmpty());
+
+    FileTreeModel tree;
+    tree.setRootPath(root);
+
+    // Без фильтра строку видно — план обычный.
+    QVERIFY(tree.indexForPath(path).isValid());
+    QCOMPARE(tree.revealPlan(path).value(QStringLiteral("filtered")).toBool(), false);
+
+    // Фильтр спрятал строку: путь в корне есть, а прокси-индекса нет.
+    tree.setFilterText(QStringLiteral("совсем-другое-имя"));
+    QVERIFY(!tree.indexForPath(path).isValid());
+    const QVariantMap hidden = tree.revealPlan(path);
+    QCOMPARE(hidden.value(QStringLiteral("ok")).toBool(), true);
+    QCOMPARE(hidden.value(QStringLiteral("filtered")).toBool(), true);
+
+    // Сняли фильтр — раскрывать снова есть по чему.
+    tree.setFilterText(QString());
+    QVERIFY(tree.indexForPath(path).isValid());
+    QCOMPARE(tree.revealPlan(path).value(QStringLiteral("filtered")).toBool(), false);
+}
+
+void TestRevealInTree::panelRevealsAndSelects()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = dir.path();
+    QVERIFY(QDir(root).mkpath(QStringLiteral("src/app")));
+    const QString path =
+        writeFile(dir, QStringLiteral("src/app/Main.cpp"), QByteArrayLiteral("// код\n"));
+    QVERIFY(!path.isEmpty());
+
+    QTemporaryDir elsewhere;
+    QVERIFY(elsewhere.isValid());
+    const QString alien =
+        writeFile(elsewhere, QStringLiteral("чужой.cpp"), QByteArrayLiteral("// не проекта\n"));
+    QVERIFY(!alien.isEmpty());
+
+    FileTreeModel tree;
+    tree.setRootPath(root);
+
+    QQmlEngine engine;
+    QQmlComponent component(&engine);
+    component.setData(QByteArrayLiteral("import QtQuick\n"
+                                        "import ChuiIde\n"
+                                        "Window {\n"
+                                        "    width: 400; height: 400\n"
+                                        "    visible: true\n"
+                                        "    ProjectPanel { id: panel }\n"
+                                        "    property alias panelAlias: panel\n"
+                                        "}\n"),
+                      QUrl());
+    std::unique_ptr<QObject> window(component.create());
+    QVERIFY2(window, qUtf8Printable(component.errorString()));
+
+    QObject *panel = window->property("panelAlias").value<QObject *>();
+    QVERIFY(panel);
+    // Дерево и фильтр — настоящие: панель подсунута без контроллера.
+    panel->setProperty("treeModel", QVariant::fromValue(static_cast<QObject *>(&tree)));
+    // Срок жизни подсказки — свои, чтобы не ждать шесть секунд.
+    panel->setProperty("noteTimeout", 150);
+    QObject *view = panel->findChild<QObject *>(QStringLiteral("treeView"));
+    QVERIFY2(view, "в панели нет дерева");
+
+    // Каталоги грузятся в фоне: строки в дереве появляются не сразу.
+    QTRY_VERIFY(view->property("rows").toInt() > 0);
+    const int collapsed = view->property("rows").toInt();
+
+    QVariant answer;
+    QVERIFY(QMetaObject::invokeMethod(panel, "revealPath", Q_RETURN_ARG(QVariant, answer),
+                                      Q_ARG(QVariant, QVariant(path))));
+    QCOMPARE(answer.toString(), QString());
+    QCOMPARE(panel->property("selectedPath").toString(), path);
+    QCOMPARE(panel->property("note").toString(), QString());
+    // Родители раскрыты: видимых строк стало больше, чем до раскрытия.
+    QTRY_VERIFY(view->property("rows").toInt() > collapsed);
+
+    // Фильтр спрятал строку: панель сама снимает его и раскрывает заново —
+    // иначе «показать в дереве» молча не сделало бы ничего.
+    tree.setFilterText(QStringLiteral("совсем-другое-имя"));
+    QVERIFY(!tree.indexForPath(path).isValid());
+    QVERIFY(QMetaObject::invokeMethod(panel, "revealPath", Q_RETURN_ARG(QVariant, answer),
+                                      Q_ARG(QVariant, QVariant(path))));
+    QCOMPARE(answer.toString(), QString());
+    QVERIFY(tree.filterText().isEmpty());
+
+    // Файл вне корня: причина возвращается и попадает в подсказку панели,
+    // а выбор остаётся на прежнем файле.
+    QVERIFY(QMetaObject::invokeMethod(panel, "revealPath", Q_RETURN_ARG(QVariant, answer),
+                                      Q_ARG(QVariant, QVariant(alien))));
+    QVERIFY(answer.toString().contains(QStringLiteral("вне корня")));
+    QCOMPARE(panel->property("note").toString(), answer.toString());
+    QCOMPARE(panel->property("selectedPath").toString(), path);
+
+    // Подсказка — не вечная: гаснет по таймеру.
+    QTRY_VERIFY_WITH_TIMEOUT(panel->property("note").toString().isEmpty(), 2000);
+}
+
+// ── «Копировать путь/имя» ──────────────────────────────────────────────
+// Заглушки для полосы вкладок: она берёт у контроллера модель вкладок, номер
+// активной, корень проекта и путь вкладки — больше ничего, поэтому целый
+// ApplicationController здесь не нужен.
+class StubTabDoc : public QObject
+{
+    Q_OBJECT
+    Q_PROPERTY(QString filePath READ filePath CONSTANT)
+    Q_PROPERTY(QString fileName READ fileName CONSTANT)
+
+public:
+    explicit StubTabDoc(const QString &path, QObject *parent = nullptr)
+        : QObject(parent), m_path(path)
+    {
+    }
+
+    QString filePath() const { return m_path; }
+    QString fileName() const { return QFileInfo(m_path).fileName(); }
+
+private:
+    QString m_path;
+};
+
+class StubTabModel : public QAbstractListModel
+{
+    Q_OBJECT
+
+public:
+    enum Roles { FileNameRole = Qt::UserRole + 1, ModifiedRole };
+
+    explicit StubTabModel(const QStringList &paths, QObject *parent = nullptr)
+        : QAbstractListModel(parent), m_paths(paths)
+    {
+    }
+
+    int rowCount(const QModelIndex &parent = {}) const override
+    {
+        return parent.isValid() ? 0 : int(m_paths.size());
+    }
+
+    QVariant data(const QModelIndex &index, int role) const override
+    {
+        if (!index.isValid() || index.row() >= m_paths.size())
+            return {};
+        if (role == FileNameRole)
+            return QFileInfo(m_paths.at(index.row())).fileName();
+        if (role == ModifiedRole)
+            return false;
+        return {};
+    }
+
+    QHash<int, QByteArray> roleNames() const override
+    {
+        return {{FileNameRole, QByteArrayLiteral("fileName")},
+                {ModifiedRole, QByteArrayLiteral("modified")}};
+    }
+
+private:
+    QStringList m_paths;
+};
+
+class StubTabController : public QObject
+{
+    Q_OBJECT
+    Q_PROPERTY(QAbstractItemModel *documents READ documents CONSTANT)
+    Q_PROPERTY(int activeIndex READ activeIndex CONSTANT)
+    Q_PROPERTY(QString projectPath READ projectPath CONSTANT)
+    // Что именно нажали: сочетания полосы вкладок проверяются отсюда.
+    Q_PROPERTY(int lastCycleStep READ lastCycleStep CONSTANT)
+    Q_PROPERTY(int lastTabNumber READ lastTabNumber CONSTANT)
+
+public:
+    StubTabController(const QStringList &paths, const QString &root, QObject *parent = nullptr)
+        : QObject(parent), m_model(new StubTabModel(paths, this)), m_root(root)
+    {
+        for (const QString &path : paths)
+            m_docs.append(new StubTabDoc(path, this));
+    }
+
+    QAbstractItemModel *documents() const { return m_model; }
+    // Активна первая вкладка: копирование должно брать ту, по которой щёлкнули.
+    int activeIndex() const { return 0; }
+    QString projectPath() const { return m_root; }
+
+    Q_INVOKABLE QObject *documentAt(int index) const
+    {
+        if (index < 0 || index >= m_docs.size())
+            return nullptr;
+        return m_docs.at(index);
+    }
+
+    // Ctrl+Tab и Ctrl+1..9: настоящий контроллер ходит по истории активаций,
+    // а тесту хватает того, что вызов дошёл до него с нужным знаком/номером.
+    Q_INVOKABLE void cycleTab(int step) { m_cycleStep = step; }
+    Q_INVOKABLE void activateTabNumber(int number) { m_tabNumber = number; }
+    int lastCycleStep() const { return m_cycleStep; }
+    int lastTabNumber() const { return m_tabNumber; }
+
+private:
+    StubTabModel *m_model = nullptr;
+    QString m_root;
+    QList<QObject *> m_docs;
+    int m_cycleStep = 0;
+    int m_tabNumber = 0;
+};
+
+// Сочетания клавиш полосы вкладок: порядок обхода проверяет TestDocumentModel,
+// а здесь важно, что клавиши вообще доходят до полосы, а не уезжают в обход
+// фокуса окна (Ctrl+Tab в Qt — ещё и переход по фокусу).
+class TestTabStrip : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void shortcutsReachController();
+};
+
+void TestTabStrip::shortcutsReachController()
+{
+    QQmlEngine engine;
+    QQmlComponent component(&engine);
+    component.setData(QByteArrayLiteral("import QtQuick\n"
+                                        "import ChuiIde\n"
+                                        "Window {\n"
+                                        "    width: 500; height: 120\n"
+                                        "    visible: true\n"
+                                        "    TabStrip { id: strip }\n"
+                                        "    property alias stripAlias: strip\n"
+                                        "}\n"),
+                      QUrl());
+    std::unique_ptr<QObject> windowObject(component.create());
+    QVERIFY2(windowObject, qUtf8Printable(component.errorString()));
+
+    QObject *strip = windowObject->property("stripAlias").value<QObject *>();
+    QVERIFY(strip);
+    StubTabController controller({QStringLiteral("/p/a.cpp"), QStringLiteral("/p/b.cpp")},
+                                 QStringLiteral("/p"));
+    strip->setProperty("controller", QVariant::fromValue(static_cast<QObject *>(&controller)));
+
+    // Без окна сочетания не срабатывают: событие клавиши идёт в окно.
+    auto *window = qobject_cast<QQuickWindow *>(windowObject.get());
+    QVERIFY2(window, "корень не окно");
+    window->show();
+
+    QTest::keyClick(window, Qt::Key_Tab, Qt::ControlModifier);
+    QCOMPARE(controller.lastCycleStep(), 1);
+    QTest::keyClick(window, Qt::Key_Tab, Qt::ControlModifier | Qt::ShiftModifier);
+    QCOMPARE(controller.lastCycleStep(), -1);
+
+    // Номер вкладки — тот, что нажали: за краями полосы решает контроллер.
+    QTest::keyClick(window, Qt::Key_2, Qt::ControlModifier);
+    QCOMPARE(controller.lastTabNumber(), 2);
+    QTest::keyClick(window, Qt::Key_9, Qt::ControlModifier);
+    QCOMPARE(controller.lastTabNumber(), 9);
+}
+
+// Статусбар — единственное место, где видно имя файла: окно без системного
+// заголовка. Контроллеру хватает двух свойств, а документ — настоящий
+// CodeDocument: пометка изменения и вид записи берутся из его флагов.
+class StubStatusController : public QObject
+{
+    Q_OBJECT
+    Q_PROPERTY(QObject *activeDocument READ activeDocument NOTIFY activeDocumentChanged)
+    // Проблем в тесте нет: счётчики справа не показываются, и отличие от
+    // nullptr здесь не нужно.
+    Q_PROPERTY(QObject *diagnostics READ diagnostics CONSTANT)
+
+public:
+    explicit StubStatusController(QObject *parent = nullptr) : QObject(parent) {}
+
+    QObject *activeDocument() const { return m_document; }
+    QObject *diagnostics() const { return nullptr; }
+
+    void setActiveDocument(QObject *document)
+    {
+        m_document = document;
+        emit activeDocumentChanged();
+    }
+
+signals:
+    void activeDocumentChanged();
+
+private:
+    QObject *m_document = nullptr;
+};
+
+class TestStatusBar : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void showsFileAndWriteForm();
+};
+
+void TestStatusBar::showsFileAndWriteForm()
+{
+    QQmlEngine engine;
+    QQmlComponent component(&engine);
+    component.setData(QByteArrayLiteral("import QtQuick\n"
+                                        "import ChuiIde\n"
+                                        "Window {\n"
+                                        "    width: 800; height: 60\n"
+                                        "    visible: true\n"
+                                        "    StatusBar { id: bar; width: 800; height: 24; y: 20 }\n"
+                                        "    property alias barAlias: bar\n"
+                                        "}\n"),
+                      QUrl());
+    std::unique_ptr<QObject> windowObject(component.create());
+    QVERIFY2(windowObject, qUtf8Printable(component.errorString()));
+
+    QObject *bar = windowObject->property("barAlias").value<QObject *>();
+    QVERIFY(bar);
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = writeFile(dir, QStringLiteral("a.cpp"), QByteArrayLiteral("int a;\n"));
+    QVERIFY(!path.isEmpty());
+    CodeDocument document;
+    QVERIFY(document.load(path));
+
+    StubStatusController controller;
+    bar->setProperty("controller", QVariant::fromValue(static_cast<QObject *>(&controller)));
+    controller.setActiveDocument(&document);
+
+    // Все тексты статусбара: по ним и видно, что показано человеку.
+    auto labels = [bar]() {
+        QStringList out;
+        for (QObject *child : bar->findChildren<QObject *>()) {
+            const QVariant value = child->property("text");
+            if (value.isValid() && !value.toString().isEmpty())
+                out.append(value.toString());
+        }
+        return out;
+    };
+
+    // Сохранённая вкладка: имя без пометки, файл пишется как есть.
+    QVERIFY2(labels().contains(QStringLiteral("a.cpp")), qUtf8Printable(labels().join(',')));
+    QVERIFY(labels().contains(QStringLiteral("LF")));
+    QVERIFY(labels().contains(QStringLiteral("UTF-8")));
+    QVERIFY(!labels().contains(QStringLiteral("a.cpp •")));
+
+    // Переключили запись — имя с пометкой, и подписи говорят, чем файл ляжет
+    // на диск. Текст в буфере при этом тот же.
+    QVERIFY(document.setCrlf(true));
+    QVERIFY(document.setBom(true));
+    QVERIFY2(labels().contains(QStringLiteral("a.cpp •")), qUtf8Printable(labels().join(',')));
+    QVERIFY(labels().contains(QStringLiteral("CRLF")));
+    QVERIFY(labels().contains(QStringLiteral("BOM")));
+    QCOMPARE(document.contents(), QStringLiteral("int a;\n"));
+
+    // Вкладку закрыли — в статусбаре нет ни имени, ни кнопок записи.
+    controller.setActiveDocument(nullptr);
+    QVERIFY(!labels().contains(QStringLiteral("a.cpp •")));
+    QVERIFY(!labels().contains(QStringLiteral("CRLF")));
+}
+
+// Копирование пути и имени: строки считает PathText (без окна и без буфера),
+// в буфер кладёт ClipboardHelper, а меню дерева, меню вкладки и палитра команд
+// только зовут его. Проверяется и то, что источник один: дерево и вкладка дают
+// для одного файла тот же текст.
+class TestCopyPath : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void textsForForms();
+    void clipboardTakesPathAndKeepsBufferOnFailure();
+    void panelCopiesSelectedPath();
+    void tabMenuCopiesClickedTab();
+};
+
+void TestCopyPath::textsForForms()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = dir.path();
+    QVERIFY(QDir(root).mkpath(QStringLiteral("src/app")));
+    const QString path =
+        writeFile(dir, QStringLiteral("src/app/Main.cpp"), QByteArrayLiteral("// код\n"));
+    QVERIFY(!path.isEmpty());
+
+    // Форма по имени: неизвестное имя — абсолютный путь, а не пустота: пункт
+    // меню с опечаткой должен скопировать хоть что-то осмысленное.
+    QCOMPARE(PathText::formFromName(QStringLiteral("path")), PathText::Form::Absolute);
+    QCOMPARE(PathText::formFromName(QStringLiteral("relative")), PathText::Form::Relative);
+    QCOMPARE(PathText::formFromName(QStringLiteral("name")), PathText::Form::FileName);
+    QCOMPARE(PathText::formFromName(QStringLiteral("чужая")), PathText::Form::Absolute);
+
+    QCOMPARE(PathText::text(path, PathText::Form::Absolute, root), QDir::cleanPath(path));
+    QCOMPARE(PathText::text(path, PathText::Form::Relative, root),
+             QStringLiteral("src/app/Main.cpp"));
+    QCOMPARE(PathText::text(path, PathText::Form::FileName, root), QStringLiteral("Main.cpp"));
+    // «.» и «..» в пути убираются: ссылка из терминала приходит такой, а в
+    // буфер должна попасть та, что откроется.
+    QCOMPARE(PathText::text(root + QStringLiteral("/./src/app/../app/Main.cpp"),
+                            PathText::Form::Relative, root),
+             QStringLiteral("src/app/Main.cpp"));
+
+    // Файл вне корня: относительного пути нет, и причина сказана словами.
+    QTemporaryDir elsewhere;
+    QVERIFY(elsewhere.isValid());
+    const QString alien =
+        writeFile(elsewhere, QStringLiteral("чужой.cpp"), QByteArrayLiteral("// не проекта\n"));
+    QVERIFY(!alien.isEmpty());
+    QCOMPARE(PathText::text(alien, PathText::Form::Relative, root), QString());
+    QVERIFY(PathText::reason(alien, PathText::Form::Relative, root)
+                .contains(QStringLiteral("вне корня")));
+    // А абсолютный путь у него есть — и отказа тоже нет.
+    QCOMPARE(PathText::text(alien, PathText::Form::Absolute, root), QDir::cleanPath(alien));
+    QVERIFY(PathText::reason(alien, PathText::Form::Absolute, root).isEmpty());
+
+    // Проект не открыт и путь пустой (несохранённая вкладка).
+    QCOMPARE(PathText::text(path, PathText::Form::Relative, QString()), QString());
+    QVERIFY(PathText::reason(path, PathText::Form::Relative, QString())
+                .contains(QStringLiteral("Проект не открыт")));
+    QCOMPARE(PathText::text(QString(), PathText::Form::Absolute, root), QString());
+    QVERIFY(PathText::reason(QString(), PathText::Form::Absolute, root)
+                .contains(QStringLiteral("нет пути")));
+
+    // Сам корень проекта: «.» — не путь от корня, копировать нечего.
+    QCOMPARE(PathText::text(root, PathText::Form::Relative, root), QString());
+    QVERIFY(!PathText::reason(root, PathText::Form::Relative, root).isEmpty());
+}
+
+void TestCopyPath::clipboardTakesPathAndKeepsBufferOnFailure()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = dir.path();
+    QVERIFY(QDir(root).mkpath(QStringLiteral("src")));
+    const QString path =
+        writeFile(dir, QStringLiteral("src/main.cpp"), QByteArrayLiteral("int x;\n"));
+    QVERIFY(!path.isEmpty());
+
+    QClipboard *clipboard = QGuiApplication::clipboard();
+    QVERIFY(clipboard);
+    clipboard->setText(QStringLiteral("прежнее"));
+
+    ClipboardHelper helper;
+    // Пустой текст — не «скопировать пустоту»: буфер не затирается впустую.
+    QVERIFY(!helper.setText(QString()));
+    QCOMPARE(clipboard->text(), QStringLiteral("прежнее"));
+
+    const QVariantMap ok = helper.copyPath(path, QStringLiteral("relative"), root);
+    QCOMPARE(ok.value(QStringLiteral("ok")).toBool(), true);
+    QCOMPARE(ok.value(QStringLiteral("text")).toString(), QStringLiteral("src/main.cpp"));
+    QVERIFY(ok.value(QStringLiteral("reason")).toString().isEmpty());
+    QCOMPARE(clipboard->text(), QStringLiteral("src/main.cpp"));
+
+    // Нечего копировать — буфер остался прежним, а причина вернулась словами.
+    const QVariantMap empty = helper.copyPath(QString(), QStringLiteral("path"), root);
+    QCOMPARE(empty.value(QStringLiteral("ok")).toBool(), false);
+    QVERIFY(empty.value(QStringLiteral("reason")).toString().contains(QStringLiteral("нет пути")));
+    QCOMPARE(clipboard->text(), QStringLiteral("src/main.cpp"));
+}
+
+void TestCopyPath::panelCopiesSelectedPath()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = dir.path();
+    QVERIFY(QDir(root).mkpath(QStringLiteral("src/app")));
+    const QString path =
+        writeFile(dir, QStringLiteral("src/app/Main.cpp"), QByteArrayLiteral("// код\n"));
+    QVERIFY(!path.isEmpty());
+
+    FileTreeModel tree;
+    tree.setRootPath(root);
+
+    QQmlEngine engine;
+    QQmlComponent component(&engine);
+    component.setData(QByteArrayLiteral("import QtQuick\n"
+                                        "import ChuiIde\n"
+                                        "Window {\n"
+                                        "    width: 400; height: 400\n"
+                                        "    visible: true\n"
+                                        "    ProjectPanel { id: panel }\n"
+                                        "    property alias panelAlias: panel\n"
+                                        "}\n"),
+                      QUrl());
+    std::unique_ptr<QObject> window(component.create());
+    QVERIFY2(window, qUtf8Printable(component.errorString()));
+
+    QObject *panel = window->property("panelAlias").value<QObject *>();
+    QVERIFY(panel);
+    panel->setProperty("treeModel", QVariant::fromValue(static_cast<QObject *>(&tree)));
+    // Срок жизни подсказки — свой, чтобы не ждать шесть секунд.
+    panel->setProperty("noteTimeout", 60000);
+
+    QClipboard *clipboard = QGuiApplication::clipboard();
+    QVERIFY(clipboard);
+    clipboard->setText(QStringLiteral("прежнее"));
+
+    // Строка не выбрана — копировать нечего, и это сказано подсказкой панели
+    // (а не молчанием).
+    QVariant answer;
+    QVERIFY(QMetaObject::invokeMethod(panel, "copyPath", Q_RETURN_ARG(QVariant, answer),
+                                      Q_ARG(QVariant, QVariant(QStringLiteral("path")))));
+    QVERIFY(answer.toString().contains(QStringLiteral("не выбрана")));
+    QCOMPARE(clipboard->text(), QStringLiteral("прежнее"));
+
+    panel->setProperty("selectedPath", path);
+
+    // Пункты меню копирования включаются выбором строки — их три формы.
+    const QStringList items = {QStringLiteral("treeCopyPath"), QStringLiteral("treeCopyRelative"),
+                               QStringLiteral("treeCopyName")};
+    for (const QString &name : items) {
+        QObject *item = panel->findChild<QObject *>(name);
+        QVERIFY2(item, qUtf8Printable(QStringLiteral("в меню дерева нет %1").arg(name)));
+        QCOMPARE(item->property("enabled").toBool(), true);
+    }
+
+    // Относительный путь: корень берётся у дерева, а не у контроллера — панели
+    // в тесте он не нужен, как и в жизни при открытом проекте.
+    QVERIFY(QMetaObject::invokeMethod(panel, "copyPath", Q_RETURN_ARG(QVariant, answer),
+                                      Q_ARG(QVariant, QVariant(QStringLiteral("relative")))));
+    QCOMPARE(clipboard->text(), QStringLiteral("src/app/Main.cpp"));
+    QCOMPARE(panel->property("note").toString(), QStringLiteral("Скопировано: src/app/Main.cpp"));
+
+    // Через пункт меню — тот же путь: onTriggered зовёт тот же copyPath.
+    QObject *copyAbsolute = panel->findChild<QObject *>(QStringLiteral("treeCopyPath"));
+    QVERIFY(QMetaObject::invokeMethod(copyAbsolute, "triggered"));
+    QCOMPARE(clipboard->text(), QDir::cleanPath(path));
+    QObject *copyName = panel->findChild<QObject *>(QStringLiteral("treeCopyName"));
+    QVERIFY(QMetaObject::invokeMethod(copyName, "triggered"));
+    QCOMPARE(clipboard->text(), QStringLiteral("Main.cpp"));
+}
+
+void TestCopyPath::tabMenuCopiesClickedTab()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = dir.path();
+    const QString first = writeFile(dir, QStringLiteral("первый.cpp"), QByteArrayLiteral("// 1\n"));
+    const QString second =
+        writeFile(dir, QStringLiteral("второй.cpp"), QByteArrayLiteral("// 2\n"));
+    QVERIFY(!first.isEmpty());
+    QVERIFY(!second.isEmpty());
+
+    QQmlEngine engine;
+    QQmlComponent component(&engine);
+    component.setData(QByteArrayLiteral("import QtQuick\n"
+                                        "import ChuiIde\n"
+                                        "Window {\n"
+                                        "    width: 500; height: 120\n"
+                                        "    visible: true\n"
+                                        "    TabStrip { id: strip }\n"
+                                        "    property alias stripAlias: strip\n"
+                                        "}\n"),
+                      QUrl());
+    std::unique_ptr<QObject> window(component.create());
+    QVERIFY2(window, qUtf8Printable(component.errorString()));
+
+    QObject *strip = window->property("stripAlias").value<QObject *>();
+    QVERIFY(strip);
+    StubTabController controller({first, second}, root);
+    strip->setProperty("controller", QVariant::fromValue(static_cast<QObject *>(&controller)));
+
+    QClipboard *clipboard = QGuiApplication::clipboard();
+    QVERIFY(clipboard);
+    clipboard->setText(QStringLiteral("прежнее"));
+
+    QObject *copyRelative = strip->findChild<QObject *>(QStringLiteral("tabCopyRelative"));
+    QVERIFY2(copyRelative, "в меню вкладки нет «копировать относительный путь»");
+    // До щелчка меню ни за какую вкладку не отвечает — пункты погашены.
+    QCOMPARE(copyRelative->property("enabled").toBool(), false);
+
+    // Щёлкнули правой кнопкой по ВТОРОЙ вкладке: активна первая, но копируется
+    // та, по которой щёлкнули (как в дереве и в чужих IDE).
+    QVERIFY(QMetaObject::invokeMethod(strip, "openTabMenu", Q_ARG(QVariant, QVariant(second))));
+    QCOMPARE(strip->property("menuPath").toString(), second);
+    QCOMPARE(copyRelative->property("enabled").toBool(), true);
+    QVERIFY(QMetaObject::invokeMethod(copyRelative, "triggered"));
+    QCOMPARE(clipboard->text(), QStringLiteral("второй.cpp"));
+
+    // Несохранённый буфер пути не имеет — пункты гаснут, копировать нечего.
+    QVERIFY(QMetaObject::invokeMethod(strip, "openTabMenu", Q_ARG(QVariant, QVariant(QString()))));
+    QCOMPARE(strip->property("menuPath").toString(), QString());
+    QCOMPARE(copyRelative->property("enabled").toBool(), false);
 }
 
 int main(int argc, char **argv)
@@ -17194,8 +22003,40 @@ int main(int argc, char **argv)
         failed += QTest::qExec(&documents, argc, argv);
     }
     {
+        TestSessionSnapshot sessionSnapshot;
+        failed += QTest::qExec(&sessionSnapshot, argc, argv);
+    }
+    {
+        TestDocumentModel documentModel;
+        failed += QTest::qExec(&documentModel, argc, argv);
+    }
+    {
+        TestReferences references;
+        failed += QTest::qExec(&references, argc, argv);
+    }
+    {
+        TestDefinitionPeek peek;
+        failed += QTest::qExec(&peek, argc, argv);
+    }
+    {
+        TestFileSymbols fileSymbols;
+        failed += QTest::qExec(&fileSymbols, argc, argv);
+    }
+    {
+        TestTabStrip tabStrip;
+        failed += QTest::qExec(&tabStrip, argc, argv);
+    }
+    {
+        TestStatusBar statusBar;
+        failed += QTest::qExec(&statusBar, argc, argv);
+    }
+    {
         TestCodeEditor codeEditor;
         failed += QTest::qExec(&codeEditor, argc, argv);
+    }
+    {
+        TestFormatRange formatRange;
+        failed += QTest::qExec(&formatRange, argc, argv);
     }
     {
         TestChatFind chatFind;
@@ -17216,6 +22057,30 @@ int main(int argc, char **argv)
     {
         TestMenuList menuList;
         failed += QTest::qExec(&menuList, argc, argv);
+    }
+    {
+        TestCommandRegistry commands;
+        failed += QTest::qExec(&commands, argc, argv);
+    }
+    {
+        TestFilePalette filePalette;
+        failed += QTest::qExec(&filePalette, argc, argv);
+    }
+    {
+        TestRecentFiles recent;
+        failed += QTest::qExec(&recent, argc, argv);
+    }
+    {
+        TestDiskDiff diff;
+        failed += QTest::qExec(&diff, argc, argv);
+    }
+    {
+        TestRevealInTree reveal;
+        failed += QTest::qExec(&reveal, argc, argv);
+    }
+    {
+        TestCopyPath copyPath;
+        failed += QTest::qExec(&copyPath, argc, argv);
     }
 #if defined(Q_OS_UNIX)
     {

@@ -22,7 +22,17 @@ Item {
     property var controller: null
 
     // Черновик: те же значения по умолчанию, что у EditorSettings.
-    property var draft: ({ fontSize: 13, wrapLines: false, indentWidth: 4 })
+    property var draft: ({
+                             fontSize: 13,
+                             wrapLines: false,
+                             indentWidth: 4,
+                             trimTrailingWhitespace: false,
+                             insertFinalNewline: false,
+                             autosaveSeconds: 0
+                         })
+
+    // Периоды автосохранения: 0 — выключено. Секунды — те же, что в editor.ini.
+    readonly property var autosaveChoices: [0, 15, 30, 60, 120, 300]
 
     // Проверок, мешающих сохранению, у раздела нет: значения зажаты по краям
     // кнопками и списком, ввести сюда что-то неверное нельзя.
@@ -37,9 +47,14 @@ Item {
         draft = {
             fontSize: settings.fontSize || 13,
             wrapLines: settings.wrapLines === true,
-            indentWidth: settings.indentWidth || 4
+            indentWidth: settings.indentWidth || 4,
+            trimTrailingWhitespace: settings.trimTrailingWhitespace === true,
+            insertFinalNewline: settings.insertFinalNewline === true,
+            autosaveSeconds: settings.autosaveSeconds || 0
         }
         indentBox.currentIndex = page.draft.indentWidth - 1
+        autosaveBox.currentIndex = Math.max(0,
+                                            page.autosaveChoices.indexOf(page.draft.autosaveSeconds))
     }
 
     function update(key, value) {
@@ -60,7 +75,10 @@ Item {
         page.controller.saveEditorSettings({
                                                fontSize: page.draft.fontSize,
                                                wrapLines: page.draft.wrapLines,
-                                               indentWidth: page.draft.indentWidth
+                                               indentWidth: page.draft.indentWidth,
+                                               trimTrailingWhitespace: page.draft.trimTrailingWhitespace,
+                                               insertFinalNewline: page.draft.insertFinalNewline,
+                                               autosaveSeconds: page.draft.autosaveSeconds
                                            })
     }
 
@@ -107,8 +125,16 @@ Item {
                 text: qsTr("По умолчанию")
                 // Сброс — в черновике: файл пишет только «Сохранить» окна.
                 onClicked: {
-                    page.draft = { fontSize: 13, wrapLines: false, indentWidth: 4 }
+                    page.draft = {
+                        fontSize: 13,
+                        wrapLines: false,
+                        indentWidth: 4,
+                        trimTrailingWhitespace: false,
+                        insertFinalNewline: false,
+                        autosaveSeconds: 0
+                    }
                     indentBox.currentIndex = 3
+                    autosaveBox.currentIndex = 0
                 }
             }
         }
@@ -202,6 +228,90 @@ Item {
             Layout.fillWidth: true
             text: qsTr("По умолчанию 4 — как TabWidth в .clang-format проекта: "
                        + "отступ в редакторе и отступ после форматирования совпадают.")
+            color: Theme.textTertiary
+            font.pixelSize: 10
+            wrapMode: Text.WordWrap
+        }
+
+        Rectangle {
+            Layout.fillWidth: true
+            implicitHeight: 1
+            color: Theme.border
+        }
+
+        Label {
+            Layout.fillWidth: true
+            text: qsTr("Сохранение")
+            color: Theme.textDim
+            font.pixelSize: 11
+            font.bold: true
+        }
+
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 8
+
+            Switch {
+                id: trimSwitch
+                checked: page.draft.trimTrailingWhitespace
+                onToggled: page.update("trimTrailingWhitespace", checked)
+            }
+
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("Обрезать пробелы в конце строк")
+                color: Theme.textSecondary
+                font.pixelSize: Theme.fontSize
+                wrapMode: Text.WordWrap
+            }
+        }
+
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 8
+
+            Switch {
+                id: newlineSwitch
+                checked: page.draft.insertFinalNewline
+                onToggled: page.update("insertFinalNewline", checked)
+            }
+
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("Перевод строки в конце файла")
+                color: Theme.textSecondary
+                font.pixelSize: Theme.fontSize
+                wrapMode: Text.WordWrap
+            }
+        }
+
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 8
+
+            ComboBox {
+                id: autosaveBox
+                Layout.preferredWidth: 120
+                model: [qsTr("выключено"), qsTr("15 с"), qsTr("30 с"), qsTr("60 с"),
+                    qsTr("2 мин"), qsTr("5 мин")]
+                onActivated: (index) => page.update("autosaveSeconds",
+                                                    page.autosaveChoices[index])
+            }
+
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("автосохранение изменённых вкладок")
+                color: Theme.textSecondary
+                font.pixelSize: Theme.fontSize
+                wrapMode: Text.WordWrap
+            }
+        }
+
+        Label {
+            Layout.fillWidth: true
+            text: qsTr("Уборка идёт только при записи файла и одним шагом отмены: "
+                       + "Ctrl+Z после Ctrl+S снимает её целиком. Автосохранение пишет "
+                       + "вкладки с путём — несохранённые остаются несохранёнными.")
             color: Theme.textTertiary
             font.pixelSize: 10
             wrapMode: Text.WordWrap

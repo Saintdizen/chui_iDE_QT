@@ -10,8 +10,11 @@ class QFileInfo;
 class QImage;
 class QMimeData;
 
-// Буфер обмена для композера чата. В QML до QClipboard не добраться, а
-// вложение — это путь файла: отдаём ровно то, что ждёт ChatPanel,
+// Буфер обмена для QML: в QML до QClipboard не добраться, поэтому и чтение,
+// и запись живут здесь.
+//
+// Чтение — для композера чата, где вложение это путь файла: отдаём ровно то,
+// что ждёт ChatPanel,
 // [{ name, path, type, sizeBytes, previewUrl, width, height, tokens }].
 //
 // Источников два, и они разные:
@@ -31,6 +34,9 @@ class QMimeData;
 //
 // classify() — единственная точка разбора буфера: и Ctrl+V в поле, и пункт
 // «+ → из буфера», и подсказка меню ходят сюда, поэтому разбор один.
+//
+// Запись — общая: setText() для любого текста, copyPath() для путей из дерева,
+// вкладки и палитры команд (сам текст считает PathText).
 class ClipboardHelper : public QObject
 {
     Q_OBJECT
@@ -58,6 +64,21 @@ public:
     // Проверка файла из диалога или перетаскивания: существование, размер,
     // тип (image | file) и ссылка для превью. Зовётся по одному пути.
     Q_INVOKABLE QVariantMap validateFile(const QString &path) const;
+
+    // ── текст в буфер ──────────────────────────────────────────────────
+    // Запись, а не только чтение: QML своего доступа к QClipboard не имеет,
+    // поэтому «копировать путь/имя» из дерева, из вкладки и из палитры команд
+    // идёт сюда же. Пустой текст не копируется — буфер не затирается впустую
+    // (false).
+    Q_INVOKABLE bool setText(const QString &text) const;
+
+    // Копировать путь файла. form — "path" | "relative" | "name", projectRoot
+    // нужен только относительной форме (у дерева он свой, у вкладки —
+    // projectPath контроллера). Возвращает {ok, text, reason}: text — что легло
+    // в буфер, его же показывает подсказка; reason — почему не вышло, словами
+    // (пусто при ok). Разбор текста — PathText, здесь только буфер.
+    Q_INVOKABLE QVariantMap copyPath(const QString &path, const QString &form,
+                                     const QString &projectRoot = QString()) const;
 
 private:
     // Вложение по файлу на диске. Пустой map — файл не подходит.

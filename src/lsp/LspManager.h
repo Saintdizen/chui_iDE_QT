@@ -189,8 +189,8 @@ signals:
     // Объявления по имени: {name, kindName, container, path, line, character}.
     // Пустой список — сервер ответил «нет такого»; query — эхо запроса.
     void workspaceSymbols(const QString &query, const QVariantList &items);
-    // Карта файла: {name, kindName, container, detail, depth, line, endLine}
-    // в порядке появления (см. LspClient::documentSymbolsResult).
+    // Карта файла: {name, kindName, container, detail, depth, line, endLine,
+    // blockEndLine} в порядке появления (см. LspClient::documentSymbolsResult).
     void documentSymbols(const QString &path, const QVariantList &items);
     // Иерархия вызовов: {available, message, direction, item, calls} — см.
     // LspClient::callHierarchyResult. Пустой calls — символ есть, но его никто

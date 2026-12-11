@@ -70,6 +70,15 @@ public:
                   int role = Qt::DisplayRole) const override;
 
     Q_INVOKABLE QModelIndex indexForPath(const QString &path) const;
+    // План «показать в дереве» (Alt+F1). Раскрытие узла виду мало: QFileSystemModel
+    // грузит каталоги лениво, и раскрывать надо всю цепочку родителей — поэтому
+    // решение принимает модель, а вид только раскрывает и прокручивает.
+    // Возвращает {ok, path, ancestors, filtered, reason}: ancestors — абсолютные
+    // пути папок от первого уровня проекта вниз до родителя файла (корень
+    // раскрывать не надо, он и есть rootIndex дерева); filtered — путь внутри
+    // корня, но прокси-индекс отсечён фильтром (вид снимет фильтр и повторит);
+    // reason — почему не вышло, словами для человека (пусто при ok).
+    Q_INVOKABLE QVariantMap revealPlan(const QString &path) const;
     Q_INVOKABLE void activate(const QModelIndex &index);
     // Надёжные пути для QML: индекс из делегата TreeView не всегда мапится.
     Q_INVOKABLE void activatePath(const QString &path);

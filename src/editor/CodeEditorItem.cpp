@@ -8,6 +8,8 @@
 #include <QTextCursor>
 #include <QTextDocument>
 
+#include <algorithm>
+
 namespace {
 // Пометить грязными блоки, попавшие в [start, end]. У QTextDocument смена
 // формата не сигналит изменения, и без этого подсветка не появится до
@@ -25,8 +27,7 @@ void markBlocksDirty(QTextDocument *document, int start, int end)
 }
 } // namespace
 
-CodeEditorItem::CodeEditorItem(QQuickItem *parent)
-    : QQuickItem(parent)
+CodeEditorItem::CodeEditorItem(QQuickItem *parent) : QQuickItem(parent)
 {
     // Item сам ничего не рисует: всё делает TextEdit, который его заполняет.
     setFlag(QQuickItem::ItemHasContents, false);
@@ -88,8 +89,51 @@ static int clampPosition(const QTextDocument *document, int position)
 static bool isWordChar(QChar c)
 {
     const ushort u = c.unicode();
-    return (u >= '0' && u <= '9') || (u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z')
-           || u == '_';
+    return (u >= '0' && u <= '9') || (u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z') || u == '_';
+}
+
+// Границы слова под позицией. false — под кареткой не слово: Ctrl+D тогда
+// ищет нечего (выделение, наоборот, может быть любым текстом), а подсвечивать
+// вхождения нечего тем более. Стоит здесь, а не у мультикурсора: слово нужно и
+// подсветке вхождений (identifierAt), и правке во всех каретках.
+static bool wordRangeAt(const QTextDocument *document, int position, int *from, int *to)
+{
+    if (!document)
+        return false;
+    const int pos = qBound(0, position, qMax(0, document->characterCount() - 1));
+    const QTextBlock block = document->findBlock(pos);
+    if (!block.isValid())
+        return false;
+    const QString line = block.text();
+    int inBlock = qBound(0, pos - block.position(), line.size());
+    // Каретка в конце слова — слово слева от неё; иначе смотрим справа.
+    if (inBlock > 0 && isWordChar(line.at(inBlock - 1)))
+        --inBlock;
+    if (inBlock >= line.size() || !isWordChar(line.at(inBlock)))
+        return false;
+    int start = inBlock;
+    while (start > 0 && isWordChar(line.at(start - 1)))
+        --start;
+    int end = inBlock;
+    while (end < line.size() && isWordChar(line.at(end)))
+        ++end;
+    *from = block.position() + start;
+    *to = block.position() + end;
+    return true;
+}
+
+// Вхождение стоит целым словом: слева и справа от него — не символ
+// идентификатора. Иначе «foo» подсветило бы и «foobar», и «my_foo».
+static bool wholeWordBounds(const QTextDocument *document, int start, int end)
+{
+    if (!document)
+        return false;
+    const int last = qMax(0, document->characterCount() - 1);
+    if (start > 0 && isWordChar(document->characterAt(start - 1)))
+        return false;
+    if (end < last && isWordChar(document->characterAt(end)))
+        return false;
+    return true;
 }
 
 static bool isOpeningBracket(QChar c)
@@ -100,6 +144,20 @@ static bool isOpeningBracket(QChar c)
 static bool isClosingBracket(QChar c)
 {
     return c == QLatin1Char('}') || c == QLatin1Char(']') || c == QLatin1Char(')');
+}
+
+// Парная скобка того же вида; пустой QChar — это не скобка.
+static QChar matchingBracket(QChar c)
+{
+    switch (c.unicode()) {
+    case '{': return QLatin1Char('}');
+    case '}': return QLatin1Char('{');
+    case '[': return QLatin1Char(']');
+    case ']': return QLatin1Char('[');
+    case '(': return QLatin1Char(')');
+    case ')': return QLatin1Char('(');
+    default: return QChar();
+    }
 }
 
 int CodeEditorItem::lineAt(int position) const
@@ -165,21 +223,32 @@ void CodeEditorItem::setDocument(CodeDocument *document)
         disconnect(m_document, nullptr, this, nullptr);
 
     m_document = document;
-    // У нового документа свои координаты — прежние диапазоны подсветки к нему
-    // отношения не имеют.
+    // У нового документа свои координаты — прежние диапазоны подсветки и лишние
+    // каретки к нему отношения не имеют (каретка TextEdit — тоже: QML ставит её
+    // в начало и ждёт pendingLine).
     m_highlightRanges.clear();
+    // Вхождения слова и пара скобок — тоже фон прежнего документа: своих
+    // координат у них в новом нет, а снимать их там значило бы чистить чужие
+    // символы (поэтому списки и позиции просто забываются).
+    m_occurrenceRanges.clear();
+    m_bracketFirst = -1;
+    m_bracketSecond = -1;
+    m_extraCursors.clear();
+    // И прежнее место каретки тоже: в новом файле по этому смещению — другой
+    // текст, и Alt+клик поставил бы туда каретку наугад.
+    m_previousCaret = -1;
 
     if (m_document) {
-        connect(m_document, &CodeDocument::contentsChanged,
-                this, &CodeEditorItem::lineCountChanged);
-        connect(m_document, &CodeDocument::contentsChanged,
-                this, &CodeEditorItem::contentWidthChanged);
-        connect(m_document, &CodeDocument::contentsChanged,
-                this, &CodeEditorItem::contentHeightChanged);
+        connect(m_document, &CodeDocument::contentsChanged, this,
+                &CodeEditorItem::lineCountChanged);
+        connect(m_document, &CodeDocument::contentsChanged, this,
+                &CodeEditorItem::contentWidthChanged);
+        connect(m_document, &CodeDocument::contentsChanged, this,
+                &CodeEditorItem::contentHeightChanged);
         // QTextDocument может быть пересоздан (перечитывание с диска) — тогда
         // мост нужно перепривязать, иначе TextEdit останется на старом.
-        connect(m_document, &CodeDocument::textDocumentChanged,
-                this, &CodeEditorItem::applyDocument);
+        connect(m_document, &CodeDocument::textDocumentChanged, this,
+                &CodeEditorItem::applyDocument);
     }
 
     applyDocument();
@@ -225,7 +294,15 @@ void CodeEditorItem::applyDocumentFont()
         return;
     // Только defaultFont: он задаёт шрифт там, где у текста нет собственного
     // QTextCharFormat. Существующие форматы (подсветка) не трогаем.
+    //
+    // Флаг «изменён» после этого возвращаем: шрифт по умолчанию QTextDocument
+    // проводит как правку формата документа, а смена шрифта редактора — это
+    // вид, а не набор текста (иначе вкладка получала бы точку от одной
+    // привязки).
+    const bool wasModified = document->isModified();
     document->setDefaultFont(m_editorFont);
+    if (document->isModified() != wasModified)
+        document->setModified(wasModified);
 }
 
 // Курсор берём у самого QTextDocument: QQuickTextDocument — лишь обёртка
@@ -240,8 +317,12 @@ QTextCursor CodeEditorItem::editCursor() const
         return QTextCursor();
 
     QTextCursor cursor(document);
-    const int from = qBound(0, m_selStart, document->characterCount() - 1);
-    const int to = qBound(from, m_selEnd, document->characterCount() - 1);
+    // Зеркало хранит (каретка, якорь), а не (начало, конец): выделение мышью
+    // снизу вверх приходит перевёрнутым, и курсор с перепутанными концами не
+    // выделял бы ничего. Диапазон всегда собираем по порядку.
+    const int last = qMax(0, document->characterCount() - 1);
+    const int from = qBound(0, qMin(m_selStart, m_selEnd), last);
+    const int to = qBound(0, qMax(m_selStart, m_selEnd), last);
     cursor.setPosition(from);
     if (to > from)
         cursor.setPosition(to, QTextCursor::KeepAnchor);
@@ -262,12 +343,30 @@ void CodeEditorItem::pushCursor(const QTextCursor &cursor)
 
 void CodeEditorItem::setSelection(int start, int end)
 {
+    // Правка идёт — зеркало не трогаем: каретку TextEdit во время правки двигает
+    // он сам (документ меняется под ней), и её временная позиция к делу не идёт.
+    if (m_editing)
+        return;
+    // Каретку подвинул кто-то, кроме нас (клик, стрелки, нативный ввод, отмена):
+    // лишние каретки к новому месту уже не относятся — сворачиваем, как VS Code.
+    // Сверяем диапазон: QML присылает (начало, конец), а зеркало хранит
+    // (каретка, якорь) — порядок у них разный.
+    const bool moved = qMin(start, end) != qMin(m_selStart, m_selEnd) ||
+                       qMax(start, end) != qMax(m_selStart, m_selEnd);
+    // Прежнее место каретки помним для Alt+клика: TextEdit уводит каретку на
+    // место щелчка сам, и добавить её там же было бы некуда (см.
+    // addCursorAtPreviousCaret).
+    if (moved)
+        m_previousCaret = m_selStart;
     m_selStart = qMax(0, start);
     m_selEnd = qMax(m_selStart, end);
+    if (moved)
+        dropExtraCursors();
 }
 
 void CodeEditorItem::deleteSelectedText()
 {
+    dropExtraCursors();
     QTextCursor cursor = editCursor();
     if (cursor.isNull() || !cursor.hasSelection())
         return;
@@ -281,6 +380,9 @@ void CodeEditorItem::insertPlainText(const QString &text)
 {
     if (text.isEmpty())
         return;
+    // Правка через документ их не знает: позиции лишних кареток поехали бы
+    // вместе с текстом. QML с несколькими каретками зовёт insertTextAtCarets.
+    dropExtraCursors();
     QTextCursor cursor = editCursor();
     if (cursor.isNull())
         return;
@@ -292,11 +394,21 @@ void CodeEditorItem::insertPlainText(const QString &text)
     pushCursor(cursor);
 }
 
-void CodeEditorItem::insertNewline()
+// Текст Enter для каретки: отступ текущей строки, на шаг глубже после
+// открывающей скобки и на шаг наружу перед закрывающей. Считается до правки —
+// у двух кареток в одном блоке текст второй был бы уже другим.
+CodeEditorItem::NewlineEdit CodeEditorItem::newlineAt(int position, int anchor) const
 {
-    QTextCursor cursor = editCursor();
-    if (cursor.isNull())
-        return;
+    NewlineEdit result;
+    QTextDocument *document = m_document ? m_document->textDocument() : nullptr;
+    if (!document)
+        return result;
+
+    // Строка — по началу заменяемого диапазона: именно туда встанет текст.
+    const int last = qMax(0, document->characterCount() - 1);
+    const int at = qBound(0, qMin(position, anchor), last);
+    QTextCursor cursor(document);
+    cursor.setPosition(at);
 
     // Всё считается по блоку каретки: отступ текущей строки, скобка перед
     // кареткой, скобка сразу после неё. Копии всего текста здесь нет.
@@ -305,8 +417,8 @@ void CodeEditorItem::insertNewline()
     const int inBlock = qBound(0, cursor.position() - block.position(), line.size());
 
     int indent = 0;
-    while (indent < inBlock
-           && (line.at(indent) == QLatin1Char(' ') || line.at(indent) == QLatin1Char('\t'))) {
+    while (indent < inBlock &&
+           (line.at(indent) == QLatin1Char(' ') || line.at(indent) == QLatin1Char('\t'))) {
         ++indent;
     }
     const QString base = line.left(indent);
@@ -336,20 +448,36 @@ void CodeEditorItem::insertNewline()
     // Шаг отступа — один на всё: свойство indentWidth, из которого считается
     // и ширина таба при рисовании (tabStopDistance в QML).
     const QString step(m_indentWidth, QLatin1Char(' '));
-    const QString inner = (opens || closesAhead) ? base + step
-                          : (closesLine          ? base.mid(m_indentWidth)
-                                                 : base);
+    const QString inner =
+        (opens || closesAhead) ? base + step : (closesLine ? base.mid(m_indentWidth) : base);
 
-    QString text = QLatin1Char('\n') + inner;
-    if (opens && closesAhead)
-        text += QLatin1Char('\n') + base;
+    result.text = QLatin1Char('\n') + inner;
+    if (opens && closesAhead) {
+        result.text += QLatin1Char('\n') + base;
+        // Каретку — на «внутреннюю» строку, между скобками.
+        result.caretBack = 1 + base.size();
+    }
+    return result;
+}
+
+void CodeEditorItem::insertNewline()
+{
+    // Правка через документ их не знает: позиции лишних кареток поехали бы
+    // вместе с текстом. QML с несколькими каретками зовёт insertNewlineAtCarets.
+    dropExtraCursors();
+
+    QTextCursor cursor = editCursor();
+    if (cursor.isNull())
+        return;
+
+    const NewlineEdit edit = newlineAt(cursor.position(), cursor.anchor());
 
     // Одна правка — одна запись в undo-стеке.
     cursor.beginEditBlock();
-    cursor.insertText(text);
-    if (opens && closesAhead) {
+    cursor.insertText(edit.text);
+    if (edit.caretBack > 0) {
         // Каретку — на «внутреннюю» строку, между скобками.
-        cursor.setPosition(cursor.position() - (1 + base.size()));
+        cursor.setPosition(cursor.position() - edit.caretBack);
     }
     cursor.endEditBlock();
     pushCursor(cursor);
@@ -357,6 +485,7 @@ void CodeEditorItem::insertNewline()
 
 void CodeEditorItem::surroundSelection(const QString &prefix, const QString &suffix)
 {
+    dropExtraCursors();
     QTextCursor cursor = editCursor();
     if (cursor.isNull())
         return;
@@ -386,6 +515,7 @@ void CodeEditorItem::toggleLineComment(const QString &prefix)
 {
     if (prefix.isEmpty())
         return;
+    dropExtraCursors();
     QTextCursor cursor = editCursor();
     if (cursor.isNull())
         return;
@@ -431,8 +561,8 @@ void CodeEditorItem::toggleLineComment(const QString &prefix)
                 edit.setPosition(block.position() + offset + prefix.size(),
                                  QTextCursor::KeepAnchor);
                 // Съедаем и один пробел после метки, если он есть.
-                if (block.text().size() > offset + prefix.size()
-                    && block.text().at(offset + prefix.size()) == QLatin1Char(' ')) {
+                if (block.text().size() > offset + prefix.size() &&
+                    block.text().at(offset + prefix.size()) == QLatin1Char(' ')) {
                     edit.setPosition(block.position() + offset + prefix.size() + 1,
                                      QTextCursor::KeepAnchor);
                 }
@@ -594,6 +724,672 @@ void CodeEditorItem::clearHighlights()
     m_highlightRanges.clear();
 }
 
+QVariantMap CodeEditorItem::bracketPairAt(int position) const
+{
+    QVariantMap result;
+    QTextDocument *document = m_document ? m_document->textDocument() : nullptr;
+    if (!document)
+        return result;
+
+    const int last = qMax(0, document->characterCount() - 1);
+    const int clamped = qBound(0, position, last);
+    // Скобка под кареткой — символ справа, а если его нет — слева: так Ctrl+M
+    // срабатывает и когда каретка перед скобкой, и когда сразу после неё.
+    int at = -1;
+    QChar bracket;
+    for (int probe : {clamped, clamped - 1}) {
+        if (probe < 0 || probe >= last)
+            continue;
+        const QChar c = document->characterAt(probe);
+        if (matchingBracket(c).isNull())
+            continue;
+        at = probe;
+        bracket = c;
+        break;
+    }
+    if (at < 0)
+        return result;
+
+    // Считаем ту же пару вглубь: открывающая ищет закрывающую вперёд,
+    // закрывающая открывающую — назад. Дерево разбора для этого не нужно.
+    const QChar pairChar = matchingBracket(bracket);
+    const int step = isOpeningBracket(bracket) ? 1 : -1;
+    int depth = 0;
+    int match = -1;
+    for (int i = at; i >= 0 && i < last; i += step) {
+        const QChar c = document->characterAt(i);
+        if (c == bracket) {
+            ++depth;
+        } else if (c == pairChar) {
+            --depth;
+            if (depth == 0) {
+                match = i;
+                break;
+            }
+        }
+    }
+
+    result.insert(QStringLiteral("found"), match >= 0);
+    result.insert(QStringLiteral("at"), at);
+    result.insert(QStringLiteral("match"), match);
+    return result;
+}
+
+int CodeEditorItem::highlightBracketPair(int position)
+{
+    QTextDocument *document = m_document ? m_document->textDocument() : nullptr;
+    if (!document)
+        return -1;
+
+    const QVariantMap pair = bracketPairAt(position);
+    const bool found = pair.value(QStringLiteral("found")).toBool();
+    const int first = found ? pair.value(QStringLiteral("at")).toInt() : -1;
+    const int second = found ? pair.value(QStringLiteral("match")).toInt() : -1;
+    // Пара та же — ни одной правки формата: движение каретки внутри пары
+    // не должно перерисовывать даже два символа.
+    if (first == m_bracketFirst && second == m_bracketSecond)
+        return second;
+
+    clearBracketHighlight();
+    if (!found)
+        return -1;
+
+    const int last = qMax(0, document->characterCount() - 1);
+    const QColor mark(120, 180, 255, 90);
+    for (int pos : {first, second}) {
+        if (pos < 0 || pos >= last)
+            continue;
+        QTextCursor cursor(document);
+        cursor.setPosition(pos);
+        cursor.setPosition(pos + 1, QTextCursor::KeepAnchor);
+        QTextCharFormat format;
+        format.setBackground(mark);
+        // mergeCharFormat: фон скобки, а не цвет буквы от подсветки синтаксиса.
+        cursor.mergeCharFormat(format);
+        markBlocksDirty(document, pos, qMin(pos + 1, last));
+    }
+    m_bracketFirst = first;
+    m_bracketSecond = second;
+    return second;
+}
+
+void CodeEditorItem::clearBracketHighlight()
+{
+    if (m_bracketFirst < 0 && m_bracketSecond < 0)
+        return;
+
+    QTextDocument *document = m_document ? m_document->textDocument() : nullptr;
+    if (document) {
+        const int last = qMax(0, document->characterCount() - 1);
+        for (int pos : {m_bracketFirst, m_bracketSecond}) {
+            if (pos < 0 || pos >= last)
+                continue;
+            QTextCursor cursor(document);
+            cursor.setPosition(pos);
+            cursor.setPosition(pos + 1, QTextCursor::KeepAnchor);
+            QTextCharFormat format;
+            // Кисть без заливки, а не clearBackground(): снятое свойство в
+            // mergeCharFormat не задано и фон от этого не снимался.
+            format.setBackground(QBrush(Qt::NoBrush));
+            cursor.mergeCharFormat(format);
+            markBlocksDirty(document, pos, qMin(pos + 1, last));
+        }
+    }
+    m_bracketFirst = -1;
+    m_bracketSecond = -1;
+}
+
+// ── Вхождения слова под кареткой ──────────────────────────────────────────
+
+QString CodeEditorItem::identifierAt(int position) const
+{
+    QTextDocument *document = m_document ? m_document->textDocument() : nullptr;
+    if (!document)
+        return QString();
+
+    int from = 0;
+    int to = 0;
+    if (!wordRangeAt(document, position, &from, &to))
+        return QString();
+
+    QTextCursor cursor(document);
+    cursor.setPosition(from);
+    cursor.setPosition(to, QTextCursor::KeepAnchor);
+    const QString word = cursor.selectedText();
+    // Число — не идентификатор: подсветка всех «1» в файле была бы шумом, а не
+    // справкой. Так же и слово с цифры (2x, 0abc): это литерал.
+    if (word.isEmpty() || word.at(0).isDigit())
+        return QString();
+    return word;
+}
+
+// Вхождения ищет тот же путь, что у панели поиска (findMatches): своей копии
+// текста и своего обхода у подсветки нет. Разница одна — регистр здесь важен:
+// «foo» и «Foo» в C++ разные имена.
+int CodeEditorItem::highlightOccurrences(const QString &word)
+{
+    QTextDocument *document = m_document ? m_document->textDocument() : nullptr;
+    // Прежняя подсветка снимается всегда: слово могло смениться, а снимать
+    // потом чужие диапазоны — значит гасить фон не там.
+    clearOccurrenceHighlight();
+    if (!document || word.isEmpty())
+        return -1;
+
+    const QVariantList hits = findMatches(word, true);
+    const int last = qMax(0, document->characterCount() - 1);
+    QVector<HighlightRange> ranges;
+    ranges.reserve(hits.size());
+    for (const QVariant &entry : hits) {
+        const QVariantMap hit = entry.toMap();
+        const int start = hit.value(QStringLiteral("start")).toInt();
+        const int length = hit.value(QStringLiteral("length")).toInt();
+        // Документ мог измениться между поиском и подсветкой: позиции за его
+        // концом просто отбрасываем, а не падаем в setPosition.
+        if (length <= 0 || start < 0 || start >= last)
+            continue;
+        const int end = qMin(start + length, last);
+        if (!wholeWordBounds(document, start, end))
+            continue;
+        // Уже покрашено поиском или парой скобок — второй фон не кладём: снятие
+        // подсветки вхождений иначе стёрло бы чужую.
+        if (coveredByOtherHighlight(start, end))
+            continue;
+        ranges.append({start, end});
+    }
+
+    // Тёплый фон, а не синий: синим красит поиск, голубым — пара скобок, и три
+    // подсветки одного цвета читались бы как одна. Цвет только фоновый: цвет
+    // букв задают правила подсветки и семантические токены сервера (см.
+    // semanticFormat в CppHighlighter), а mergeCharFormat незаданные свойства не
+    // трогает — фон с ними не спорит.
+    paintRanges(ranges, QColor(190, 160, 70, 55));
+    m_occurrenceRanges = ranges;
+    return int(m_occurrenceRanges.size());
+}
+
+int CodeEditorItem::highlightOccurrencesAt(int position)
+{
+    return highlightOccurrences(identifierAt(position));
+}
+
+void CodeEditorItem::clearOccurrenceHighlight()
+{
+    unpaintRanges(m_occurrenceRanges);
+}
+
+int CodeEditorItem::occurrenceCount() const
+{
+    return int(m_occurrenceRanges.size());
+}
+
+bool CodeEditorItem::coveredByOtherHighlight(int start, int end) const
+{
+    const auto overlaps = [start, end](const QVector<HighlightRange> &ranges) {
+        for (const HighlightRange &range : ranges) {
+            if (start < range.end && end > range.start)
+                return true;
+        }
+        return false;
+    };
+    if (overlaps(m_highlightRanges))
+        return true;
+    // Пара скобок — два отдельных символа, не диапазоны.
+    for (int pos : {m_bracketFirst, m_bracketSecond}) {
+        if (start <= pos && pos < end)
+            return true;
+    }
+    return false;
+}
+
+void CodeEditorItem::paintRanges(const QVector<HighlightRange> &ranges, const QColor &color)
+{
+    QTextDocument *document = m_document ? m_document->textDocument() : nullptr;
+    if (!document)
+        return;
+    const int last = qMax(0, document->characterCount() - 1);
+    for (const HighlightRange &range : ranges) {
+        const int from = qBound(0, range.start, last);
+        const int to = qBound(from, range.end, last);
+        if (to <= from)
+            continue;
+        QTextCursor cursor(document);
+        cursor.setPosition(from);
+        cursor.setPosition(to, QTextCursor::KeepAnchor);
+        QTextCharFormat format;
+        format.setBackground(color);
+        // mergeCharFormat: докидывает фон и не затирает цвет букв от подсветки
+        // синтаксиса и семантических токенов.
+        cursor.mergeCharFormat(format);
+        // mergeCharFormat не сигналит изменения — без этого подсветка не
+        // появится до следующей правки текста.
+        markBlocksDirty(document, from, to);
+    }
+}
+
+void CodeEditorItem::unpaintRanges(QVector<HighlightRange> &ranges)
+{
+    QTextDocument *document = m_document ? m_document->textDocument() : nullptr;
+    if (document) {
+        const int last = qMax(0, document->characterCount() - 1);
+        for (const HighlightRange &range : ranges) {
+            const int from = qBound(0, range.start, last);
+            const int to = qBound(from, range.end, last);
+            if (to <= from)
+                continue;
+            QTextCursor cursor(document);
+            cursor.setPosition(from);
+            cursor.setPosition(to, QTextCursor::KeepAnchor);
+            QTextCharFormat format;
+            // Кисть без заливки, а не clearBackground(): снятое свойство в
+            // mergeCharFormat не задано, и фон от этого не снимался.
+            format.setBackground(QBrush(Qt::NoBrush));
+            cursor.mergeCharFormat(format);
+            markBlocksDirty(document, from, to);
+        }
+    }
+    // Список чистится в любом случае: его координаты — координаты снятого фона.
+    ranges.clear();
+}
+
+// ── Мультикурсор ──────────────────────────────────────────────────────────
+// Границы слова под позицией — wordRangeAt выше: по ним же ищутся вхождения
+// слова под кареткой (Ctrl+Shift+F7).
+QVector<CodeEditorItem::Caret> CodeEditorItem::allCarets() const
+{
+    QVector<Caret> carets;
+    // Основная каретка — первой: по ней (и по краям) выбирается опора для
+    // столбика и место, дальше которого ищется следующее вхождение.
+    carets.append(Caret{m_selEnd, m_selStart});
+    carets += m_extraCursors;
+    return carets;
+}
+
+QVariantList CodeEditorItem::extraCursors() const
+{
+    QVariantList list;
+    for (const Caret &caret : m_extraCursors) {
+        list.append(QVariantMap{
+            {QStringLiteral("start"), qMin(caret.anchor, caret.position)},
+            {QStringLiteral("end"), qMax(caret.anchor, caret.position)},
+        });
+    }
+    return list;
+}
+
+bool CodeEditorItem::hasCaret(int from, int to) const
+{
+    const int low = qMin(from, to);
+    const int high = qMax(from, to);
+    for (const Caret &caret : allCarets()) {
+        if (qMin(caret.anchor, caret.position) == low && qMax(caret.anchor, caret.position) == high)
+            return true;
+    }
+    return false;
+}
+
+void CodeEditorItem::normaliseCarets()
+{
+    QTextDocument *document = m_document ? m_document->textDocument() : nullptr;
+    if (!document) {
+        m_extraCursors.clear();
+        return;
+    }
+    const int last = qMax(0, document->characterCount() - 1);
+    const int primaryFrom = qBound(0, qMin(m_selStart, m_selEnd), last);
+    const int primaryTo = qBound(0, qMax(m_selStart, m_selEnd), last);
+
+    QVector<Caret> kept;
+    for (Caret caret : m_extraCursors) {
+        caret.anchor = qBound(0, caret.anchor, last);
+        caret.position = qBound(0, caret.position, last);
+        const int from = qMin(caret.anchor, caret.position);
+        const int to = qMax(caret.anchor, caret.position);
+
+        // Две каретки в одном месте — это одна правка дважды: текст задвоился
+        // бы. Пустая каретка внутри основного выделения тоже лишняя — она там
+        // же, где и основная.
+        bool overlap = (from == to) ? (primaryFrom < from && from < primaryTo)
+                                    : (from < primaryTo && primaryFrom < to);
+        for (int i = 0; !overlap && i < kept.size(); ++i) {
+            const int keptFrom = qMin(kept.at(i).anchor, kept.at(i).position);
+            const int keptTo = qMax(kept.at(i).anchor, kept.at(i).position);
+            overlap = (keptFrom == keptTo) ? (keptFrom == from && to == from)
+                                           : (from < keptTo && keptFrom < to);
+        }
+        if (!overlap)
+            kept.append(caret);
+    }
+
+    std::sort(kept.begin(), kept.end(), [](const Caret &a, const Caret &b) {
+        return qMin(a.anchor, a.position) < qMin(b.anchor, b.position);
+    });
+    m_extraCursors = kept;
+}
+
+bool CodeEditorItem::applyAtCarets(const QVector<CaretEdit> &edits)
+{
+    // На время правки зеркало выделения — наше: TextEdit двигает свою каретку
+    // сам, и setSelection() от него не должен ни стирать каретки, ни
+    // переписывать то, что мы посчитаем после правки.
+    m_editing = true;
+    QTextDocument *document = m_document ? m_document->textDocument() : nullptr;
+    if (!document || edits.isEmpty())
+        return false;
+    const int last = qMax(0, document->characterCount() - 1);
+
+    QVector<CaretEdit> order = edits;
+    for (CaretEdit &edit : order) {
+        edit.from = qBound(0, edit.from, last);
+        edit.to = qBound(edit.from, edit.to, last);
+    }
+    // Правки идут от конца текста к началу: смещения уже применённых правок не
+    // сдвигают ещё не применённые. Перекрывающиеся (две каретки в одном слове)
+    // пропускаем — иначе один символ удалился бы дважды.
+    std::sort(order.begin(), order.end(),
+              [](const CaretEdit &a, const CaretEdit &b) { return a.from > b.from; });
+    QVector<bool> applied(order.size(), false);
+    int guard = last;
+    for (int i = 0; i < order.size(); ++i) {
+        if (order.at(i).to > guard)
+            continue;
+        applied[i] = true;
+        guard = order.at(i).from;
+    }
+
+    QTextCursor cursor(document);
+    cursor.beginEditBlock();
+    for (int i = 0; i < order.size(); ++i) {
+        if (!applied.at(i))
+            continue;
+        const CaretEdit &edit = order.at(i);
+        cursor.setPosition(edit.from);
+        if (edit.to > edit.from)
+            cursor.setPosition(edit.to, QTextCursor::KeepAnchor);
+        if (edit.text.isEmpty()) {
+            if (edit.to > edit.from)
+                cursor.removeSelectedText();
+        } else {
+            cursor.insertText(edit.text);
+        }
+    }
+    cursor.endEditBlock();
+
+    // Новая каретка каждой правки: конец вставленного текста плюс сдвиг от
+    // правок, которые целиком левее (правка правее позицию не двигает).
+    QVector<Caret> extras(m_extraCursors.size());
+    QVector<bool> hasExtra(m_extraCursors.size(), false);
+    int primaryCaret = m_selStart;
+    for (int i = 0; i < order.size(); ++i) {
+        const CaretEdit &edit = order.at(i);
+        int shift = 0;
+        for (int j = 0; j < order.size(); ++j) {
+            if (j == i || !applied.at(j))
+                continue;
+            const CaretEdit &other = order.at(j);
+            if (other.to <= edit.from)
+                shift += other.text.size() - (other.to - other.from);
+        }
+        // Каретка встаёт за вставленным текстом: текст начинается с from, а не с
+        // to — при замене слова (Ctrl+D) to уже за новым текстом.
+        const int caret =
+            (applied.at(i) ? edit.from + edit.text.size() - qMin(edit.caretBack, edit.text.size())
+                           : edit.from) +
+            shift;
+        const int anchor = edit.from + shift;
+        if (edit.owner < 0) {
+            primaryCaret = caret;
+        } else if (edit.owner < extras.size()) {
+            extras[edit.owner] = Caret{anchor, caret};
+            hasExtra[edit.owner] = true;
+        }
+    }
+    // После правки выделения нет — только каретка за вставленным текстом:
+    // заменённое слово больше не в рамке (и откат его тоже не выделит).
+    m_selStart = primaryCaret;
+    m_selEnd = primaryCaret;
+    m_editing = false;
+    m_extraCursors.clear();
+    for (int i = 0; i < extras.size(); ++i) {
+        if (hasExtra.at(i))
+            m_extraCursors.append(extras.at(i));
+    }
+    normaliseCarets();
+    emit caretsChanged();
+    return true;
+}
+
+QVector<CodeEditorItem::CaretEdit> CodeEditorItem::caretEdits(const QString &text) const
+{
+    QVector<CaretEdit> edits;
+    CaretEdit primary;
+    primary.from = qMin(m_selStart, m_selEnd);
+    primary.to = qMax(m_selStart, m_selEnd);
+    primary.text = text;
+    primary.owner = -1;
+    edits.append(primary);
+    for (int i = 0; i < m_extraCursors.size(); ++i) {
+        const Caret &caret = m_extraCursors.at(i);
+        CaretEdit edit;
+        edit.from = qMin(caret.anchor, caret.position);
+        edit.to = qMax(caret.anchor, caret.position);
+        edit.text = text;
+        edit.owner = i;
+        edits.append(edit);
+    }
+    return edits;
+}
+
+bool CodeEditorItem::insertTextAtCarets(const QString &text)
+{
+    if (m_extraCursors.isEmpty() || text.isEmpty())
+        return false;
+    return applyAtCarets(caretEdits(text));
+}
+
+bool CodeEditorItem::insertNewlineAtCarets()
+{
+    if (m_extraCursors.isEmpty())
+        return false;
+    QVector<CaretEdit> edits;
+    const QVector<Caret> carets = allCarets();
+    for (int i = 0; i < carets.size(); ++i) {
+        const Caret &caret = carets.at(i);
+        // Текст Enter считается у каждой каретки до правки: у двух кареток в
+        // одном блоке у второй он был бы уже другим.
+        const NewlineEdit line = newlineAt(caret.position, caret.anchor);
+        CaretEdit edit;
+        edit.from = qMin(caret.anchor, caret.position);
+        edit.to = qMax(caret.anchor, caret.position);
+        edit.text = line.text;
+        edit.caretBack = line.caretBack;
+        edit.owner = i == 0 ? -1 : i - 1;
+        edits.append(edit);
+    }
+    return applyAtCarets(edits);
+}
+
+bool CodeEditorItem::deleteBackwardAtCarets()
+{
+    if (m_extraCursors.isEmpty())
+        return false;
+    QVector<CaretEdit> edits;
+    const QVector<Caret> carets = allCarets();
+    for (int i = 0; i < carets.size(); ++i) {
+        const Caret &caret = carets.at(i);
+        const int from = qMin(caret.anchor, caret.position);
+        const int to = qMax(caret.anchor, caret.position);
+        CaretEdit edit;
+        // Выделение удаляется целиком, без выделения — символ слева от каретки.
+        edit.from = from < to ? from : qMax(0, from - 1);
+        edit.to = to;
+        edit.owner = i == 0 ? -1 : i - 1;
+        edits.append(edit);
+    }
+    return applyAtCarets(edits);
+}
+
+bool CodeEditorItem::deleteForwardAtCarets()
+{
+    if (m_extraCursors.isEmpty())
+        return false;
+    QTextDocument *document = m_document ? m_document->textDocument() : nullptr;
+    if (!document)
+        return false;
+    const int last = qMax(0, document->characterCount() - 1);
+    QVector<CaretEdit> edits;
+    const QVector<Caret> carets = allCarets();
+    for (int i = 0; i < carets.size(); ++i) {
+        const Caret &caret = carets.at(i);
+        const int from = qMin(caret.anchor, caret.position);
+        const int to = qMax(caret.anchor, caret.position);
+        CaretEdit edit;
+        edit.from = from;
+        // Выделение удаляется целиком, иначе — символ справа от каретки.
+        edit.to = from < to ? to : qMin(last, from + 1);
+        edit.owner = i == 0 ? -1 : i - 1;
+        edits.append(edit);
+    }
+    return applyAtCarets(edits);
+}
+
+// Alt+клик. TextEdit обрабатывает щелчок сам и уже увёл каретку на место
+// щелчка, поэтому дополнительная каретка ставится туда, где каретка была:
+// место щелчка становится основной, прежнее остаётся второй — как в VS Code.
+bool CodeEditorItem::addCursorAtPreviousCaret()
+{
+    if (m_previousCaret < 0)
+        return false;
+    return addCursorAt(m_previousCaret);
+}
+
+bool CodeEditorItem::addCursorAt(int position)
+{
+    QTextDocument *document = m_document ? m_document->textDocument() : nullptr;
+    if (!document)
+        return false;
+    const int pos = qBound(0, position, qMax(0, document->characterCount() - 1));
+    if (hasCaret(pos, pos))
+        return false;
+    const QVector<Caret> before = m_extraCursors;
+    m_extraCursors.append(Caret{pos, pos});
+    normaliseCarets();
+    // Нормализация могла выбросить новую каретку (лежит внутри основного
+    // выделения) — тогда ничего не изменилось и сигнала не нужно.
+    if (m_extraCursors == before)
+        return false;
+    emit caretsChanged();
+    return true;
+}
+
+bool CodeEditorItem::addCursorAtLineOffset(int delta)
+{
+    QTextDocument *document = m_document ? m_document->textDocument() : nullptr;
+    if (!document || delta == 0)
+        return false;
+    // Опора — крайняя каретка: повторное нажатие набирает столбик вверх/вниз,
+    // а не топчется на одной строке.
+    const QVector<Caret> carets = allCarets();
+    int reference = 0;
+    int referenceLine = lineAt(carets.at(0).position);
+    for (int i = 1; i < carets.size(); ++i) {
+        const int line = lineAt(carets.at(i).position);
+        if ((delta < 0 && line < referenceLine) || (delta > 0 && line > referenceLine)) {
+            referenceLine = line;
+            reference = i;
+        }
+    }
+    const int column = columnAt(carets.at(reference).position) - 1;
+    const int target = referenceLine + delta;
+    if (target < 1 || target > document->blockCount())
+        return false;
+    const QTextBlock block = document->findBlockByNumber(target - 1);
+    if (!block.isValid())
+        return false;
+    // Колонка — в символах, а не в пикселях: табы в чужом файле дадут другое
+    // место, чем в VS Code, зато один счёт на всё — тот же, что в статусбаре.
+    const int pos = block.position() + qMin(column, qMax(0, block.length() - 1));
+    return addCursorAt(pos);
+}
+
+bool CodeEditorItem::selectNextOccurrence()
+{
+    QTextDocument *document = m_document ? m_document->textDocument() : nullptr;
+    if (!document)
+        return false;
+
+    const int from = qMin(m_selStart, m_selEnd);
+    const int to = qMax(m_selStart, m_selEnd);
+
+    // Первое нажатие без выделения только выделяет слово под кареткой — так же
+    // ведёт себя Ctrl+D в VS Code: правка начинается со второго.
+    if (from == to) {
+        int wordStart = 0;
+        int wordEnd = 0;
+        if (!wordRangeAt(document, from, &wordStart, &wordEnd))
+            return false;
+        m_selStart = wordEnd; // каретка — в конце слова
+        m_selEnd = wordStart; // якорь — в начале
+        emit caretsChanged();
+        return true;
+    }
+
+    QTextCursor range(document);
+    range.setPosition(from);
+    range.setPosition(to, QTextCursor::KeepAnchor);
+    const QString needle = range.selectedText();
+    if (needle.isEmpty())
+        return false;
+
+    // Слово ищем целым словом, любой другой текст — как есть: Ctrl+D на
+    // идентификаторе не должен цеплять `foo` внутри `foobar`.
+    QTextDocument::FindFlags flags = QTextDocument::FindCaseSensitively;
+    if (isWordChar(needle.at(0)) && isWordChar(needle.at(needle.size() - 1)))
+        flags |= QTextDocument::FindWholeWords;
+
+    // Искать начинаем после последней каретки: следующее вхождение, а не то,
+    // что уже выделено.
+    int startAfter = to;
+    for (const Caret &caret : allCarets())
+        startAfter = qMax(startAfter, qMax(caret.position, caret.anchor));
+
+    const int last = qMax(0, document->characterCount() - 1);
+    QTextCursor search(document);
+    for (int pass = 0; pass < 2; ++pass) {
+        // Второй проход — с начала файла: Ctrl+D идёт по кругу.
+        if (pass == 1 && startAfter == 0)
+            break;
+        search.setPosition(pass == 0 ? qMin(startAfter, last) : 0);
+        while (true) {
+            const QTextCursor hit = document->find(needle, search, flags);
+            if (hit.isNull())
+                break;
+            if (!hasCaret(hit.selectionStart(), hit.selectionEnd())) {
+                m_extraCursors.append(Caret{hit.selectionStart(), hit.selectionEnd()});
+                normaliseCarets();
+                emit caretsChanged();
+                return true;
+            }
+            // Это вхождение уже выделено — идём дальше от него.
+            search.setPosition(hit.selectionEnd());
+        }
+    }
+    return false;
+}
+
+void CodeEditorItem::clearExtraCursors()
+{
+    dropExtraCursors();
+}
+
+bool CodeEditorItem::dropExtraCursors()
+{
+    if (m_extraCursors.isEmpty())
+        return false;
+    m_extraCursors.clear();
+    emit caretsChanged();
+    return true;
+}
+
 QVariantMap CodeEditorItem::lineColumnAt(int position) const
 {
     QTextDocument *document = m_document ? m_document->textDocument() : nullptr;
@@ -623,12 +1419,17 @@ bool CodeEditorItem::isRedoAvailable() const
 
 void CodeEditorItem::undo()
 {
+    // Позиции лишних кареток после отката неизвестны: правок могло быть сколько
+    // угодно, и каждая двигала текст. Оставлять их на угаданных местах — хуже,
+    // чем свернуть до одной.
+    dropExtraCursors();
     if (QTextDocument *document = m_document ? m_document->textDocument() : nullptr)
         document->undo();
 }
 
 void CodeEditorItem::redo()
 {
+    dropExtraCursors();
     if (QTextDocument *document = m_document ? m_document->textDocument() : nullptr)
         document->redo();
 }
@@ -681,22 +1482,46 @@ void CodeEditorItem::applyDocument()
     // (EditorPane: anchors.margins 4), поэтому рамку документа обнуляем —
     // иначе код стоит на 4 px правее и ниже, чем остальной текст в панели,
     // и левое поле выглядит заметно больше верхнего.
-    if (document->documentMargin() != 0)
+    //
+    // Но рамка — свойство вёрстки, а QTextDocument считает её правкой формата
+    // корневой рамки, поднимает contentsChanged и помечает документ
+    // изменённым. Вкладку это делать не должно: человек ничего не правил, а
+    // привязка идёт при каждом показе файла — иначе каждый открытый файл
+    // получал бы точку «не сохранено» и попадал в снимок сессии как
+    // несохранённый. Поэтому правим без undo и возвращаем прежний флаг.
+    // Флаг «есть несохранённое» на время привязки: и рамка, и шрифт ниже —
+    // правки вёрстки, а изменённым вкладку делает только набор текста.
+    const bool wasModified = document->isModified();
+    if (document->documentMargin() != 0) {
+        const bool undoWasEnabled = document->isUndoRedoEnabled();
+        document->setUndoRedoEnabled(false);
         document->setDocumentMargin(0);
+        document->setUndoRedoEnabled(undoWasEnabled);
+    }
 
     // Повторный setTextDocument() тем же указателем ОЧИЩАЕТ документ: Qt
     // отвязывает его и оставляет внутри TextEdit пустой. attachTextDocument
     // вызывается дважды (onCompleted и onDocumentChanged), поэтому уже
     // установленный документ не трогаем.
-    if (m_sink->textDocument() == document)
+    if (m_sink->textDocument() == document) {
+        document->setModified(wasModified);
         return;
+    }
 
     m_sink->setTextDocument(document);
     // У нового документа свои координаты: снимать фон по прежним диапазонам
-    // значит чистить чужие символы.
+    // значит чистить чужие символы, а каретки — ставить в чужие места.
     m_highlightRanges.clear();
+    m_occurrenceRanges.clear();
+    m_bracketFirst = -1;
+    m_bracketSecond = -1;
+    m_extraCursors.clear();
     // Шрифт задаём ПОСЛЕ привязки: setTextDocument не переносит font() из
     // TextEdit в документ модели, а документ по умолчанию приходит с
     // "Sans Serif". Без этого редактор рисует системным шрифтом.
     applyDocumentFont();
+    // Флаг возвращаем последним: шрифт по умолчанию QTextDocument тоже считает
+    // правкой (он меняет формат текста без формата), и без этого каждый
+    // открытый файл показывал бы точку «не сохранено».
+    document->setModified(wasModified);
 }

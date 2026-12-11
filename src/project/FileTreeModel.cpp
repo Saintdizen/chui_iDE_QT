@@ -2,6 +2,9 @@
 
 #include "ai/ProjectIndex.h"
 #include "project/GitStatus.h"
+// Границы проекта — те же канонические, что у инструментов агента и замены:
+// дерево не должно показывать как «в проекте» то, что ссылка вынесла наружу.
+#include "project/ProjectPath.h"
 
 #include <QDir>
 #include <QDirIterator>
@@ -30,8 +33,7 @@ constexpr int kGitWatchDelay = 150;
 } // namespace
 
 FileTreeModel::FileTreeModel(QObject *parent)
-    : QSortFilterProxyModel(parent)
-    , m_fs(new QFileSystemModel(this))
+    : QSortFilterProxyModel(parent), m_fs(new QFileSystemModel(this))
 {
     m_fs->setFilter(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden);
     m_fs->setReadOnly(true);
@@ -48,8 +50,7 @@ FileTreeModel::FileTreeModel(QObject *parent)
     // QFileSystemModel грузит папки в фоне: корневой индекс становится годным
     // только после directoryLoaded, иначе TreeView.rootIndex пуст и дерево
     // не рисуется.
-    connect(m_fs, &QFileSystemModel::directoryLoaded,
-            this, &FileTreeModel::onDirectoryLoaded);
+    connect(m_fs, &QFileSystemModel::directoryLoaded, this, &FileTreeModel::onDirectoryLoaded);
 }
 
 void FileTreeModel::onDirectoryLoaded(const QString &dir)
@@ -57,8 +58,8 @@ void FileTreeModel::onDirectoryLoaded(const QString &dir)
     // Сравниваем нормализованные абсолютные пути: QDir("~") != QDir("/home/x")
     // и симлинк не равен своей цели, а именно на этом сравнении раньше
     // терялся projectIndex — и проводник оставался пустым.
-    if (m_rootPath.isEmpty()
-        || QFileInfo(dir).canonicalFilePath() != QFileInfo(m_rootPath).canonicalFilePath())
+    if (m_rootPath.isEmpty() ||
+        QFileInfo(dir).canonicalFilePath() != QFileInfo(m_rootPath).canonicalFilePath())
         return;
 
     // srcRoot уже совпадает с m_rootPath — проверка выше это гарантирует.
@@ -276,14 +277,10 @@ QVariant FileTreeModel::data(const QModelIndex &index, int role) const
     if (!index.isValid())
         return {};
     switch (role) {
-    case GitStatusRole:
-        return m_gitStatus.value(pathOf(index));
-    case IsDirRole:
-        return isDir(index);
-    case SizeTextRole:
-        return sizeText(index);
-    default:
-        return QSortFilterProxyModel::data(index, role);
+    case GitStatusRole: return m_gitStatus.value(pathOf(index));
+    case IsDirRole: return isDir(index);
+    case SizeTextRole: return sizeText(index);
+    default: return QSortFilterProxyModel::data(index, role);
     }
 }
 
@@ -316,6 +313,72 @@ QModelIndex FileTreeModel::indexForPath(const QString &path) const
     // mapFromSource возвращает невалидный индекс для путей вне дерева И для
     // путей, отсечённых текущим фильтром — оба случая для вызывающего равны.
     return mapFromSource(src);
+}
+
+QVariantMap FileTreeModel::revealPlan(const QString &path) const
+{
+    QVariantMap plan;
+    plan.insert(QStringLiteral("ok"), false);
+    plan.insert(QStringLiteral("path"), path);
+    plan.insert(QStringLiteral("ancestors"), QStringList());
+    plan.insert(QStringLiteral("filtered"), false);
+    plan.insert(QStringLiteral("reason"), QString());
+
+    auto fail = [&plan](const QString &reason) {
+        plan.insert(QStringLiteral("reason"), reason);
+        return plan;
+    };
+
+    if (path.isEmpty())
+        return fail(tr("Открытой вкладки нет — раскрывать нечего"));
+
+    const QFileInfo info(path);
+    if (!info.exists())
+        return fail(tr("Файла нет на диске"));
+
+    const QString absolute = info.absoluteFilePath();
+    plan.insert(QStringLiteral("path"), absolute);
+
+    if (m_rootPath.isEmpty())
+        return fail(tr("Проект не открыт"));
+    // Вне корня: в дереве такого узла нет и не будет. Сказать об этом надо
+    // прямо — иначе «показать в дереве» молча ничего не делало бы.
+    if (!ProjectPath::inside(m_rootPath, absolute))
+        return fail(tr("Файл вне корня проекта — в дереве его нет"));
+
+    // Родители: от первого уровня проекта вниз до родителя файла. Считаем по
+    // относительному пути, а не по родителям QFileSystemModel: у того каждый
+    // уровень — отдельный узел, и после его фоновой загрузки связь теряется.
+    const QString root = QDir::cleanPath(QFileInfo(m_rootPath).absoluteFilePath());
+    const QString rel = QDir(root).relativeFilePath(absolute);
+    QStringList ancestors;
+    const QStringList parts = rel.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+    QString accumulated;
+    for (int i = 0; i + 1 < parts.size(); ++i) {
+        accumulated =
+            accumulated.isEmpty() ? parts.at(i) : accumulated + QLatin1Char('/') + parts.at(i);
+        // У корня «/» уже есть свой разделитель — иначе вышло бы «//home».
+        ancestors.append(root.endsWith(QLatin1Char('/')) ? root + accumulated
+                                                         : root + QLatin1Char('/') + accumulated);
+    }
+    plan.insert(QStringLiteral("ancestors"), ancestors);
+
+    // Сам вызов индекса заодно заставляет QFileSystemModel построить узлы пути:
+    // каталоги он грузит лениво, и до первого запроса прокси-индекса нет.
+    const QModelIndex sourceIndex = m_fs->index(absolute);
+    if (!sourceIndex.isValid())
+        return fail(tr("Дерево не знает этот путь"));
+
+    // Внутри корня, но не в прокси: спрятал фильтр. Вид снимет его и повторит
+    // план — раскрывать по отсечённому индексу нечего.
+    if (!mapFromSource(sourceIndex).isValid() && !m_filterText.isEmpty()) {
+        plan.insert(QStringLiteral("filtered"), true);
+        plan.insert(QStringLiteral("ok"), true);
+        return plan;
+    }
+
+    plan.insert(QStringLiteral("ok"), true);
+    return plan;
 }
 
 void FileTreeModel::activate(const QModelIndex &index)

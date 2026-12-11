@@ -122,6 +122,17 @@ void DiagnosticsModel::clearAll()
     rebuild();
 }
 
+void DiagnosticsModel::setCurrentRow(int row)
+{
+    // Номер вне списка — не ошибка зова, а «выбранного нет»: панель живёт
+    // с -1, когда строку ещё не тронули.
+    const int next = (row >= 0 && row < int(m_entries.size())) ? row : -1;
+    if (next == m_currentRow)
+        return;
+    m_currentRow = next;
+    emit currentRowChanged();
+}
+
 QVariantMap DiagnosticsModel::rowInfo(int row) const
 {
     if (row < 0 || row >= m_entries.size())
@@ -200,6 +211,17 @@ QVariantList DiagnosticsModel::allDiagnostics() const
 
 void DiagnosticsModel::rebuild()
 {
+    // Номер текущей проблемы мог выйти за список: сервер переслал диагностику
+    // и строк стало меньше. Зажимаем, а не сбрасываем в −1 — при повторном
+    // приходе того же списка курсор F8 должен остаться на месте.
+    int current = m_currentRow;
+    if (current >= int(m_entries.size()))
+        current = int(m_entries.size()) - 1;
+    if (current < 0)
+        current = -1;
+    const bool rowMoved = current != m_currentRow;
+    m_currentRow = current;
+
     m_errors = 0;
     m_warnings = 0;
     for (const Entry &entry : std::as_const(m_entries)) {
@@ -210,4 +232,6 @@ void DiagnosticsModel::rebuild()
     }
     endResetModel();
     emit countChanged();
+    if (rowMoved)
+        emit currentRowChanged();
 }
