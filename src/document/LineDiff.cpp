@@ -82,8 +82,15 @@ Pairs patienceAnchors(const QStringList &a, int a0, int a1, const QStringList &b
 // обрабатывается между своими соседями. Глубина — по числу уровней деления
 // (обычно единицы), потому что якорей в файле кода много и участки дробятся
 // сразу на много частей, а не по строке за шаг.
+// Потолок глубины рекурсии. Обещание «глубина обычно в единицах» держится не
+// всегда: при одном якоре рекурсия уходит в остаток почти того же размера, и
+// на файле с перемешанным порядком строк кадров набирается ~N/2 — для 100
+// тыс. строк это переполнение стека, а не медленный дифф. Глубже считаем
+// середину изменённой целиком: дифф грубее, но живой.
+constexpr int kMaxDepth = 128;
+
 void collectMatches(const QStringList &a, int a0, int a1, const QStringList &b, int b0, int b1,
-                    Pairs *matches)
+                    Pairs *matches, int depth)
 {
     // Общий префикс.
     while (a0 < a1 && b0 < b1 && a.at(a0) == b.at(b0)) {
@@ -101,18 +108,19 @@ void collectMatches(const QStringList &a, int a0, int a1, const QStringList &b, 
 
     // Якорей нет — середина меняется целиком, и рекурсировать некуда: звать
     // себя с тем же отрезком — это бесконечная рекурсия, а не работа.
-    const Pairs anchors =
-        (a0 < aEnd && b0 < bEnd) ? patienceAnchors(a, a0, aEnd, b, b0, bEnd) : Pairs{};
+    const Pairs anchors = (depth < kMaxDepth && a0 < aEnd && b0 < bEnd)
+                              ? patienceAnchors(a, a0, aEnd, b, b0, bEnd)
+                              : Pairs{};
     if (!anchors.isEmpty()) {
         int nextA = a0;
         int nextB = b0;
         for (const auto &anchor : anchors) {
-            collectMatches(a, nextA, anchor.first, b, nextB, anchor.second, matches);
+            collectMatches(a, nextA, anchor.first, b, nextB, anchor.second, matches, depth + 1);
             matches->append(anchor);
             nextA = anchor.first + 1;
             nextB = anchor.second + 1;
         }
-        collectMatches(a, nextA, aEnd, b, nextB, bEnd, matches);
+        collectMatches(a, nextA, aEnd, b, nextB, bEnd, matches, depth + 1);
     }
 
     while (aEnd < a1) {
@@ -154,7 +162,7 @@ Result compare(const QString &disk, const QString &buffer, int context)
 
     Pairs matches;
     matches.reserve(qMin(a.size(), b.size()));
-    collectMatches(a, 0, int(a.size()), b, 0, int(b.size()), &matches);
+    collectMatches(a, 0, int(a.size()), b, 0, int(b.size()), &matches, 0);
 
     QVector<Line> flat;
     flat.reserve(a.size() + b.size());

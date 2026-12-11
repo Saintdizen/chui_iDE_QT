@@ -155,6 +155,23 @@ QString writeSparseFile(const QTemporaryDir &dir, const QString &name, qint64 by
     return path;
 }
 
+// Права «только владелец»: у файла 0600, у каталога 0700. QFileInfo добавляет
+// к режиму биты «для нашего пользователя» (ReadUser и такие же) — они не про
+// чужих, поэтому в сверке участвуют только Owner/Group/Other.
+bool ownerOnlyPermissions(const QString &path, bool directory)
+{
+    const QFileDevice::Permissions perms = QFileInfo(path).permissions();
+    const QFileDevice::Permissions nobody = QFileDevice::ReadGroup | QFileDevice::WriteGroup |
+                                            QFileDevice::ExeGroup | QFileDevice::ReadOther |
+                                            QFileDevice::WriteOther | QFileDevice::ExeOther;
+    if ((perms & nobody) != QFileDevice::Permissions())
+        return false;
+    QFileDevice::Permissions owner = QFileDevice::ReadOwner | QFileDevice::WriteOwner;
+    if (directory)
+        owner |= QFileDevice::ExeOwner;
+    return (perms & owner) == owner;
+}
+
 // QClipboard забирает QMimeData во владение — new обязателен.
 void setClipboardUrls(const QStringList &paths)
 {
@@ -598,6 +615,10 @@ private slots:
     void readRangeIsNumberedAndClipped();
     void readOutsideProject();
     void readOutsideViaSymlink();
+    // Граница проекта, когда корень — сам «/»: префикс не должен давать «//».
+    void projectRootIsRoot();
+    // В снимке правки — полный текст файла: права только у владельца.
+    void snapshotsAreOwnerOnly();
     void editRejectsAmbiguousFind();
     void editKeepsCrlfAndBom();
     void editAcceptsLfFindInCrlfFile();
@@ -870,6 +891,76 @@ void TestFileTools::readOutsideViaSymlink()
     const FileTools::Result listed = FileTools::run(context, QStringLiteral("read_files"), glob);
     QVERIFY(!listed.output.contains(QStringLiteral("sha1=")));
     QVERIFY(listed.output.contains(QStringLiteral("путь вне проекта")));
+}
+
+// Корень проекта — сам «/»: законный случай (человек открыл корень диска).
+// Граница тогда — префикс с одним слэшем; своя копия склейки префикса в
+// resolveInProject давала «//», и все файловые инструменты отвечали «путь вне
+// проекта». Правило теперь одно — ProjectPath::insideCanonical.
+void TestFileTools::projectRootIsRoot()
+{
+    bool ok = false;
+    const QString resolved =
+        FileTools::resolveInProject(QStringLiteral("/"), QStringLiteral("etc"), &ok);
+    QVERIFY(ok);
+    QCOMPARE(resolved, QStringLiteral("/etc"));
+
+    // У обычного корня граница держится по-прежнему: сосед — уже вне проекта.
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    bool outside = true;
+    FileTools::resolveInProject(dir.path(), QStringLiteral("../elsewhere.txt"), &outside);
+    QVERIFY(!outside);
+}
+
+// Снимок правки — полный текст файла проекта. При umask 022 каталог получал
+// 0755, а файл 0644, то есть был читаем любому локальному пользователю: у
+// ai.ini и у буфера права уже ставились, у истории — нет.
+void TestFileTools::snapshotsAreOwnerOnly()
+{
+#ifdef Q_OS_WIN
+    QSKIP("на Windows права закрывает профиль пользователя");
+#else
+    QTemporaryDir dir;
+    QTemporaryDir history;
+    QVERIFY(dir.isValid() && history.isValid());
+    const QByteArray savedDir = qgetenv("CHUI_HISTORY_DIR");
+    qputenv("CHUI_HISTORY_DIR", QFile::encodeName(history.path()));
+    QVERIFY(!writeFile(dir, QStringLiteral("a.txt"), QByteArrayLiteral("one\n")).isEmpty());
+
+    const FileTools::Context context{dir.path(), QStringLiteral("full")};
+    QJsonObject arguments = toolArgs(QStringLiteral("a.txt"));
+    arguments.insert(QStringLiteral("find"), QStringLiteral("one"));
+    arguments.insert(QStringLiteral("replace"), QStringLiteral("two"));
+    const FileTools::Result result =
+        FileTools::run(context, QStringLiteral("edit_file"), arguments);
+
+    // Обход — до конца, пока переменная окружения ещё смотрит на временный
+    // каталог: потом она возвращается на место.
+    int snaps = 0;
+    for (QDirIterator walk(history.path(), QDir::Dirs | QDir::Files | QDir::NoDotAndDotDot,
+                           QDirIterator::Subdirectories);
+         walk.hasNext();) {
+        const QString path = walk.next();
+        const QFileInfo info(path);
+        if (info.isDir()) {
+            QVERIFY2(ownerOnlyPermissions(path, true), qPrintable(path));
+            continue;
+        }
+        if (info.suffix() != QLatin1String("snap"))
+            continue;
+        ++snaps;
+        QVERIFY2(ownerOnlyPermissions(path, false), qPrintable(path));
+    }
+
+    qunsetenv("CHUI_HISTORY_DIR");
+    if (!savedDir.isEmpty())
+        qputenv("CHUI_HISTORY_DIR", savedDir);
+
+    QVERIFY(result.ok);
+    QVERIFY(!result.snapshotId.isEmpty());
+    QCOMPARE(snaps, 1);
+#endif
 }
 
 void TestFileTools::editRejectsAmbiguousFind()
@@ -6628,6 +6719,11 @@ private slots:
     // Профиль провайдера: ключ, база и модель вместе — «DeepSeek ↔ Ollama»
     // одним пунктом, а ключ в подсказке меню не виден.
     void profileSwitchesProvider();
+    // Заметка про открытый http: молчим на https и на локальном сервере,
+    // предупреждаем только про http к удалённой базе.
+    void httpNoteOnlyOnPlainHttp();
+    // В файле разговора лежит вся переписка: права только у владельца.
+    void threadsAreOwnerOnly();
     void promptCountdownTicks();
     void answerContinuesTurn();
     void emptyAnswerIsSkipped();
@@ -6956,6 +7052,65 @@ void TestChatController::presetSwitchesWholeTurn()
 // хода помнит режим и глубину, но не сервер, поэтому «DeepSeek ↔ Ollama» был
 // правкой базы руками. Здесь: переключение одним пунктом, подсказка без ключа,
 // имя снимается ручной правкой и всё это живёт в том же ai.ini.
+// Заметка про открытый http — единственная защита от отправки ключа по
+// открытому каналу, и проверка была перевёрнута: молчала на «http://» и
+// ругалась на «https://». Теста не было ни одного — ни на один случай.
+void TestChatController::httpNoteOnlyOnPlainHttp()
+{
+    ChatFixture f;
+
+    // Открытый http к удалённой базе: предупреждаем, и прежняя строка
+    // («сохранено в …») остаётся первой — она про настройки, а не про ключ.
+    f.chat->applySettings(QStringLiteral("test-key"), QStringLiteral("http://api.example.com"),
+                          QStringLiteral("test-model"), 0, -1);
+    QVERIFY(f.chat->settingsNote().contains(QStringLiteral("по открытому http")));
+    QVERIFY(f.chat->settingsNote().contains(QStringLiteral("сохранено в")));
+
+    // https — это и есть «как надо»: заметки нет, строка о сохранении есть.
+    f.chat->applySettings(QStringLiteral("test-key"), QStringLiteral("https://api.deepseek.com"),
+                          QStringLiteral("test-model"), 0, -1);
+    QVERIFY(!f.chat->settingsNote().contains(QStringLiteral("открытому http")));
+    QVERIFY(f.chat->settingsNote().contains(QStringLiteral("сохранено в")));
+
+    // Локальный сервер по http — обычное дело (ollama, llama.cpp): молчим.
+    f.chat->applySettings(QStringLiteral("test-key"), QStringLiteral("http://127.0.0.1:11434"),
+                          QStringLiteral("test-model"), 0, -1);
+    QVERIFY(!f.chat->settingsNote().contains(QStringLiteral("открытому http")));
+
+    // Ключа нет — по открытому каналу уходит только вопрос: про ключ не врём.
+    f.chat->applySettings(QString(), QStringLiteral("http://api.example.com"),
+                          QStringLiteral("test-model"), 0, -1);
+    QVERIFY(!f.chat->settingsNote().contains(QStringLiteral("открытому http")));
+}
+
+// Файл разговора — это вся переписка: вопросы, ответы и вывод команд. По umask
+// 022 каталог получался 0755, а файл 0644: читаемо любому пользователю.
+void TestChatController::threadsAreOwnerOnly()
+{
+#ifdef Q_OS_WIN
+    QSKIP("на Windows права закрывает профиль пользователя");
+#else
+    QTemporaryDir history;
+    QVERIFY(history.isValid());
+    const QByteArray savedDir = qgetenv("CHUI_HISTORY_DIR");
+    qputenv("CHUI_HISTORY_DIR", QFile::encodeName(history.path()));
+
+    const QString id = QStringLiteral("rights");
+    QVERIFY(
+        ChatThreads::write(id, QJsonObject{{QStringLiteral("messages"), QJsonArray{}}}, nullptr));
+    const QString dir = ChatThreads::dirPath();
+    const QString file = ChatThreads::path(id);
+
+    qunsetenv("CHUI_HISTORY_DIR");
+    if (!savedDir.isEmpty())
+        qputenv("CHUI_HISTORY_DIR", savedDir);
+
+    QVERIFY(!file.isEmpty());
+    QVERIFY2(ownerOnlyPermissions(dir, true), qPrintable(dir));
+    QVERIFY2(ownerOnlyPermissions(file, false), qPrintable(file));
+#endif
+}
+
 void TestChatController::profileSwitchesProvider()
 {
     ChatFixture f;
@@ -11310,11 +11465,32 @@ private slots:
     void resizeKeepsScrollbackWidth();
     void tabStopsMoveCursor();
     void writeAfterLastColumnWaitsForWrap();
+    // REP не печатает больше, чем влезает на экран.
+    void repeatIsClampedByScreen();
 };
 
 // Обычный текст переносится по границе последней колонки: на конце строки
 // курсор остаётся с флагом «перенос отложен», иначе перенос срабатывал бы
 // раньше времени и последняя колонка простаивала.
+// REP (\e[Nb) повторяет последний напечатанный символ. Параметр приходит из
+// вывода процесса, и «\e[999999b» печатал миллион символов с выталкиванием в
+// scrollback на одну escape-последовательность — окно залипало на `cat`
+// бинарника. Потолок — площадь экрана, как у scrollUp и insertChars.
+void TestVtScreen::repeatIsClampedByScreen()
+{
+    VtScreen screen(8, 3);
+    screen.feedText(QStringLiteral("x"));
+    screen.feed(QByteArrayLiteral("\x1b[999999b"));
+
+    // Повтор случился: экран заполнен символом, а не остался пустым.
+    QCOMPARE(screen.cellAt(0, 0).ch, U'x');
+    QCOMPARE(screen.cellAt(0, 7).ch, U'x');
+    // И ушло его ровно столько, сколько влезает: история не выросла на
+    // сотни тысяч строк (24 ячейки плюс сам символ — это пять строк из трёх).
+    QVERIFY(screen.scrollbackCount() <= 8 * 3);
+    QVERIFY(screen.cursorRow() >= 0 && screen.cursorRow() < screen.rows());
+}
+
 void TestVtScreen::writeAfterLastColumnWaitsForWrap()
 {
     VtScreen screen(3, 2);
@@ -16580,6 +16756,8 @@ class TestDiagnostics : public QObject
 private slots:
     void groupsByFileAndCounts();
     void keepsRangeForEditor();
+    // Счёт ошибок по файлу — по каноническому пути (проект через ссылку).
+    void errorCountFollowsSymlink();
     void codeActionContextIsLspShaped();
     void panelAsksForFixesByRow();
     // Дерево панели: папка → файл → строка, счётчики по ветке и фильтр.
@@ -16591,6 +16769,45 @@ private slots:
     void panelFollowsCurrentProblem();
     void panelGroupsFilterAndCopy();
 };
+
+// «Новых ошибок N» в ответе правки считается по одному файлу. Путь записи и
+// путь из URI сервера приходят из разных мест: у проекта, открытого через
+// ссылку (на macOS /tmp — это /private/tmp), они расходятся, и сверка строкой
+// отвечала «ошибок нет», хотя они есть.
+void TestDiagnostics::errorCountFollowsSymlink()
+{
+    QTemporaryDir real;
+    QTemporaryDir holder;
+    QVERIFY(real.isValid() && holder.isValid());
+    const QString file = real.filePath(QStringLiteral("a.cpp"));
+    {
+        QFile out(file);
+        QVERIFY(out.open(QIODevice::WriteOnly));
+        out.write("int x;\n");
+    }
+    const QString link = holder.filePath(QStringLiteral("link"));
+    if (!QFile::link(real.path(), link))
+        QSKIP("символические ссылки не поддерживаются");
+
+    DiagnosticsModel model;
+    model.setFileDiagnostics(QDir(link).filePath(QStringLiteral("a.cpp")),
+                             {QVariantMap{{QStringLiteral("line"), 0},
+                                          {QStringLiteral("character"), 0},
+                                          {QStringLiteral("severity"), 1},
+                                          {QStringLiteral("message"), QStringLiteral("ошибка")}}});
+
+    // Оба написания пути — один файл: цифра одна и та же.
+    QCOMPARE(model.errorCountFor(QDir(link).filePath(QStringLiteral("a.cpp"))), 1);
+    QCOMPARE(model.errorCountFor(file), 1);
+    // Чужой файл и предупреждение ошибкой не считаются.
+    QCOMPARE(model.errorCountFor(real.filePath(QStringLiteral("b.cpp"))), 0);
+    model.setFileDiagnostics(real.filePath(QStringLiteral("c.cpp")),
+                             {QVariantMap{{QStringLiteral("line"), 0},
+                                          {QStringLiteral("character"), 0},
+                                          {QStringLiteral("severity"), 2},
+                                          {QStringLiteral("message"), QStringLiteral("шум")}}});
+    QCOMPARE(model.errorCountFor(real.filePath(QStringLiteral("c.cpp"))), 0);
+}
 
 void TestDiagnostics::groupsByFileAndCounts()
 {
@@ -21796,6 +22013,8 @@ private slots:
     void insertAndDeleteOnly();
     void deletionHeaderNamesDiskLines();
     void rowsAreCappedButCountsAreWhole();
+    // Глубина рекурсии patience не растёт с размером файла.
+    void deepRecursionIsCapped();
     void modelStatesSpeakForThemselves();
     void crlfAndBomReadLikeBuffer();
     void revertBringsBackDiskText();
@@ -21925,6 +22144,38 @@ void TestDiskDiff::rowsAreCappedButCountsAreWhole()
     QCOMPARE(int(result.rows.size()), LineDiff::kMaxRows + 1);
     QCOMPARE(result.rows.last().kind, LineDiff::Kind::Note);
     QVERIFY(result.rows.last().text.contains(QStringLiteral("ещё")));
+}
+
+// Глубина рекурсии patience не должна зависеть от размера файла: при одном
+// якоре она уходит в остаток почти того же размера, и на перемешанном файле
+// кадров набирается ~N/2 — 100 тыс. строк давали переполнение стека, а не
+// медленный дифф. Сверху — потолок, глубже участок считается изменённым
+// целиком: дифф грубее, но живой.
+void TestDiskDiff::deepRecursionIsCapped()
+{
+    const int count = 30000;
+    QStringList disk;
+    disk.reserve(count);
+    for (int i = 0; i < count; ++i)
+        disk.append(QStringLiteral("line %1").arg(i));
+    // Ровно обратный порядок: пары совпавших строк идут «навстречу», самая
+    // длинная возрастающая подпоследовательность из них — одна строка, и она
+    // отрезает от участка ещё одну. Без потолка это N кадров рекурсии и N
+    // проходов по участку — то есть падение по стеку и минуты счёта.
+    QStringList buffer;
+    buffer.reserve(count);
+    for (int i = count - 1; i >= 0; --i)
+        buffer.append(disk.at(i));
+
+    const LineDiff::Result result =
+        LineDiff::compare(disk.join(QLatin1Char('\n')), buffer.join(QLatin1Char('\n')));
+
+    // Глубже потолка участок считается изменённым целиком: совпавших строк
+    // немного, но числа честные — по всему файлу, а не по видимой части.
+    QCOMPARE(result.added, result.removed);
+    QVERIFY(result.added >= count - 500);
+    QVERIFY(!result.identical);
+    QVERIFY(!result.rows.isEmpty());
 }
 
 void TestDiskDiff::modelStatesSpeakForThemselves()

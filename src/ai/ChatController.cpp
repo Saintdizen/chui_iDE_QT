@@ -113,8 +113,12 @@ QString plainHttpNote(const AiSettings &settings)
     if (settings.apiKey.isEmpty())
         return QString();
     const QUrl url(settings.baseUrl);
-    if (!url.scheme().isEmpty() &&
-        url.scheme().compare(QLatin1String("https"), Qt::CaseInsensitive) != 0)
+    // Молчим про всё, кроме открытого http: https канал шифрует, а адрес без
+    // схемы разбирается как путь (хост пуст — его отсеет проверка ниже).
+    // Прежняя проверка была перевёрнута: «http://» выходил отсюда молча, а
+    // «https://» доходил до предупреждения — заметка ругалась на безопасный
+    // путь и молчала про опасный.
+    if (url.scheme().compare(QLatin1String("http"), Qt::CaseInsensitive) != 0)
         return QString();
     if (url.host().isEmpty() || WebTools::isLocalHost(url.host()))
         return QString();
@@ -314,21 +318,6 @@ constexpr int kReadStampsMax = 128;
 QString clipForModel(const QString &text)
 {
     return FileTools::clipToBytes(text, kToolClipLimit);
-}
-// Ошибки (severity = 1) панели «Проблемы» по одному файлу: по этой цифре
-// считается «новых ошибок N» в ответе инструмента правки. Путь в срезе
-// DiagnosticsModel::rowInfo абсолютный — как и записанный файл.
-static int countFileErrors(const QVariantList &items, const QString &absolutePath)
-{
-    int errors = 0;
-    for (const QVariant &item : items) {
-        const QVariantMap row = item.toMap();
-        if (row.value(QStringLiteral("severity")).toInt() != 1)
-            continue;
-        if (row.value(QStringLiteral("path")).toString() == absolutePath)
-            ++errors;
-    }
-    return errors;
 }
 // Карточка ask_user: какой длины может быть ответ. Варианты и их потолки —
 // в PromptOptions (проверяются тестами), здесь только ответ пользователя.
@@ -1337,8 +1326,7 @@ void ChatController::setProfile(const QString &name)
     // а не отчёту о связи. В настройках «Проверить» сходит отдельно и скажет
     // словами.
     refreshModelCaps();
-    setSettingsNote(QStringLiteral("профиль «%1»: %2")
-                        .arg(profile->name, profile->summary()));
+    setSettingsNote(QStringLiteral("профиль «%1»: %2").arg(profile->name, profile->summary()));
 }
 
 // «Сохранить профиль»: текущие ключ, база и модель под именем. Перезапись по
@@ -1402,8 +1390,8 @@ void ChatController::syncProfileName()
     const AiSettings::Profile *active = m_settings.profileByName(m_settings.profile);
     if (!active)
         return;
-    if (active->baseUrl == AiSettings::normalizeBaseUrl(m_settings.baseUrl)
-        && active->apiKey == m_settings.apiKey && active->model == m_settings.model)
+    if (active->baseUrl == AiSettings::normalizeBaseUrl(m_settings.baseUrl) &&
+        active->apiKey == m_settings.apiKey && active->model == m_settings.model)
         return;
     m_settings.profile.clear();
 }
@@ -1758,13 +1746,11 @@ void ChatController::sendRequest(const QVariantMap &payload)
     m_contextBlock = contextBlock(payload);
     // Вложения — в том виде, в каком они живут в строке вопроса: отсюда же
     // берутся картинки запроса и оценка их цены.
-    m_contextAttachments =
-        storedAttachments(payload.value(QStringLiteral("attachments")).toList());
+    m_contextAttachments = storedAttachments(payload.value(QStringLiteral("attachments")).toList());
     m_contextImages = contextImageParts(m_contextAttachments);
     // Оценка «сколько стоит картинка»: пока сервер не ответил usage, индикатор
     // хода показывает её. Тот же отбор, что и у contextImageParts.
-    m_attachmentTokens =
-        m_settings.vision ? ChatImages::estimateTokens(m_contextAttachments) : 0;
+    m_attachmentTokens = m_settings.vision ? ChatImages::estimateTokens(m_contextAttachments) : 0;
     emit turnUsageChanged();
     beginTurn(prompt, rewind < 0);
 }
@@ -1926,8 +1912,7 @@ QString ChatController::rewindToQuestion(int row)
     // собираются заново для любого вопроса, а не только для последнего.
     m_contextAttachments = question.attachments;
     m_contextImages = contextImageParts(m_contextAttachments);
-    m_attachmentTokens =
-        m_settings.vision ? ChatImages::estimateTokens(m_contextAttachments) : 0;
+    m_attachmentTokens = m_settings.vision ? ChatImages::estimateTokens(m_contextAttachments) : 0;
 
     if (m_messages.size() > row + 1) {
         beginRemoveRows(QModelIndex(), row + 1, m_messages.size() - 1);
@@ -2014,8 +1999,7 @@ QString ChatController::resumeHint() const
 {
     int steps = 0;
     for (const QJsonValue &step : m_resumeSteps) {
-        if (step.toObject().value(QStringLiteral("role")).toString()
-            == QLatin1String("assistant"))
+        if (step.toObject().value(QStringLiteral("role")).toString() == QLatin1String("assistant"))
             ++steps;
     }
     return QStringLiteral("ход не доведён: шагов сделано %1").arg(steps);
@@ -2029,8 +2013,8 @@ bool ChatController::resumeTurn()
     if (!resumeAvailable() || m_busy)
         return false;
     const int row = m_resumeRow;
-    const bool rowOk = row >= 0 && row < m_messages.size()
-                       && m_messages.at(row).kind == QLatin1String("user");
+    const bool rowOk =
+        row >= 0 && row < m_messages.size() && m_messages.at(row).kind == QLatin1String("user");
     const QJsonArray steps = m_resumeSteps;
     // Строки нет (лента уже другая) — продолжать и обещать нечего.
     dropResume();
@@ -2052,8 +2036,7 @@ bool ChatController::resumeTurn()
     m_commandHint = question.command;
     m_contextAttachments = question.attachments;
     m_contextImages = contextImageParts(m_contextAttachments);
-    m_attachmentTokens =
-        m_settings.vision ? ChatImages::estimateTokens(m_contextAttachments) : 0;
+    m_attachmentTokens = m_settings.vision ? ChatImages::estimateTokens(m_contextAttachments) : 0;
     // Сделанные вызовы — из файла: повторять их незачем, иначе модель снова
     // читала бы те же файлы.
     m_stepMessages = steps;
@@ -2062,8 +2045,7 @@ bool ChatController::resumeTurn()
     // Номер шага — по сохранённым вызовам: он виден в статусе и в карточках.
     m_step = 0;
     for (const QJsonValue &step : steps) {
-        if (step.toObject().value(QStringLiteral("role")).toString()
-            == QLatin1String("assistant"))
+        if (step.toObject().value(QStringLiteral("role")).toString() == QLatin1String("assistant"))
             ++m_step;
     }
     m_tryIndex = 1;
@@ -2639,8 +2621,7 @@ QVariantList ChatController::searchMessages(const QString &needle) const
     for (int row = 0; row < m_messages.size(); ++row) {
         const Message &message = m_messages.at(row);
         LineHit hit;
-        if (!findLineHit(message.text, query, &hit)
-            && !findLineHit(message.thinking, query, &hit))
+        if (!findLineHit(message.text, query, &hit) && !findLineHit(message.thinking, query, &hit))
             continue;
         hits.append(QVariantMap{
             {QStringLiteral("row"), row},
@@ -2841,8 +2822,8 @@ bool ChatController::loadThreadJson(const QJsonObject &root)
         message.turnTokens = entry.value(QStringLiteral("turnTokens")).toInt();
         message.contextBlock = entry.value(QStringLiteral("context")).toString();
         message.command = entry.value(QStringLiteral("command")).toString();
-        message.attachments = storedAttachments(
-            entry.value(QStringLiteral("attachments")).toArray().toVariantList());
+        message.attachments =
+            storedAttachments(entry.value(QStringLiteral("attachments")).toArray().toVariantList());
         // Развёрнутость — по плотности ленты, как у нового сообщения: свёрнутое
         // в файле не хранится, это состояние показа.
         message.toolExpanded = m_settings.density == QLatin1String("detailed");
@@ -2866,9 +2847,9 @@ bool ChatController::loadThreadJson(const QJsonObject &root)
     const QJsonObject turn = meta.value(QStringLiteral("turn")).toObject();
     m_resumeSteps = turn.value(QStringLiteral("steps")).toArray();
     m_resumeRow = turn.value(QStringLiteral("row")).toInt(-1);
-    const bool resumable =
-        !m_resumeSteps.isEmpty() && m_resumeRow >= 0 && m_resumeRow < m_messages.size()
-        && m_messages.at(m_resumeRow).kind == QLatin1String("user");
+    const bool resumable = !m_resumeSteps.isEmpty() && m_resumeRow >= 0 &&
+                           m_resumeRow < m_messages.size() &&
+                           m_messages.at(m_resumeRow).kind == QLatin1String("user");
     if (!resumable)
         dropResume();
     else
@@ -3125,12 +3106,11 @@ void ChatController::finishPrompt(const QString &toolContent, const QString &car
 // и ничего в мире она не меняет.
 bool ChatController::approvalRequired(const QString &tool)
 {
-    static const QSet<QString> gated{
-        QStringLiteral("edit_file"),     QStringLiteral("write_file"),
-        QStringLiteral("delete_file"),   QStringLiteral("move_file"),
-        QStringLiteral("rename_symbol"), QStringLiteral("code_action"),
-        QStringLiteral("run_command"),   QStringLiteral("web_fetch"),
-        QStringLiteral("web_answer")};
+    static const QSet<QString> gated{QStringLiteral("edit_file"),     QStringLiteral("write_file"),
+                                     QStringLiteral("delete_file"),   QStringLiteral("move_file"),
+                                     QStringLiteral("rename_symbol"), QStringLiteral("code_action"),
+                                     QStringLiteral("run_command"),   QStringLiteral("web_fetch"),
+                                     QStringLiteral("web_answer")};
     return gated.contains(tool);
 }
 
@@ -3142,9 +3122,9 @@ bool ChatController::approvalAllowed(const QString &answer)
     const QString value = answer.trimmed().toLower();
     if (value.isEmpty())
         return false;
-    return value == kApprovalAllow.toLower() || value.startsWith(QStringLiteral("разреш"))
-           || value == QStringLiteral("да") || value == QStringLiteral("ok")
-           || value == QStringLiteral("ок");
+    return value == kApprovalAllow.toLower() || value.startsWith(QStringLiteral("разреш")) ||
+           value == QStringLiteral("да") || value == QStringLiteral("ok") ||
+           value == QStringLiteral("ок");
 }
 
 // Что именно разрешают, одной строкой. Без цели карточка «Разрешить вызов?»
@@ -3160,8 +3140,8 @@ QString ChatController::approvalText(const QString &name, const QJsonObject &arg
     } else if (name == QLatin1String("web_answer")) {
         target = arguments.value(QStringLiteral("query")).toString();
     } else if (name == QLatin1String("move_file")) {
-        target = arguments.value(QStringLiteral("path")).toString() + QStringLiteral(" → ")
-                 + arguments.value(QStringLiteral("destination")).toString();
+        target = arguments.value(QStringLiteral("path")).toString() + QStringLiteral(" → ") +
+                 arguments.value(QStringLiteral("destination")).toString();
     } else if (name == QLatin1String("rename_symbol")) {
         target = arguments.value(QStringLiteral("path")).toString();
         const QString fresh = arguments.value(QStringLiteral("new_name")).toString();
@@ -3187,8 +3167,9 @@ void ChatController::startApproval(const QJsonObject &call, const QString &name,
     // Пустая заглушка «думает…» перед карточкой не нужна: она висела бы над ней
     // до самого ответа человека.
     removeEmptyAnswerRow();
-    m_promptRow = appendPrompt(QStringLiteral("Разрешить вызов? %1").arg(approvalText(name, arguments)),
-                               {kApprovalAllow, kApprovalDeny});
+    m_promptRow =
+        appendPrompt(QStringLiteral("Разрешить вызов? %1").arg(approvalText(name, arguments)),
+                     {kApprovalAllow, kApprovalDeny});
     m_messages[m_promptRow].promptApproval = true;
     m_approvalCall = call;
     m_approvalName = name;
@@ -4224,12 +4205,10 @@ QVariantList ChatController::toolTargetsFor(const QString &text) const
     if (text.isEmpty() || m_projectRoot.isEmpty())
         return targets;
     // Шапка read_file: «src/main.cpp (строки 5-20 из 100, sha1=…)».
-    static const QRegularExpression head(
-        QStringLiteral(R"(^\s*(\S[^\n(]*?)\s+\(строки\s+(\d+)-)"));
+    static const QRegularExpression head(QStringLiteral(R"(^\s*(\S[^\n(]*?)\s+\(строки\s+(\d+)-)"));
     // Строка вывода: «путь/файл.cpp:12: текст» или «файл.cpp:12:5» — колонка
     // в переходе не участвует, её только надо не съесть как строку.
-    static const QRegularExpression hit(
-        QStringLiteral(R"(([\w./+-]+\.[A-Za-z0-9_+-]+):(\d+))"));
+    static const QRegularExpression hit(QStringLiteral(R"(([\w./+-]+\.[A-Za-z0-9_+-]+):(\d+))"));
     const QDir root(m_projectRoot);
     QSet<QString> seen;
     const QStringList lines = text.split(QLatin1Char('\n'));
@@ -4257,11 +4236,11 @@ QVariantList ChatController::toolTargetsFor(const QString &text) const
         if (seen.contains(key))
             continue;
         seen.insert(key);
-        targets.append(QVariantMap{{QStringLiteral("path"), absolute},
-                                   {QStringLiteral("line"), lineNumber},
-                                   {QStringLiteral("label"),
-                                    root.relativeFilePath(absolute) + QLatin1Char(':')
-                                        + QString::number(lineNumber)}});
+        targets.append(QVariantMap{
+            {QStringLiteral("path"), absolute},
+            {QStringLiteral("line"), lineNumber},
+            {QStringLiteral("label"),
+             root.relativeFilePath(absolute) + QLatin1Char(':') + QString::number(lineNumber)}});
         // Три цели — уже выбор; больше в шапку карточки не влезает.
         if (targets.size() >= 3)
             break;
@@ -4685,8 +4664,7 @@ void ChatController::completeDiagnostics()
     const QVariantList all = m_diagnostics->allDiagnostics();
     const int elapsedMs = int(m_toolClock.elapsed());
     qInfo("[INFO] TOOL diagnostics ok=1 %dms items=%d file=%s", elapsedMs, int(all.size()),
-          m_diagFilter.isEmpty() ? "project"
-                                 : qUtf8Printable(QFileInfo(m_diagFilter).fileName()));
+          m_diagFilter.isEmpty() ? "project" : qUtf8Printable(QFileInfo(m_diagFilter).fileName()));
     completeCallAsync(call, FileTools::formatDiagnostics(m_projectRoot, m_diagFilter, all),
                       elapsedMs, true);
 }
@@ -5092,9 +5070,8 @@ void ChatController::finishFormat(const QString &path, const QVariantList &edits
             if (!startPostEditCheck(call, text, doneMs, ok, undo, path))
                 completeCallAsync(call, text, doneMs, ok, undo);
         });
-    watcher->setFuture(QtConcurrent::run(m_agentPool, [context, files]() {
-        return FileTools::applyServerEdits(context, files);
-    }));
+    watcher->setFuture(QtConcurrent::run(
+        m_agentPool, [context, files]() { return FileTools::applyServerEdits(context, files); }));
 }
 
 // Сервер не ответил за kFormatTimeoutMs: вызов завершается без выравнивания,
@@ -5176,8 +5153,8 @@ void ChatController::completePostEditCheck()
     m_checkBefore = 0;
 
     const QString relative = QDir(m_projectRoot).relativeFilePath(absolute);
-    const int after =
-        m_diagnostics ? countFileErrors(m_diagnostics->allDiagnostics(), absolute) : 0;
+    // Счёт — в модели: у неё записи под рукой и сверка каноническая.
+    const int after = m_diagnostics ? m_diagnostics->errorCountFor(absolute) : 0;
     const int added = after > before ? after - before : 0;
     if (after == 0) {
         text += QStringLiteral("\nпроверка: ошибок в %1 нет").arg(relative);
@@ -5293,7 +5270,7 @@ void ChatController::finishPrepareRename(const QString &path, int line, int char
             message = QStringLiteral("в этой позиции переименовать нельзя");
         const QString relative = QDir(m_projectRoot).relativeFilePath(path);
         completeCallAsync(call, QStringLiteral("%1: %2").arg(relative, message),
-                         int(m_toolClock.elapsed()), false);
+                          int(m_toolClock.elapsed()), false);
         return;
     }
 
@@ -5321,7 +5298,7 @@ void ChatController::finishRename(const QString &path, int line, int character,
             message = QStringLiteral("сервер не вернул правок");
         const QString relative = QDir(m_projectRoot).relativeFilePath(path);
         completeCallAsync(call, QStringLiteral("%1: %2").arg(relative, message),
-                         int(m_toolClock.elapsed()), false);
+                          int(m_toolClock.elapsed()), false);
         return;
     }
 
@@ -5576,7 +5553,7 @@ void ChatController::startFileTool(const QJsonObject &call, const QString &name,
         const QString target = FileTools::resolveInProject(
             m_projectRoot, arguments.value(QStringLiteral("path")).toString().trimmed(), &inside);
         if (inside)
-            m_editBaseline = countFileErrors(m_diagnostics->allDiagnostics(), target);
+            m_editBaseline = m_diagnostics->errorCountFor(target);
     }
 
     auto *watcher = new QFutureWatcher<FileToolOutcome>(this);

@@ -1,5 +1,7 @@
 #include "lsp/DiagnosticsModel.h"
 
+#include "project/ProjectPath.h"
+
 #include <QDir>
 
 #include <algorithm>
@@ -81,11 +83,16 @@ void DiagnosticsModel::setFileDiagnostics(const QString &path, const QVariantLis
                                    [&path](const Entry &entry) { return entry.path == path; }),
                     m_entries.end());
 
+    // Канон файла считается один раз на весь список: по нему errorCountFor
+    // сверяет диагностику с путём записи (проект может быть открыт через
+    // ссылку, и тогда пути расходятся, оставаясь одним файлом).
+    const QString canonicalPath = ProjectPath::canonical(path);
     m_entries.reserve(m_entries.size() + items.size());
     for (const QVariant &value : items) {
         const QVariantMap item = value.toMap();
         Entry entry;
         entry.path = path;
+        entry.canonical = canonicalPath;
         entry.line = item.value(QStringLiteral("line")).toInt();
         entry.column = item.value(QStringLiteral("character")).toInt();
         entry.endLine = item.value(QStringLiteral("endLine"), entry.line).toInt();
@@ -207,6 +214,25 @@ QVariantList DiagnosticsModel::allDiagnostics() const
     for (int row = 0; row < m_entries.size(); ++row)
         items.append(rowInfo(row));
     return items;
+}
+
+int DiagnosticsModel::errorCountFor(const QString &path) const
+{
+    if (path.isEmpty())
+        return 0;
+    // Канон спрашивается один раз на вызов, а у записи он уже посчитан при
+    // загрузке (Entry::canonical): stat на каждую диагностику на каждую правку —
+    // это тысячи системных вызовов там, где нужна одна цифра.
+    const QString cleanPath = QDir::cleanPath(path);
+    const QString canonicalPath = ProjectPath::canonical(path);
+    int errors = 0;
+    for (const Entry &entry : std::as_const(m_entries)) {
+        if (entry.severity != 1)
+            continue;
+        if (entry.path == path || entry.path == cleanPath || entry.canonical == canonicalPath)
+            ++errors;
+    }
+    return errors;
 }
 
 void DiagnosticsModel::rebuild()

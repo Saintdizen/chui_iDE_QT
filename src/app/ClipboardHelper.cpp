@@ -1,6 +1,7 @@
 #include "app/ClipboardHelper.h"
 
 #include "app/PathText.h"
+#include "app/PrivateFiles.h"
 
 #include <QBuffer>
 #include <QClipboard>
@@ -105,21 +106,6 @@ int visionTokens(int width, int height)
 QString sha1Hex(const QByteArray &bytes)
 {
     return QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha1).toHex());
-}
-
-// Права на каталог и файл сессии. В буфере лежат скриншоты, а общий TMPDIR
-// (/tmp с umask 022) делает их читаемыми любому локальному пользователю:
-// каталог — 0700, файл — 0600. На системах, где так не задаётся (Windows),
-// вызов ничего не портит: там QFile::setPermissions трогает только «только
-// чтение», а каталог сессии и так лежит в профиле пользователя.
-void keepPrivate(const QString &path, bool directory)
-{
-    if (path.isEmpty())
-        return;
-    const QFileDevice::Permissions owner =
-        directory ? QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner
-                  : QFileDevice::ReadOwner | QFileDevice::WriteOwner;
-    QFile::setPermissions(path, owner);
 }
 
 // Жив ли процесс: каталоги сессий убираем по pid из имени. Для чужой ОС
@@ -375,8 +361,8 @@ QVariantMap ClipboardHelper::storeImage(const QImage &image, const QString &name
     }
     // Скриншот — это содержимое экрана: закрываем его до записи, а не после
     // (файл, созданный с правами по umask, успели бы прочитать).
-    keepPrivate(QFileInfo(dir).absolutePath(), true);
-    keepPrivate(dir, true);
+    PrivateFiles::keepOwnerOnly(QFileInfo(dir).absolutePath(), true);
+    PrivateFiles::keepOwnerOnly(dir, true);
 
     const QString fileName = QStringLiteral("paste-%1.png").arg(hash.left(12));
     const QString path = QDir(dir).filePath(fileName);
@@ -388,7 +374,7 @@ QVariantMap ClipboardHelper::storeImage(const QImage &image, const QString &name
             return QVariantMap();
         }
         file.close();
-        keepPrivate(path, false);
+        PrivateFiles::keepOwnerOnly(path, false);
     }
     if (!m_tempFiles.contains(path))
         m_tempFiles.append(path);

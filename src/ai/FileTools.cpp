@@ -887,7 +887,10 @@ QString resolveInProject(const QString &root, const QString &path, bool *ok)
         relative = QDir(cleanRoot).relativeFilePath(relative);
     const QString absolute =
         ProjectPath::canonical(QDir::cleanPath(QDir(cleanRoot).absoluteFilePath(relative)));
-    const bool inside = absolute == cleanRoot || absolute.startsWith(cleanRoot + QLatin1Char('/'));
+    // Границу считает ProjectPath, а не эта функция: правило одно на всех, и
+    // своя копия склейки префикса уже разошлась с ним — у корня «/» префикс
+    // получался «//», и все файловые инструменты отвечали «путь вне проекта».
+    const bool inside = ProjectPath::insideCanonical(cleanRoot, absolute);
     if (ok)
         *ok = inside;
     return inside ? absolute : QString();

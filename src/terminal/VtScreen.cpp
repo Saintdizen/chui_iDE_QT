@@ -749,9 +749,15 @@ void VtScreen::dispatchCsi(quint8 finalByte)
         restoreCursor();
         return;
     case U'b': // REP: повторить последний напечатанный символ
-        if (m_lastPrinted)
-            for (int i = 0; i < n; ++i)
+        // Потолок — экран, а не параметр: \e[999999b разбирается как 999999, и
+        // один cat бинарника печатал бы миллион символов с выталкиванием в
+        // scrollback на одну escape-последовательность. Так же клампятся
+        // scrollUp и insertChars — по m_rows и m_columns.
+        if (m_lastPrinted) {
+            const int repeat = qMin(n, m_rows * m_columns);
+            for (int i = 0; i < repeat; ++i)
                 printCodepoint(m_lastPrinted);
+        }
         return;
     case U'I': // CHT
         tabForward(n);

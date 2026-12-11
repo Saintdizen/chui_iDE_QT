@@ -1,5 +1,6 @@
 #include "ai/FileHistory.h"
 
+#include "app/PrivateFiles.h"
 #include "project/ProjectPath.h"
 
 #include <QCryptographicHash>
@@ -239,8 +240,7 @@ QString store(const QString &root, const QString &filePath, const QByteArray &be
     }
     if (before.size() > kSnapLimit) {
         if (error)
-            *error = QStringLiteral("файл больше %1 КБ: снимок не делается")
-                         .arg(kSnapLimit / 1024);
+            *error = QStringLiteral("файл больше %1 КБ: снимок не делается").arg(kSnapLimit / 1024);
         return {};
     }
 
@@ -276,12 +276,17 @@ QString store(const QString &root, const QString &filePath, const QByteArray &be
                       .left(16);
 
     const QString path = snapPath(cleanRoot, snapshot.path, snapshot.id);
-    if (!QDir().mkpath(QFileInfo(path).absolutePath())) {
+    const QString snapDir = QFileInfo(path).absolutePath();
+    if (!QDir().mkpath(snapDir)) {
         if (error)
-            *error = QStringLiteral("не создался каталог снимков %1")
-                         .arg(QFileInfo(path).absolutePath());
+            *error = QStringLiteral("не создался каталог снимков %1").arg(snapDir);
         return {};
     }
+    // В снимке лежит полный текст файла проекта (до правки): каталог и файл —
+    // только владельцу. Каталог проекта уровнем выше — тоже: по его именам
+    // виден список файлов проекта.
+    PrivateFiles::keepOwnerOnly(snapDir, true);
+    PrivateFiles::keepOwnerOnly(QFileInfo(snapDir).absolutePath(), true);
     const QByteArray raw = encode(snapshot);
     QSaveFile out(path);
     if (!out.open(QIODevice::WriteOnly)) {
@@ -294,6 +299,7 @@ QString store(const QString &root, const QString &filePath, const QByteArray &be
             *error = QStringLiteral("снимок не записался: %1").arg(out.errorString());
         return {};
     }
+    PrivateFiles::keepOwnerOnly(path, false);
     // Стек не растёт бесконечно: старые слои уходят, когда их больше потолка.
     prune(cleanRoot, snapshot.path);
     return snapshot.id;

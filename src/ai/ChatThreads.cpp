@@ -1,5 +1,7 @@
 #include "ai/ChatThreads.h"
 
+#include "app/PrivateFiles.h"
+
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
@@ -18,8 +20,8 @@ bool validId(const QString &id)
     if (id.isEmpty() || id.size() > 96)
         return false;
     for (const QChar character : id) {
-        if (!character.isLetterOrNumber() && character != QLatin1Char('-')
-            && character != QLatin1Char('_')) {
+        if (!character.isLetterOrNumber() && character != QLatin1Char('-') &&
+            character != QLatin1Char('_')) {
             return false;
         }
     }
@@ -35,8 +37,8 @@ QString dirPath()
     const QString override = qEnvironmentVariable("CHUI_HISTORY_DIR");
     if (!override.isEmpty())
         return override + QStringLiteral("/threads");
-    return QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)
-           + QStringLiteral("/chat");
+    return QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) +
+           QStringLiteral("/chat");
 }
 
 QString path(const QString &id)
@@ -87,8 +89,7 @@ QJsonObject read(const QString &id, QString *error)
     const QJsonDocument document = QJsonDocument::fromJson(raw, &parseError);
     if (document.isNull() || !document.isObject()) {
         if (error) {
-            *error = QStringLiteral("разговор %1 испорчен: %2")
-                         .arg(id, parseError.errorString());
+            *error = QStringLiteral("разговор %1 испорчен: %2").arg(id, parseError.errorString());
         }
         return {};
     }
@@ -108,6 +109,9 @@ bool write(const QString &id, const QJsonObject &root, QString *error)
             *error = QStringLiteral("каталог разговоров не создался: %1").arg(dirPath());
         return false;
     }
+    // В файле разговора лежит вся переписка: вопросы, ответы и вывод команд.
+    // umask 022 дал бы каталогу 0755, а файлу — 0644: только владелец.
+    PrivateFiles::keepOwnerOnly(dirPath(), true);
 
     QSaveFile out(file);
     if (!out.open(QIODevice::WriteOnly)) {
@@ -121,6 +125,9 @@ bool write(const QString &id, const QJsonObject &root, QString *error)
             *error = QStringLiteral("%1 не записался: %2").arg(file, out.errorString());
         return false;
     }
+    // QSaveFile создаёт файл заново, поэтому права ставятся после commit: до
+    // него на диске лежал прежний файл (или ничего).
+    PrivateFiles::keepOwnerOnly(file, false);
     return true;
 }
 

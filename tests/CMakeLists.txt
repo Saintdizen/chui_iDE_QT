@@ -4,6 +4,9 @@
 add_executable(chui_tests
     chui_tests.cpp
     ${CMAKE_SOURCE_DIR}/src/app/ClipboardHelper.cpp
+    # Права «только владелец»: те же 0600/0700, что у буфера, проверяются и у
+    # истории разговоров и снимков правок.
+    ${CMAKE_SOURCE_DIR}/src/app/PrivateFiles.cpp
     # Текст пути для копирования (путь / относительный / имя) — чистые строки.
     ${CMAKE_SOURCE_DIR}/src/app/PathText.cpp
     # Ссылки «файл:строка» в выводе: разбор строк gcc/ruff/pytest/traceback,

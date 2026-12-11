@@ -224,6 +224,11 @@ qt_add_executable(chui_ide
     src/app/ApplicationController.cpp
     src/app/ClipboardHelper.h
     src/app/ClipboardHelper.cpp
+    # Права «только владелец» (каталог 0700, файл 0600) на переписку, снимки
+    # правок и скриншоты буфера: одно правило на те места, где пишется чужой
+    # текст, — разные копии его уже разошлись (у ai.ini права были, у истории нет).
+    src/app/PrivateFiles.h
+    src/app/PrivateFiles.cpp
     src/app/SystemIcons.h
     src/app/SystemIcons.cpp
     # Список команд приложения — данные для гамбургер-меню и палитры
