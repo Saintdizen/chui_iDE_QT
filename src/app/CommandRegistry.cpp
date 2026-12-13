@@ -115,6 +115,15 @@ CommandRegistry::CommandRegistry(QObject *parent)
         QStringLiteral("Ctrl+Shift+F7"));
     add(QStringLiteral("format"), tr("Форматировать файл или выделение"), edit,
         QStringLiteral("Shift+Alt+F"));
+    // Сворачивание по отступу — рядом с форматированием: тоже про вид текста, а
+    // не про переход. Сочетания как в VS Code: Ctrl+Shift+[ у области у каретки;
+    // «всё разом» — Ctrl+Alt+[ и ] (у VS Code это Ctrl+K Ctrl+0/J, а двойных
+    // нажатий наш Shortcut не умеет).
+    add(QStringLiteral("fold"), tr("Свернуть или развернуть область"), edit,
+        QStringLiteral("Ctrl+Shift+["));
+    add(QStringLiteral("foldAll"), tr("Свернуть все области"), edit, QStringLiteral("Ctrl+Alt+["));
+    add(QStringLiteral("unfoldAll"), tr("Развернуть все области"), edit,
+        QStringLiteral("Ctrl+Alt+]"));
     // Копирование пути и имени активной вкладки — рядом с «перейти»: всё это
     // про место файла и его имя, а не про текст внутри. Заголовки те же, что в
     // меню дерева и в меню вкладки: одна вещь — одно имя. Без сочетаний:

@@ -4,10 +4,13 @@
 
 #include <QFontMetricsF>
 #include <QQuickTextDocument>
+#include <QSignalBlocker>
 #include <QTextBlock>
+#include <QTextBlockFormat>
 #include <QTextCursor>
 #include <QTextDocument>
 #include <QTextDocumentFragment>
+#include <QTextLayout>
 
 #include <algorithm>
 
@@ -1074,6 +1077,312 @@ int CodeEditorItem::occurrenceCount() const
     return int(m_occurrenceRanges.size());
 }
 
+// ── Сворачивание по отступу ───────────────────────────────────────────────
+// Спрятанная строка: наша метка — нулевая высота при фиксированном типе.
+// Больше никто так формат блока не ставит, поэтому отдельного списка диапазонов
+// не нужно: состояние живёт в самом документе (см. CodeEditorItem.h).
+static bool blockFolded(const QTextBlock &block)
+{
+    if (!block.isValid())
+        return false;
+    const QTextBlockFormat format = block.blockFormat();
+    return format.lineHeightType() == QTextBlockFormat::FixedHeight && format.lineHeight() <= 0.0;
+}
+
+// Колонки отступа в начале строки. Таб доводит до следующего шага — так же,
+// как его считают TextEdit и indentPixels.
+static int indentColumns(const QString &text, int indentWidth)
+{
+    int columns = 0;
+    for (const QChar c : text) {
+        if (c == QLatin1Char(' '))
+            ++columns;
+        else if (c == QLatin1Char('\t'))
+            columns += indentWidth - columns % indentWidth;
+        else
+            break;
+    }
+    return columns;
+}
+
+// Последняя строка области сворачивания для строки line (с нуля) — всё, что
+// глубже её отступа. Пустые строки внутри области в неё входят, а хвостовые —
+// нет: иначе свёрнутый блок тянулся бы до следующего кода. -1 — сворачивать
+// нечего: строка пустая, следующая не глубже или файл кончился.
+static int foldRangeEnd(QTextDocument *document, int indentWidth, int line)
+{
+    const QTextBlock header = document->findBlockByNumber(line);
+    if (!header.isValid() || header.text().trimmed().isEmpty())
+        return -1;
+    const int base = indentColumns(header.text(), indentWidth);
+    int last = -1;
+    for (QTextBlock next = header.next(); next.isValid(); next = next.next()) {
+        // Спрятанное под нами — уже чужая свёрнутая область: второй диапазон
+        // поверх неё ставил бы две метки на одну строку.
+        if (blockFolded(next))
+            break;
+        if (next.text().trimmed().isEmpty())
+            continue;
+        if (indentColumns(next.text(), indentWidth) <= base)
+            break;
+        last = next.blockNumber();
+    }
+    return last;
+}
+
+// Гасим символы спрятанной строки. Нулевая высота убирает строку из раскладки,
+// но глифы всё равно рисуются выше неё (проверено попиксельно на offscreen-
+// сборке с настоящим TextEdit), поэтому текст гасим отдельно — форматом
+// раскладки, а не символов: QSyntaxHighlighter перекрашивает символы и стёр бы
+// прозрачность, а QTextLayout::setFormats в документ не пишется и undo не
+// пачкает.
+static void concealBlock(QTextBlock block)
+{
+    QTextLayout *layout = block.layout();
+    if (!layout)
+        return;
+    if (!blockFolded(block)) {
+        if (!layout->formats().isEmpty())
+            layout->setFormats({});
+        return;
+    }
+    // Уже погашено: лишний setFormats — перекладывание блока и перерисовка.
+    if (layout->formats().size() == 1)
+        return;
+    QTextLayout::FormatRange range;
+    range.start = 0;
+    // Без завершающего разделителя блока: он не символ строки.
+    range.length = qMax(0, block.length() - 1);
+    QTextCharFormat format;
+    format.setForeground(Qt::transparent);
+    range.format = format;
+    layout->setFormats({range});
+}
+
+int CodeEditorItem::foldedLineCount() const
+{
+    QTextDocument *document = m_document ? m_document->textDocument() : nullptr;
+    if (!document)
+        return 0;
+    int count = 0;
+    for (QTextBlock block = document->firstBlock(); block.isValid(); block = block.next()) {
+        if (blockFolded(block))
+            ++count;
+    }
+    return count;
+}
+
+bool CodeEditorItem::canFoldAtLine(int line) const
+{
+    QTextDocument *document = m_document ? m_document->textDocument() : nullptr;
+    if (!document || line <= 0)
+        return false;
+    const QTextBlock block = document->findBlockByNumber(line - 1);
+    if (!block.isValid())
+        return false;
+    // Каретка в спрятанном или сразу под строкой спрятанное — есть что развернуть.
+    if (blockFolded(block) || blockFolded(block.next()))
+        return true;
+    return foldRangeEnd(document, m_indentWidth, block.blockNumber()) >= 0;
+}
+
+bool CodeEditorItem::isFoldedAt(int position) const
+{
+    QTextDocument *document = m_document ? m_document->textDocument() : nullptr;
+    if (!document)
+        return false;
+    return blockFolded(document->findBlock(clampPosition(document, position)));
+}
+
+bool CodeEditorItem::setLinesFolded(int firstLine, int lastLine, bool folded)
+{
+    QTextDocument *document = m_document ? m_document->textDocument() : nullptr;
+    if (!document)
+        return false;
+    const QTextBlock first = document->findBlockByNumber(firstLine);
+    const QTextBlock last = document->findBlockByNumber(lastLine);
+    if (!first.isValid() || !last.isValid() || last.position() < first.position())
+        return false;
+
+    int changed = 0;
+    {
+        // Правка формата — не правка текста: наружу (LSP, вкладка, снимки) о
+        // ней знать нечего, поэтому сигналы CodeDocument на это время молчат.
+        // Своё QTextDocument у TextEdit — оно и перерисуется.
+        const QSignalBlocker blocker(m_document);
+        const bool wasModified = document->isModified();
+        // Одна запись undo на всю область: иначе Ctrl+Z отменял бы
+        // сворачивание построчно, а не сворачивание целиком.
+        QTextCursor group(document);
+        group.beginEditBlock();
+        for (int line = firstLine; line <= lastLine; ++line) {
+            const QTextBlock block = document->findBlockByNumber(line);
+            if (!block.isValid())
+                break;
+            if (blockFolded(block) == folded)
+                continue;
+            QTextBlockFormat format = block.blockFormat();
+            if (folded)
+                format.setLineHeight(0, QTextBlockFormat::FixedHeight);
+            else
+                format.setLineHeight(0, QTextBlockFormat::SingleHeight);
+            QTextCursor cursor(block);
+            cursor.setBlockFormat(format);
+            ++changed;
+        }
+        group.endEditBlock();
+        // Как в applyDocument: свёрнутая строка — это вид, а не набор текста,
+        // точку «не сохранено» она ставить не должна.
+        document->setModified(wasModified);
+        if (changed) {
+            const int span = first.position();
+            const int length = last.position() + last.length() - span;
+            // Сначала погасить символы, потом пометить грязным: иначе перекладка
+            // блока сотрёт прозрачность, которую мы только что поставили.
+            refreshFolds(span, length);
+            markBlocksDirty(document, span, span + length);
+        }
+    }
+    if (!changed)
+        return false;
+    // Высота текста поехала: Flickable и полоса прокрутки считают её от неё.
+    emit contentHeightChanged();
+    emit foldsChanged();
+    return true;
+}
+
+bool CodeEditorItem::unfoldRunAt(int line)
+{
+    QTextDocument *document = m_document ? m_document->textDocument() : nullptr;
+    if (!document || line < 0)
+        return false;
+    QTextBlock first = document->findBlockByNumber(line);
+    if (!first.isValid() || !blockFolded(first))
+        return false;
+    while (blockFolded(first.previous()))
+        first = first.previous();
+    QTextBlock last = document->findBlockByNumber(line);
+    while (blockFolded(last.next()))
+        last = last.next();
+    return setLinesFolded(first.blockNumber(), last.blockNumber(), false);
+}
+
+bool CodeEditorItem::toggleFoldAtLine(int line)
+{
+    QTextDocument *document = m_document ? m_document->textDocument() : nullptr;
+    if (!document || line <= 0)
+        return false;
+    const QTextBlock block = document->findBlockByNumber(line - 1);
+    if (!block.isValid())
+        return false;
+    // Строка уже спрятана (каретка оказалась внутри) или под ней спрятанное —
+    // это одна и та же область: разворачиваем её прогон целиком.
+    if (blockFolded(block))
+        return unfoldRunAt(block.blockNumber());
+    if (blockFolded(block.next()))
+        return unfoldRunAt(block.blockNumber() + 1);
+    const int end = foldRangeEnd(document, m_indentWidth, block.blockNumber());
+    if (end < 0)
+        return false;
+    return setLinesFolded(block.blockNumber() + 1, end, true);
+}
+
+bool CodeEditorItem::toggleFold(int position)
+{
+    if (!m_document)
+        return false;
+    return toggleFoldAtLine(lineAt(position));
+}
+
+int CodeEditorItem::foldAll()
+{
+    QTextDocument *document = m_document ? m_document->textDocument() : nullptr;
+    if (!document)
+        return 0;
+    // Только области верхнего уровня: строки внутри уже спрятаны, и второй
+    // проход по ним ничего не добавил бы, а вложенные области — это тот же
+    // вопрос «какой отступ считать головой», который свёрнутый блок уже решил.
+    int folded = 0;
+    const int lines = document->blockCount();
+    for (int line = 0; line < lines; ++line) {
+        const QTextBlock block = document->findBlockByNumber(line);
+        if (!block.isValid() || blockFolded(block))
+            continue;
+        const int end = foldRangeEnd(document, m_indentWidth, line);
+        if (end < 0)
+            continue;
+        if (setLinesFolded(line + 1, end, true))
+            ++folded;
+    }
+    return folded;
+}
+
+int CodeEditorItem::unfoldAll()
+{
+    QTextDocument *document = m_document ? m_document->textDocument() : nullptr;
+    if (!document)
+        return 0;
+    int unfolded = 0;
+    const int lines = document->blockCount();
+    for (int line = 0; line < lines; ++line) {
+        QTextBlock block = document->findBlockByNumber(line);
+        if (!block.isValid() || !blockFolded(block))
+            continue;
+        // Прогон спрятанных строк — одна область: разворачиваем целиком, одной
+        // записью undo, как и сворачивали.
+        const int start = line;
+        while (blockFolded(block.next())) {
+            block = block.next();
+            ++line;
+        }
+        if (setLinesFolded(start, line, false))
+            ++unfolded;
+    }
+    return unfolded;
+}
+
+bool CodeEditorItem::unfoldAt(int position)
+{
+    QTextDocument *document = m_document ? m_document->textDocument() : nullptr;
+    if (!document)
+        return false;
+    const QTextBlock block = document->findBlock(clampPosition(document, position));
+    if (!block.isValid() || !blockFolded(block))
+        return false;
+    return unfoldRunAt(block.blockNumber());
+}
+
+int CodeEditorItem::indentStepsAt(int line) const
+{
+    QTextDocument *document = m_document ? m_document->textDocument() : nullptr;
+    if (!document || line <= 0)
+        return 0;
+    const QTextBlock block = document->findBlockByNumber(line - 1);
+    if (!block.isValid())
+        return 0;
+    return indentColumns(block.text(), m_indentWidth) / m_indentWidth;
+}
+
+void CodeEditorItem::refreshFolds(int position, int length)
+{
+    QTextDocument *document = m_document ? m_document->textDocument() : nullptr;
+    if (!document)
+        return;
+    const int last = qMax(0, document->characterCount() - 1);
+    const int from = qBound(0, position, last);
+    const int to = qBound(from, position + length, last);
+    for (QTextBlock block = document->findBlock(from); block.isValid() && block.position() <= to;
+         block = block.next())
+        concealBlock(block);
+}
+
+void CodeEditorItem::onDocumentContentsChange(int position, int removed, int added)
+{
+    // Перекладка блока стирает прозрачность (это формат раскладки, а не
+    // документа) — возвращаем её там, где текст изменился.
+    refreshFolds(position, qMax(removed, added));
+}
+
 bool CodeEditorItem::coveredByOtherHighlight(int start, int end) const
 {
     const auto overlaps = [start, end](const QVector<HighlightRange> &ranges) {
@@ -1580,21 +1889,38 @@ bool CodeEditorItem::isRedoAvailable() const
     return document && document->isRedoAvailable();
 }
 
+// Отмена и повтор через документ, но с одной оговоркой: в стеке undo лежит и
+// правка формата (сворачивание), а Qt считает изменённым всё, что двигает стек.
+// Если текст до и после один и тот же — это была не правка файла, и точку «не
+// сохранено» поднимать не за что. Сверка стоит копии текста, но она только на
+// отмене — то есть на действии человека, а не в цикле набора.
+static void undoOrRedo(QTextDocument *document, bool undo)
+{
+    if (!document)
+        return;
+    const QString before = document->toPlainText();
+    const bool wasModified = document->isModified();
+    if (undo)
+        document->undo();
+    else
+        document->redo();
+    if (document->isModified() != wasModified && document->toPlainText() == before)
+        document->setModified(wasModified);
+}
+
 void CodeEditorItem::undo()
 {
     // Позиции лишних кареток после отката неизвестны: правок могло быть сколько
     // угодно, и каждая двигала текст. Оставлять их на угаданных местах — хуже,
     // чем свернуть до одной.
     dropExtraCursors();
-    if (QTextDocument *document = m_document ? m_document->textDocument() : nullptr)
-        document->undo();
+    undoOrRedo(m_document ? m_document->textDocument() : nullptr, true);
 }
 
 void CodeEditorItem::redo()
 {
     dropExtraCursors();
-    if (QTextDocument *document = m_document ? m_document->textDocument() : nullptr)
-        document->redo();
+    undoOrRedo(m_document ? m_document->textDocument() : nullptr, false);
 }
 
 void CodeEditorItem::beginUndoBlock()
@@ -1655,6 +1981,12 @@ void CodeEditorItem::applyDocument()
     // Флаг «есть несохранённое» на время привязки: и рамка, и шрифт ниже —
     // правки вёрстки, а изменённым вкладку делает только набор текста.
     const bool wasModified = document->isModified();
+    // Правка текста перекладывает блок и стирает прозрачность спрятанных строк
+    // (это формат раскладки, а не документа): гасим заново ровно в изменившемся
+    // куске. UniqueConnection — applyDocument зовут и повторно, на тот же
+    // документ, а второй обработчик делал бы ту же работу дважды.
+    connect(document, &QTextDocument::contentsChange, this,
+            &CodeEditorItem::onDocumentContentsChange, Qt::UniqueConnection);
     if (document->documentMargin() != 0) {
         const bool undoWasEnabled = document->isUndoRedoEnabled();
         document->setUndoRedoEnabled(false);

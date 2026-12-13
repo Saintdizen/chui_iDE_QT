@@ -436,6 +436,10 @@ ApplicationWindow {
             // Вхождения слова: та же клавиша, что Ctrl+Shift+F7 в редакторе —
             // второй раз снимает подсветку.
         case "occurrences": editorPane.toggleOccurrences(); break;
+            // Сворачивание по отступу: тот же путь у клавиши, меню и палитры.
+        case "fold": editorPane.foldAtCaret(); break;
+        case "foldAll": editorPane.foldAll(); break;
+        case "unfoldAll": editorPane.unfoldAll(); break;
         case "copyPath": root.copyActivePath("path"); break;
         case "copyRelativePath": root.copyActivePath("relative"); break;
         case "copyName": root.copyActivePath("name"); break;
@@ -951,6 +955,12 @@ ApplicationWindow {
     Shortcut { sequences: ["Shift+Alt+F"]; onActivated: root.formatFile() }
     // Палитра файлов — быстрый переход к файлу по части имени.
     Shortcut { sequences: ["Ctrl+P"]; onActivated: root.openFilePalette() }
+    // Сворачивание по отступу: Ctrl+Shift+[ — как в VS Code, у области у каретки.
+    // Ctrl+Alt+[ и ] — все области разом (у VS Code это Ctrl+K Ctrl+0/J, а
+    // двойных нажатий наш Shortcut не умеет).
+    Shortcut { sequences: ["Ctrl+Shift+["]; onActivated: editorPane.foldAtCaret() }
+    Shortcut { sequences: ["Ctrl+Alt+["]; onActivated: editorPane.foldAll() }
+    Shortcut { sequences: ["Ctrl+Alt+]"]; onActivated: editorPane.unfoldAll() }
     // История сессии: Ctrl+Shift+T и Ctrl+PageUp/PageDown заняты терминалом,
     // поэтому «вернуть вкладку» — Ctrl+Shift+U (как отмена закрытия), а список
     // недавних — Ctrl+Shift+E: Ctrl+E без Shift уходит оболочке в терминале.
@@ -1158,6 +1168,13 @@ ApplicationWindow {
                         onAskAboutSelection: (selection) => {
                             root.chatVisible = true
                             chatIsland.askAboutSelection(selection)
+                        }
+                        // «Переписать выделенное…»: панель чата открывается по той
+                        // же причине, а композер получает команду /rewrite —
+                        // инструкцию к ней добавляет контроллер, а не QML.
+                        onRewriteSelection: (selection) => {
+                            root.chatVisible = true
+                            chatIsland.rewriteSelection(selection)
                         }
                         // Shift+F12 в редакторе: запрос уже ушёл, осталось показать
                         // панель строк.

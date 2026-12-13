@@ -26,6 +26,11 @@
 #include "ai/Skeleton.h"
 #include "ai/ToolSchema.h"
 #include "ai/WebTools.h"
+// Браузер агента: рукопожатие и кадры WebSocket, флаги запуска Chrome, формат
+// снимка и правка адреса — без браузера; сам браузер — в живом тесте.
+#include "ai/BrowserSession.h"
+#include "ai/BrowserTools.h"
+#include "ai/WebSocket.h"
 #include "app/ClipboardHelper.h"
 #include "app/CommandRegistry.h"
 // «Вкладка против диска»: строки readonly-диффа и состояния окна.
@@ -34,6 +39,9 @@
 // Карта файла: островок символов (Ctrl+Shift+O), крошки и закреплённая строка.
 #include "app/FileSymbolsModel.h"
 #include "app/FindHistory.h"
+// Ярлыки при русской раскладке: ЙЦУКЕН → QWERTY и фильтр событий, который
+// заменяет кириллическую букву латинской клавишей той же позиции.
+#include "app/KeyboardLayout.h"
 #include "app/Notifier.h"
 // Текст пути для буфера: «копировать путь/относительный/имя» — чистые строки.
 #include "app/OutputLinks.h"
@@ -6502,18 +6510,22 @@ void TestToolSchema::schemaAndRulesFitBudget()
     // рост описаний, но молча пропускает исчезнувший или добавленный инструмент,
     // если соседние описания сжались на ту же цену. Цифра здесь — утверждение
     // о схеме, а не замер (замер печатает qInfo выше).
-    QCOMPARE(full.size(), 21);
+    QCOMPARE(full.size(), 22);
     QVERIFY(!rules.isEmpty());
     QVERIFY(tokens > 0);
-    // Цифры — замер по 21 инструменту: 1797 + 405 = 2202. Прошлое поднятие —
+    // Цифры — замер по 22 инструментам: 1909 + 459 = 2368. Последнее поднятие
+    // (+112 и +54) — browser: одно имя, четыре свойства и одно правило выбора
+    // «браузер только когда нужен клик или JS». Это умение, которого не было
+    // (web_fetch берёт текст и всё), и цена у него честная.
+    // До него — замер по 21 инструменту: 1797 + 405 = 2202. Прошлое поднятие —
     // структурная адресация правки (symbol/body, start_line/end_line): это
     // новое умение, а не расписанное описание, и оно убирает из шага агента
     // копирование find целиком. Новые два инструмента — тоже умение (файл
     // убрать и перенести), и цена у них честная: два имени, три свойства и одна
     // фраза правила.
-    QVERIFY2(tokens <= 1800, qPrintable(QStringLiteral("схема %1 токенов").arg(tokens)));
-    QVERIFY2(ruleTokens <= 410, qPrintable(QStringLiteral("правила %1 токенов").arg(ruleTokens)));
-    QVERIFY2(tokens + ruleTokens <= 2210,
+    QVERIFY2(tokens <= 1910, qPrintable(QStringLiteral("схема %1 токенов").arg(tokens)));
+    QVERIFY2(ruleTokens <= 460, qPrintable(QStringLiteral("правила %1 токенов").arg(ruleTokens)));
+    QVERIFY2(tokens + ruleTokens <= 2370,
              qPrintable(QStringLiteral("вместе %1 токенов").arg(tokens + ruleTokens)));
 
     // Доступ без правки — схема короче: описаний записи в ней нет.
@@ -6553,7 +6565,8 @@ void TestToolSchema::scopeDropsUnneededTools()
         QStringLiteral("read_files"),    QStringLiteral("find_references"),
         QStringLiteral("find_symbol"),   QStringLiteral("call_hierarchy"),
         QStringLiteral("diagnostics"),   QStringLiteral("ask_user"),
-        QStringLiteral("web_fetch"),     QStringLiteral("web_answer")};
+        QStringLiteral("web_fetch"),     QStringLiteral("web_answer"),
+        QStringLiteral("browser")};
     // Запись, команды и дифф — в этих родах задачи не нужны.
     const QStringList writeTools = {QStringLiteral("edit_file"),     QStringLiteral("write_file"),
                                     QStringLiteral("delete_file"),   QStringLiteral("move_file"),
@@ -6564,10 +6577,10 @@ void TestToolSchema::scopeDropsUnneededTools()
          {QStringLiteral("/explain"), QStringLiteral("/review"), QStringLiteral("/plan")}) {
         const QJsonArray schema = ToolSchema::definitions(QStringLiteral("full"), scope);
         const QStringList names = toolNames(schema);
-        // Ровно двенадцать: подмножество проверяется списком имён ниже, а число
+        // Ровно тринадцать: подмножество проверяется списком имён ниже, а число
         // ловит то, чего в списках нет, — новый инструмент, забывший про род
         // задачи и потому попавший в /explain.
-        QCOMPARE(names.size(), 12);
+        QCOMPARE(names.size(), 13);
         for (const QString &name : readTools)
             QVERIFY2(names.contains(name), qPrintable(scope + QLatin1Char(' ') + name));
         for (const QString &name : writeTools)
@@ -6592,7 +6605,8 @@ void TestToolSchema::scopeDropsUnneededTools()
     for (const QString &name : {QStringLiteral("edit_file"), QStringLiteral("test_command"),
                                 QStringLiteral("run_command"), QStringLiteral("code_action")})
         QVERIFY2(testsNames.contains(name), qPrintable(name));
-    for (const QString &name : {QStringLiteral("web_fetch"), QStringLiteral("web_answer")})
+    for (const QString &name :
+         {QStringLiteral("web_fetch"), QStringLiteral("web_answer"), QStringLiteral("browser")})
         QVERIFY2(!testsNames.contains(name), qPrintable(name));
 
     // /fix — весь набор: и чтение, и правка, и сеть, и правила целиком.
@@ -6819,6 +6833,9 @@ class TestChatController : public QObject
 private slots:
     void questionWaitsInsteadOfContinuing();
     void queuedQuestionWaitsForIdle();
+    // /rewrite — правка выделенного промптом: команда добавляет к системе
+    // инструкцию править выделенное через edit_file, а схему не режет.
+    void rewriteCommandAsksForEditFile();
     void queuedQuestionSkipsAskUserPause();
     // Уведомления о ходе: конец хода и вопрос ask_user — и выключатель в
     // настройках AI.
@@ -6928,6 +6945,11 @@ private slots:
     void confirmModeSkipsReadOnlyCalls();
     void confirmModeRefusalGoesBackToModel();
     void confirmModeTimeoutDeniesCall();
+    // Браузер — в том же разряде, что сеть и run_command: процесс, чужие
+    // скрипты, исходящий трафик. Проверяется без Chrome: отказ и карточка
+    // случаются раньше запуска процесса (живой браузер — TestBrowserSession).
+    void browserRefusedWhenAsking();
+    void browserWaitsForApproval();
     void autoCompactsOverBudget();
     void compactNowSummarizesHistory();
     void toolRulesTravelInSystem();
@@ -7022,6 +7044,48 @@ void TestChatController::queuedQuestionWaitsForIdle()
     QVERIFY(!names.contains(QStringLiteral("edit_file")));
     QTRY_VERIFY(!f.chat->busy());
     QTRY_VERIFY(f.chat->debugDumpFeed().contains(QStringLiteral("вопрос 2")));
+}
+
+// /rewrite — правка выделенного промптом. Человек выбрал код в редакторе и
+// написал просьбу: правка идёт обычным ходом агента (edit_file), поэтому у неё
+// сразу есть снимок, дифф ленты и «Вернуть как было». Здесь проверяется то, что
+// решает C++, а не QML: инструкция к системе и целая схема (в /review записи нет
+// вовсе — там правка была бы ошибкой).
+void TestChatController::rewriteCommandAsksForEditFile()
+{
+    ChatFixture f;
+    f.network.replies = {chatReply(QStringLiteral("готово"))};
+    f.chat->sendRequest(QVariantMap{
+        {QStringLiteral("text"), QStringLiteral("сделай snake_case")},
+        {QStringLiteral("command"), QStringLiteral("/rewrite")},
+        {QStringLiteral("editor"),
+         QVariantMap{{QStringLiteral("path"), f.project.filePath(QStringLiteral("a.cpp"))},
+                     {QStringLiteral("from"), 3},
+                     {QStringLiteral("to"), 5},
+                     {QStringLiteral("empty"), false},
+                     {QStringLiteral("text"), QStringLiteral("int Value;")}}}});
+    QTRY_COMPARE(f.network.requests.size(), 1);
+
+    const QJsonArray messages = f.lastMessages();
+    QVERIFY(!messages.isEmpty());
+    // Инструкция к команде живёт в системе запроса (role = system, текст в content).
+    const QJsonObject first = messages.first().toObject();
+    QCOMPARE(first.value(QStringLiteral("role")).toString(), QStringLiteral("system"));
+    const QString system = first.value(QStringLiteral("content")).toString();
+    QVERIFY2(system.contains(QStringLiteral("/rewrite")), qPrintable(system));
+    QVERIFY2(system.contains(QStringLiteral("edit_file")), qPrintable(system));
+
+    // Схема полная: без edit_file команда не смогла бы править файл вовсе.
+    QStringList names;
+    for (const QJsonValue &value : f.lastRequest().value(QStringLiteral("tools")).toArray()) {
+        names.append(value.toObject()
+                         .value(QStringLiteral("function"))
+                         .toObject()
+                         .value(QStringLiteral("name"))
+                         .toString());
+    }
+    QVERIFY2(names.contains(QStringLiteral("edit_file")), qPrintable(names.join(QLatin1Char(','))));
+    QTRY_VERIFY(!f.chat->busy());
 }
 
 // Пауза ask_user — тоже busy = false, но ход жив: отложенный вопрос не должен
@@ -10170,6 +10234,64 @@ void TestChatController::confirmModeTimeoutDeniesCall()
         qPrintable(f.role(toolRow, ChatController::TextRole).toString()));
 }
 
+void TestChatController::browserRefusedWhenAsking()
+{
+    ChatFixture f;
+    f.chat->setAccess(QStringLiteral("ask"));
+    f.network.replies = {
+        chatReply(QString(),
+                  {toolCall(QStringLiteral("call_browser"), QStringLiteral("browser"),
+                            QJsonObject{
+                                {QStringLiteral("action"), QStringLiteral("open")},
+                                {QStringLiteral("url"), QStringLiteral("https://example.com/")}})}),
+        chatReply(QStringLiteral("понял, не открываю"))};
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("открой страницу")}});
+    QTRY_VERIFY_WITH_TIMEOUT(!f.chat->busy(), 15000);
+
+    const int row = lastToolRow(*f.chat);
+    QVERIFY(row >= 0);
+    QCOMPARE(f.role(row, ChatController::ToolNameRole).toString(), QStringLiteral("browser"));
+    // ok = false — это отказ доступа, а не сбой инструмента (как у web_fetch).
+    QCOMPARE(f.role(row, ChatController::ToolOkRole).toBool(), false);
+    const QString summary = f.role(row, ChatController::ToolSummaryRole).toString();
+    QVERIFY2(summary.contains(QStringLiteral("Спрашивать")), qPrintable(summary));
+}
+
+void TestChatController::browserWaitsForApproval()
+{
+    ChatFixture f;
+    f.chat->setAccess(QStringLiteral("confirm"));
+    f.network.replies = {
+        chatReply(QString(),
+                  {toolCall(QStringLiteral("call_browser"), QStringLiteral("browser"),
+                            QJsonObject{{QStringLiteral("action"), QStringLiteral("open")},
+                                        {QStringLiteral("url"),
+                                         QStringLiteral("https://example.com/page")}})}),
+        chatReply(QStringLiteral("ладно"))};
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("открой страницу")}});
+
+    // Пауза до запуска Chrome: подтверждение приходит раньше процесса.
+    QTRY_VERIFY(f.chat->promptPending());
+    QVERIFY(!f.chat->busy());
+    const int row = f.promptRow();
+    QVERIFY(row >= 0);
+    QCOMPARE(f.role(row, ChatController::PromptApprovalRole).toBool(), true);
+    // В шапке — действие и адрес: «разрешить browser» без них ничего не
+    // говорит о том, что именно разрешают.
+    const QString question = f.role(row, ChatController::TextRole).toString();
+    QVERIFY2(question.contains(QStringLiteral("browser")), qPrintable(question));
+    QVERIFY2(question.contains(QStringLiteral("example.com/page")), qPrintable(question));
+
+    // Отказ: модели уходит решение человека, и браузер не поднимается.
+    f.chat->answerPrompt(row, QStringLiteral("Отклонить"));
+    QTRY_VERIFY_WITH_TIMEOUT(!f.chat->busy(), 15000);
+    const int toolRow = lastToolRow(*f.chat);
+    QVERIFY(toolRow >= 0);
+    QCOMPARE(f.role(toolRow, ChatController::ToolOkRole).toBool(), true);
+    const QString refusal = f.role(toolRow, ChatController::ToolSummaryRole).toString();
+    QVERIFY2(refusal.contains(QStringLiteral("отклонён")), qPrintable(refusal));
+}
+
 // Таймаут закрывает вызов, а не шаг: ответа нет вовсе, а ход доходит до ответа
 // модели. Секунда вместо двадцати — через CHUI_AI_FETCH_TIMEOUT (ChatFixture).
 void TestChatController::webFetchTimesOut()
@@ -10293,9 +10415,12 @@ void TestChatController::webFetchSpendsTimeBudget()
 // поэтому в очереди ответов выглядит как обычный ответ.
 void TestChatController::autoCompactsOverBudget()
 {
-    // Окно маленькое (CHUI_AI_CONTEXT_TOKENS): порог 75% от 3000 токенов
+    // Окно маленькое (CHUI_AI_CONTEXT_TOKENS): порог 75% от 4000 токенов
     // наступает уже после одного read_file, и сжатие видно по запросам.
-    ChatFixture f(QByteArray(), QByteArrayLiteral("3000"));
+    // Было 3000, но схема инструментов агента сама стоит ≈2.4 тыс. токенов:
+    // в таком окне проверка «сжатие вернуло запрос в окно» стала бы
+    // проверять цену схемы, а не сжатие.
+    ChatFixture f(QByteArray(), QByteArrayLiteral("4000"));
 
     QFile big(f.project.filePath(QStringLiteral("big.txt")));
     QVERIFY(big.open(QIODevice::WriteOnly));
@@ -10352,9 +10477,9 @@ void TestChatController::autoCompactsOverBudget()
     QVERIFY(hasSummary);
     QCOMPARE(toolResults, 1);
     // Запрос снова влезает в окно. Требовать меньше 75% нельзя: одна схема
-    // инструментов в агентском режиме стоит ≈2 тыс. токенов (описания с
-    // правилами чтения), и на игрушечном окне в 3000 она сама — львиная доля.
-    QVERIFY2(f.chat->contextTokens() < 3000, qPrintable(f.chat->contextText()));
+    // инструментов в агентском режиме стоит ≈2.4 тыс. токенов (описания с
+    // правилами), и на игрушечном окне она сама — львиная доля.
+    QVERIFY2(f.chat->contextTokens() < 4000, qPrintable(f.chat->contextText()));
 }
 
 // Кнопка «Сжать контекст»: сводка заказывается без ожидания порога, а лента
@@ -19295,6 +19420,13 @@ private slots:
     // То же настоящими клавишами: повторное нажатие снимает, Esc тоже, а уход
     // каретки из слова гасит подсветку сам.
     void ctrlShiftF7TogglesOccurrences();
+    // Сворачивание по отступу: область — строки глубже по отступу, спрятанная
+    // строка остаётся в документе с нулевой высотой (текст, undo и LSP видят
+    // файл целиком), высота текста считается по видимому.
+    void foldingByIndent();
+    // Каретка в спрятанном разворачивает область: править невидимый текст
+    // нельзя. Плюс «свернуть всё» / «развернуть всё».
+    void foldingUnfoldsAtCaret();
 };
 
 // Выделение → диапазон для форматирования: чистая арифметика по документу.
@@ -20666,6 +20798,114 @@ void TestCodeEditor::contextMenuAsksAboutSelection()
     QCOMPARE(selection.value(QStringLiteral("text")).toString(), QStringLiteral("a = 1"));
 }
 
+// Сворачивание по отступу (P2.5): область строки — всё, что глубже её отступа.
+// Спрятанная строка остаётся в документе — у неё нулевая высота и погашенные
+// символы, поэтому текст, undo и LSP видят файл целиком, а высота текста
+// считается по видимому.
+void TestCodeEditor::foldingByIndent()
+{
+    CodeDocument document;
+    const QString text = QStringLiteral("int f()\n"
+                                        "{\n"
+                                        "    if (x) {\n"
+                                        "        a();\n"
+                                        "        b();\n"
+                                        "    }\n"
+                                        "    return 0;\n"
+                                        "}\n");
+    document.setFileContent(QStringLiteral("/tmp/chui-fold.cpp"), text);
+    CodeEditorItem editor;
+    editor.setDocument(&document);
+    const int fullHeight = editor.contentHeight();
+    QVERIFY(fullHeight > 0);
+    QCOMPARE(editor.foldedLineCount(), 0);
+
+    // «int f()» и «{» на нулевом отступе: под ними тоже нулевой — сворачивать
+    // нечего. У «    if (x) {» глубже две строки — это и есть область.
+    QVERIFY(!editor.canFoldAtLine(1));
+    QVERIFY(editor.canFoldAtLine(3));
+    // Шаги отступа — по ним рисуются направляющие: у тела два, у «}» один.
+    QCOMPARE(editor.indentStepsAt(4), 2);
+    QCOMPARE(editor.indentStepsAt(6), 1);
+
+    QVERIFY(editor.toggleFoldAtLine(3));
+    QCOMPARE(editor.foldedLineCount(), 2);
+    // Голова области осталась видимой, тело спрятано.
+    QVERIFY(!editor.isFoldedAt(editor.positionAtLine(3)));
+    QVERIFY(editor.isFoldedAt(editor.positionAtLine(4)));
+    QVERIFY(editor.isFoldedAt(editor.positionAtLine(5)));
+    QVERIFY(!editor.isFoldedAt(editor.positionAtLine(6)));
+    // Сворачивание — это вид, а не правка: текст цел и точка «не сохранено» не
+    // появляется.
+    QCOMPARE(document.contents(), text);
+    QVERIFY(!document.isModified());
+    // Видимое стало ниже: высоту считает раскладка документа, и Flickable берёт
+    // её отсюда же.
+    QVERIFY(editor.contentHeight() < fullHeight);
+
+    // Второе нажатие по той же строке разворачивает.
+    QVERIFY(editor.toggleFoldAtLine(3));
+    QCOMPARE(editor.foldedLineCount(), 0);
+    QCOMPARE(editor.contentHeight(), fullHeight);
+    QVERIFY(!document.isModified());
+
+    // Свёрнутое — одна запись undo: Ctrl+Z разворачивает область целиком, а не
+    // по строке.
+    QVERIFY(editor.toggleFoldAtLine(3));
+    QCOMPARE(editor.foldedLineCount(), 2);
+    editor.undo();
+    QCOMPARE(editor.foldedLineCount(), 0);
+    QCOMPARE(editor.contentHeight(), fullHeight);
+    // Отмена сворачивания — тоже не правка: текст тот же, и точка «не
+    // сохранено» подниматься не должна (Qt судит по стеку undo, а в нём лежит
+    // запись формата).
+    QVERIFY(!document.isModified());
+}
+
+// Каретка в спрятанном разворачивает область: править невидимый текст нельзя
+// (переход к строке, поиск, отмена правки водят каретку сами). Плюс «свернуть
+// всё» / «развернуть всё».
+void TestCodeEditor::foldingUnfoldsAtCaret()
+{
+    CodeDocument document;
+    const QString text = QStringLiteral("int f()\n"
+                                        "{\n"
+                                        "    a();\n"
+                                        "}\n"
+                                        "\n"
+                                        "int g()\n"
+                                        "{\n"
+                                        "    b();\n"
+                                        "}\n");
+    document.setFileContent(QStringLiteral("/tmp/chui-fold-caret.cpp"), text);
+    CodeEditorItem editor;
+    editor.setDocument(&document);
+    const int fullHeight = editor.contentHeight();
+
+    // Голова области — строка «{» на нулевом отступе: под ней тело функции.
+    // Таких голов две, и каждая прячет своё тело; вложенный блок отдельной
+    // областью не становится — он уже спрятан вместе с внешним.
+    QCOMPARE(editor.foldAll(), 2);
+    QCOMPARE(editor.foldedLineCount(), 2);
+    QVERIFY(editor.contentHeight() < fullHeight);
+
+    const int inside = editor.positionAtLine(3);
+    QVERIFY(editor.isFoldedAt(inside));
+    QVERIFY(editor.unfoldAt(inside));
+    QCOMPARE(editor.foldedLineCount(), 1);
+    // Второй раз разворачивать нечего.
+    QVERIFY(!editor.unfoldAt(inside));
+    // Вторая область осталась свёрнутой, и по её голове видно, что снимать есть
+    // что: под строкой «{» второго тела — спрятанная строка.
+    QVERIFY(editor.isFoldedAt(editor.positionAtLine(8)));
+    QVERIFY(editor.canFoldAtLine(7));
+
+    QCOMPARE(editor.unfoldAll(), 1);
+    QCOMPARE(editor.foldedLineCount(), 0);
+    QCOMPARE(editor.contentHeight(), fullHeight);
+    QVERIFY(!editor.isFoldedAt(inside));
+}
+
 // Поиск по переписке: полоска над лентой не занимает место, пока её не позвали,
 // а пустой запрос не считается найденным. Совпадения считает контроллер.
 void TestChatFind::searchBarOpensAndCloses()
@@ -21621,13 +21861,14 @@ void TestCommandRegistry::paletteFiltersAndChooses()
     registry.setQuery(QStringLiteral("сохр"));
     QVERIFY(QMetaObject::invokeMethod(palette, "open"));
     QCOMPARE(registry.query(), QString());
-    // 45 строк: к «Правке» добавились три формы копирования пути и имени,
+    // 48 строк: к «Правке» добавились три формы копирования пути и имени,
     // карта файла (Ctrl+Shift+O), просмотр определения (Alt+F12), переход к
-    // реализации (Ctrl+F12), переход к типу (Ctrl+Alt+F12) и подсветка
-    // вхождений (Ctrl+Shift+F7), к «Виду» — «Ссылки» (Shift+F12), к «Файлу» —
+    // реализации (Ctrl+F12), переход к типу (Ctrl+Alt+F12), подсветка
+    // вхождений (Ctrl+Shift+F7) и три команды сворачивания (Ctrl+Shift+[,
+    // Ctrl+Alt+[ и ]), к «Виду» — «Ссылки» (Shift+F12), к «Файлу» —
     // перечитать с диска, перевод строки и BOM, а к «Проекту» — четыре
     // команды проводника.
-    QCOMPARE(registry.count(), 45);
+    QCOMPARE(registry.count(), 48);
 
     // Поле поиска — единственное с подсказкой в палитре.
     QObject *field = nullptr;
@@ -23682,6 +23923,614 @@ void TestOutputLinks::terminalRowKeepsColumns()
     QCOMPARE(screen.rowText(1), QString());
 }
 
+// --------------------------------------------------------------------------
+// Браузер агента: WebSocket, CDP и снимок страницы.
+// --------------------------------------------------------------------------
+
+class TestWebSocket : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void handshakeAcceptMatchesRfc();
+    void handshakeChecksStatusAndKey();
+    void encodeFrameMasksAndSizes();
+    void decodeFramesAssemblesAndSkipsIncomplete();
+    void decodeFramesRejectsControlAndReserved();
+};
+
+void TestWebSocket::handshakeAcceptMatchesRfc()
+{
+    // Пример из RFC 6455, §1.3: ключ -> Accept. Если это не сходится, ни один
+    // сервер нас не пустит, и живой тест падал бы на пустом месте.
+    QCOMPARE(WebSocketClient::acceptFor(QByteArrayLiteral("dGhlIHNhbXBsZSBub25jZQ==")),
+             QByteArrayLiteral("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+    // Ключ рукопожатия — 16 случайных байт в base64: 24 знака с «==».
+    const QByteArray key = WebSocketClient::handshakeKey();
+    QCOMPARE(key.size(), 24);
+    QVERIFY(key.endsWith("=="));
+    QCOMPARE(QByteArray::fromBase64(key).size(), 16);
+    // Ключи не повторяются: иначе Accept у двух сессий совпал бы.
+    QVERIFY(key != WebSocketClient::handshakeKey());
+}
+
+void TestWebSocket::handshakeChecksStatusAndKey()
+{
+    const QByteArray key = QByteArrayLiteral("dGhlIHNhbXBsZSBub25jZQ==");
+    const QByteArray good =
+        QByteArrayLiteral("HTTP/1.1 101 Switching Protocols\r\n"
+                          "Upgrade: websocket\r\n"
+                          "Connection: Upgrade\r\n"
+                          "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n");
+    QVERIFY2(WebSocketClient::checkHandshake(good, key).isEmpty(),
+             qPrintable(WebSocketClient::checkHandshake(good, key)));
+    // Чужой ключ, другой статус и ответ без заголовков — отказ с причиной.
+    QVERIFY(!WebSocketClient::checkHandshake(good, QByteArrayLiteral("другой ключ")).isEmpty());
+    QByteArray denied = good;
+    denied.replace("101 Switching Protocols", "403 Forbidden");
+    QVERIFY(!WebSocketClient::checkHandshake(denied, key).isEmpty());
+    QVERIFY(!WebSocketClient::checkHandshake("HTTP/1.1 101", key).isEmpty());
+
+    // Запрос: путь CDP важен, порт по умолчанию в Host не пишется.
+    const QByteArray request = WebSocketClient::handshakeRequest(
+        QUrl(QStringLiteral("ws://127.0.0.1:9222/devtools/browser/abc")), key);
+    QVERIFY2(request.startsWith("GET /devtools/browser/abc HTTP/1.1\r\n"), request.constData());
+    QVERIFY(request.contains("Host: 127.0.0.1:9222\r\n"));
+    QVERIFY(request.contains("Sec-WebSocket-Key: " + key + "\r\n"));
+    QVERIFY(request.endsWith("\r\n\r\n"));
+    const QByteArray plain =
+        WebSocketClient::handshakeRequest(QUrl(QStringLiteral("ws://localhost")), key);
+    QVERIFY2(plain.contains("Host: localhost\r\n"), plain.constData());
+    QVERIFY(plain.startsWith("GET / HTTP/1.1\r\n"));
+}
+
+void TestWebSocket::encodeFrameMasksAndSizes()
+{
+    // Малый кадр: два байта заголовка, четыре маски, payload.
+    const QByteArray small =
+        WebSocketClient::encodeFrame(WebSocketClient::Opcode::Text, "hi", 0xAABBCCDD);
+    QCOMPARE(small.size(), 2 + 4 + 2);
+    QCOMPARE(quint8(uchar(small.at(0))), quint8(0x81)); // FIN + текст
+    QCOMPARE(quint8(uchar(small.at(1))), quint8(0x82)); // маска + длина 2
+
+    // Средний кадр — расширенная длина из двух байт, большой — из восьми.
+    const QByteArray medium =
+        WebSocketClient::encodeFrame(WebSocketClient::Opcode::Text, QByteArray(200, 'a'), 1);
+    QCOMPARE(medium.size(), 4 + 4 + 200);
+    QCOMPARE(quint8(uchar(medium.at(1))), quint8(0x80 | 126));
+    QCOMPARE(quint8(uchar(medium.at(2))), quint8(0));
+    QCOMPARE(quint8(uchar(medium.at(3))), quint8(200));
+
+    const QByteArray big =
+        WebSocketClient::encodeFrame(WebSocketClient::Opcode::Text, QByteArray(70000, 'b'), 7);
+    QCOMPARE(big.size(), 10 + 4 + 70000);
+    QCOMPARE(quint8(uchar(big.at(1))), quint8(0x80 | 127));
+    // 70000 = 0x0000000000011170: старшие байты нули, младшие — 0x11 0x70.
+    QCOMPARE(quint8(uchar(big.at(8))), quint8(0x11));
+    QCOMPARE(quint8(uchar(big.at(9))), quint8(0x70));
+
+    // Маска снимается тем же разбором: раскладка у клиента и сервера одна,
+    // поэтому проверяем круговоротом, а не побайтным XOR в тесте.
+    QByteArray buffer =
+        WebSocketClient::encodeFrame(WebSocketClient::Opcode::Text, "привет", 0xDEADBEEF);
+    QVector<WebSocketClient::Frame> frames;
+    QString error;
+    QVERIFY2(WebSocketClient::decodeFrames(&buffer, &frames, &error), qPrintable(error));
+    QCOMPARE(frames.size(), 1);
+    QCOMPARE(frames.first().payload, QByteArray("привет"));
+    QVERIFY(buffer.isEmpty());
+}
+
+void TestWebSocket::decodeFramesAssemblesAndSkipsIncomplete()
+{
+    QVector<WebSocketClient::Frame> frames;
+    QString error;
+    // Кадр сервера без маски: два байта заголовка и текст. Байты заданы
+    // fromHex: в «\x03abc» компилятор читает hex-escape до конца цифр.
+    QByteArray buffer = QByteArray::fromHex("8103616263");
+    QVERIFY(WebSocketClient::decodeFrames(&buffer, &frames, &error));
+    QCOMPARE(frames.size(), 1);
+    QCOMPARE(frames.first().payload, QByteArrayLiteral("abc"));
+    QVERIFY(buffer.isEmpty());
+
+    // Неполный кадр — не ошибка: ждём следующую порцию, буфер цел.
+    frames.clear();
+    buffer = QByteArray::fromHex("81056162");
+    QVERIFY(WebSocketClient::decodeFrames(&buffer, &frames, &error));
+    QVERIFY(frames.isEmpty());
+    QCOMPARE(buffer.size(), 4);
+
+    // Фрагменты: начало без FIN, потом продолжение с FIN — склейка на стороне
+    // клиента (снимок большой страницы приходит кусками).
+    frames.clear();
+    buffer = QByteArray::fromHex("010261628003636465");
+    QVERIFY(WebSocketClient::decodeFrames(&buffer, &frames, &error));
+    QCOMPARE(frames.size(), 2);
+    QVERIFY(!frames.at(0).fin);
+    QCOMPARE(frames.at(0).opcode, WebSocketClient::Opcode::Text);
+    QVERIFY(frames.at(1).fin);
+    QCOMPARE(frames.at(1).opcode, WebSocketClient::Opcode::Continuation);
+}
+
+void TestWebSocket::decodeFramesRejectsControlAndReserved()
+{
+    QVector<WebSocketClient::Frame> frames;
+    QString error;
+    // RSV-биты: расширения мы не просили, разобрать такой кадр нечем.
+    QByteArray buffer = QByteArray::fromHex("C10161");
+    QVERIFY(!WebSocketClient::decodeFrames(&buffer, &frames, &error));
+    QVERIFY(!error.isEmpty());
+
+    // Управляющий кадр длиннее 125 байт.
+    error.clear();
+    frames.clear();
+    buffer = QByteArray::fromHex("897E0100");
+    QVERIFY(!WebSocketClient::decodeFrames(&buffer, &frames, &error));
+    QVERIFY(!error.isEmpty());
+
+    // Фрагментированный ping: управляющий кадр обязан быть целым.
+    error.clear();
+    frames.clear();
+    buffer = QByteArray::fromHex("0900");
+    QVERIFY(!WebSocketClient::decodeFrames(&buffer, &frames, &error));
+
+    // Неизвестный код кадра.
+    error.clear();
+    frames.clear();
+    buffer = QByteArray::fromHex("8300");
+    QVERIFY(!WebSocketClient::decodeFrames(&buffer, &frames, &error));
+}
+
+class TestBrowserTools : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void actionListIsClosed();
+    void pageUrlReusesWebPolicy();
+    void launchArgumentsAreHeadlessAndOwnProfile();
+    void devToolsUrlParsesChromeLine();
+    void snapshotFormatNumbersAndClips();
+    void elementFormatReadsFieldValue();
+    void approvalCoversBrowser();
+    void schemaHasBrowserOnlyWithFullAccess();
+};
+
+void TestBrowserTools::actionListIsClosed()
+{
+    QCOMPARE(BrowserTools::actions().size(), 6);
+    for (const QString &action : BrowserTools::actions())
+        QVERIFY2(BrowserTools::checkAction(action).isEmpty(), qPrintable(action));
+    QVERIFY(!BrowserTools::checkAction(QString()).isEmpty());
+    // Действия вне списка — отказ с перечислением допустимых: модель поправит
+    // вызов, а не будет угадывать, что поняли.
+    const QString refusal = BrowserTools::checkAction(QStringLiteral("navigate"));
+    QVERIFY(refusal.contains(QStringLiteral("open")));
+    QVERIFY(refusal.contains(QStringLiteral("navigate")));
+    // Регистр и пробелы — не аргумент: модель вправе написать « OPEN ».
+    QVERIFY(BrowserTools::checkAction(QStringLiteral(" OPEN ")).isEmpty());
+}
+
+void TestBrowserTools::pageUrlReusesWebPolicy()
+{
+    QString normalized;
+    QVERIFY(BrowserTools::checkPageUrl(QStringLiteral("https://doc.qt.io/qt-6/"), &normalized)
+                .isEmpty());
+    QCOMPARE(normalized, QStringLiteral("https://doc.qt.io/qt-6/"));
+    // Браузер не получает больше, чем web_fetch: ни локальной машины, ни
+    // файлов, ни javascript: — через него ходить туда же, куда нельзя curl-ом.
+    for (const QString &bad :
+         {QStringLiteral("file:///etc/passwd"), QStringLiteral("about:blank"),
+          QStringLiteral("http://localhost:8080/"), QStringLiteral("http://127.0.0.1/"),
+          QStringLiteral("data:text/html,<b>hi</b>"), QStringLiteral("javascript:alert(1)")}) {
+        QVERIFY2(!BrowserTools::checkPageUrl(bad).isEmpty(), qPrintable(bad));
+    }
+    // Локальные схемы открывает только сессия и только по флагу живого теста.
+    QVERIFY(!BrowserTools::checkSessionUrl(QStringLiteral("file:///tmp/a.html")).isEmpty());
+    qputenv("CHUI_BROWSER_TEST_URLS", "1");
+    QVERIFY(BrowserTools::checkSessionUrl(QStringLiteral("file:///tmp/a.html")).isEmpty());
+    // И с флагом localhost остаётся запрещён: флаг — про схемы, не про хосты.
+    QVERIFY(!BrowserTools::checkSessionUrl(QStringLiteral("http://127.0.0.1/")).isEmpty());
+    qunsetenv("CHUI_BROWSER_TEST_URLS");
+}
+
+void TestBrowserTools::launchArgumentsAreHeadlessAndOwnProfile()
+{
+    const QStringList args = BrowserTools::launchArguments(QStringLiteral("/tmp/chui-profile"), 0);
+    QVERIFY(args.contains(QStringLiteral("--headless=new")));
+    QVERIFY(args.contains(QStringLiteral("--remote-debugging-port=0")));
+    QVERIFY(args.contains(QStringLiteral("--user-data-dir=/tmp/chui-profile")));
+    QVERIFY(args.contains(QStringLiteral("--disable-extensions")));
+    // Песочница по умолчанию включена: страница — чужой код, и снимать её
+    // можно только осознанно, окружением.
+    QVERIFY(!args.contains(QStringLiteral("--no-sandbox")));
+    qputenv("CHUI_BROWSER_NO_SANDBOX", "1");
+    QVERIFY(BrowserTools::launchArguments(QStringLiteral("/tmp/p"), 9222)
+                .contains(QStringLiteral("--no-sandbox")));
+    qunsetenv("CHUI_BROWSER_NO_SANDBOX");
+    // Порт попадает во флаг как есть (0 — свободный, фактический придёт в
+    // строке «DevTools listening on»).
+    QVERIFY(BrowserTools::launchArguments(QStringLiteral("/tmp/p"), 9222)
+                .contains(QStringLiteral("--remote-debugging-port=9222")));
+}
+
+void TestBrowserTools::devToolsUrlParsesChromeLine()
+{
+    QUrl url;
+    QVERIFY(BrowserTools::devToolsUrl(
+        QByteArrayLiteral("DevTools listening on ws://127.0.0.1:45123/devtools/browser/8a5d-42"),
+        &url));
+    QCOMPARE(url.port(), 45123);
+    QVERIFY(url.path().startsWith(QStringLiteral("/devtools/browser/")));
+    // Обычный шум Chrome в stderr — не адрес.
+    QVERIFY(!BrowserTools::devToolsUrl(QByteArrayLiteral("Failed to connect to the bus"), &url));
+    QVERIFY(!BrowserTools::devToolsUrl(
+        QByteArrayLiteral("DevTools listening on http://127.0.0.1:1/x"), &url));
+    QVERIFY(!BrowserTools::devToolsUrl(QByteArrayLiteral("DevTools listening on ws://"), &url));
+}
+
+void TestBrowserTools::snapshotFormatNumbersAndClips()
+{
+    const QJsonObject value{
+        {QStringLiteral("title"), QStringLiteral("Пример")},
+        {QStringLiteral("url"), QStringLiteral("https://example.com/")},
+        {QStringLiteral("ready"), QStringLiteral("complete")},
+        {QStringLiteral("text"), QStringLiteral("Текст страницы")},
+        {QStringLiteral("elements"),
+         QJsonArray{
+             QJsonObject{{QStringLiteral("index"), 0},
+                         {QStringLiteral("tag"), QStringLiteral("a")},
+                         {QStringLiteral("label"), QStringLiteral("Документация")},
+                         {QStringLiteral("href"), QStringLiteral("https://example.com/doc")}},
+             QJsonObject{{QStringLiteral("index"), 1},
+                         {QStringLiteral("tag"), QStringLiteral("button")},
+                         {QStringLiteral("label"), QStringLiteral("Войти")}},
+             QJsonObject{{QStringLiteral("index"), 2},
+                         {QStringLiteral("tag"), QStringLiteral("input")},
+                         {QStringLiteral("label"), QStringLiteral("Поиск")},
+                         {QStringLiteral("value"), QStringLiteral("qt")}}}}};
+    const QString text = BrowserTools::formatSnapshot(value);
+    QVERIFY2(text.contains(QStringLiteral("Страница: Пример")), qPrintable(text));
+    QVERIFY(text.contains(QStringLiteral("Адрес: https://example.com/")));
+    QVERIFY(text.contains(QStringLiteral("Текст страницы")));
+    QVERIFY(text.contains(QStringLiteral("[0] a «Документация» → https://example.com/doc")));
+    QVERIFY(text.contains(QStringLiteral("[1] button «Войти»")));
+    QVERIFY(text.contains(QStringLiteral("[2] input «Поиск» = «qt»")));
+    QVERIFY(!text.endsWith(QLatin1Char('\n')));
+
+    // Незавершённая страница честно говорит об этом: иначе модель считает
+    // пустой текст пустой страницей.
+    const QString loading = BrowserTools::formatSnapshot(
+        QJsonObject{{QStringLiteral("title"), QString()},
+                    {QStringLiteral("url"), QStringLiteral("https://example.com/")},
+                    {QStringLiteral("ready"), QStringLiteral("loading")},
+                    {QStringLiteral("text"), QString()},
+                    {QStringLiteral("elements"), QJsonArray{}}});
+    QVERIFY(loading.contains(QStringLiteral("ещё грузится")));
+    QVERIFY(loading.contains(QStringLiteral("(без заголовка)")));
+    QVERIFY(loading.contains(QStringLiteral("кликать нечего")));
+    QVERIFY(loading.contains(QStringLiteral("Текст: пустой")));
+}
+
+void TestBrowserTools::elementFormatReadsFieldValue()
+{
+    const QJsonObject field{{QStringLiteral("ok"), true},
+                            {QStringLiteral("index"), 3},
+                            {QStringLiteral("tag"), QStringLiteral("input")},
+                            {QStringLiteral("label"), QStringLiteral("Поиск")},
+                            {QStringLiteral("value"), QStringLiteral("qt")}};
+    const QString text = BrowserTools::formatElement(field);
+    QVERIFY2(text.contains(QStringLiteral("[3] input «Поиск»")), qPrintable(text));
+    // У поля текст пустой, а содержимое — в value: без этого read по полю
+    // отвечал бы пустой строкой.
+    QVERIFY(text.contains(QStringLiteral("значение: qt")));
+
+    // Отказ скрипта уходит модели как есть: «нет элемента» объясняет, что
+    // нужен новый снимок.
+    const QJsonObject missing{
+        {QStringLiteral("ok"), false},
+        {QStringLiteral("index"), 9},
+        {QStringLiteral("error"), QStringLiteral("элемента 9 нет: сделай новый снимок")}};
+    QCOMPARE(BrowserTools::formatElement(missing),
+             QStringLiteral("элемента 9 нет: сделай новый снимок"));
+}
+
+void TestBrowserTools::approvalCoversBrowser()
+{
+    // Браузер в списке подтверждаемых: это исходящий трафик и процесс,
+    // который исполняет чужие скрипты, а не чтение проекта. Список один на
+    // схему и на контроллер (ToolSchema::approvalTools), поэтому проверяется
+    // он, а не копия в ChatController.
+    QVERIFY(ToolSchema::approvalTools().contains(QStringLiteral("browser")));
+    QVERIFY(!ToolSchema::approvalTools().contains(QStringLiteral("read_file")));
+    // Цель вызова названа: «разрешить browser» без действия и адреса ничего
+    // не говорит о том, что именно разрешают.
+    const QString open = BrowserTools::describeAction(
+        QStringLiteral("open"),
+        QJsonObject{{QStringLiteral("url"), QStringLiteral("https://example.com/a")}});
+    QVERIFY2(open.contains(QStringLiteral("example.com/a")), qPrintable(open));
+    const QString click = BrowserTools::describeAction(QStringLiteral("click"),
+                                                       QJsonObject{{QStringLiteral("element"), 4}});
+    QVERIFY2(click.contains(QStringLiteral("элемент 4")), qPrintable(click));
+}
+
+void TestBrowserTools::schemaHasBrowserOnlyWithFullAccess()
+{
+    const auto names = [](const QJsonArray &tools) {
+        QStringList list;
+        for (const QJsonValue &value : tools)
+            list.append(value.toObject()
+                            .value(QStringLiteral("function"))
+                            .toObject()
+                            .value(QStringLiteral("name"))
+                            .toString());
+        return list;
+    };
+    // «Спрашивать» браузера не даёт: разговор с браузером — это запрос наружу.
+    QVERIFY(
+        !names(ToolSchema::definitions(QStringLiteral("ask"))).contains(QStringLiteral("browser")));
+    QVERIFY(
+        names(ToolSchema::definitions(QStringLiteral("full"))).contains(QStringLiteral("browser")));
+    QVERIFY(names(ToolSchema::definitions(QStringLiteral("confirm")))
+                .contains(QStringLiteral("browser")));
+    // /explain сеть не режет, /tests — режет: браузер там не нужен.
+    QVERIFY(names(ToolSchema::definitions(QStringLiteral("full"), QStringLiteral("/explain")))
+                .contains(QStringLiteral("browser")));
+    QVERIFY(!names(ToolSchema::definitions(QStringLiteral("full"), QStringLiteral("/tests")))
+                 .contains(QStringLiteral("browser")));
+}
+
+// Живой браузер: тест запускает настоящий Chrome. Без Chrome в PATH он
+// пропускается — как живой тест сетевых инструментов без сети.
+class TestBrowserSession : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void livePageSnapshotClickTypeRead();
+};
+
+void TestBrowserSession::livePageSnapshotClickTypeRead()
+{
+    if (BrowserTools::chromeProgram().isEmpty())
+        QSKIP("Chrome не найден — живой тест браузера пропущен");
+
+    QTemporaryDir profile;
+    QVERIFY(profile.isValid());
+    // Свой профиль и свой флаг: страницу открываем с диска, сети в тесте нет.
+    qputenv("CHUI_BROWSER_PROFILE", profile.path().toUtf8());
+    qputenv("CHUI_BROWSER_TEST_URLS", "1");
+
+    QTemporaryDir pages;
+    QVERIFY(pages.isValid());
+    QFile html(pages.path() + QStringLiteral("/page.html"));
+    QVERIFY(html.open(QIODevice::WriteOnly));
+    html.write("<html><head><title>Тест браузера</title></head><body>"
+               "<h1>Счёт: <span id='n'>0</span></h1>"
+               "<button id='b' onclick=\"document.getElementById('n').textContent='42'\">"
+               "Прибавить</button>"
+               "<input id='q' placeholder='поиск'>"
+               "</body></html>");
+    html.close();
+
+    BrowserSession session;
+    QString output;
+    bool ok = false;
+    bool done = false;
+    connect(&session, &BrowserSession::finished, this,
+            [&output, &ok, &done](const QString &text, bool success) {
+                output = text;
+                ok = success;
+                done = true;
+            });
+    // Запуск и ожидание сигнала: живой Chrome поднимается секунды, поэтому
+    // ждём с запасом, а не «сколько получится».
+    const auto startAction = [&](const QString &action, const QJsonObject &arguments) {
+        done = false;
+        output.clear();
+        ok = false;
+        session.run(action, arguments);
+    };
+
+    startAction(
+        QStringLiteral("open"),
+        QJsonObject{{QStringLiteral("url"),
+                     QUrl::fromLocalFile(pages.path() + QStringLiteral("/page.html")).toString()}});
+    QTRY_VERIFY_WITH_TIMEOUT(done, BrowserTools::kStartupMs + BrowserTools::kCommandMs);
+    QVERIFY2(ok, qPrintable(output));
+    QVERIFY2(output.contains(QStringLiteral("Страница: Тест браузера")), qPrintable(output));
+    QVERIFY2(output.contains(QStringLiteral("Счёт: 0")), qPrintable(output));
+    // Элементы размечены: кнопка и поле — номера 0 и 1 в порядке разметки.
+    QVERIFY2(output.contains(QStringLiteral("[0] button «Прибавить»")), qPrintable(output));
+    QVERIFY2(output.contains(QStringLiteral("[1] input «поиск»")), qPrintable(output));
+
+    // Клик по кнопке: ответ — новый снимок, а не «нажато». Текст на странице
+    // меняется скриптом, поэтому проверяем именно его.
+    startAction(QStringLiteral("click"), QJsonObject{{QStringLiteral("element"), 0}});
+    QTRY_VERIFY_WITH_TIMEOUT(done, BrowserTools::kStartupMs + BrowserTools::kCommandMs);
+    QVERIFY2(ok, qPrintable(output));
+    QVERIFY2(output.contains(QStringLiteral("Клик по «Прибавить»")), qPrintable(output));
+    QVERIFY2(output.contains(QStringLiteral("Счёт: 42")), qPrintable(output));
+
+    // Ввод: значение приходит из страницы, а не из наших предположений.
+    startAction(QStringLiteral("type"),
+                QJsonObject{{QStringLiteral("element"), 1},
+                            {QStringLiteral("text"), QStringLiteral("qt")}});
+    QTRY_VERIFY_WITH_TIMEOUT(done, BrowserTools::kStartupMs + BrowserTools::kCommandMs);
+    QVERIFY2(ok, qPrintable(output));
+    QVERIFY2(output.contains(QStringLiteral("значение: qt")), qPrintable(output));
+
+    // Чтение элемента в контекст: текст того самого поля.
+    startAction(QStringLiteral("read"), QJsonObject{{QStringLiteral("element"), 1}});
+    QTRY_VERIFY_WITH_TIMEOUT(done, BrowserTools::kStartupMs + BrowserTools::kCommandMs);
+    QVERIFY2(ok, qPrintable(output));
+    QVERIFY2(output.contains(QStringLiteral("[1] input")), qPrintable(output));
+
+    // Закрытие гасит процесс: после него сессия не «жива».
+    startAction(QStringLiteral("close"), QJsonObject());
+    QTRY_VERIFY_WITH_TIMEOUT(done, BrowserTools::kStartupMs + BrowserTools::kCommandMs);
+    QVERIFY2(ok, qPrintable(output));
+    QVERIFY(!session.running());
+
+    qunsetenv("CHUI_BROWSER_TEST_URLS");
+    qunsetenv("CHUI_BROWSER_PROFILE");
+}
+
+class TestKeyboardLayout : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void cyrillicMapsToPhysicalPosition();
+    void translationNeedsCommandModifier();
+    void shortcutFiresWithRussianLayout();
+    void plainLetterGoesThrough();
+};
+
+namespace {
+// Окно с ярлыком Ctrl+F и приёмником нажатий: проверяются оба пути, которыми
+// живут команды редактора, — Shortcut QML и Keys.onPressed.
+struct LayoutProbe
+{
+    QQmlEngine engine;
+    std::unique_ptr<QObject> object;
+    QQuickWindow *window = nullptr;
+
+    bool open()
+    {
+        QQmlComponent component(&engine);
+        component.setData(QByteArrayLiteral(R"QML(
+import QtQuick
+Window {
+    id: probe
+    width: 200
+    height: 100
+    visible: true
+    property bool fired: false
+    property int seen: 0
+    Shortcut { sequences: ["Ctrl+F"]; onActivated: probe.fired = true }
+    Item {
+        anchors.fill: parent
+        focus: true
+        Keys.onPressed: (event) => probe.seen = event.key
+    }
+}
+)QML"),
+                          QUrl());
+        object.reset(component.create());
+        if (!object) {
+            qWarning("окно ярлыков: %s", qUtf8Printable(component.errorString()));
+            return false;
+        }
+        window = qobject_cast<QQuickWindow *>(object.get());
+        if (!window) {
+            qWarning("окно ярлыков: корень не Window");
+            return false;
+        }
+        window->show();
+        window->requestActivate();
+        QTest::qWait(20); // кадр: оконный ярлык без активного окна не срабатывает
+        return true;
+    }
+
+    bool fired() const { return window->property("fired").toBool(); }
+    int seen() const { return window->property("seen").toInt(); }
+
+    // Клавиша глазами платформы: при русской раскладке физическая F приходит
+    // как «А» (0x410), а не как Qt::Key_F (проверено на Qt 6.12 через тот же
+    // QXkbCommon::keysymToQtKey, которым считает плагин платформы).
+    void press(int key, Qt::KeyboardModifiers modifiers)
+    {
+        QKeyEvent event(QEvent::KeyPress, key, modifiers);
+        QCoreApplication::sendEvent(window, &event);
+        QCoreApplication::processEvents();
+    }
+};
+} // namespace
+
+// Таблица проверяется по трём рядам: ЙЦУКЕН против QWERTY. Две строки рядом —
+// и позиция видна глазами, а ошибка в таблице не спрячется за числами.
+void TestKeyboardLayout::cyrillicMapsToPhysicalPosition()
+{
+    const QString cyrillic = QStringLiteral("йцукенгшщзхъфывапролджэячсмитьбюё");
+    const QString latin = QStringLiteral("qwertyuiop[]asdfghjkl;'zxcvbnm,.`");
+    QCOMPARE(cyrillic.size(), latin.size());
+    for (int i = 0; i < cyrillic.size(); ++i) {
+        // Заглавная и строчная — обе: регистр в событии зависит от платформы.
+        for (const QChar letter : {cyrillic.at(i), cyrillic.at(i).toUpper()}) {
+            QCOMPARE(KeyboardLayout::latinKey(letter.unicode()),
+                     Qt::Key(latin.at(i).toUpper().unicode()));
+        }
+    }
+    // Не буква кириллицы — переводить нечего: латиница, цифры, стрелки.
+    // Точка тоже мимо: она одинакова в обеих раскладках, и трогать её значит
+    // сломать Ctrl+. (действия сервера у каретки).
+    QCOMPARE(KeyboardLayout::latinKey(Qt::Key_F), Qt::Key_unknown);
+    QCOMPARE(KeyboardLayout::latinKey(Qt::Key_1), Qt::Key_unknown);
+    QCOMPARE(KeyboardLayout::latinKey(Qt::Key_Left), Qt::Key_unknown);
+    QCOMPARE(KeyboardLayout::latinKey(int(QChar(u'.').unicode())), Qt::Key_unknown);
+}
+
+// Перевод — только под командным модификатором: набор текста и AltGr мимо.
+void TestKeyboardLayout::translationNeedsCommandModifier()
+{
+    const int f = QChar(u'ф').unicode();
+    QVERIFY(!KeyboardLayout::shouldTranslate(f, Qt::NoModifier));
+    QVERIFY(!KeyboardLayout::shouldTranslate(f, Qt::ShiftModifier));
+    QVERIFY(KeyboardLayout::shouldTranslate(f, Qt::ControlModifier));
+    QVERIFY(KeyboardLayout::shouldTranslate(f, Qt::AltModifier));
+    QVERIFY(KeyboardLayout::shouldTranslate(f, Qt::ControlModifier | Qt::ShiftModifier));
+    // AltGr приходит как Ctrl+Alt: это ввод символа, а не команда.
+    QVERIFY(!KeyboardLayout::shouldTranslate(f, Qt::ControlModifier | Qt::AltModifier));
+    // Super остаётся системе — там свои ярлыки.
+    QVERIFY(!KeyboardLayout::shouldTranslate(f, Qt::MetaModifier));
+    // Латинская клавиша и цифра не переводятся ни с каким модификатором.
+    QVERIFY(!KeyboardLayout::shouldTranslate(Qt::Key_F, Qt::ControlModifier));
+    QVERIFY(!KeyboardLayout::shouldTranslate(Qt::Key_1, Qt::ControlModifier));
+}
+
+// Ctrl+Ф — то же физическое нажатие, что Ctrl+F: ярлык срабатывает, хотя
+// сочетание зарегистрировано латинским.
+void TestKeyboardLayout::shortcutFiresWithRussianLayout()
+{
+    LayoutProbe probe;
+    QVERIFY(probe.open());
+    KeyboardLayoutFilter filter;
+    qApp->installEventFilter(&filter);
+
+    // Физическая F с русской раскладкой даёт «А» (0x410), а не Qt::Key_F:
+    // Ctrl+А — это Ctrl+F.
+    probe.press(0x0410, Qt::ControlModifier);
+    QCOMPARE(filter.translated(), 1);
+    QVERIFY2(probe.fired(), "Ctrl+А не сделал того, что делает Ctrl+F");
+    // Переведённое событие дошло и до Keys.onPressed — уже латинской клавишей.
+    QCOMPARE(probe.seen(), int(Qt::Key_F));
+
+    // А с Ctrl+Alt (AltGr) — это ввод символа, а не команда: не переводим.
+    probe.window->setProperty("fired", false);
+    probe.press(0x0410, Qt::ControlModifier | Qt::AltModifier);
+    QCOMPARE(filter.translated(), 1);
+    QVERIFY(!probe.fired());
+
+    qApp->removeEventFilter(&filter);
+}
+
+// Простая «ф» без модификаторов идёт как есть: набор текста не наш.
+void TestKeyboardLayout::plainLetterGoesThrough()
+{
+    LayoutProbe probe;
+    QVERIFY(probe.open());
+    KeyboardLayoutFilter filter;
+    qApp->installEventFilter(&filter);
+
+    probe.press(QChar(u'ф').unicode(), Qt::NoModifier);
+    QCOMPARE(filter.translated(), 0);
+    QCOMPARE(probe.seen(), QChar(u'ф').unicode());
+    QVERIFY(!probe.fired());
+
+    qApp->removeEventFilter(&filter);
+}
+
 int main(int argc, char **argv)
 {
     // Заглушка языкового сервера: тест сам себя перезапускает в этом режиме,
@@ -23842,6 +24691,18 @@ int main(int argc, char **argv)
         failed += QTest::qExec(&web, argc, argv);
     }
     {
+        TestWebSocket socket;
+        failed += QTest::qExec(&socket, argc, argv);
+    }
+    {
+        TestBrowserTools browserTools;
+        failed += QTest::qExec(&browserTools, argc, argv);
+    }
+    {
+        TestBrowserSession browser;
+        failed += QTest::qExec(&browser, argc, argv);
+    }
+    {
         TestPill pill;
         failed += QTest::qExec(&pill, argc, argv);
     }
@@ -23944,6 +24805,10 @@ int main(int argc, char **argv)
     {
         TestOutputLinks outputLinks;
         failed += QTest::qExec(&outputLinks, argc, argv);
+    }
+    {
+        TestKeyboardLayout layout;
+        failed += QTest::qExec(&layout, argc, argv);
     }
 #if defined(Q_OS_UNIX)
     {

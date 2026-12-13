@@ -16,6 +16,11 @@ Rectangle {
     // в строки и текст — дело редактора (selectionInfo).
     signal askAboutSelection(var selection)
 
+    // «Переписать выделенное…» из меню редактора: то же выделение, но композер
+    // открывается с командой /rewrite — правка идёт тем же путём, что у
+    // инструмента агента, и человеку остаётся написать только просьбу.
+    signal rewriteSelection(var selection)
+
     // Shift+F12: список ссылок готов к показу. Сам запрос уже ушёл в контроллер
     // (редактор знает каретку), а показать панель — забота Main: панель живёт
     // ниже, чем редактор, и подсказать ему об этом некому.
@@ -79,6 +84,23 @@ Rectangle {
     function toggleOccurrences() {
         if (editor.visible)
             editor.toggleOccurrences()
+    }
+
+    // Сворачивание по отступу: один путь у клавиши, пункта меню и палитры —
+    // состояние живёт в документе, а редактор только просит.
+    function foldAtCaret() {
+        if (editor.visible)
+            editor.foldAtCaret()
+    }
+
+    function foldAll() {
+        if (editor.visible)
+            editor.foldAllRegions()
+    }
+
+    function unfoldAll() {
+        if (editor.visible)
+            editor.unfoldAllRegions()
     }
 
     // Выделение для шапки шага модели: путь открытого файла, диапазон строк
@@ -306,6 +328,13 @@ Rectangle {
             const selection = pane.selectionInfo(true);
             if (selection && selection.text && selection.text.length > 0)
                 pane.askAboutSelection(selection);
+        }
+        // Переписать — только настоящее выделение: у каретки нет ни текста, ни
+        // границ, а «перепиши это» без границ превращается в переписанный файл.
+        onRewriteRequested: {
+            const selection = pane.selectionInfo(true);
+            if (selection && selection.text && selection.text.length > 0)
+                pane.rewriteSelection(selection);
         }
         onReferencesRequested: pane.referencesRequested()
         // Alt+F12: запрос уже ушёл (редактор знает каретку), осталось показать

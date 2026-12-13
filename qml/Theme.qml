@@ -26,6 +26,9 @@ QtObject {
     readonly property color border: "#38383c"
     readonly property color borderHover: "#48484c"
     readonly property color separator: "#38383c"
+    // Направляющие отступов в редакторе: тише рамки, чтобы не спорить с кодом —
+    // видно, где кончается блок, и не мешает читать.
+    readonly property color indentGuide: "#2f2f34"
 
     // ── текст: ступени идут по плотности ──────────────
     readonly property color text: "#d4d4d4"

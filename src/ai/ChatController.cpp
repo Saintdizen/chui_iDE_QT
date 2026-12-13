@@ -1,5 +1,7 @@
 #include "ai/ChatController.h"
 
+#include "ai/BrowserSession.h"
+#include "ai/BrowserTools.h"
 #include "ai/ChatImages.h"
 #include "ai/ChatThreads.h"
 #include "ai/ContextBudget.h"
@@ -77,11 +79,9 @@ QVariantList storedAttachments(const QVariantList &attachments)
         QVariantMap entry;
         entry.insert(QStringLiteral("path"), path);
         const QString name = file.value(QStringLiteral("name")).toString();
-        entry.insert(QStringLiteral("name"),
-                      name.isEmpty() ? QFileInfo(path).fileName() : name);
+        entry.insert(QStringLiteral("name"), name.isEmpty() ? QFileInfo(path).fileName() : name);
         const QString type = file.value(QStringLiteral("type")).toString();
-        entry.insert(QStringLiteral("type"),
-                      type.isEmpty() ? QStringLiteral("file") : type);
+        entry.insert(QStringLiteral("type"), type.isEmpty() ? QStringLiteral("file") : type);
         // Числа нужны только ChatImages: без них бюджет хода пришлось бы
         // считать повторным чтением файла.
         for (const QString &key : {QStringLiteral("width"), QStringLiteral("height"),
@@ -217,9 +217,9 @@ bool findLineHit(const QString &text, const QString &needle, LineHit *hit)
 // toHtmlEscaped, иначе подстановка тега сдвинула бы позиции.
 QString hitHtml(const LineHit &hit)
 {
-    return hit.line.left(hit.from).toHtmlEscaped() + QStringLiteral("<b>")
-           + hit.line.mid(hit.from, hit.to - hit.from).toHtmlEscaped()
-           + QStringLiteral("</b>") + hit.line.mid(hit.to).toHtmlEscaped();
+    return hit.line.left(hit.from).toHtmlEscaped() + QStringLiteral("<b>") +
+           hit.line.mid(hit.from, hit.to - hit.from).toHtmlEscaped() + QStringLiteral("</b>") +
+           hit.line.mid(hit.to).toHtmlEscaped();
 }
 
 // Один и тот же файл? Имя активного документа композер присылает без каталога
@@ -242,8 +242,8 @@ bool sameContextFile(const QString &name, const QString &path, const QString &ro
 const QStringList &composerCommands()
 {
     static const QStringList keys = {QStringLiteral("/explain"), QStringLiteral("/fix"),
-                                     QStringLiteral("/tests"), QStringLiteral("/review"),
-                                     QStringLiteral("/plan")};
+                                     QStringLiteral("/tests"),   QStringLiteral("/review"),
+                                     QStringLiteral("/plan"),    QStringLiteral("/rewrite")};
     return keys;
 }
 
@@ -269,6 +269,17 @@ QString commandInstruction(const QString &command)
                               "Правки не вноси.");
     if (command == QLatin1String("/plan"))
         return QStringLiteral("Команда /plan: сначала план шагами, без правок, и жди согласия.");
+    // /rewrite — правка выделенного промптом (TASKS.md, P2.5): путь, строки и
+    // текст выделения уже в шапке шага, поэтому инструкция требует править
+    // именно этот файл и именно этот диапазон — и через edit_file, а не через
+    // write_file: только тогда правка попадает в снимок хода, в дифф ленты и под
+    // «Вернуть как было». Отдельного потока у правки нет — путь записи один.
+    if (command == QLatin1String("/rewrite"))
+        return QStringLiteral("Команда /rewrite: перепиши выделенный фрагмент так, как просят. "
+                              "Правка — только инструментом edit_file по этому файлу и только "
+                              "в этих строках: остальной файл не переписывай и не пересоздавай "
+                              "его через write_file. Сначала правка, потом одна строка о том, "
+                              "что изменилось.");
     return QString();
 }
 constexpr auto kDefaultBaseUrl = "https://api.deepseek.com";
@@ -577,6 +588,18 @@ ChatController::ChatController(QObject *parent)
                         ? WebTools::kWebSecondsPerTurn * 1000
                         : qMax(0, webSeconds) * 1000;
 
+    // Браузер: свой бюджет, хотя правила те же. Цена вызова другая — это
+    // процесс на сотни мегабайт и секунды работы страницы, а не один GET,
+    // и общий счётчик с web_fetch мешал бы обоим.
+    const int browserCalls = qEnvironmentVariableIntValue("CHUI_BROWSER_CALLS");
+    m_browserCallBudget = qEnvironmentVariableIsEmpty("CHUI_BROWSER_CALLS")
+                              ? BrowserTools::kCallsPerTurn
+                              : qMax(1, browserCalls);
+    const int browserSeconds = qEnvironmentVariableIntValue("CHUI_BROWSER_SECONDS");
+    m_browserBudgetMs = qEnvironmentVariableIsEmpty("CHUI_BROWSER_SECONDS")
+                            ? BrowserTools::kSecondsPerTurn * 1000
+                            : qMax(0, browserSeconds) * 1000;
+
     // Тик остатка времени на карточке вопроса: раз в секунду, пока вопрос
     // висит. Отдельный таймер, а не QML: карточка живёт в делегате с
     // reuseItems, и её собственный счётчик переехал бы на чужой вопрос.
@@ -736,6 +759,9 @@ ChatController::~ChatController()
         m_balanceReply->abort();
     abortCommand();
     abortWeb();
+    // Браузер агента — процесс Chrome: закрытие окна не должно оставлять его
+    // жить в фоне (он держал бы и память, и соединения).
+    abortBrowser();
 }
 
 int ChatController::rowCount(const QModelIndex &parent) const
@@ -1863,6 +1889,9 @@ void ChatController::beginTurn(const QString &prompt, bool appendUser)
     // Сеть — тоже по ходу: бюджет вызовов прошлого хода к новому не относится.
     m_webCalls = 0;
     m_webSpentMs = 0;
+    // Браузер: тот же счёт с нуля, но счёт свой.
+    m_browserCalls = 0;
+    m_browserSpentMs = 0;
     // Про урезанный бюджет ответа в новом ходу говорим заново.
     m_budgetNoteShown = false;
     m_prevPrompt = 0;
@@ -2055,6 +2084,8 @@ bool ChatController::resumeTurn()
     m_stepUsage = ChatUsage::Usage();
     m_webCalls = 0;
     m_webSpentMs = 0;
+    m_browserCalls = 0;
+    m_browserSpentMs = 0;
     m_budgetNoteShown = false;
     m_prevPrompt = 0;
     m_toolNames.clear();
@@ -2893,6 +2924,9 @@ void ChatController::cancel()
     // GET сетевого инструмента — тоже: ответ отменённого шага в ленту не нужен,
     // а соединение ни к чему держать открытым после «стоп».
     abortWeb();
+    // Браузер после «стоп» гасится целиком: оставленный в фоне Chrome — это
+    // сотни мегабайт и живая чужая страница после отменённого хода.
+    abortBrowser();
     // Новое поколение хода: готовая карточка/ответ, посчитанные в потоке агента
     // для отменённого шага, в ленту уже не попадут (см. applyAnswer,
     // appendToolCardAsync, completeCallAsync).
@@ -3106,11 +3140,9 @@ void ChatController::finishPrompt(const QString &toolContent, const QString &car
 // и ничего в мире она не меняет.
 bool ChatController::approvalRequired(const QString &tool)
 {
-    static const QSet<QString> gated{QStringLiteral("edit_file"),     QStringLiteral("write_file"),
-                                     QStringLiteral("delete_file"),   QStringLiteral("move_file"),
-                                     QStringLiteral("rename_symbol"), QStringLiteral("code_action"),
-                                     QStringLiteral("run_command"),   QStringLiteral("web_fetch"),
-                                     QStringLiteral("web_answer")};
+    // Список живёт в ToolSchema: по нему же строится схема доступа, и два
+    // списка разъехались бы — инструмент оказался бы разрешён без вопроса.
+    static const QStringList gated = ToolSchema::approvalTools();
     return gated.contains(tool);
 }
 
@@ -3139,6 +3171,12 @@ QString ChatController::approvalText(const QString &name, const QJsonObject &arg
         target = arguments.value(QStringLiteral("url")).toString();
     } else if (name == QLatin1String("web_answer")) {
         target = arguments.value(QStringLiteral("query")).toString();
+    } else if (name == QLatin1String("browser")) {
+        // Действие и его цель: «browser · open · https://…», «browser · click ·
+        // элемент 3». «Разрешить browser?» без цели — это разрешение на
+        // бесконечность.
+        target = BrowserTools::describeAction(arguments.value(QStringLiteral("action")).toString(),
+                                              arguments);
     } else if (name == QLatin1String("move_file")) {
         target = arguments.value(QStringLiteral("path")).toString() + QStringLiteral(" → ") +
                  arguments.value(QStringLiteral("destination")).toString();
@@ -6120,8 +6158,7 @@ void ChatController::finishWeb(const QString &output, bool ok)
     m_webCall = QJsonObject();
     const int elapsedMs = int(m_toolClock.elapsed());
     qInfo("[INFO] WEB ok=%d %dms spent=%lldms/%dms %s", int(ok), elapsedMs,
-          static_cast<long long>(m_webSpentMs), m_webBudgetMs,
-          qUtf8Printable(m_webUrl.toString()));
+          static_cast<long long>(m_webSpentMs), m_webBudgetMs, qUtf8Printable(m_webUrl.toString()));
     m_webBody.clear();
     completeCallAsync(call, output, elapsedMs, ok);
 }
@@ -6137,6 +6174,122 @@ void ChatController::abortWeb()
     reply->disconnect(this);
     reply->abort();
     reply->deleteLater();
+}
+
+// Браузер агента: отдельный процесс Chrome и CDP по WebSocket. Правила здесь
+// те же, что у сети, и по той же причине: страница уходит наружу, а сюда
+// приходит чужой текст, который модель прочитает как свой контекст. Отличие
+// одно — вызов запускает процесс, поэтому бюджет браузера отдельный (цена
+// вызова другая: сотни мегабайт и секунды на страницу, а не один GET).
+void ChatController::startBrowser(const QJsonObject &call, const QJsonObject &arguments)
+{
+    if (m_settings.access == QLatin1String("ask")) {
+        completeCallAsync(call,
+                          QStringLiteral("браузер запрещён: доступ «Спрашивать». "
+                                         "Предложи, что открыть, текстом."),
+                          0, false);
+        return;
+    }
+    if (m_browserCalls >= m_browserCallBudget) {
+        completeCallAsync(call,
+                          QStringLiteral("бюджет браузера на ход исчерпан: %1 вызовов из %2. "
+                                         "Дальше — отвечай по уже увиденному или спроси "
+                                         "человека, что открыть.")
+                              .arg(m_browserCalls)
+                              .arg(m_browserCallBudget),
+                          0, false);
+        return;
+    }
+    if (m_browserBudgetMs > 0 && m_browserSpentMs >= m_browserBudgetMs) {
+        completeCallAsync(call,
+                          QStringLiteral("бюджет времени браузера на ход исчерпан: %1 с из %2. "
+                                         "Дальше — отвечай по уже увиденному.")
+                              .arg(m_browserSpentMs / 1000)
+                              .arg(m_browserBudgetMs / 1000),
+                          0, false);
+        return;
+    }
+    ++m_browserCalls;
+
+    const QString action = arguments.value(QStringLiteral("action")).toString().trimmed().toLower();
+    const QString refusal = BrowserTools::checkAction(action);
+    if (!refusal.isEmpty()) {
+        completeCallAsync(call, refusal, 0, false);
+        return;
+    }
+    // Аргументы проверяются до запуска: подъём Chrome — это секунды, и тратить
+    // их на вызов без адреса или с номером элемента, которого никто не видел,
+    // незачем. Проверка повторяется в сессии — там адрес уже уходит в браузер.
+    if (action == QLatin1String("open")) {
+        QString normalized;
+        const QString urlRefusal = BrowserTools::checkPageUrl(
+            arguments.value(QStringLiteral("url")).toString(), &normalized);
+        if (!urlRefusal.isEmpty()) {
+            completeCallAsync(call, urlRefusal, 0, false);
+            return;
+        }
+    } else if (action == QLatin1String("click") || action == QLatin1String("type") ||
+               action == QLatin1String("read")) {
+        if (arguments.value(QStringLiteral("element")).toInt(-1) < 0) {
+            completeCallAsync(call,
+                              QStringLiteral("нужен element — номер из снимка "
+                                             "(сначала action snapshot)"),
+                              0, false);
+            return;
+        }
+        if (action == QLatin1String("type") &&
+            arguments.value(QStringLiteral("text")).toString().isEmpty()) {
+            completeCallAsync(call, QStringLiteral("для type нужен text"), 0, false);
+            return;
+        }
+    }
+
+    if (!m_browser) {
+        // Сессия одна на контроллер: вызовы шага идут строго по очереди, и
+        // страница между ними должна остаться той же (open → click → снимок).
+        m_browser = new BrowserSession(this);
+        connect(m_browser, &BrowserSession::finished, this, &ChatController::finishBrowser);
+        connect(m_browser, &BrowserSession::phase, this, [this](const QString &text) {
+            // Стадия — в статусбар: запуск Chrome и переход занимают секунды,
+            // и «ничего не происходит» на экране было бы ложью.
+            if (m_busy)
+                setStatus(text);
+        });
+    }
+    m_browserCall = call;
+    m_browserClock.start();
+    qInfo("[INFO] BROWSER start %s",
+          qUtf8Printable(BrowserTools::describeAction(action, arguments)));
+    m_browser->run(action, arguments);
+}
+
+// Хвост вызова браузера. Пустой m_browserCall означает, что «стоп» или новый
+// ход уже забрали вызов: его результат в ленту не пойдёт.
+void ChatController::finishBrowser(const QString &output, bool ok)
+{
+    if (m_browserClock.isValid()) {
+        m_browserSpentMs += m_browserClock.elapsed();
+        m_browserClock.invalidate();
+    }
+    const QJsonObject call = m_browserCall;
+    m_browserCall = QJsonObject();
+    if (call.isEmpty())
+        return;
+    const int elapsedMs = int(m_toolClock.elapsed());
+    qInfo("[INFO] BROWSER ok=%d %dms spent=%lldms/%dms", int(ok), elapsedMs,
+          static_cast<long long>(m_browserSpentMs), m_browserBudgetMs);
+    completeCallAsync(call, output, elapsedMs, ok);
+}
+
+void ChatController::abortBrowser()
+{
+    m_browserCall = QJsonObject();
+    if (m_browserClock.isValid()) {
+        m_browserSpentMs += m_browserClock.elapsed();
+        m_browserClock.invalidate();
+    }
+    if (m_browser)
+        m_browser->abort();
 }
 
 // Вызовы шага идут строго по очереди: следующий стартует из finished
@@ -6316,7 +6469,7 @@ void ChatController::runNextCall()
 // инструменты. Вынесено из runNextCall ради разрешённого вызова — он должен
 // идти ровно тем же путём, что и вызов при полном доступе.
 void ChatController::dispatchCall(const QJsonObject &call, const QString &name,
-                                 const QJsonObject &arguments)
+                                  const QJsonObject &arguments)
 {
     // Статус: имя вызова и цена запроса, который его попросил. Номер шага
     // сюда не входит: он есть в ленте (`ChatUsage::formatStep`), а строка
@@ -6416,6 +6569,12 @@ void ChatController::dispatchCall(const QJsonObject &call, const QString &name,
         // Сеть — свой асинхронный путь: QNetworkReply вместо QProcess, но
         // шаговый цикл продолжается так же, из finished (см. finishWeb).
         startWeb(call, name, arguments);
+        return;
+    }
+    if (name == QLatin1String("browser")) {
+        // Браузер — третий асинхронный путь: процесс Chrome и CDP по сокету.
+        // Шаговый цикл продолжается из finished сессии (см. finishBrowser).
+        startBrowser(call, arguments);
         return;
     }
     // Файловые инструменты считает пул агента: обход проекта и чтение файлов

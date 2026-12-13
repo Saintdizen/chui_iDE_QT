@@ -24,6 +24,7 @@
 #include "ai/ChatThreads.h"
 #include "ai/FileHistory.h"
 #include "app/ApplicationController.h"
+#include "app/KeyboardLayout.h"
 #include "app/Notifier.h"
 #include "app/RecentFilesModel.h"
 #include "app/SessionSnapshot.h"
@@ -55,6 +56,13 @@ int main(int argc, char *argv[])
     QApplication::setApplicationVersion(QStringLiteral("0.1.0"));
 
     QApplication app(argc, argv);
+
+    // Ярлыки не зависят от раскладки: с русской Ctrl+а — это Ctrl+F, иначе
+    // команда молча не срабатывает (почему событие, а не сочетание — в
+    // KeyboardLayout.h). Фильтр ставится до первого окна и живёт весь прогон:
+    // сам он ничего не выполняет, а только переводит клавишу.
+    KeyboardLayoutFilter layoutFilter;
+    app.installEventFilter(&layoutFilter);
 
     // Embedded-шрифты: Inter для UI, JetBrains Mono для кода. Оба файла
     // переменные (variable font): один ttf на всё семейство — начертания

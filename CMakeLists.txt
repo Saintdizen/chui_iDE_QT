@@ -235,6 +235,12 @@ qt_add_executable(chui_ide
     # Ctrl+Shift+P: обе берут строки отсюда, а не из разметки QML.
     src/app/CommandRegistry.h
     src/app/CommandRegistry.cpp
+    # Ярлыки при русской раскладке: Ctrl+а — это Ctrl+F. Переводятся не
+    # сочетания, а событие клавиши (ЙЦУКЕН → QWERTY по физической позиции),
+    # поэтому одной таблицей живут все ярлыки сразу — и QML Shortcut, и меню,
+    # и Keys.onPressed. Таблица и правила проверяются тестом без окна.
+    src/app/KeyboardLayout.h
+    src/app/KeyboardLayout.cpp
     # Палитра файлов Ctrl+P с префиксами `:`, `@`, `#`: разбор запроса и
     # строки живут здесь, а не в QML — проверяются тестом без окна.
     src/app/FilePaletteModel.h
@@ -371,6 +377,15 @@ qt_add_executable(chui_ide
     src/ai/ToolSchema.cpp
     src/ai/WebTools.h
     src/ai/WebTools.cpp
+    # Браузер агента: Chrome без окна по Chrome DevTools Protocol. Клиент
+    # WebSocket свой: CDP говорит только по нему, а dev-пакет Qt WebSockets
+    # в системе не обязателен (хватает и рантайма — но линковать нечего).
+    src/ai/WebSocket.h
+    src/ai/WebSocket.cpp
+    src/ai/BrowserTools.h
+    src/ai/BrowserTools.cpp
+    src/ai/BrowserSession.h
+    src/ai/BrowserSession.cpp
     src/ai/ChatController.h
     src/ai/ChatController.cpp
     src/terminal/VtScreen.h

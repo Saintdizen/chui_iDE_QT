@@ -33,6 +33,7 @@
 #include <QVariantMap>
 #include <QVector>
 
+class BrowserSession;
 class DiagnosticsModel;
 class LspManager;
 class QNetworkAccessManager;
@@ -407,7 +408,8 @@ public:
     Q_INVOKABLE void send(const QString &text, const QString &contextName = QString(),
                           const QString &contextText = QString());
     // Композер собирает запрос одним словарём — QML не решает, что уйдёт
-    // модели. Ключи: text, command (/explain, /fix, /tests, /review, /plan),
+    // модели. Ключи: text, command (/explain, /fix, /tests, /review, /plan,
+    // /rewrite),
     // attachments [{ name, path }], mentions [{ name, path }],
     // contextName/contextText (активный файл, текст уже прочитан документом).
     // Файлы читает C++: путь из QML — не доверенный источник, размер режется.
@@ -923,6 +925,14 @@ private:
     void finishWeb(const QString &output, bool ok);
     // Обрывает запрос в полёте: «стоп», новый ход, деструктор.
     void abortWeb();
+    // browser: отдельный процесс Chrome и CDP по WebSocket (см. ai/BrowserSession.h).
+    // Доступ, бюджет хода и проверка аргументов — здесь, как у web_fetch: браузер
+    // тоже уводит запрос наружу. Сам вызов асинхронный и закрывается сигналом
+    // finished сессии.
+    void startBrowser(const QJsonObject &call, const QJsonObject &arguments);
+    void finishBrowser(const QString &output, bool ok);
+    // «Стоп»: бросить вызов и погасить браузер с его группой процессов.
+    void abortBrowser();
     // Учитывает вывод инструмента для замера по usage (лог BUDGET):
     // сколько байт и токенов реально ушло модели за текущий шаг.
     void noteToolOutput(const QString &name, const QString &content);
@@ -1122,6 +1132,19 @@ private:
     // web_answer: тело — JSON Instant Answer, а не страница для разбора в текст.
     bool m_webAnswer = false;
     bool m_webTruncated = false;
+    // Браузер агента: сессия поднимается первым вызовом browser и живёт до
+    // конца хода (+минута тишины), поэтому указатель один на контроллер.
+    // Вызов в полёте — m_browserCall: по нему finished сессии понимает, что
+    // результат ещё нужен (после «стоп» вызов уже ничей).
+    BrowserSession *m_browser = nullptr;
+    QJsonObject m_browserCall;
+    // Бюджет браузера на ход: вызовы и секунды, как у сети. Отдельный от
+    // сети, потому что цена у него другая (процесс, а не GET).
+    int m_browserCallBudget = 0;
+    int m_browserCalls = 0;
+    int m_browserBudgetMs = 0;
+    qint64 m_browserSpentMs = 0;
+    QElapsedTimer m_browserClock;
     // Номер запуска файлового инструмента: по нему finished понимает, что его
     // результат устарел (нажали «стоп» или начался новый ход). Указатель на
     // задачу для этого не годится — брошенные задачи доживают в пуле потоков.

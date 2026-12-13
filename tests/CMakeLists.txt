@@ -12,6 +12,10 @@ add_executable(chui_tests
     # Ссылки «файл:строка» в выводе: разбор строк gcc/ruff/pytest/traceback,
     # MSVC и стека node — без окна и без терминала.
     ${CMAKE_SOURCE_DIR}/src/app/OutputLinks.cpp
+    # Ярлыки при русской раскладке: таблица ЙЦУКЕН → QWERTY и правила «когда
+    # переводить» — чистые функции. Окно нужно только проводке: Shortcut и
+    # Keys.onPressed должны увидеть латинскую клавишу вместо кириллической.
+    ${CMAKE_SOURCE_DIR}/src/app/KeyboardLayout.cpp
     # Уведомления о ходе агента: правила «когда звонить» проверяются тестом,
     # показ подменяется — трей и D-Bus в тесте не нужны.
     ${CMAKE_SOURCE_DIR}/src/app/Notifier.cpp
@@ -127,6 +131,12 @@ add_executable(chui_tests
     # Сетевые инструменты: проверки адреса, разбор HTML/кодировки и формат
     # Instant Answer — чистые функции, проверяются без сети.
     ${CMAKE_SOURCE_DIR}/src/ai/WebTools.cpp
+    # Браузер агента: рукопожатие и кадры WebSocket, флаги запуска Chrome и
+    # формат снимка — чистые функции. Живой браузер в тесте — отдельно и
+    # только если Chrome есть в PATH.
+    ${CMAKE_SOURCE_DIR}/src/ai/WebSocket.cpp
+    ${CMAKE_SOURCE_DIR}/src/ai/BrowserTools.cpp
+    ${CMAKE_SOURCE_DIR}/src/ai/BrowserSession.cpp
     # Терминал: парсер экрана проверяется без PTY, процесс — с ним.
     ${CMAKE_SOURCE_DIR}/src/terminal/VtScreen.cpp
     ${CMAKE_SOURCE_DIR}/src/terminal/TerminalProcess.cpp

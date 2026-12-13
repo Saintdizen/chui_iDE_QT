@@ -59,6 +59,11 @@ CodeEditorItem {
     // редактор: что именно выделено, собирает EditorPane (ему виден документ
     // и путь файла), поэтому наружу уходит только сигнал.
     signal askRequested()
+    // «Переписать выделенное…»: та же дорога, что у «Спросить об этом», но
+    // композер открывается с командой /rewrite — по ней контроллер добавляет
+    // инструкцию править именно эти строки и только через edit_file (снимок
+    // хода, дифф и «Вернуть как было» уже висят на нём).
+    signal rewriteRequested()
     // Shift+F12: список ссылок на слово под кареткой. Запрос ушёл в контроллер,
     // а панель показывает Main — редактор про нижние панели не знает.
     signal referencesRequested()
@@ -294,6 +299,23 @@ CodeEditorItem {
         return true
     }
 
+    // ── Сворачивание по отступу ──────────────────────────────────────────
+    // Само состояние живёт в документе (см. CodeEditorItem.h): спрятанная
+    // строка остаётся в тексте с нулевой высотой, поэтому файл, undo и
+    // языковой сервер видят его целиком. Здесь — только запрос и разворот
+    // там, куда пришла каретка.
+    function foldAtCaret() {
+        return root.toggleFold(view.cursorPosition)
+    }
+
+    function foldAllRegions() {
+        return root.foldAll()
+    }
+
+    function unfoldAllRegions() {
+        return root.unfoldAll()
+    }
+
     // Меню редактора: отмена/повтор и буфер обмена — через документ и через
     // сам TextEdit (как у Ctrl+C/Ctrl+V), плюс «Спросить об этом» — то, ради
     // чего меню и появилось.
@@ -335,12 +357,36 @@ CodeEditorItem {
         }
         AppMenuSeparator {}
         AppMenuItem {
+            objectName: "editorMenuFold"
+            // Один пункт на свернуть и развернуть: состояние уже в документе,
+            // и по заголовку видно, что именно будет.
+            text: root.canFoldAtLine(root.lineAt(view.cursorPosition))
+                  ? qsTr("Свернуть / развернуть область") : qsTr("Свернуть область")
+            enabled: root.canFoldAtLine(root.lineAt(view.cursorPosition))
+            onTriggered: root.foldAtCaret()
+        }
+        AppMenuItem {
+            objectName: "editorMenuUnfoldAll"
+            text: qsTr("Развернуть все области")
+            enabled: root.foldedLineCount > 0
+            onTriggered: root.unfoldAllRegions()
+        }
+        AppMenuSeparator {}
+        AppMenuItem {
             objectName: "editorMenuAsk"
             // Спрашивать о выделенном без выделения нельзя: «об этом» тогда
             // ничего не значит. О файле спрашивает чип контекста в композере.
             text: qsTr("Спросить об этом")
             enabled: root.hasSelection
             onTriggered: root.askRequested()
+        }
+        AppMenuItem {
+            objectName: "editorMenuRewrite"
+            // Переписать можно только то, что выделено: «это» без выделения
+            // не имеет границ, а правка без границ — это переписанный файл.
+            text: qsTr("Переписать выделенное…")
+            enabled: root.hasSelection
+            onTriggered: root.rewriteRequested()
         }
         AppMenuItem {
             text: qsTr("Выделить всё")
@@ -1245,12 +1291,79 @@ CodeEditorItem {
         contentHeight: Math.max(view.contentHeight + root.scrollMargin, height)
         // Подсказки в коде живут только в видимой части: после прокрутки
         // диапазон у сервера другой.
-        onContentYChanged: inlayTimer.restart()
-        onHeightChanged: inlayTimer.restart()
+        onContentYChanged: {
+            inlayTimer.restart()
+            indentGuides.requestPaint()
+        }
+        onContentXChanged: indentGuides.requestPaint()
+        onWidthChanged: indentGuides.requestPaint()
+        onHeightChanged: {
+            inlayTimer.restart()
+            indentGuides.requestPaint()
+        }
         boundsBehavior: Flickable.StopAtBounds
         flickableDirection: Flickable.AutoFlickDirection
         ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
         ScrollBar.horizontal: ScrollBar { policy: ScrollBar.AsNeeded }
+
+        // Направляющие отступов — слой под текстом, а не часть его отрисовки:
+        // строки рисует Qt внутри TextEdit, своего холста у него нет. Холст живёт
+        // в координатах содержимого, но прибит к экрану (x/y = contentX/contentY),
+        // и рисует только видимые строки: проход по всему файлу — это просадка
+        // на прокрутке большого файла. Строку-голову ищет редактор
+        // (indentStepsAt), а высоту каждой строки знает TextEdit, поэтому
+        // направляющая кончается там, где кончается сама строка (у свёрнутой
+        // она нулевая — направляющей нет).
+        Canvas {
+            id: indentGuides
+            objectName: "editorIndentGuides"
+            x: fl.contentX
+            y: fl.contentY
+            width: fl.width
+            height: fl.height
+            onPaint: {
+                const ctx = getContext("2d")
+                ctx.reset()
+                if (view.length === 0 || width <= 0 || height <= 0)
+                    return
+                // Строка на верхнем краю экрана: у Flickable это его contentY.
+                const top = Math.max(0, fl.contentY)
+                const bottom = top + height
+                const first = Math.max(1, root.lineAt(view.positionAt(2, top + 1)))
+                const step = root.indentPixels
+                ctx.strokeStyle = Theme.indentGuide
+                ctx.lineWidth = 1
+                for (let line = first; line <= root.lineCount; ++line) {
+                    const rect = view.positionToRectangle(root.positionAtLine(line))
+                    if (rect.y > bottom)
+                        break
+                    // Нулевая высота — спрятанная строка: направляющей нет.
+                    if (rect.height <= 0)
+                        continue
+                    const steps = root.indentStepsAt(line)
+                    for (let level = 0; level < steps; ++level) {
+                        // +0.5 — чтобы линия в один пиксель легла на пиксель, а
+                        // не размазалась на два.
+                        const x = Math.round(rect.x + level * step) + 0.5
+                        ctx.beginPath()
+                        ctx.moveTo(x, rect.y)
+                        ctx.lineTo(x, rect.y + rect.height)
+                        ctx.stroke()
+                    }
+                }
+            }
+        }
+
+        // Перерисовка направляющих на то, что меняет раскладку: правка текста
+        // (lineCount и contentHeight идут от CodeDocument), сворачивание,
+        // смена шага отступа и шрифта.
+        Connections {
+            target: root
+            function onLineCountChanged() { indentGuides.requestPaint() }
+            function onContentHeightChanged() { indentGuides.requestPaint() }
+            function onIndentChanged() { indentGuides.requestPaint() }
+            function onFoldsChanged() { indentGuides.requestPaint() }
+        }
 
         TextEdit {
             id: view
@@ -1655,6 +1768,10 @@ CodeEditorItem {
 
             // C++ не видит выделение QML-объекта — держим зеркало актуальным.
             onCursorPositionChanged: {
+                // Каретка попала в свёрнутое (переход к строке, поиск по
+                // файлу, отмена правки водят её сами) — область
+                // разворачивается: править невидимый текст нельзя.
+                root.unfoldAt(view.cursorPosition)
                 root.syncSelection()
                 // Пара скобок под кареткой — фоном на двух символах.
                 root.refreshBracketHighlight()

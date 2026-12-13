@@ -33,7 +33,8 @@ QStringList toolsNotForScope(const QString &scope)
     // /tests — по коду проекта: сеть (внешняя страница в запросе) не нужна,
     // а запись, команды и правка остаются.
     if (scope == QLatin1String("/tests"))
-        return {QStringLiteral("web_fetch"), QStringLiteral("web_answer")};
+        return {QStringLiteral("web_fetch"), QStringLiteral("web_answer"),
+                QStringLiteral("browser")};
     return {};
 }
 
@@ -59,6 +60,20 @@ QJsonArray forScope(const QJsonArray &tools, const QString &scope)
 
 namespace ToolSchema {
 
+QStringList approvalTools()
+{
+    // Запись и перенос меняют файлы, run_command — чужой код на машине,
+    // web_fetch/web_answer/browser — исходящий трафик, а браузер ещё и чужой
+    // код в своей вкладке. Всё остальное (чтение, поиск, диагностика,
+    // git_diff) идёт без вопроса: карточка на каждый read_file — помеха, а не
+    // контроль, и в мире она ничего не меняет.
+    return {QStringLiteral("edit_file"),     QStringLiteral("write_file"),
+            QStringLiteral("delete_file"),   QStringLiteral("move_file"),
+            QStringLiteral("rename_symbol"), QStringLiteral("code_action"),
+            QStringLiteral("run_command"),   QStringLiteral("web_fetch"),
+            QStringLiteral("web_answer"),    QStringLiteral("browser")};
+}
+
 QJsonArray definitions(const QString &access, const QString &scope)
 {
     const auto makeTool = [](const QString &name, const QString &description,
@@ -66,13 +81,12 @@ QJsonArray definitions(const QString &access, const QString &scope)
         return QJsonObject{
             {QStringLiteral("type"), QStringLiteral("function")},
             {QStringLiteral("function"),
-             QJsonObject{
-                 {QStringLiteral("name"), name},
-                 {QStringLiteral("description"), description},
-                 {QStringLiteral("parameters"),
-                  QJsonObject{{QStringLiteral("type"), QStringLiteral("object")},
-                              {QStringLiteral("properties"), properties},
-                              {QStringLiteral("required"), required}}}}}};
+             QJsonObject{{QStringLiteral("name"), name},
+                         {QStringLiteral("description"), description},
+                         {QStringLiteral("parameters"),
+                          QJsonObject{{QStringLiteral("type"), QStringLiteral("object")},
+                                      {QStringLiteral("properties"), properties},
+                                      {QStringLiteral("required"), required}}}}}};
     };
 
     const auto stringProperty = [](const QString &description) {
@@ -90,10 +104,9 @@ QJsonArray definitions(const QString &access, const QString &scope)
     const QJsonObject pathProperty = stringProperty(QStringLiteral("путь от корня"));
 
     QJsonArray tools;
-    tools.append(makeTool(
-        QStringLiteral("list_dir"),
-        QStringLiteral("Файлы и каталоги проекта (без рекурсии)."),
-        QJsonObject{{QStringLiteral("path"), pathProperty}}, QJsonArray{}));
+    tools.append(makeTool(QStringLiteral("list_dir"),
+                          QStringLiteral("Файлы и каталоги проекта (без рекурсии)."),
+                          QJsonObject{{QStringLiteral("path"), pathProperty}}, QJsonArray{}));
     tools.append(makeTool(
         QStringLiteral("read_file"), QStringLiteral("Диапазон строк файла."),
         QJsonObject{
@@ -163,9 +176,8 @@ QJsonArray definitions(const QString &access, const QString &scope)
     // как раньше. Имена свойств короткие: схема едет в system на каждом шаге.
     tools.append(makeTool(
         QStringLiteral("test_command"), QStringLiteral("Готовая команда тестов проекта."),
-        QJsonObject{
-            {QStringLiteral("suite"), stringProperty(QStringLiteral("класс"))},
-            {QStringLiteral("function"), stringProperty(QStringLiteral("функция"))}},
+        QJsonObject{{QStringLiteral("suite"), stringProperty(QStringLiteral("класс"))},
+                    {QStringLiteral("function"), stringProperty(QStringLiteral("функция"))}},
         QJsonArray{}));
     // git_diff — фиксированная команда, а не произвольный код: доступен и в
     // режиме «Спрашивать», как чтение файлов.
@@ -252,16 +264,16 @@ QJsonArray definitions(const QString &access, const QString &scope)
         // режиме «Спрашивать» нет вовсе. Оба инструмента делают снимок
         // (FileHistory), и карточка предлагает откат: у удаления — восстановление
         // байтов, у перемещения — обратный mv.
-        tools.append(makeTool(
-            QStringLiteral("delete_file"),
-            QStringLiteral("Удалить файл (откат — восстановление байтов)."),
-            QJsonObject{{QStringLiteral("path"), pathProperty}},
-            QJsonArray{QStringLiteral("path")}));
-        tools.append(makeTool(
-            QStringLiteral("move_file"), QStringLiteral("Переместить файл (откат — обратный mv)."),
-            QJsonObject{{QStringLiteral("path"), pathProperty},
-                        {QStringLiteral("destination"), stringProperty(QStringLiteral("новый путь"))}},
-            QJsonArray{QStringLiteral("path"), QStringLiteral("destination")}));
+        tools.append(makeTool(QStringLiteral("delete_file"),
+                              QStringLiteral("Удалить файл (откат — восстановление байтов)."),
+                              QJsonObject{{QStringLiteral("path"), pathProperty}},
+                              QJsonArray{QStringLiteral("path")}));
+        tools.append(makeTool(QStringLiteral("move_file"),
+                              QStringLiteral("Переместить файл (откат — обратный mv)."),
+                              QJsonObject{{QStringLiteral("path"), pathProperty},
+                                          {QStringLiteral("destination"),
+                                           stringProperty(QStringLiteral("новый путь"))}},
+                              QJsonArray{QStringLiteral("path"), QStringLiteral("destination")}));
         // Переименование — правка текста сразу в нескольких файлах, поэтому
         // тоже только при полном доступе. Позиция ищется языковым сервером:
         // без него search_text дал бы одноимённые чужие символы.
@@ -284,22 +296,19 @@ QJsonArray definitions(const QString &access, const QString &scope)
                            "с index — применить."),
             QJsonObject{
                 {QStringLiteral("path"), pathProperty},
-                {QStringLiteral("line"),
-                 intProperty(QStringLiteral("строка диагностики, с 1"))},
+                {QStringLiteral("line"), intProperty(QStringLiteral("строка диагностики, с 1"))},
                 {QStringLiteral("character"),
                  intProperty(QStringLiteral("колонка, с 1 (по умолчанию 1)"))},
-                {QStringLiteral("index"),
-                 intProperty(QStringLiteral("номер действия из списка"))}},
+                {QStringLiteral("index"), intProperty(QStringLiteral("номер действия из списка"))}},
             QJsonArray{QStringLiteral("path"), QStringLiteral("line")}));
         // Запуск команд — только при полном доступе: это выполнение произвольного
         // кода на машине пользователя, к тому же класс прав не меньше, чем у записи.
-        tools.append(makeTool(
-            QStringLiteral("run_command"),
-            QStringLiteral("Shell-команда в корне проекта, вывод — ответ."),
-            QJsonObject{{QStringLiteral("command"), stringProperty(QString())},
-                        {QStringLiteral("timeout_sec"),
-                         intProperty(QStringLiteral("таймаут, с (до 120)"))}},
-            QJsonArray{QStringLiteral("command")}));
+        tools.append(makeTool(QStringLiteral("run_command"),
+                              QStringLiteral("Shell-команда в корне проекта, вывод — ответ."),
+                              QJsonObject{{QStringLiteral("command"), stringProperty(QString())},
+                                          {QStringLiteral("timeout_sec"),
+                                           intProperty(QStringLiteral("таймаут, с (до 120)"))}},
+                              QJsonArray{QStringLiteral("command")}));
         // Сеть — только при полном доступе, как и run_command: вопрос и адрес
         // уходят наружу, а страница означает произвольный чужой текст в запросе.
         // Поиска нет: web_answer — только Instant Answer, который отдаётся
@@ -310,12 +319,26 @@ QJsonArray definitions(const QString &access, const QString &scope)
             QJsonObject{{QStringLiteral("url"),
                          stringProperty(QStringLiteral("адрес http(s), без логина в URL"))}},
             QJsonArray{QStringLiteral("url")}));
+        tools.append(makeTool(QStringLiteral("web_answer"),
+                              QStringLiteral("Факт из DuckDuckGo Instant Answer: не поиск."),
+                              QJsonObject{{QStringLiteral("query"),
+                                           stringProperty(QStringLiteral("вопрос или термин"))}},
+                              QJsonArray{QStringLiteral("query")}));
+        // Браузер — когда нужен клик или страница на JS: web_fetch отдаёт
+        // только текст ответа, а сайт с кнопками и формами без браузера не
+        // пройти. Тот же класс прав, что у сети: страница — чужой текст в
+        // контексте, а профиль браузера — процесс на машине человека.
         tools.append(makeTool(
-            QStringLiteral("web_answer"),
-            QStringLiteral("Факт из DuckDuckGo Instant Answer: не поиск."),
-            QJsonObject{{QStringLiteral("query"),
-                         stringProperty(QStringLiteral("вопрос или термин"))}},
-            QJsonArray{QStringLiteral("query")}));
+            QStringLiteral("browser"),
+            QStringLiteral("Браузер (Chrome без окна): снимок страницы, клик, ввод, чтение "
+                           "элемента."),
+            QJsonObject{
+                {QStringLiteral("action"),
+                 stringProperty(QStringLiteral("open|snapshot|click|type|read|close"))},
+                {QStringLiteral("url"), stringProperty(QStringLiteral("адрес http(s) — для open"))},
+                {QStringLiteral("element"), intProperty(QStringLiteral("номер из снимка"))},
+                {QStringLiteral("text"), stringProperty(QStringLiteral("что набрать"))}},
+            QJsonArray{QStringLiteral("action")}));
     }
     // Род задачи режет готовый список, а не порядок сборки: доступ решает,
     // какие инструменты есть вообще, команда — какие нужны в этой задаче.
@@ -356,6 +379,13 @@ QString rules(const QString &access, const QString &scope)
             text += QStringLiteral("web_fetch — только по известному адресу (поиска нет), "
                                    "web_answer — факт, не ссылки; страница — "
                                    "текстом, до 12 КБ. ");
+        }
+        if (!dropped.contains(QStringLiteral("browser"))) {
+            // Одно правило выбора: браузер дорог, и начинать с него — это
+            // секунды там, где хватило бы одного web_fetch.
+            text += QStringLiteral("browser — только когда нужен клик или JS (web_fetch берёт "
+                                   "текст и всё): open даёт текст и нумерованные элементы, дальше "
+                                   "click/type по номерам последнего снимка. ");
         }
         if (!dropped.contains(QStringLiteral("test_command"))) {
             text += QStringLiteral("После правки .cpp/.qml — diagnostics, потом test_command, "
