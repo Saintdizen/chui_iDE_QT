@@ -77,9 +77,23 @@ struct Search
     int filtered = 0;
 };
 
+// Область поиска — то, что человек задал в панели: папка, «файлы» и «кроме».
+// Пустые поля — весь проект; маски в духе gitignore («*» не пересекает слэш,
+// «**» пересекает, без слэша — по имени на любом уровне).
+struct Filters
+{
+    QString subdir; // путь от корня ("" или "src") для сужения поиска
+    QStringList include; // пусто — все файлы
+    QStringList exclude; // сильнее include
+
+    bool isEmpty() const { return subdir.isEmpty() && include.isEmpty() && exclude.isEmpty(); }
+};
+
 // Поиск подстроки без учёта регистра. Сначала отбираются кандидаты по
 // триграммам (индексированные файлы), затем проверяются остальные — с диска,
-// как раньше. subdir — путь от корня ("" или "src") для сужения поиска.
+// как раньше.
+Search search(const QString &root, const QString &query, const Filters &filters, int limit = 60);
+// То же с одной папкой: короткий путь для тех, кому маски не нужны.
 Search search(const QString &root, const QString &query, const QString &subdir = QString(),
               int limit = 60);
 
@@ -89,6 +103,8 @@ Search search(const QString &root, const QString &query, const QString &subdir =
 // до чтения с диска и до запуска движка, а остальные проверяются по тексту из
 // индекса, а не влезшие в бюджет — с диска. Дороже подстрочного поиска, зато
 // результат честный: альтернация и `?`/`*` просто ослабляют фильтр.
+Search searchRegex(const QString &root, const QRegularExpression &pattern, const Filters &filters,
+                   int limit = 60);
 Search searchRegex(const QString &root, const QRegularExpression &pattern,
                    const QString &subdir = QString(), int limit = 60);
 

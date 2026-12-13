@@ -406,6 +406,7 @@ Item {
             spacing: 8
 
             AppButton {
+                // Оба списка — одна история в одном файле: запросы и замены.
                 text: qsTr("Забыть историю поиска")
                 // История — удобство, а не настройка: кнопка действует сразу,
                 // черновика и «Сохранить» у неё нет (find.json, а не editor.ini).
@@ -415,7 +416,8 @@ Item {
 
             Label {
                 Layout.fillWidth: true
-                text: qsTr("Ctrl+F открывается с прошлым запросом, Up/Down листают прежние")
+                text: qsTr("Ctrl+F открывается с прошлым запросом, поле «Заменить на…» — "
+                           + "с прошлой заменой; Up/Down листают прежние")
                 color: Theme.textSecondary
                 font.pixelSize: Theme.fontSize
                 wrapMode: Text.WordWrap

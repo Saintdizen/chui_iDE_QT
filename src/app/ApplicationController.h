@@ -143,6 +143,19 @@ public:
     Q_INVOKABLE QVariantMap outputLinkAt(const QString &text, int position) const;
     Q_INVOKABLE void setProjectPath(const QString &path);
     Q_INVOKABLE void closeTab(int index);
+    // Закрытие пачкой — из меню вкладки и по Ctrl+W с Shift. Изменённые вкладки
+    // не теряются: они остаются открытыми, а число оставленных сказано в
+    // статусе. Возвращается число закрытых — по нему QML понимает, что делать,
+    // если закрылось всё.
+    Q_INVOKABLE int closeOtherTabs(int index);
+    Q_INVOKABLE int closeSavedTabs();
+    Q_INVOKABLE int closeAllTabs();
+    // Ctrl+Shift+S на всех вкладках сразу: пишутся изменённые, у которых есть
+    // путь; остальные остаются как есть (без пути — только «Сохранить как…»).
+    Q_INVOKABLE int saveAll();
+    // Перестановка вкладки вдоль полосы: номера обеих в пределах полосы,
+    // активная вкладка остаётся той же.
+    Q_INVOKABLE bool moveTab(int from, int to);
     // Вернуть последнюю закрытую вкладку (Ctrl+Shift+U): путь и место каретки
     // берутся из стека, файл открывается тем же openPath. Возвращает место
     // ({path, line, column}) — каретку ставит Main.qml, у контроллера нет
@@ -193,14 +206,18 @@ public:
     Q_INVOKABLE bool saveTreeState(const QString &root, const QVariantMap &state);
     Q_INVOKABLE QString treeStatePath() const { return TreeState::filePath(); }
 
-    // --- История поиска по файлу (find.json) ---
+    // --- История поиска и замены по файлу (find.json) ---
     // Строки, которые искали, от свежих к давним: панель поиска (Ctrl+F)
     // открывается с прошлым запросом, а Up/Down в поле листают историю.
-    // Формат и потолки живут в FindHistory.
+    // Второй список — замены: поле «Заменить на…» открывается с прошлой, а не
+    // с пустоты (TASKS.md, P8). Формат и потолки живут в FindHistory.
     Q_INVOKABLE QStringList findHistory() const;
+    Q_INVOKABLE QStringList findReplaceHistory() const;
     // Запомнить запрос: он встаёт первым, прежнее вхождение поднимается наверх.
     Q_INVOKABLE void rememberFind(const QString &needle);
-    // Забыть историю целиком (кнопка в панели настроек редактора).
+    // То же для замены — своим списком: она не всегда идёт вместе с поиском.
+    Q_INVOKABLE void rememberReplace(const QString &replacement);
+    // Забыть историю целиком, оба списка (кнопка в настройках редактора).
     Q_INVOKABLE void clearFindHistory();
     Q_INVOKABLE QString findHistoryPath() const { return FindHistory::filePath(); }
 
@@ -256,6 +273,12 @@ public:
     Q_INVOKABLE QVariantMap editorSettings() const;
     Q_INVOKABLE bool saveEditorSettings(const QVariantMap &values);
     Q_INVOKABLE QString editorSettingsPath() const;
+    // Зум шрифта из самого редактора (Ctrl+= / Ctrl+− / Ctrl+0, Ctrl+колесо):
+    // тот же editor.ini, что у кнопок A−/A+ в настройках, поэтому размер
+    // переживает перезапуск. delta — шаги по 1 px, 0 — вернуть значение по
+    // умолчанию. Возвращает действующий размер: QML по нему решает, упёрлись
+    // ли в границу (тогда писать в файл незачем).
+    Q_INVOKABLE int zoomEditorFont(int delta);
 
     // Вопросы к языковому серверу про место в активном документе.
     // position — смещение в QTextDocument (то же, что cursorPosition в TextEdit);
@@ -388,6 +411,8 @@ private:
     // при этом сохраняется, иначе следующий Ctrl+Tab шагнул бы назад.
     void setActiveIndexInternal(int index, bool fromMru = false);
     void postStatus(const QString &text);
+    // Итог закрытия пачкой: сколько закрыто и сколько изменённых оставлено.
+    void reportClosedTabs(int closed, int skipped);
     void loadStartingProject();
     // Документ по абсолютному пути: семантические токены и диагностика приходят
     // от сервера именно путём файла, а вкладок может и не быть.

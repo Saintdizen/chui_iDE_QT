@@ -14,6 +14,12 @@
 // reasoning-вариант и задаёт бюджет ответа (см. setEffort и effortTokens).
 // Без ключа и без своей базы панель не молчит: на вопрос приходит подсказка,
 // как её подключить.
+// Определения разложены по темам — ChatController.cpp (настройки и композер),
+// ChatControllerFeed.cpp (лента), ChatControllerTurn.cpp (ход и стрим),
+// ChatControllerContext.cpp (сборка запроса и бюджет), ChatControllerLsp.cpp,
+// ChatControllerTools.cpp, ChatControllerWeb.cpp, ChatControllerThreads.cpp,
+// ChatControllerPrompt.cpp, ChatControllerDebug.cpp (только CHUI_DEBUG_HOOKS).
+// Общие помощники этих частей — ChatControllerPrivate.h, наружу он не выходит.
 #include "ai/AiBalance.h"
 #include "ai/AiSettings.h"
 #include "ai/ChatUsage.h"
@@ -335,6 +341,10 @@ public:
     // лог CALIB полем cum; по ней видно, править ли веса
     // ChatUsage::estimateTokens (TASKS.md, P2.6).
     int calibrationPercent() const;
+    // Сколько раз composeMessages собирался с создания контроллера. Оценка
+    // токенов и тело запроса делят один массив, поэтому прирост за шаг —
+    // единица (TASKS.md, P5): по счётчику это видно без секундомера.
+    int composeCount() const { return m_composeCalls; }
     QString contextText() const;
     bool canCompact() const;
     void setModelName(const QString &model);
@@ -428,6 +438,10 @@ public:
     // менеджер. nullptr — вернуть свой. Владение остаётся у вызывающего,
     // поэтому объект обязан жить дольше контроллера.
     void setTransport(QNetworkAccessManager *manager);
+    // Отладочные входы модели: нужны смоуку и тестам, в продукте их нет вовсе
+    // (CHUI_DEBUG_HOOKS) — иначе в боевой бинарник уезжали бы и готовые ленты,
+    // и пути, которых пользователь не вызывает.
+#if defined(CHUI_DEBUG_HOOKS)
     // Отладочный вход: вставить готовое сообщение без сети (CHUI_DEBUG_AI_TEXT).
     Q_INVOKABLE int debugAppend(const QString &kind, const QString &text);
     // Отладочный вход: ответить на висящий ask_user, не кликая карточку
@@ -449,6 +463,7 @@ public:
     // видно только на живом web_fetch. Возвращает строку ленты.
     Q_INVOKABLE int debugToolResult(const QString &name, const QString &output, int elapsedMs,
                                     bool ok);
+#endif // CHUI_DEBUG_HOOKS
 
     Q_INVOKABLE void clear();
     Q_INVOKABLE void cancel();
@@ -729,17 +744,23 @@ private:
     // сводка выпавшего и рабочий диалог текущего хода. Один источник правды
     // и для тела запроса, и для оценки бюджета.
     QJsonArray composeMessages() const;
+    // Оценка токенов по уже собранному массиву: то же, что contextTokens(), но
+    // без второй сборки — она и есть самая дорогая часть шага (system с
+    // правилами проекта плюс вся история).
+    int contextTokensFor(const QJsonArray &messages) const;
     // Инструкция для system: режим, доступ, команда композера.
     QString systemPrompt() const;
-    QByteArray buildBody() const;
+    // Тело запроса из уже собранных сообщений: оценка бюджета и тело — один
+    // массив, второй раз composeMessages не зовётся (TASKS.md, P5).
+    QByteArray buildBody(const QJsonArray &messages) const;
     // Сжатие контекста перед запросом. Возвращает true, если что-то выпало
     // и ушло в сводку: тогда запрос надо отложить до её прихода.
-    bool compactContext(bool force);
+    bool compactContext(bool force, const QJsonArray &messages);
     // Запрос сводки (тот же /chat/completions, но вне шагового цикла).
     void requestCompaction(const QString &dump);
     void applyCompaction(QNetworkReply *reply);
     // Ступень перед postStep: ушли за порог — сжимаем и ждём сводку.
-    bool compactBeforeStep();
+    bool compactBeforeStep(const QJsonArray &messages);
     // Токены схемы инструментов с кэшем по настройкам: JSON строится тяжело,
     // а contextTokens читается из QML на каждый пересчёт вёрстки.
     int toolsTokens() const;
@@ -939,10 +960,11 @@ private:
     // Потолок ответа для запроса: уровень размышлений или maxTokens, урезанные
     // по окну модели (ContextBudget::fitAnswerTokens). Нужен buildBody и
     // подсказке пилюли: они обязаны считать одинаково.
-    int responseBudget() const;
+    // contextTokens — оценка того массива, который уйдёт в теле запроса.
+    int responseBudget(int contextTokens) const;
     // Сказать в settingsNote, что окно модели урезало бюджет ответа (один раз
     // за ход): молча урезанная «Высокая» — это обман пилюли.
-    void noteClampedBudget();
+    void noteClampedBudget(int budget);
     // Пустая строка — команду запускать можно, иначе причина отказа.
     // trusted — команда собрана инструментом (`git_diff`), а не моделью:
     // политика доступа её не касается, проверка на sudo остаётся.
@@ -955,6 +977,8 @@ private:
     void abortCommand();
 
     QString m_projectRoot;
+    // Счётчик сборок запроса (см. composeCount): mutable — composeMessages const.
+    mutable int m_composeCalls = 0;
     // Контекст хода (активный файл, вложения, упоминания) — уже собранный блок:
     // buildBody приклеивает его к последнему вопросу пользователя.
     QString m_contextBlock;

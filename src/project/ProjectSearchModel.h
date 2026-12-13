@@ -27,6 +27,15 @@ class ProjectSearchModel : public QAbstractListModel
     QML_UNCREATABLE("Provided by ApplicationController")
     Q_PROPERTY(QString rootPath READ rootPath WRITE setRootPath NOTIFY rootPathChanged)
     Q_PROPERTY(QString query READ query WRITE setQuery NOTIFY queryChanged)
+    // Область поиска: папка (путь от корня; пусто — весь проект) и две маски —
+    // «файлы» и «кроме». Маски — как у gitignore: «*.cpp», «src/**», «test/*»
+    // через запятую или пробел. Пустое поле — без ограничения.
+    Q_PROPERTY(QString scope READ scope WRITE setScope NOTIFY scopeChanged)
+    Q_PROPERTY(QString include READ include WRITE setInclude NOTIFY filtersChanged)
+    Q_PROPERTY(QString exclude READ exclude WRITE setExclude NOTIFY filtersChanged)
+    // Область задана хотя бы чем-то — панель показывает это словом, чтобы
+    // «ничего не найдено» не выглядело как будто поиск сломался.
+    Q_PROPERTY(bool filtered READ filtered NOTIFY resultChanged)
     // Искать регуляркой: в query тогда шаблон, а не подстрока. Регистр не важен —
     // так же, как у обычного поиска (флаг — только в замене, Options::caseSensitive).
     Q_PROPERTY(bool regex READ regex WRITE setRegex NOTIFY regexChanged)
@@ -68,6 +77,19 @@ public:
     QString query() const { return m_query; }
     void setQuery(const QString &query);
 
+    QString scope() const { return m_scope; }
+    void setScope(const QString &scope);
+    QString include() const { return m_include; }
+    void setInclude(const QString &include);
+    QString exclude() const { return m_exclude; }
+    void setExclude(const QString &exclude);
+    bool filtered() const { return !makeFilters().isEmpty(); }
+    // «Искать в этой папке» из проводника: папка приходит абсолютным путём,
+    // а хранится он от корня — тем же, чем сужает поиск индекс.
+    Q_INVOKABLE void setScopePath(const QString &absolutePath);
+    // Сбросить область и маски — вернуться к поиску по всему проекту.
+    Q_INVOKABLE void clearFilters();
+
     bool regex() const { return m_regex; }
     void setRegex(bool on);
     QString regexError() const { return m_regexError; }
@@ -100,19 +122,25 @@ public slots:
 signals:
     void rootPathChanged();
     void queryChanged();
+    void scopeChanged();
+    void filtersChanged();
     void regexChanged();
     void limitChanged();
     void countChanged();
     void resultChanged();
     void searchingChanged();
 
-
 private:
     void launch(const QString &query);
     void apply(const ProjectIndex::Search &found);
+    // Собранная область поиска: папка плюс маски, разобранные из строк.
+    ProjectIndex::Filters makeFilters() const;
 
     QString m_root;
     QString m_query;
+    QString m_scope;
+    QString m_include;
+    QString m_exclude;
     bool m_regex = false;
     QString m_regexError;
     int m_limit = 200;

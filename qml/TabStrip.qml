@@ -17,9 +17,11 @@ Rectangle {
     property var controller: null
     // Вкладка, которую ждёт подтверждения на закрытие с потерей правок.
     property int pendingIndex: -1
-    // Вкладка, по которой щёлкнули правой кнопкой: меню копирования работает
-    // с ней, а не с активной. Правый щелчок вкладку не переключает — так же,
-    // как в дереве и в чужих IDE.
+    // Вкладка, по которой щёлкнули правой кнопкой: меню работает с ней, а не
+    // с активной. Правый щелчок вкладку не переключает — так же, как в дереве
+    // и в чужих IDE. Номер нужен командам «закрыть другие/все» и «копировать»
+    // (путь берётся у той же вкладки).
+    property int menuIndex: -1
     property string menuPath: ""
 
     ListView {
@@ -86,11 +88,34 @@ Rectangle {
                     if (!strip.controller)
                         return
                     if (m.button === Qt.RightButton) {
-                        const doc = strip.controller.documentAt(tabItem.index)
-                        strip.openTabMenu(doc ? doc.filePath : "")
+                        strip.openTabMenu(tabItem.index)
                         return
                     }
                     strip.controller.setActiveIndex(tabItem.index)
+                }
+            }
+
+            // Перестановка вкладки перетаскиванием вдоль полосы (как в чужих IDE):
+            // переезд делает модель (moveTab), а полоса просто перерисовывается.
+            // Обычный щелчок остаётся щелчком — обработчик включается только
+            // после порога движения и забирает захват у MouseArea.
+            DragHandler {
+                id: tabDrag
+                target: null
+                property int fromIndex: -1
+
+                onActiveChanged: if (active) fromIndex = tabItem.index
+                onCentroidChanged: {
+                    if (!active || !strip.controller)
+                        return
+                    // Координата курсора — в координатах содержимого списка,
+                    // чтобы прокрутка полосы не сбивала попадание.
+                    const point = strip.mapFromItem(null, tabDrag.centroid.scenePosition)
+                    const target = strip.indexAt(point.x + tabList.contentX)
+                    if (target < 0 || target === fromIndex)
+                        return
+                    if (strip.controller.moveTab(fromIndex, target))
+                        fromIndex = target
                 }
             }
 
@@ -162,9 +187,32 @@ Rectangle {
     // Меню правой кнопки. Текст и причину отказа считает C++ (PathText): те же
     // три формы, что в меню дерева, — иначе «копировать путь» из дерева и из
     // вкладки давало бы разные строки для одного файла.
-    function openTabMenu(path) {
-        menuPath = path
+    function openTabMenu(index) {
+        if (!controller || index < 0)
+            return
+        const doc = controller.documentAt(index)
+        menuIndex = index
+        menuPath = doc ? doc.filePath : ""
         tabMenu.popup()
+    }
+
+    // Номер вкладки под координатой полосы (в координатах содержимого списка):
+    // перетаскивание считает цель по центрам вкладок — так же чувствуется
+    // и в чужих IDE. Не созданная (прокрученная) вкладка в счёт не идёт.
+    function indexAt(x) {
+        let best = -1
+        let bestDistance = Number.MAX_VALUE
+        for (let i = 0; i < tabList.count; ++i) {
+            const item = tabList.itemAtIndex(i)
+            if (!item)
+                continue
+            const distance = Math.abs(item.x + item.width / 2 - x)
+            if (distance < bestDistance) {
+                bestDistance = distance
+                best = i
+            }
+        }
+        return best
     }
 
     // Корень проекта — у контроллера (у вкладки "своего дерева" нет).
@@ -200,6 +248,40 @@ Rectangle {
             text: qsTr("Копировать имя")
             enabled: strip.menuPath.length > 0
             onTriggered: strip.copyPath("name")
+        }
+        AppMenuSeparator {}
+        // Закрытие пачкой: изменённые вкладки при этом не теряются — их
+        // оставляет контроллер и говорит об этом в статусе.
+        AppMenuItem {
+            objectName: "tabClose"
+            text: qsTr("Закрыть")
+            enabled: strip.menuIndex >= 0
+            onTriggered: strip.requestClose(strip.menuIndex)
+        }
+        AppMenuItem {
+            objectName: "tabCloseOthers"
+            text: qsTr("Закрыть другие")
+            enabled: strip.controller && strip.controller.tabCount > 1
+            onTriggered: if (strip.controller) strip.controller.closeOtherTabs(strip.menuIndex)
+        }
+        AppMenuItem {
+            objectName: "tabCloseSaved"
+            text: qsTr("Закрыть сохранённые")
+            enabled: strip.controller && strip.controller.tabCount > 0
+            onTriggered: if (strip.controller) strip.controller.closeSavedTabs()
+        }
+        AppMenuItem {
+            objectName: "tabCloseAll"
+            text: qsTr("Закрыть все")
+            enabled: strip.controller && strip.controller.tabCount > 0
+            onTriggered: if (strip.controller) strip.controller.closeAllTabs()
+        }
+        AppMenuSeparator {}
+        AppMenuItem {
+            objectName: "tabSaveAll"
+            text: qsTr("Сохранить все")
+            enabled: strip.controller && strip.controller.tabCount > 0
+            onTriggered: if (strip.controller) strip.controller.saveAll()
         }
     }
 

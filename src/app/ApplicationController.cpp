@@ -1516,6 +1516,135 @@ void ApplicationController::closeTab(int index)
     }
 }
 
+// Сколько вкладок закрылось и сколько оставлено: один текст на все три
+// команды — иначе «Закрыть все» молча оставило бы изменённые вкладки.
+void ApplicationController::reportClosedTabs(int closed, int skipped)
+{
+    if (skipped > 0) {
+        postStatus(QStringLiteral("Закрыто вкладок: %1; изменённые оставлены: %2")
+                       .arg(closed)
+                       .arg(skipped));
+        return;
+    }
+    if (closed > 0)
+        postStatus(QStringLiteral("Закрыто вкладок: %1").arg(closed));
+}
+
+int ApplicationController::closeOtherTabs(int index)
+{
+    if (index < 0 || index >= m_documents->count())
+        return 0;
+    // Вкладка, по которой щёлкнули, остаётся активной: закрытие соседей
+    // сдвигает её номер, поэтому помним документ, а не строку.
+    CodeDocument *kept = m_documents->documentAt(index);
+    int closed = 0;
+    int skipped = 0;
+    // С конца: номера закрытых вкладок уже позади, а индексы впереди не едут.
+    for (int i = m_documents->count() - 1; i >= 0; --i) {
+        CodeDocument *doc = m_documents->documentAt(i);
+        if (!doc || doc == kept)
+            continue;
+        if (doc->isModified()) {
+            ++skipped;
+            continue;
+        }
+        closeTab(i);
+        ++closed;
+    }
+    const int row = m_documents->indexOfDocument(kept);
+    if (row >= 0)
+        setActiveIndexInternal(row);
+    reportClosedTabs(closed, skipped);
+    return closed;
+}
+
+int ApplicationController::closeSavedTabs()
+{
+    int closed = 0;
+    // Сохранённые — те, что совпадают с диском: у вкладки без пути без правок
+    // терять тоже нечего.
+    for (int i = m_documents->count() - 1; i >= 0; --i) {
+        CodeDocument *doc = m_documents->documentAt(i);
+        if (!doc || doc->isModified())
+            continue;
+        closeTab(i);
+        ++closed;
+    }
+    reportClosedTabs(closed, 0);
+    return closed;
+}
+
+int ApplicationController::closeAllTabs()
+{
+    int closed = 0;
+    int skipped = 0;
+    // Изменённые остаются: правки не теряются без спроса. Диалог подтверждения
+    // живёт в полосе вкладок и показывается по одной вкладке — пачкой его не
+    // зовут, иначе вопросы шли бы очередью на каждую.
+    for (int i = m_documents->count() - 1; i >= 0; --i) {
+        CodeDocument *doc = m_documents->documentAt(i);
+        if (!doc)
+            continue;
+        if (doc->isModified()) {
+            ++skipped;
+            continue;
+        }
+        closeTab(i);
+        ++closed;
+    }
+    reportClosedTabs(closed, skipped);
+    return closed;
+}
+
+int ApplicationController::saveAll()
+{
+    int saved = 0;
+    int failed = 0;
+    int skipped = 0;
+    for (CodeDocument *doc : std::as_const(m_ownedDocuments)) {
+        if (!doc || !doc->isModified())
+            continue;
+        if (doc->filePath().isEmpty() || doc->isReadOnly()) {
+            ++skipped;
+            continue;
+        }
+        // Выравнивание перед записью тут не ждётся: Ctrl+S на одной вкладке
+        // может подождать сервер, а десять одновременных запросов — нет (так же
+        // поступает автосохранение).
+        if (writeDocument(doc))
+            ++saved;
+        else
+            ++failed;
+    }
+
+    QStringList parts;
+    if (saved > 0)
+        parts.append(QStringLiteral("сохранено: %1").arg(saved));
+    if (failed > 0)
+        parts.append(QStringLiteral("не записалось: %1").arg(failed));
+    if (skipped > 0)
+        parts.append(QStringLiteral("без пути или только на чтение: %1").arg(skipped));
+    if (parts.isEmpty())
+        postStatus(QStringLiteral("Сохранять нечего: изменённых вкладок нет"));
+    else
+        postStatus(QStringLiteral("Сохранение всех: %1").arg(parts.join(QStringLiteral("; "))));
+    return saved;
+}
+
+bool ApplicationController::moveTab(int from, int to)
+{
+    if (!m_documents->moveRow(from, to))
+        return false;
+    // Номер активной вкладки модель уже пересчитала: забираем его, чтобы
+    // контроллер не держал свой счёт отдельно от неё.
+    const int active = m_documents->activeIndex();
+    if (active != m_activeIndex) {
+        m_activeIndex = active;
+        emit activeIndexChanged();
+    }
+    return true;
+}
+
 void ApplicationController::compareWithDisk()
 {
     if (!m_activeDocument) {
@@ -1662,9 +1791,11 @@ QString ApplicationController::saveSession()
     // Смоук вёрстки не трогает боевой снимок: свои вкладки он открывает сам, а
     // чужую сессию разработчика ему видеть нечего. Свой файл у сценария session
     // есть (CHUI_SESSION_JSON), его писать можно.
+#if defined(CHUI_DEBUG_HOOKS)
     const QString debugUi = qEnvironmentVariable("CHUI_DEBUG_UI");
     if (!debugUi.isEmpty() && !qEnvironmentVariableIsSet("CHUI_SESSION_JSON"))
         return {};
+#endif
 
     const SessionSnapshot::Session session = currentSession();
     const QString json = SessionSnapshot::toJson(session);
@@ -1722,41 +1853,64 @@ bool ApplicationController::saveTreeState(const QString &root, const QVariantMap
     return true;
 }
 
+// Обе истории лежат в одном файле, поэтому читаются одной загрузкой: два
+// отдельных load на каждое открытие панели — это два чтения find.json ради
+// строк, которые нужны вместе.
+static FindHistory::Lists readFindHistory()
+{
+    FindHistory::Lists lists;
+    // Истории ещё нет или файл испорчен — пустые списки: панель откроется с
+    // пустым полем. Говорить об этом в статусе нечего, человек ничего не терял.
+    FindHistory::load(&lists, nullptr);
+    return lists;
+}
+
 QStringList ApplicationController::findHistory() const
 {
-    QStringList entries;
-    // Истории ещё нет или файл испорчен — пустой список: панель откроется с
-    // пустым полем. Говорить об этом в статусе нечего, человек ничего не терял.
-    FindHistory::load(&entries, nullptr);
-    return entries;
+    return readFindHistory().searches;
+}
+
+QStringList ApplicationController::findReplaceHistory() const
+{
+    return readFindHistory().replacements;
 }
 
 void ApplicationController::rememberFind(const QString &needle)
 {
     if (needle.trimmed().isEmpty())
         return;
-    QStringList entries;
-    FindHistory::load(&entries, nullptr);
-    const QStringList kept = FindHistory::remember(entries, needle);
+    const FindHistory::Lists kept = FindHistory::remember(readFindHistory(), needle);
     // История — удобство, а не данные: сбой записи (нет прав, диск) не должен
     // ни всплывать в статусе, ни мешать поиску, который уже нашёл вхождения.
+    FindHistory::save(kept, nullptr);
+}
+
+void ApplicationController::rememberReplace(const QString &replacement)
+{
+    // Полностью пустую замену не запоминаем: подставлять в поле нечего, а место
+    // в списке она бы заняла (строка из пробелов — другое дело, это правка).
+    if (replacement.isEmpty())
+        return;
+    const FindHistory::Lists kept = FindHistory::rememberReplace(readFindHistory(), replacement);
     FindHistory::save(kept, nullptr);
 }
 
 void ApplicationController::clearFindHistory()
 {
     // Пустой файл вместо удаления: путь остаётся прежним, и следующий запрос
-    // просто ляжет на место прежних.
-    FindHistory::save({}, nullptr);
+    // просто ляжет на место прежних. Оба списка — это одна история.
+    FindHistory::save(FindHistory::Lists{}, nullptr);
 }
 
 void ApplicationController::restoreSession()
 {
     // Сценарии смоука готовят своё окно сами: чужая сессия сдвигала бы им числа
     // (вкладок, строк), а сценарий session свой снимок пишет сам — до загрузки QML.
+#if defined(CHUI_DEBUG_HOOKS)
     const QString debugUi = qEnvironmentVariable("CHUI_DEBUG_UI");
     if (!debugUi.isEmpty() && debugUi != QLatin1String("session"))
         return;
+#endif
 
     SessionSnapshot::Session session;
     QString error;
@@ -2481,6 +2635,32 @@ bool ApplicationController::saveEditorSettings(const QVariantMap &values)
 QString ApplicationController::editorSettingsPath() const
 {
     return EditorSettings::filePath();
+}
+
+int ApplicationController::zoomEditorFont(int delta)
+{
+    EditorSettings settings = EditorSettings::load();
+    const int before = settings.fontSize;
+    // 0 — сброс к значению по умолчанию: так же ведёт себя Ctrl+0 в чужих IDE.
+    // Берём его у самой структуры, чтобы умолчание осталось в одном месте.
+    settings.fontSize = delta == 0 ? EditorSettings{}.fontSize
+                                   : qBound(EditorSettings::kMinFontSize, before + delta,
+                                            EditorSettings::kMaxFontSize);
+    // Уже на границе (или сброс в тот же размер): файл не трогаем и сигнал не
+    // будим — иначе Ctrl+колесо на 9 px переписывало бы ini на каждый щелчок.
+    if (settings.fontSize == before)
+        return before;
+
+    QString error;
+    if (!settings.save(&error)) {
+        postStatus(error);
+        return before;
+    }
+    // Значение после записи — из файла: у save свои границы.
+    const int saved = EditorSettings::load().fontSize;
+    emit editorSettingsChanged();
+    postStatus(QStringLiteral("Редактор: шрифт %1 px").arg(saved));
+    return saved;
 }
 
 void ApplicationController::requestPaletteSymbols(const QString &path)

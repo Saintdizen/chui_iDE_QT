@@ -95,6 +95,11 @@ int main(int argc, char *argv[])
         startInfo.isFile() ? startInfo.absolutePath() : startInfo.absoluteFilePath();
     controller.setProjectPath(projectPath);
 
+    // Всё ниже до return app.exec() — смоук-сценарии CHUI_DEBUG_*. Их нет в
+    // продукте: main.cpp собирается дважды, и в боевой бинарник (chui_ide)
+    // этот кусок не входит вовсе — ни строк, ни веток, ни хуков QML. Смоук —
+    // отдельный таргет chui_smoke (см. CMakeLists.txt).
+#if defined(CHUI_SMOKE)
     // Смоук настроек: чтобы тестовые ключ/база не перетёрли боевой
     // ~/.config/Saintdizen/chui_iDE/ai.ini, пишем в отдельный файл.
     // Ставим до engine.load: ChatController читает путь при создании.
@@ -159,6 +164,7 @@ int main(int argc, char *argv[])
         if (!SessionSnapshot::save(snapshot, &error))
             qWarning("UI снимок сессии не записался: %s", qUtf8Printable(error));
     }
+#endif // CHUI_SMOKE
 
     QQmlApplicationEngine engine;
     // Контроллер уходит в QML начальным свойством корневого объекта, а не
@@ -238,6 +244,7 @@ int main(int argc, char *argv[])
     if (startInfo.isFile())
         controller.openPath(startInfo.absoluteFilePath());
 
+#if defined(CHUI_SMOKE)
     // CHUI_DEBUG_MENU=1 — перед снимком открыть меню-гамбургер (проверка попапа).
     const bool debugMenu = qEnvironmentVariableIsSet("CHUI_DEBUG_MENU");
     // CHUI_DEBUG_CTX=1 — перед снимком открыть контекстное меню дерева проекта.
@@ -1905,8 +1912,8 @@ int main(int argc, char *argv[])
                 chat->toggleTool(row);
             QTest::qWait(400);
 
-            const qreal mid = qMax<qreal>(0, (log->property("contentHeight").toReal()
-                                            - logItem->height()) / 2);
+            const qreal mid =
+                qMax<qreal>(0, (log->property("contentHeight").toReal() - logItem->height()) / 2);
             int dead = 0;
             int probed = 0;
             for (qreal y = 8; y < logItem->height() - 8; y += 24) {
@@ -1925,8 +1932,7 @@ int main(int argc, char *argv[])
                 }
             }
             qInfo("SCROLL лента %dx%d count=%d contentH=%.0f: проверено %d точек, мёртвых %d",
-                  int(logItem->width()), int(logItem->height()),
-                  log->property("count").toInt(),
+                  int(logItem->width()), int(logItem->height()), log->property("count").toInt(),
                   log->property("contentHeight").toReal(), probed, dead);
             app.quit();
         });
@@ -1950,8 +1956,8 @@ int main(int argc, char *argv[])
                 return;
             }
             auto dist = [log, logItem]() {
-                return log->property("contentHeight").toReal() - logItem->height()
-                       - log->property("contentY").toReal();
+                return log->property("contentHeight").toReal() - logItem->height() -
+                       log->property("contentY").toReal();
             };
             auto report = [log, logItem, dist](const char *what) {
                 qInfo("STICK %-24s y=%.0f h=%.0f H=%.0f dist=%.0f atYEnd=%d auto=%d", what,
@@ -1961,9 +1967,9 @@ int main(int argc, char *argv[])
                       int(log->property("autoScroll").toBool()));
             };
             auto wheelBy = [logItem, win](int dy) {
-                QTest::wheelEvent(win, logItem->mapToScene(QPointF(logItem->width() / 2,
-                                                                  logItem->height() / 2)),
-                                  QPoint(0, dy));
+                QTest::wheelEvent(
+                    win, logItem->mapToScene(QPointF(logItem->width() / 2, logItem->height() / 2)),
+                    QPoint(0, dy));
             };
 
             chat->debugAppend(QStringLiteral("user"), QStringLiteral("Прокрути ленту вверх"));
@@ -1979,39 +1985,40 @@ int main(int argc, char *argv[])
                 chat->debugAppend(QStringLiteral("assistant"),
                                   QStringLiteral("Шаг %1: разобрал файл и поправил участок "
                                                  "кода, дальше проверяю соседние строки и "
-                                                 "сверяю разметку делегата ленты.").arg(n));
+                                                 "сверяю разметку делегата ленты.")
+                                      .arg(n));
             });
             step->start();
 
             auto *probe = new QTimer(&app);
             probe->setInterval(120);
-            QObject::connect(probe, &QTimer::timeout, &app, [&app, probe, dist, report, wheelBy,
-                                                            log]() {
-                if (dist() <= 100)
-                    return;
-                probe->stop();
-                report("контент дорос");
-                wheelBy(120);
-                QTest::qWait(150);
-                report("колесо вверх при шагах");
-                wheelBy(120);
-                QTest::qWait(150);
-                report("второе колесо вверх");
-                for (int i = 0; i < 4; ++i) {
-                    QTest::qWait(200);
-                    report("пауза при шагах");
-                }
-                for (int i = 0; i < 150 && !log->property("atYEnd").toBool(); ++i) {
-                    wheelBy(-120);
-                    QTest::qWait(60);
-                }
-                report("колесо до низа");
-                QTest::qWait(700);
-                report("снова у низа");
-                QTest::qWait(1500);
-                report("ещё пауза у низа");
-                app.quit();
-            });
+            QObject::connect(
+                probe, &QTimer::timeout, &app, [&app, probe, dist, report, wheelBy, log]() {
+                    if (dist() <= 100)
+                        return;
+                    probe->stop();
+                    report("контент дорос");
+                    wheelBy(120);
+                    QTest::qWait(150);
+                    report("колесо вверх при шагах");
+                    wheelBy(120);
+                    QTest::qWait(150);
+                    report("второе колесо вверх");
+                    for (int i = 0; i < 4; ++i) {
+                        QTest::qWait(200);
+                        report("пауза при шагах");
+                    }
+                    for (int i = 0; i < 150 && !log->property("atYEnd").toBool(); ++i) {
+                        wheelBy(-120);
+                        QTest::qWait(60);
+                    }
+                    report("колесо до низа");
+                    QTest::qWait(700);
+                    report("снова у низа");
+                    QTest::qWait(1500);
+                    report("ещё пауза у низа");
+                    app.quit();
+                });
             probe->start();
         });
     }
@@ -2019,17 +2026,19 @@ int main(int argc, char *argv[])
     if (qEnvironmentVariableIsSet("CHUI_DEBUG_DUMP")) {
         QTimer::singleShot(500, &app, [&engine, &controller, &app]() {
             QObject *root = engine.rootObjects().value(0);
-            QObject *editor = root ? root->findChild<QObject *>(QStringLiteral("codeEditor")) : nullptr;
-            qInfo("DBG root=%p editor=%p tabs=%d activeIdx=%d",
-                  static_cast<void *>(root), static_cast<void *>(editor),
-                  controller.tabCount(), controller.activeIndex());
+            QObject *editor =
+                root ? root->findChild<QObject *>(QStringLiteral("codeEditor")) : nullptr;
+            qInfo("DBG root=%p editor=%p tabs=%d activeIdx=%d", static_cast<void *>(root),
+                  static_cast<void *>(editor), controller.tabCount(), controller.activeIndex());
             if (editor) {
-                qInfo("DBG doc=%p", static_cast<void *>(editor->property("document").value<QObject *>()));
+                qInfo("DBG doc=%p",
+                      static_cast<void *>(editor->property("document").value<QObject *>()));
             }
-            if (QObject *tree = root ? root->findChild<QObject *>(QStringLiteral("treeView")) : nullptr) {
+            if (QObject *tree =
+                    root ? root->findChild<QObject *>(QStringLiteral("treeView")) : nullptr) {
                 const QVariant ri = tree->property("rootIndex");
-                qInfo("DBG rootIndex valid=%d rows=%d",
-                      ri.value<QModelIndex>().isValid(), tree->property("rows").toInt());
+                qInfo("DBG rootIndex valid=%d rows=%d", ri.value<QModelIndex>().isValid(),
+                      tree->property("rows").toInt());
                 QModelIndex idx0;
                 QMetaObject::invokeMethod(tree, "index", Q_RETURN_ARG(QModelIndex, idx0),
                                           Q_ARG(int, 0), Q_ARG(int, 0));
@@ -2037,10 +2046,11 @@ int main(int argc, char *argv[])
                 if (idx0.isValid()) {
                     QObject *tm = tree->property("model").value<QObject *>();
                     QVariantMap info;
-                    if (tm) QMetaObject::invokeMethod(tm, "rowInfo", Q_RETURN_ARG(QVariantMap, info),
-                                                     Q_ARG(QModelIndex, idx0));
-                    qInfo("DBG rowInfo valid=%d path=%s",
-                          info.value("valid").toBool(), qPrintable(info.value("path").toString()));
+                    if (tm)
+                        QMetaObject::invokeMethod(tm, "rowInfo", Q_RETURN_ARG(QVariantMap, info),
+                                                  Q_ARG(QModelIndex, idx0));
+                    qInfo("DBG rowInfo valid=%d path=%s", info.value("valid").toBool(),
+                          qPrintable(info.value("path").toString()));
                 }
             }
             app.quit();
@@ -2065,13 +2075,34 @@ int main(int argc, char *argv[])
             const int delay = 350 + 400 * (step++);
             QTimer::singleShot(delay, c, [fn]() { fn(); });
         };
-        schedule([c, f1, check]() { c->openPath(f1); check("open f1"); });
-        schedule([c, f2, check]() { c->openPath(f2); check("open f2"); });
-        schedule([c, check]() { c->closeTab(1); check("close active"); });
-        schedule([c, f2, check]() { c->openPath(f2); check("open f2 again"); });
-        schedule([c, check]() { c->closeTab(0); check("close inactive"); });
-        schedule([c, check]() { c->closeTab(0); check("close last"); });
-        schedule([c, f1, check]() { c->openPath(f1); check("open f1 after 0"); });
+        schedule([c, f1, check]() {
+            c->openPath(f1);
+            check("open f1");
+        });
+        schedule([c, f2, check]() {
+            c->openPath(f2);
+            check("open f2");
+        });
+        schedule([c, check]() {
+            c->closeTab(1);
+            check("close active");
+        });
+        schedule([c, f2, check]() {
+            c->openPath(f2);
+            check("open f2 again");
+        });
+        schedule([c, check]() {
+            c->closeTab(0);
+            check("close inactive");
+        });
+        schedule([c, check]() {
+            c->closeTab(0);
+            check("close last");
+        });
+        schedule([c, f1, check]() {
+            c->openPath(f1);
+            check("open f1 after 0");
+        });
         schedule([appPtr]() {
             qInfo("SEQ alive");
             appPtr->quit();
@@ -2081,21 +2112,24 @@ int main(int argc, char *argv[])
     if (qEnvironmentVariableIsSet("CHUI_DEBUG_CLICK")) {
         QTimer::singleShot(800, &app, [&engine, &controller, &app]() {
             QObject *root = engine.rootObjects().value(0);
-            if (!root) return;
+            if (!root)
+                return;
             auto *win = qobject_cast<QQuickWindow *>(root);
             QObject *tree = root->findChild<QObject *>(QStringLiteral("treeView"));
-            if (!win || !tree) { qInfo("CLK no window/tree"); return; }
+            if (!win || !tree) {
+                qInfo("CLK no window/tree");
+                return;
+            }
             auto *ti = qobject_cast<QQuickItem *>(tree);
             const QPointF local(ti->width() / 2, 20);
             const QPoint gp = ti->mapToScene(local).toPoint(); // координаты ОКНА, не дерева
-            qInfo("CLK tree=%dx%d rows=%d content=%g,%g ox=%g oy=%g",
-                  int(ti->width()), int(ti->height()), tree->property("rows").toInt(),
-                  tree->property("contentWidth").toReal(),
-                  tree->property("contentHeight").toReal(),
+            qInfo("CLK tree=%dx%d rows=%d content=%g,%g ox=%g oy=%g", int(ti->width()),
+                  int(ti->height()), tree->property("rows").toInt(),
+                  tree->property("contentWidth").toReal(), tree->property("contentHeight").toReal(),
                   ti->property("contentX").toReal(), ti->property("contentY").toReal());
             if (auto *ci = ti->property("contentItem").value<QQuickItem *>())
-                qInfo("CLK contentItem children=%d %gx%g visible=%d",
-                      int(ci->childItems().size()), ci->width(), ci->height(), ci->isVisible());
+                qInfo("CLK contentItem children=%d %gx%g visible=%d", int(ci->childItems().size()),
+                      ci->width(), ci->height(), ci->isVisible());
             qInfo("CLK dpr=%g click=%d,%d tabsBefore=%d", win->devicePixelRatio(), gp.x(), gp.y(),
                   controller.tabCount());
 
@@ -2109,7 +2143,8 @@ int main(int argc, char *argv[])
                 if (!info.value("valid").toBool())
                     continue;
                 if (info.value("isDir").toBool()) {
-                    if (dirRow < 0) dirRow = r;
+                    if (dirRow < 0)
+                        dirRow = r;
                 } else if (fileRow < 0) {
                     fileRow = r;
                 }
@@ -2121,12 +2156,11 @@ int main(int argc, char *argv[])
                 QMetaObject::invokeMethod(tree, "index", Q_RETURN_ARG(QModelIndex, ix),
                                           Q_ARG(int, r), Q_ARG(int, 0));
                 QRectF rr;
-                QMetaObject::invokeMethod(tree, "cellRect", Q_RETURN_ARG(QRectF, rr),
-                                          Q_ARG(int, r), Q_ARG(int, 0));
+                QMetaObject::invokeMethod(tree, "cellRect", Q_RETURN_ARG(QRectF, rr), Q_ARG(int, r),
+                                          Q_ARG(int, 0));
                 // cellRect уже в координатах вьюпорта (не контента) — вычитать
                 // contentX/contentY не нужно, иначе клик уезжает вверх.
-                const QPointF p = ti->mapToScene(
-                    QPointF(ti->width() * 0.4, (r + 0.5) * 22.0));
+                const QPointF p = ti->mapToScene(QPointF(ti->width() * 0.4, (r + 0.5) * 22.0));
                 qInfo("CLK row=%d rr=%g,%g %gx%g scene=%g,%g", r, rr.x(), rr.y(), rr.width(),
                       rr.height(), p.x(), p.y());
                 return QPoint(int(p.x()), int(p.y()));
@@ -2164,6 +2198,8 @@ int main(int argc, char *argv[])
             app.quit();
         });
     }
+
+#endif // CHUI_SMOKE
 
     return app.exec();
 }

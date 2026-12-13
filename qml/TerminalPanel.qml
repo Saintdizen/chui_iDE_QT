@@ -52,6 +52,19 @@ Island {
         Qt.callLater(focusTerminal)
     }
 
+    // Терминал в конкретной папке — «Открыть терминал в папке» из проводника.
+    // Каталог панели при этом не меняется: следующая вкладка по Ctrl+Shift+T
+    // снова начнёт в корне проекта, как в чужих IDE. Пустой каталог — обычная
+    // новая вкладка.
+    function openAt(directory) {
+        if (directory.length > 0)
+            tabs.addTabIn(directory)
+        else
+            tabs.addTab()
+        ensureStarted()
+        Qt.callLater(focusTerminal)
+    }
+
     // Последняя вкладка закрывает панель целиком: пустой островок без
     // терминала только отнимает высоту у редактора.
     function closeTab(index) {

@@ -654,6 +654,22 @@ ApplicationWindow {
         }
     }
 
+    // «Открыть терминал в папке» из проводника: панель показывается, а вкладка
+    // стартует в выбранном каталоге (openAt её и добавляет). Сам каталог панели
+    // — по-прежнему корень проекта: проект от этого не меняется.
+    function openTerminalAt(directory) {
+        root.terminalVisible = true
+        terminalIsland.openAt(directory)
+    }
+
+    // «Искать в этой папке» из проводника: панель поиска открывается сразу с
+    // заданной областью — запрос вводится в неё, а не по всему проекту.
+    function searchInFolder(directory) {
+        root.projectSearchVisible = true
+        projectSearchPanel.openPanel()
+        projectSearchPanel.setScopePath(directory)
+    }
+
     // Поиск по проекту: Ctrl+Shift+F и пункт меню «Вид». Открытая панель
     // забирает фокус в поле запроса, а закрытая возвращает дерево.
     function toggleProjectSearch() {
@@ -927,6 +943,25 @@ ApplicationWindow {
     Shortcut { sequences: ["Ctrl+`"]; onActivated: root.toggleTerminal() }
     Shortcut { sequences: ["Ctrl+S"]; onActivated: root.saveActive() }
     Shortcut { sequences: ["Ctrl+Shift+S"]; onActivated: saveDialog.open() }
+    // Зум шрифта редактора — из самого редактора, как в чужих IDE: Ctrl+= и
+    // Ctrl+− шагают по 1 px, Ctrl+0 возвращает значение по умолчанию. Размер
+    // пишется в editor.ini (тот же, что у кнопок A−/A+ в настройках), а обратно
+    // приезжает сигналом editorSettingsChanged — см. Connections ниже.
+    Shortcut {
+        sequences: ["Ctrl+=", "Ctrl++"]
+        autoRepeat: false
+        onActivated: if (root.ctrl) root.ctrl.zoomEditorFont(1)
+    }
+    Shortcut {
+        sequences: ["Ctrl+-"]
+        autoRepeat: false
+        onActivated: if (root.ctrl) root.ctrl.zoomEditorFont(-1)
+    }
+    Shortcut {
+        sequences: ["Ctrl+0"]
+        autoRepeat: false
+        onActivated: if (root.ctrl) root.ctrl.zoomEditorFont(0)
+    }
     Shortcut { sequences: ["Ctrl+N"]; onActivated: if (root.ctrl) root.ctrl.newUntitled() }
     // Настройки — одно окно с разделами (AI, Python, языковые серверы).
     Shortcut { sequences: ["Ctrl+,"]; onActivated: settingsDialog.open() }
@@ -1113,6 +1148,13 @@ ApplicationWindow {
                         anchors.fill: parent
                         controller: root.ctrl
                         visible: !root.projectSearchVisible
+                        // «Открыть терминал в папке»: панель показывает новую
+                        // вкладку в выбранном каталоге, а каталог панели
+                        // (корень проекта) остаётся прежним.
+                        onTerminalRequested: (directory) => root.openTerminalAt(directory)
+                        // «Искать в этой папке»: панель поиска открывается с
+                        // этой областью, а не со всем проектом.
+                        onSearchInFolderRequested: (directory) => root.searchInFolder(directory)
                     }
 
                     // Результаты поиска по проекту — на месте дерева: островок

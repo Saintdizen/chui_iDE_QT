@@ -2,6 +2,8 @@
 
 #include "ai/ProjectIndex.h"
 #include "project/GitStatus.h"
+// Правила .gitignore: дерево скрывает то же, что индекс и поиск.
+#include "project/IgnoreRules.h"
 // Границы проекта — те же канонические, что у инструментов агента и замены:
 // дерево не должно показывать как «в проекте» то, что ссылка вынесла наружу.
 #include "project/ProjectPath.h"
@@ -196,6 +198,9 @@ void FileTreeModel::setRootPath(const QString &path)
     if (m_rootPath == path)
         return;
     m_rootPath = path;
+    // Правила .gitignore — свои у каждого проекта, и собираются они под новый
+    // корень, а не под старый.
+    reloadIgnoreRules();
     // Пометки прошлого проекта к новому корню отношения не имеют: до ответа
     // git в дереве не должно быть чужих букв.
     m_gitStatus.clear();
@@ -243,7 +248,17 @@ void FileTreeModel::refresh()
     // перечитываем. Раскрытые вложенные каталоги QFileSystemModel обновляет сам
     // по событиям вольера, а «обновить» — про то, что вольер пропустил.
     refreshDir(m_rootPath);
+    // «Обновить» — единственный путь узнать о правке .gitignore руками: файл
+    // пишут не через дерево, а вольер не различает «правила изменились».
+    reloadIgnoreRules();
     refreshGitStatus();
+}
+
+void FileTreeModel::reloadIgnoreRules()
+{
+    m_ignore = IgnoreRules::load(m_rootPath);
+    beginFilterChange();
+    endFilterChange(QSortFilterProxyModel::Direction::Rows);
 }
 
 void FileTreeModel::refreshGitStatus()
@@ -328,7 +343,14 @@ bool FileTreeModel::filterAcceptsRow(int sourceRow, const QModelIndex &sourcePar
     // Шумные каталоги (.git, build, node_modules…) в дереве не показываем —
     // тот же список, что у поиска и агента. Сравниваем только имя: isDir()
     // на недогруженном узле из фонового потока читает диск и роняет прокси.
-    if (ProjectPath::isNoisyName(m_fs->fileName(m_fs->index(sourceRow, 0, sourceParent))))
+    const QString name = m_fs->fileName(m_fs->index(sourceRow, 0, sourceParent));
+    if (ProjectPath::isNoisyName(name))
+        return false;
+    // .gitignore проекта: проверка по имени, а не по полному пути — по той же
+    // причине (фильтр зовётся и из рабочих потоков). Правила со слэшем
+    // («src/build») действуют только там, где путь известен: в индексе, поиске
+    // и агенте.
+    if (m_ignore && m_ignore->ignoresName(name))
         return false;
 
     if (m_filterText.isEmpty())

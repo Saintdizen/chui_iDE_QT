@@ -13,6 +13,21 @@ Rectangle {
     property var controller: null
     property var treeModel: controller ? controller.fileTree : null
 
+    // «Открыть терминал в папке»: панель не знает про вкладки терминала —
+    // оболочку поднимает Main, которому эта панель и принадлежит.
+    signal terminalRequested(string directory)
+    // «Искать в этой папке»: панель поиска живёт рядом в том же островке, но
+    // областью занимается Main — он её и открывает.
+    signal searchInFolderRequested(string directory)
+
+    // Каталог для терминала: выбранная папка — сама, у файла — его папка.
+    function folderOf(path, isDir) {
+        if (!path.length || isDir)
+            return path
+        const slash = path.lastIndexOf("/")
+        return slash > 0 ? path.substring(0, slash) : path
+    }
+
     property string selectedPath: ""
     property bool selectedIsDir: false
     // Выбор строк: текущая (selectedPath) — та, на которой стоит каретка,
@@ -592,6 +607,22 @@ Rectangle {
                 if (panel.selectedPath)
                     panel.treeModel.openPathInSystem(panel.selectedPath)
             }
+        }
+        AppMenuItem {
+            objectName: "treeTerminal"
+            text: qsTr("Открыть терминал в папке")
+            enabled: !!panel.selectedPath
+            onTriggered: panel.terminalRequested(panel.folderOf(panel.selectedPath,
+                                                                panel.selectedIsDir))
+        }
+        // Поиск не по всему проекту, а по выбранной папке (у файла — по его
+        // каталогу): панель поиска открывается с этой областью.
+        AppMenuItem {
+            objectName: "treeSearchHere"
+            text: qsTr("Искать в этой папке")
+            enabled: !!panel.selectedPath
+            onTriggered: panel.searchInFolderRequested(panel.folderOf(panel.selectedPath,
+                                                                      panel.selectedIsDir))
         }
         AppMenuSeparator {}
         // Копирование — сразу после просмотра: путь нужен чаще всего именно

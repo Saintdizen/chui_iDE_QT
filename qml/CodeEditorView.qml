@@ -42,6 +42,11 @@ CodeEditorItem {
     property var findHistory: []
     // Смещение листания: -1 — поле не из истории.
     property int findHistoryIndex: -1
+    // Вторая половина той же истории — строки замены. Отдельный список, а не
+    // пары «искал → заменил»: замена живёт своей жизнью (её правят перед
+    // нажатием), а поле «Заменить на…» начинается с прошлой, а не с пустоты.
+    property var findReplaceHistory: []
+    property int findReplaceHistoryIndex: -1
     // Поле «к строке» (Ctrl+G) — та же мысль: отдельное свойство видимости,
     // иначе открыть поле без номера было бы нечем.
     property bool gotoPanelOpened: false
@@ -762,6 +767,7 @@ CodeEditorItem {
     function replaceCurrent(replacement) {
         if (findCurrent < 0 || findCurrent >= findHits.length)
             return
+        rememberReplace(replacement)
         const hit = findHits[findCurrent]
         setSelection(hit.start, hit.start + hit.length)
         deleteSelectedText()
@@ -780,6 +786,7 @@ CodeEditorItem {
     function replaceAll(replacement) {
         if (findHits.length === 0)
             return
+        rememberReplace(replacement)
         beginUndoBlock()
         // С конца: правка с начала сдвигала бы все следующие позиции.
         for (let i = findHits.length - 1; i >= 0; --i) {
@@ -852,11 +859,21 @@ CodeEditorItem {
             // незачем.
             searchChanged()
         }
+        // Строка замены — тот же прошлый раз: поле создаётся этим же тиком,
+        // поэтому текст ставим после, когда оно уже есть.
+        if (findReplaceHistory.length > 0) {
+            const last = findReplaceHistory[0]
+            Qt.callLater(() => {
+                if (replaceField && replaceField.text.length === 0)
+                    replaceField.text = last
+            })
+        }
         focusFindField()
     }
 
     function loadFindHistory() {
         findHistory = root.controller ? root.controller.findHistory() : []
+        findReplaceHistory = root.controller ? root.controller.findReplaceHistory() : []
     }
 
     // Запомнить запрос: Enter и закрытие панели — это «искал», а набор по
@@ -867,6 +884,30 @@ CodeEditorItem {
         root.controller.rememberFind(findNeedle)
         root.loadFindHistory()
         root.findHistoryIndex = -1
+    }
+
+    // Запомнить замену: Enter/кнопка — это «заменил», а набор в поле — нет.
+    // Пустую не пишем — она и так стоит в поле по умолчанию.
+    function rememberReplace(replacement) {
+        if (!root.controller || replacement.length === 0)
+            return
+        root.controller.rememberReplace(replacement)
+        root.loadFindHistory()
+        root.findReplaceHistoryIndex = -1
+    }
+
+    // Тот же лист по истории замен. false — листать нечего, и клавиша идёт
+    // дальше, в TextField.
+    function cycleReplaceHistory(delta) {
+        if (findReplaceHistory.length === 0)
+            return false
+        let next = findReplaceHistoryIndex < 0 ? (delta > 0 ? 0 : -1) : findReplaceHistoryIndex + delta
+        if (next < 0 || next >= findReplaceHistory.length)
+            return false
+        findReplaceHistoryIndex = next
+        if (replaceField)
+            replaceField.text = findReplaceHistory[next]
+        return true
     }
 
     // Up/Down в поле листают историю: Up — старее, Down — свежее. false —
@@ -1398,6 +1439,19 @@ CodeEditorItem {
             wrapMode: Theme.editorWrapLines ? TextEdit.Wrap : TextEdit.NoWrap
             persistentSelection: true
             focus: true
+
+            // Ctrl+колесо — зум шрифта (как в чужих IDE). Обычное колесо остаётся
+            // прокрутке: обработчик берёт событие только с Ctrl, а объявлен он
+            // на самом тексте — значит достанется раньше, чем Flickable.
+            WheelHandler {
+                acceptedModifiers: Qt.ControlModifier
+                onWheel: (event) => {
+                    if (event.angleDelta.y === 0)
+                        return
+                    if (root.controller)
+                        root.controller.zoomEditorFont(event.angleDelta.y > 0 ? 1 : -1)
+                }
+            }
 
             // Flickable не следит за кареткой: без этого курсор уезжает за край
             // и набираемый текст не виден.
@@ -2316,6 +2370,7 @@ CodeEditorItem {
 
             TextField {
                 id: replaceField
+                objectName: "editorReplaceField"
                 // Ширина от панели, а не от Row: у Row width — сумма детей,
                 // и parent.width здесь дал бы циклическую зависимость.
                 width: findPanel.width - replaceOne.width - replaceAllButton.width - 30
@@ -2327,12 +2382,26 @@ CodeEditorItem {
                 // Контекстное меню — своё, в стиле окна.
                 ContextMenu.menu: AppTextContextMenu { editor: replaceField }
 
+                // Набрали своё — листание начинается заново. Сравнение по
+                // значению: строка из истории ставит текст сама и своё место
+                // сохраняет.
+                onTextChanged: {
+                    if (root.findReplaceHistoryIndex >= 0
+                            && root.findReplaceHistory[root.findReplaceHistoryIndex] !== text)
+                        root.findReplaceHistoryIndex = -1
+                }
+
                 Keys.onPressed: (event) => {
                     // Enter из поля замены — заменить текущее и перейти дальше,
                     // это привычно из редакторов.
                     if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
                         root.replaceCurrent(text)
                         event.accepted = true
+                    } else if (event.key === Qt.Key_Up || event.key === Qt.Key_Down) {
+                        // Тот же лист, что у поля запроса: Up — старее,
+                        // Down — свежее; нечего листать — клавиша идёт дальше.
+                        if (root.cycleReplaceHistory(event.key === Qt.Key_Up ? 1 : -1))
+                            event.accepted = true
                     } else if (event.key === Qt.Key_Escape) {
                         root.closeFind()
                         event.accepted = true

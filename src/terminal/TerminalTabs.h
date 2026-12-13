@@ -54,6 +54,10 @@ public:
     // Новая вкладка становится текущей; запускает её панель (QML) — так
     // скрытая панель не плодит оболочки.
     Q_INVOKABLE int addTab();
+    // То же, но оболочка стартует в заданном каталоге («Открыть терминал
+    // в папке» из проводника). Каталог панели при этом не меняется: новые
+    // вкладки по-прежнему начинают в корне проекта, как в чужих IDE.
+    Q_INVOKABLE int addTabIn(const QString &directory);
     Q_INVOKABLE void closeTab(int index);
     // Забыть (remove) или очистить (clear) историю текущего проекта.
     Q_INVOKABLE void rememberCommand(const QString &command);
@@ -72,7 +76,9 @@ signals:
     void historyChanged();
 
 private:
-    TerminalSession *createSession();
+    // directory — каталог оболочки: пустой — каталог панели.
+    TerminalSession *createSession(const QString &directory = QString());
+    int appendSession(TerminalSession *session);
     // Команда в историю конкретного каталога (сессия знает свой, панель —
     // текущий для новых вкладок).
     void appendCommand(const QString &scope, const QString &command);

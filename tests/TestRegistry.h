@@ -1,0 +1,82 @@
+// Запуск тестов по классам: один класс — одна функция, у каждой свой файл.
+// Список тот же, что у main, поэтому новый класс появляется в двух местах
+// (раньше — в одном огромном файле).
+#pragma once
+
+namespace test_support {
+int runTestClipboard(int argc, char **argv);
+int runTestImageParts(int argc, char **argv);
+int runTestPromptOptions(int argc, char **argv);
+int runTestFileTools(int argc, char **argv);
+int runTestToolSchema(int argc, char **argv);
+int runTestProjectIndex(int argc, char **argv);
+int runTestUsage(int argc, char **argv);
+int runTestAiBalance(int argc, char **argv);
+int runTestFileTree(int argc, char **argv);
+int runTestTreeState(int argc, char **argv);
+int runTestFindHistory(int argc, char **argv);
+int runTestGitStatus(int argc, char **argv);
+int runTestProjectReplace(int argc, char **argv);
+int runTestProjectSearchModel(int argc, char **argv);
+int runTestLsp(int argc, char **argv);
+int runTestLspSettings(int argc, char **argv);
+int runTestRuleHighlight(int argc, char **argv);
+int runTestSemanticHighlight(int argc, char **argv);
+int runTestDiagnosticUnderline(int argc, char **argv);
+int runTestAstHighlight(int argc, char **argv);
+int runTestDiagnostics(int argc, char **argv);
+int runTestModelCaps(int argc, char **argv);
+int runTestContextBudget(int argc, char **argv);
+int runTestChatController(int argc, char **argv);
+int runTestPromptCard(int argc, char **argv);
+int runTestFileIcons(int argc, char **argv);
+int runTestMarkdown(int argc, char **argv);
+int runTestChatTable(int argc, char **argv);
+// Карточка вызова инструмента, строка вопроса и тело ответа — части панели
+// чата, вынесенные в свои файлы.
+int runTestToolCallCard(int argc, char **argv);
+int runTestQuestionActions(int argc, char **argv);
+int runTestMessageBody(int argc, char **argv);
+// Поле ввода композера и список подсказок «/» и «@» — тоже части панели.
+int runTestComposerInput(int argc, char **argv);
+int runTestComposerSuggest(int argc, char **argv);
+int runTestVtScreen(int argc, char **argv);
+int runTestTerminalHistory(int argc, char **argv);
+int runTestTerminalTabs(int argc, char **argv);
+int runTestTerminalSearch(int argc, char **argv);
+int runTestWebTools(int argc, char **argv);
+int runTestWebSocket(int argc, char **argv);
+int runTestBrowserTools(int argc, char **argv);
+int runTestBrowserSession(int argc, char **argv);
+int runTestPill(int argc, char **argv);
+int runTestSettingsDialog(int argc, char **argv);
+int runTestProjectPath(int argc, char **argv);
+int runTestIgnoreRules(int argc, char **argv);
+int runTestDocumentIO(int argc, char **argv);
+int runTestSessionSnapshot(int argc, char **argv);
+int runTestDocumentModel(int argc, char **argv);
+int runTestReferences(int argc, char **argv);
+int runTestDefinitionPeek(int argc, char **argv);
+int runTestFileSymbols(int argc, char **argv);
+int runTestTabStrip(int argc, char **argv);
+int runTestStatusBar(int argc, char **argv);
+int runTestCodeEditor(int argc, char **argv);
+// Поле «Заменить на…»: прошлая замена и листание списка замен.
+int runTestFindReplaceHistory(int argc, char **argv);
+int runTestFormatRange(int argc, char **argv);
+int runTestDocumentEdits(int argc, char **argv);
+int runTestChatFind(int argc, char **argv);
+int runTestEditorSettings(int argc, char **argv);
+int runTestPython(int argc, char **argv);
+int runTestNodeRunner(int argc, char **argv);
+int runTestMenuList(int argc, char **argv);
+int runTestCommandRegistry(int argc, char **argv);
+int runTestFilePalette(int argc, char **argv);
+int runTestRecentFiles(int argc, char **argv);
+int runTestDiskDiff(int argc, char **argv);
+int runTestRevealInTree(int argc, char **argv);
+int runTestCopyPath(int argc, char **argv);
+int runTestOutputLinks(int argc, char **argv);
+int runTestKeyboardLayout(int argc, char **argv);
+int runTestTerminalPty(int argc, char **argv);
+} // namespace test_support

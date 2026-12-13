@@ -1,6 +1,8 @@
 #include "ai/ProjectIndex.h"
 
-// Список шумных каталогов один на поиск, дерево и агента.
+// Список шумных каталогов один на поиск, дерево и агента; .gitignore проекта
+// читается там же — правила скрывают одно и то же во всех трёх.
+#include "project/IgnoreRules.h"
 #include "project/ProjectPath.h"
 
 #include <QCoreApplication>
@@ -24,6 +26,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <functional>
 #include <memory>
 
 namespace ProjectIndex {
@@ -74,14 +77,11 @@ struct DiskSegment
     std::shared_ptr<QFile> file;
     const uchar *data = nullptr;
     qsizetype size = 0;
-    int fileCount = 0;    // сколько первых файлов списка покрыто постингами
+    int fileCount = 0; // сколько первых файлов списка покрыто постингами
     int trigramCount = 0; // записей в таблице
     qsizetype tableOffset = 0;
     qsizetype postingsOffset = 0;
-    bool valid() const
-    {
-        return file && data && size >= kSegmentHeaderSize && trigramCount >= 0;
-    }
+    bool valid() const { return file && data && size >= kSegmentHeaderSize && trigramCount >= 0; }
 };
 
 // Чтение и запись quint32 без выравнивания: таблицы в mmap идут подряд, а
@@ -125,11 +125,11 @@ QString segmentPath(const QString &key)
 {
     QString dir = qEnvironmentVariable("CHUI_INDEX_CACHE");
     if (dir.isEmpty()) {
-        dir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation)
-              + QStringLiteral("/ai-index");
+        dir = QStandardPaths::writableLocation(QStandardPaths::CacheLocation) +
+              QStringLiteral("/ai-index");
     }
-    return dir + QLatin1Char('/') + QString::number(fnv1a(key.toUtf8()), 16)
-           + QStringLiteral(".idx");
+    return dir + QLatin1Char('/') + QString::number(fnv1a(key.toUtf8()), 16) +
+           QStringLiteral(".idx");
 }
 
 DiskSegment mapSegment(const QString &path, quint64 signature)
@@ -160,8 +160,8 @@ DiskSegment mapSegment(const QString &path, quint64 signature)
     seg.tableOffset = u32(seg, 16);
     seg.postingsOffset = u32(seg, 20);
     const qsizetype needTable = seg.tableOffset + qsizetype(seg.trigramCount) * kSegmentEntrySize;
-    if (seg.fileCount <= 0 || seg.trigramCount < 0 || needTable > seg.size
-        || seg.postingsOffset > seg.size) {
+    if (seg.fileCount <= 0 || seg.trigramCount < 0 || needTable > seg.size ||
+        seg.postingsOffset > seg.size) {
         return DiskSegment();
     }
     return seg;
@@ -191,8 +191,7 @@ DiskRange segmentRange(const DiskSegment &seg, quint32 key3)
             // читает, но огромный count (битый или подменённый кэш) — это
             // миллиарды итераций в поиске и переполнение int в reserve().
             // Список постингов обязан целиком влезать в сегмент.
-            if (offset < 0 || offset > seg.size
-                || qsizetype(count) > (seg.size - offset) / 4) {
+            if (offset < 0 || offset > seg.size || qsizetype(count) > (seg.size - offset) / 4) {
                 return range;
             }
             range.count = count;
@@ -225,8 +224,7 @@ bool rangeHas(const DiskSegment &seg, const DiskRange &range, quint32 id)
 // Кандидаты из сегмента: id файлов, в которых есть ВСЕ триграммы запроса.
 // true — сегмент знает ответ (пустой список — совпадений в непокрытых памятью
 // файлах быть не может); false — сегмента нет и файлы читаются с диска.
-bool segmentCandidates(const DiskSegment &seg, const QVector<quint32> &keys,
-                       QVector<quint32> *out)
+bool segmentCandidates(const DiskSegment &seg, const QVector<quint32> &keys, QVector<quint32> *out)
 {
     if (!seg.valid() || keys.isEmpty())
         return false;
@@ -268,7 +266,7 @@ bool segmentCandidates(const DiskSegment &seg, const QVector<quint32> &keys,
 struct IndexedText
 {
     QString relative; // путь от корня
-    QString text;     // содержимое как в read_file (переводы строк — \n)
+    QString text; // содержимое как в read_file (переводы строк — \n)
     qint64 mtime = 0; // сверка с диском: файл могли изменить в обход инструментов
     qint64 size = 0;
 };
@@ -290,8 +288,8 @@ struct Cached
     QHash<quint32, QVector<int>> postings; // триграмма → id (по возрастанию)
     qsizetype bytes = 0;                   // занятая текстом память (UTF-16)
     int pairs = 0;                         // пар (триграмма, файл)
-    bool covered = false;                  // бюджет не исчерпан: индексирован весь список
-    bool watchCapped = false;              // наблюдений не хватило на весь индекс
+    bool covered = false; // бюджет не исчерпан: индексирован весь список
+    bool watchCapped = false; // наблюдений не хватило на весь индекс
     // Постинги файлов, не влезших в бюджет текста (см. DiskSegment), и подпись
     // списка файлов, по которой сегмент с диска признаётся своим.
     DiskSegment disk;
@@ -390,42 +388,38 @@ bool isNoisyPath(const QString &path)
 bool hasTextSuffix(const QString &suffix)
 {
     static const QSet<QString> textSuffixes{
-        QStringLiteral("c"),      QStringLiteral("cc"),     QStringLiteral("cpp"),
-        QStringLiteral("cxx"),    QStringLiteral("h"),      QStringLiteral("hh"),
-        QStringLiteral("hpp"),    QStringLiteral("hxx"),    QStringLiteral("m"),
-        QStringLiteral("mm"),     QStringLiteral("qml"),    QStringLiteral("js"),
-        QStringLiteral("mjs"),    QStringLiteral("cjs"),    QStringLiteral("ts"),
-        QStringLiteral("tsx"),    QStringLiteral("jsx"),    QStringLiteral("py"),
-        QStringLiteral("rs"),     QStringLiteral("go"),     QStringLiteral("java"),
-        QStringLiteral("kt"),     QStringLiteral("kts"),    QStringLiteral("cs"),
-        QStringLiteral("rb"),     QStringLiteral("php"),    QStringLiteral("swift"),
-        QStringLiteral("lua"),    QStringLiteral("pl"),     QStringLiteral("sh"),
-        QStringLiteral("bash"),   QStringLiteral("zsh"),    QStringLiteral("bat"),
-        QStringLiteral("ps1"),    QStringLiteral("md"),     QStringLiteral("markdown"),
-        QStringLiteral("rst"),    QStringLiteral("txt"),    QStringLiteral("json"),
-        QStringLiteral("yaml"),   QStringLiteral("yml"),    QStringLiteral("toml"),
-        QStringLiteral("ini"),    QStringLiteral("conf"),   QStringLiteral("cfg"),
-        QStringLiteral("cmake"),  QStringLiteral("pro"),    QStringLiteral("pri"),
-        QStringLiteral("qrc"),    QStringLiteral("ui"),     QStringLiteral("html"),
-        QStringLiteral("css"),    QStringLiteral("scss"),   QStringLiteral("sql"),
-        QStringLiteral("xml"),    QStringLiteral("desktop"), QStringLiteral("service"),
-        QStringLiteral("gitignore"), QStringLiteral("env"), QStringLiteral("in")};
+        QStringLiteral("c"),         QStringLiteral("cc"),      QStringLiteral("cpp"),
+        QStringLiteral("cxx"),       QStringLiteral("h"),       QStringLiteral("hh"),
+        QStringLiteral("hpp"),       QStringLiteral("hxx"),     QStringLiteral("m"),
+        QStringLiteral("mm"),        QStringLiteral("qml"),     QStringLiteral("js"),
+        QStringLiteral("mjs"),       QStringLiteral("cjs"),     QStringLiteral("ts"),
+        QStringLiteral("tsx"),       QStringLiteral("jsx"),     QStringLiteral("py"),
+        QStringLiteral("rs"),        QStringLiteral("go"),      QStringLiteral("java"),
+        QStringLiteral("kt"),        QStringLiteral("kts"),     QStringLiteral("cs"),
+        QStringLiteral("rb"),        QStringLiteral("php"),     QStringLiteral("swift"),
+        QStringLiteral("lua"),       QStringLiteral("pl"),      QStringLiteral("sh"),
+        QStringLiteral("bash"),      QStringLiteral("zsh"),     QStringLiteral("bat"),
+        QStringLiteral("ps1"),       QStringLiteral("md"),      QStringLiteral("markdown"),
+        QStringLiteral("rst"),       QStringLiteral("txt"),     QStringLiteral("json"),
+        QStringLiteral("yaml"),      QStringLiteral("yml"),     QStringLiteral("toml"),
+        QStringLiteral("ini"),       QStringLiteral("conf"),    QStringLiteral("cfg"),
+        QStringLiteral("cmake"),     QStringLiteral("pro"),     QStringLiteral("pri"),
+        QStringLiteral("qrc"),       QStringLiteral("ui"),      QStringLiteral("html"),
+        QStringLiteral("css"),       QStringLiteral("scss"),    QStringLiteral("sql"),
+        QStringLiteral("xml"),       QStringLiteral("desktop"), QStringLiteral("service"),
+        QStringLiteral("gitignore"), QStringLiteral("env"),     QStringLiteral("in")};
     return textSuffixes.contains(suffix);
 }
 
 // Файлы без расширения: их немного, но именно там живут сборка и лицензии.
 bool hasTextName(const QString &name)
 {
-    static const QSet<QString> names{QStringLiteral("makefile"),
-                                     QStringLiteral("gnumakefile"),
-                                     QStringLiteral("cmakelists.txt"),
-                                     QStringLiteral("meson.build"),
-                                     QStringLiteral("dockerfile"),
-                                     QStringLiteral("license"),
-                                     QStringLiteral("readme"),
-                                     QStringLiteral("changelog"),
-                                     QStringLiteral("authors"),
-                                     QStringLiteral("todo")};
+    static const QSet<QString> names{
+        QStringLiteral("makefile"),       QStringLiteral("gnumakefile"),
+        QStringLiteral("cmakelists.txt"), QStringLiteral("meson.build"),
+        QStringLiteral("dockerfile"),     QStringLiteral("license"),
+        QStringLiteral("readme"),         QStringLiteral("changelog"),
+        QStringLiteral("authors"),        QStringLiteral("todo")};
     return names.contains(name.toLower());
 }
 
@@ -711,9 +705,8 @@ DiskSegment buildSegment(const QString &key, const Cached &entry)
     ++segmentBuilds();
     qInfo("[INFO] INDEX segment files=%d trigrams=%d postings=%lld size=%lldKB capped=%d "
           "ms=%lld path=%s",
-          coveredFiles, int(keys.size()), qlonglong(totalPostings),
-          qlonglong(body.size() / 1024), int(capped), qlonglong(clock.elapsed()),
-          qUtf8Printable(path));
+          coveredFiles, int(keys.size()), qlonglong(totalPostings), qlonglong(body.size() / 1024),
+          int(capped), qlonglong(clock.elapsed()), qUtf8Printable(path));
     return mapSegment(path, entry.signature);
 }
 
@@ -802,22 +795,39 @@ void scanLocked(const QString &key, Cached &entry)
     // Обход под мьютексом: два search_text в пуле потоков не должны устраивать
     // два прохода по одному дереву — второй подождёт и возьмёт готовый список.
     const QDir base(key);
-    QDirIterator walk(key, QDir::Files | QDir::NoSymLinks, QDirIterator::Subdirectories);
-    while (walk.hasNext()) {
-        const QString path = walk.next();
-        if (isNoisyPath(path))
-            continue;
-        if (entry.allFiles.size() >= kMaxFiles) {
-            entry.truncated = true;
-            break;
+    // Правила .gitignore проекта: раньше был только жёсткий список имён, и
+    // venv, dist, target, vendor, out попадали и в индекс, и в поиск, и в обзор
+    // агента. Снимок собирается здесь и только читается во время обхода.
+    const QSharedPointer<const IgnoreRules> ignore = IgnoreRules::load(key);
+    // Обход рекурсией, а не QDirIterator с Subdirectories: скрытый каталог надо
+    // не пропускать построчно, а не заходить в него вовсе — иначе десятки тысяч
+    // путей из venv и target всё равно прочитались бы с диска. Порядок тот же,
+    // что у итератора: каталог, затем его содержимое по мере встречи.
+    std::function<void(const QString &)> walk = [&](const QString &dir) {
+        QDirIterator it(dir, QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks);
+        while (it.hasNext()) {
+            const QString path = it.next();
+            const QFileInfo info = it.fileInfo();
+            const bool isDir = info.isDir();
+            if (isNoisyPath(path) || ignore->ignores(path, isDir))
+                continue;
+            if (isDir) {
+                walk(path);
+                continue;
+            }
+            if (entry.allFiles.size() >= kMaxFiles) {
+                entry.truncated = true;
+                return;
+            }
+            const QString relative = base.relativeFilePath(path);
+            entry.allFiles.append(relative);
+            // Индексу нужен только текст: двоичные и слишком большие файлы в его
+            // список не попадают, а в allFiles — попадают.
+            if (isIndexable(info))
+                entry.files.append(relative);
         }
-        const QString relative = base.relativeFilePath(path);
-        entry.allFiles.append(relative);
-        // Индексу нужен только текст: двоичные и слишком большие файлы в его
-        // список не попадают, а в allFiles — попадают.
-        if (isIndexable(walk.fileInfo()))
-            entry.files.append(relative);
-    }
+    };
+    walk(key);
     entry.listStale = false;
     ++scans();
     // Подпись списка и сегмент с диска: если список файлов не изменился, а
@@ -1168,7 +1178,37 @@ QStringList allFiles(const QString &root, bool *truncated)
     return cachedList(root, true, truncated);
 }
 
-Search search(const QString &root, const QString &query, const QString &subdir, int limit)
+// Общая проверка области: папка, «файлы» и «кроме». Одна на оба поиска —
+// иначе подстрочный и регулярный отбирали бы файлы по-разному.
+bool acceptsPath(const Filters &filters, const QString &relative)
+{
+    if (!filters.subdir.isEmpty() && filters.subdir != QLatin1String(".")) {
+        const QString prefix = filters.subdir.endsWith(QLatin1Char('/'))
+                                   ? filters.subdir
+                                   : filters.subdir + QLatin1Char('/');
+        if (!relative.startsWith(prefix))
+            return false;
+    }
+    if (!filters.include.isEmpty()) {
+        bool any = false;
+        for (const QString &glob : filters.include) {
+            if (IgnoreRules::globMatches(glob, relative)) {
+                any = true;
+                break;
+            }
+        }
+        if (!any)
+            return false;
+    }
+    // «Кроме» сильнее «файлов»: исключённое не ищется, даже если подошло.
+    for (const QString &glob : filters.exclude) {
+        if (IgnoreRules::globMatches(glob, relative))
+            return false;
+    }
+    return true;
+}
+
+Search search(const QString &root, const QString &query, const Filters &filters, int limit)
 {
     Search result;
     if (root.isEmpty() || query.isEmpty() || limit <= 0)
@@ -1238,8 +1278,8 @@ Search search(const QString &root, const QString &query, const QString &subdir, 
                     if (key3 == rarest)
                         continue;
                     const auto post = entry.postings.constFind(key3);
-                    if (post == entry.postings.constEnd()
-                        || !std::binary_search(post->cbegin(), post->cend(), id)) {
+                    if (post == entry.postings.constEnd() ||
+                        !std::binary_search(post->cbegin(), post->cend(), id)) {
                         everywhere = false;
                         break;
                     }
@@ -1255,16 +1295,12 @@ Search search(const QString &root, const QString &query, const QString &subdir, 
     // Сегмент знает их триграммы: если запрос к ним не подходит, файл вообще
     // не читается. Вне покрытия сегмента — читаем с диска, как раньше.
     QVector<quint32> diskCandidates;
-    const bool diskNarrowed = foldedQuery.size() >= 3
-                              && segmentCandidates(entry.disk, keys, &diskCandidates);
+    const bool diskNarrowed =
+        foldedQuery.size() >= 3 && segmentCandidates(entry.disk, keys, &diskCandidates);
 
     // ── проверка по порядку файлов ──────────────────────────────────────────
     // Порядок вывода — как в списке путей (сортированный обход): модель видит
     // совпадения в стабильном порядке, а не в порядке постингов.
-    const QString prefix = subdir.isEmpty() || subdir == QLatin1String(".")
-                               ? QString()
-                               : (subdir.endsWith(QLatin1Char('/')) ? subdir
-                                                                   : subdir + QLatin1Char('/'));
     int candidatePos = 0;
     int diskPos = 0;
     // Нашли файл, изменённый в обход индекса: снимок этого не меняет —
@@ -1272,7 +1308,7 @@ Search search(const QString &root, const QString &query, const QString &subdir, 
     bool stale = false;
     for (int index = 0; index < entry.files.size(); ++index) {
         const QString &relative = entry.files.at(index);
-        if (!prefix.isEmpty() && !relative.startsWith(prefix))
+        if (!acceptsPath(filters, relative))
             continue;
         const auto idIt = entry.ids.constFind(relative);
         QString text;
@@ -1282,15 +1318,15 @@ Search search(const QString &root, const QString &query, const QString &subdir, 
                 ++candidatePos;
             // Проиндексированный файл может совпасть только если попал
             // в кандидаты: его текст с диска уже прочитан при индексации.
-            if (narrowed
-                && (candidatePos >= candidates.size() || candidates.at(candidatePos) != id)) {
+            if (narrowed &&
+                (candidatePos >= candidates.size() || candidates.at(candidatePos) != id)) {
                 continue;
             }
             const IndexedText &cached = entry.indexed.at(id);
             const QString absolute = base.absoluteFilePath(relative);
             const QFileInfo info(absolute);
-            if (info.size() == cached.size
-                && info.lastModified().toMSecsSinceEpoch() == cached.mtime) {
+            if (info.size() == cached.size &&
+                info.lastModified().toMSecsSinceEpoch() == cached.mtime) {
                 text = cached.text;
                 ++result.indexed;
             } else {
@@ -1308,8 +1344,7 @@ Search search(const QString &root, const QString &query, const QString &subdir, 
             if (diskNarrowed && index < entry.disk.fileCount) {
                 while (diskPos < diskCandidates.size() && int(diskCandidates.at(diskPos)) < index)
                     ++diskPos;
-                if (diskPos >= diskCandidates.size()
-                    || int(diskCandidates.at(diskPos)) != index) {
+                if (diskPos >= diskCandidates.size() || int(diskCandidates.at(diskPos)) != index) {
                     continue; // нужных триграмм в файле нет — читать незачем
                 }
             }
@@ -1333,8 +1368,8 @@ Search search(const QString &root, const QString &query, const QString &subdir, 
     }
 
     qInfo("[INFO] INDEX search hits=%d indexed=%d disk=%d ms=%lld query=\"%s\"",
-          int(result.matches.size()), result.indexed, result.fromDisk,
-          qlonglong(clock.elapsed()), qUtf8Printable(query));
+          int(result.matches.size()), result.indexed, result.fromDisk, qlonglong(clock.elapsed()),
+          qUtf8Printable(query));
     return result;
 }
 
@@ -1344,7 +1379,7 @@ Search search(const QString &root, const QString &query, const QString &subdir, 
 // (`patternLiterals`): по ним файл отсеивается до чтения и до запуска движка
 // регулярки, а для файлов вне бюджета текста работает ещё и сегмент постингов —
 // как у подстрочного поиска.
-Search searchRegex(const QString &root, const QRegularExpression &pattern, const QString &subdir,
+Search searchRegex(const QString &root, const QRegularExpression &pattern, const Filters &filters,
                    int limit)
 {
     Search result;
@@ -1378,8 +1413,7 @@ Search searchRegex(const QString &root, const QRegularExpression &pattern, const
     // Файл без обязательного куска совпасть не может: его не надо ни читать,
     // ни скармливать движку регулярки.
     const LiteralPrefilter filter = patternLiterals(pattern);
-    const Qt::CaseSensitivity cs =
-        filter.ignoreCase ? Qt::CaseInsensitive : Qt::CaseSensitive;
+    const Qt::CaseSensitivity cs = filter.ignoreCase ? Qt::CaseInsensitive : Qt::CaseSensitive;
     auto mayMatch = [&filter, cs](const QString &text) {
         for (const QString &literal : filter.required) {
             if (!text.contains(literal, cs))
@@ -1403,17 +1437,13 @@ Search searchRegex(const QString &root, const QRegularExpression &pattern, const
     const bool diskNarrowed =
         !literalKeys.isEmpty() && segmentCandidates(entry.disk, literalKeys, &diskCandidates);
 
-    const QString prefix = subdir.isEmpty() || subdir == QLatin1String(".")
-                               ? QString()
-                               : (subdir.endsWith(QLatin1Char('/')) ? subdir
-                                                                   : subdir + QLatin1Char('/'));
     int diskPos = 0;
     // Как и у подстрочного поиска: изменённый в обход файл просит пересборку,
     // но снимок не трогаем — отметим кэш после сопоставления, под мьютексом.
     bool stale = false;
     for (int index = 0; index < entry.files.size(); ++index) {
         const QString &relative = entry.files.at(index);
-        if (!prefix.isEmpty() && !relative.startsWith(prefix))
+        if (!acceptsPath(filters, relative))
             continue;
 
         // Текст — тем же порядком, что у подстрочного поиска: свежий индекс
@@ -1473,6 +1503,23 @@ Search searchRegex(const QString &root, const QRegularExpression &pattern, const
           int(result.matches.size()), result.indexed, result.fromDisk, result.filtered,
           qlonglong(clock.elapsed()), qUtf8Printable(pattern.pattern()));
     return result;
+}
+
+// Короткие формы — для тех, кому нужна только папка: обход агента и прежние
+// вызовы остаются как были.
+Search search(const QString &root, const QString &query, const QString &subdir, int limit)
+{
+    Filters filters;
+    filters.subdir = subdir;
+    return search(root, query, filters, limit);
+}
+
+Search searchRegex(const QString &root, const QRegularExpression &pattern, const QString &subdir,
+                   int limit)
+{
+    Filters filters;
+    filters.subdir = subdir;
+    return searchRegex(root, pattern, filters, limit);
 }
 
 Stats stats(const QString &root)

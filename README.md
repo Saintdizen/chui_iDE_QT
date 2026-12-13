@@ -60,10 +60,14 @@ cmake --build build && ctest --test-dir build --output-on-failure
 ```
 
 Один бинарник `build/tests/chui_tests` (Qt Test), экран не нужен: `QClipboard`
-живёт на offscreen-платформе. Живые прогоны и замеры выключены по умолчанию и
-включаются флагами `CHUI_WEB_LIVE=1`, `CHUI_AI_LIVE=1`, `CHUI_INDEX_BIG=<корень>`;
-языковые серверы в тестах подменяются заглушками, а в приложении отключаются
-`CHUI_LSP_OFF=1`.
+живёт на offscreen-платформе. Исходники тестов — по файлу на тему
+(`tests/AiTests.cpp`, `tests/LspTests.cpp`, `tests/ProjectTests.cpp` и так
+далее), общие include — `tests/TestCommon.h`, помощники —
+`tests/TestSupport.h`, живые фикстуры языковых серверов —
+`tests/LspFixtures.h`, расписание прогонов — `tests/main.cpp`. Живые прогоны и
+замеры выключены по умолчанию и включаются флагами `CHUI_WEB_LIVE=1`,
+`CHUI_AI_LIVE=1`, `CHUI_INDEX_BIG=<корень>`; языковые серверы в тестах
+подменяются заглушками, а в приложении отключаются `CHUI_LSP_OFF=1`.
 
 Проверка QML (ожидаемый результат — ноль предупреждений):
 
@@ -88,11 +92,14 @@ cd build && ./chui_ide                # ❌ в дереве будет build/, �
 
 `./run.sh` подставляет корень репозитория сам.
 
-Проверка без ручного тыканья (печатает диагностику и выходит; `tabs=1` значит,
-что файл открылся):
+Проверка без ручного тыканья живёт в отдельном бинарнике `chui_smoke`: в
+продукте `chui_ide` отладочных путей нет вовсе (сценарии в `src/main.cpp` под
+`CHUI_SMOKE`, отладочные входы моделей под `CHUI_DEBUG_HOOKS`). Собирается по
+требованию — в обычную сборку не входит:
 
 ```bash
-CHUI_DEBUG_DUMP=1 ./build/chui_ide src/main.cpp
+cmake --build build --target chui_smoke
+CHUI_DEBUG_DUMP=1 ./build/chui_smoke src/main.cpp   # печатает диагностику и выходит
 ```
 
 Остальные отладочные хуки (`CHUI_DEBUG_SHOT`, `CHUI_DEBUG_SHOT_MS`,

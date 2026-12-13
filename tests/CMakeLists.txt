@@ -2,7 +2,29 @@
 # запускает его целиком. Источники приложения линкуются напрямую, без
 # библиотеки: тестам нужны ClipboardHelper и ChatImages, а не GUI.
 add_executable(chui_tests
-    chui_tests.cpp
+    # Проверки по темам, по файлу на тему (раньше был один файл на 25 тыс.
+    # строк). Общие include — TestCommon.h, помощники — TestSupport.h, живые
+    # фикстуры языковых серверов — LspFixtures.h, расписание — main.cpp.
+    main.cpp
+    ClipboardTests.cpp
+    FileToolsTests.cpp
+    AiTests.cpp
+    ChatAgentTests.cpp
+    ChatUiTests.cpp
+    ProjectTests.cpp
+    TerminalTests.cpp
+    LspTests.cpp
+    LspModelsTests.cpp
+    HighlightTests.cpp
+    DocumentTests.cpp
+    EditorTests.cpp
+    AppTests.cpp
+    UiTests.cpp
+    WebTests.cpp
+    TestCommon.h
+    TestSupport.h
+    LspFixtures.h
+    TestRegistry.h
     ${CMAKE_SOURCE_DIR}/src/app/ClipboardHelper.cpp
     # Права «только владелец»: те же 0600/0700, что у буфера, проверяются и у
     # истории разговоров и снимков правок.
@@ -48,8 +70,19 @@ add_executable(chui_tests
     # Построчный дифф (patience) — чистая функция над двумя текстами.
     ${CMAKE_SOURCE_DIR}/src/document/LineDiff.cpp
     # Контроллер чата целиком: ask_user (карточка вопроса, ответ, таймаут)
-    # проверяется на подменённом транспорте, без сети и без QML.
+    # проверяется на подменённом транспорте, без сети и без QML. Части
+    # ChatController перечислены те же, что в корневом CMakeLists: распил
+    # по темам — это отдельные TU, а класс один.
     ${CMAKE_SOURCE_DIR}/src/ai/ChatController.cpp
+    ${CMAKE_SOURCE_DIR}/src/ai/ChatControllerFeed.cpp
+    ${CMAKE_SOURCE_DIR}/src/ai/ChatControllerTurn.cpp
+    ${CMAKE_SOURCE_DIR}/src/ai/ChatControllerContext.cpp
+    ${CMAKE_SOURCE_DIR}/src/ai/ChatControllerLsp.cpp
+    ${CMAKE_SOURCE_DIR}/src/ai/ChatControllerTools.cpp
+    ${CMAKE_SOURCE_DIR}/src/ai/ChatControllerWeb.cpp
+    ${CMAKE_SOURCE_DIR}/src/ai/ChatControllerThreads.cpp
+    ${CMAKE_SOURCE_DIR}/src/ai/ChatControllerPrompt.cpp
+    ${CMAKE_SOURCE_DIR}/src/ai/ChatControllerDebug.cpp
     ${CMAKE_SOURCE_DIR}/src/ai/AiSettings.cpp
     ${CMAKE_SOURCE_DIR}/src/ai/Markdown.cpp
     ${CMAKE_SOURCE_DIR}/src/ai/ChatImages.cpp
@@ -80,10 +113,18 @@ add_executable(chui_tests
     # Границы проекта каноническими путями — общие у замены и файловых
     # инструментов (FileTools.cpp тоже линкуется в тесты).
     ${CMAKE_SOURCE_DIR}/src/project/ProjectPath.cpp
+    # Правила .gitignore: шаблоны, отрицание, вложенные файлы и совпадение по
+    # имени — чистые функции над временным деревом.
+    ${CMAKE_SOURCE_DIR}/src/project/IgnoreRules.cpp
     # Языковые серверы: протокол проверяется на заглушке, которая говорит с
     # клиентом теми же рамками Content-Length (бинарник тестов сам себя
     # перезапускает с CHUI_LSP_STUB=1).
     ${CMAKE_SOURCE_DIR}/src/lsp/LspClient.cpp
+    # Части клиента: запросы, разбор ответов и JSON протокола — те же исходники,
+    # что у продукта, иначе тесты линковали бы не то, что работает в IDE.
+    ${CMAKE_SOURCE_DIR}/src/lsp/LspClientRequests.cpp
+    ${CMAKE_SOURCE_DIR}/src/lsp/LspClientResponses.cpp
+    ${CMAKE_SOURCE_DIR}/src/lsp/LspJson.cpp
     ${CMAKE_SOURCE_DIR}/src/lsp/LspManager.cpp
     # Настройки серверов (lsp.ini): реестр языков, чтение и запись файла.
     ${CMAKE_SOURCE_DIR}/src/lsp/LspSettings.cpp
@@ -164,6 +205,11 @@ target_include_directories(chui_tests PRIVATE
     ${CMAKE_SOURCE_DIR}/src/terminal
 )
 
+# Отладочные входы моделей (ChatController::debug* и пропуск боевой сессии):
+# в продукте их нет — тесты собирают те же исходники с тем же набором, что у
+# смоука, иначе проверка ленты и карточек не собралась бы.
+target_compile_definitions(chui_tests PRIVATE CHUI_DEBUG_HOOKS=1)
+
 target_link_libraries(chui_tests PRIVATE
     Qt6::Core
     Qt6::Gui
@@ -193,6 +239,17 @@ set(CHUI_TEST_QML_FILES
     ${CMAKE_SOURCE_DIR}/qml/Theme.qml
     ${CMAKE_SOURCE_DIR}/qml/AppButton.qml
     ${CMAKE_SOURCE_DIR}/qml/PromptCard.qml
+    # Карточка вызова инструмента, строка вопроса и тело ответа блоками
+    # markdown: части панели чата вынесены в свои файлы (TestToolCallCard,
+    # TestQuestionActions, TestMessageBody) — без них ChatPanel в тестовом
+    # модуле не соберётся.
+    ${CMAKE_SOURCE_DIR}/qml/ToolCallCard.qml
+    ${CMAKE_SOURCE_DIR}/qml/QuestionActions.qml
+    ${CMAKE_SOURCE_DIR}/qml/MessageBody.qml
+    # Поле ввода композера и список подсказок «/» и «@» (TestComposerInput,
+    # TestComposerSuggest): тоже части панели чата.
+    ${CMAKE_SOURCE_DIR}/qml/ComposerInput.qml
+    ${CMAKE_SOURCE_DIR}/qml/ComposerSuggest.qml
     ${CMAKE_SOURCE_DIR}/qml/Pill.qml
     ${CMAKE_SOURCE_DIR}/qml/PillIcon.qml
     ${CMAKE_SOURCE_DIR}/qml/ChatTable.qml

@@ -207,6 +207,36 @@ CodeDocument *DocumentModel::takeDocument(int row)
     return doc;
 }
 
+bool DocumentModel::moveRow(int from, int to)
+{
+    if (from < 0 || to < 0 || from >= m_documents.size() || to >= m_documents.size() || from == to)
+        return false;
+
+    // Активную вкладку помним документом: её номер после перестановки другой.
+    CodeDocument *active =
+        (m_active >= 0 && m_active < m_documents.size()) ? m_documents.at(m_active) : nullptr;
+    // beginMoveRows ждёт номер строки, ПЕРЕД которой встанет вкладка, причём
+    // ещё в старом порядке: при переносе вправо это to + 1, влево — to.
+    const int destination = to > from ? to + 1 : to;
+    if (!beginMoveRows(QModelIndex(), from, from, QModelIndex(), destination))
+        return false;
+    m_documents.move(from, to);
+    endMoveRows();
+
+    // Подсветка активной вкладки и Ctrl+Tab считают по номеру — его надо
+    // пересчитать, иначе они указывали бы на соседнюю.
+    const int row = rowOfDocument(active);
+    if (row < 0 || row == m_active)
+        return true;
+    const int previous = m_active;
+    m_active = row;
+    if (previous >= 0 && previous < m_documents.size())
+        emit dataChanged(index(previous), index(previous), {ActiveRole});
+    emit dataChanged(index(m_active), index(m_active), {ActiveRole});
+    emit activeIndexChanged();
+    return true;
+}
+
 void DocumentModel::removeAt(int row)
 {
     if (CodeDocument *doc = takeDocument(row))

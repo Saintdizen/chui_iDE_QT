@@ -2,11 +2,13 @@
 
 #include <atomic>
 #include <QFileSystemModel>
+#include <QSharedPointer>
 #include <QHash>
 #include <QSortFilterProxyModel>
 #include <QQmlEngine>
 #include <QStringList>
 
+class IgnoreRules;
 class QTimer;
 
 namespace GitStatus {
@@ -186,6 +188,9 @@ private:
     QModelIndex proxyIndexAt(int row) const;
     bool rowMatchesRecursive(const QModelIndex &sourceIndex, int depth) const;
     void refreshDir(const QString &dir);
+    // Пересобрать снимок .gitignore корня (смена проекта, «Обновить») и
+    // пересчитать видимость строк.
+    void reloadIgnoreRules();
     // Отложенный перезапуск: несколько правок подряд (создали файл, переименовали)
     // не должны значить три `git status` подряд.
     void scheduleGitRefresh(int delayMs);
@@ -199,6 +204,11 @@ private:
     // Абсолютный путь -> однобуквенный код (см. GitStatus). Пишется только из
     // UI-потока (после finished watcher-а), поэтому rowInfo() читает без мьютекса.
     QHash<QString, QString> m_gitStatus;
+    // Снимок правил .gitignore проекта (см. IgnoreRules): собран для корня, а
+    // проверяется только по имени строки — фильтр зовётся и из рабочих потоков,
+    // где путь из QFileSystemModel читать нельзя. Обновляется там же, где
+    // корень и «Обновить».
+    QSharedPointer<const IgnoreRules> m_ignore;
     QString m_gitSummary;
     int m_gitRevision = 0;
     bool m_gitBusy = false;

@@ -28,6 +28,10 @@ Rectangle {
     // диффом). Всё опасное — кодировки, права, атомарность — в C++
     // (ProjectReplace).
     property string replaceText: ""
+    // История замены — из того же find.json, что история поиска в редакторе:
+    // поле открывается с прошлой заменой, а Up/Down листают прежние.
+    property var replaceHistory: []
+    property int replaceHistoryIndex: -1
     property bool replaceCaseSensitive: false
     property bool replaceWholeWord: false
     // «Только в этом файле»: область замены — активный документ, а не весь
@@ -43,10 +47,36 @@ Rectangle {
     // Панель просят закрыть (×, Esc) — вернуть дерево проекта.
     signal closed()
 
+    // Область поиска раскрыта: папка и две маски («файлы» и «кроме»). Держим её
+    // свёрнутой, пока она не задана: в узкой панели три поля съедают высоту,
+    // которая нужна результатам.
+    property bool filtersOpen: false
+
     // Фокус в поле запроса: зовётся при открытии панели, чтобы можно было
     // сразу печатать.
     function focusQuery() {
         Qt.callLater(() => { if (queryField) queryField.forceActiveFocus() })
+    }
+
+    // Поле области меняет модель и перезапускает проход с паузой — так же, как
+    // поле запроса: набор «*.cpp» не должен сканировать проект на каждую букву.
+    function applyFilters() {
+        if (!panel.searchModel)
+            return
+        panel.searchModel.scope = scopeField.text
+        panel.searchModel.include = includeField.text
+        panel.searchModel.exclude = excludeField.text
+        debounce.restart()
+    }
+
+    function clearFilters() {
+        if (!panel.searchModel)
+            return
+        scopeField.text = ""
+        includeField.text = ""
+        excludeField.text = ""
+        panel.searchModel.clearFilters()
+        debounce.restart()
     }
 
     function runSearch() {
@@ -87,7 +117,7 @@ Rectangle {
                                                         panel.replaceWholeWord,
                                                         panel.searchModel.regex,
                                                         panel.replaceOnlyThisFile
-                                                            ? panel.activeFilePath() : "")
+                                                        ? panel.activeFilePath() : "")
         panel.previewRows = preview.rows || []
         panel.previewSkipped = preview.skipped || []
         panel.replaceNote = ""
@@ -96,23 +126,52 @@ Rectangle {
             replaceDialog.open()
         else
             panel.replaceNote = panel.previewSkipped.length > 0
-                ? qsTr("Заменять нечего: %1").arg(panel.previewSkipped[0])
-                : qsTr("В найденном нет этого текста")
+                    ? qsTr("Заменять нечего: %1").arg(panel.previewSkipped[0])
+                    : qsTr("В найденном нет этого текста")
         return total
     }
 
     // Подтвердили — пишем. План на сервере строится заново (между показом и
     // подтверждением файл мог измениться), поэтому счёт замен может отличаться.
+    // Запомнить замену — в момент подтверждения, а не набора: набранное и
+    // брошенное — это не «заменял».
+    function rememberReplaceHistory() {
+        if (!panel.controller || panel.replaceText.length === 0)
+            return
+        panel.controller.rememberReplace(panel.replaceText)
+        panel.loadReplaceHistory()
+        panel.replaceHistoryIndex = -1
+    }
+
+    function loadReplaceHistory() {
+        panel.replaceHistory = panel.controller ? panel.controller.findReplaceHistory() : []
+    }
+
+    // Up/Down в поле замены: Up — старее, Down — свежее. false — листать
+    // нечего, тогда клавиша идёт дальше, в TextField.
+    function cycleReplaceHistory(delta) {
+        if (replaceHistory.length === 0)
+            return false
+        let next = replaceHistoryIndex < 0
+            ? (delta > 0 ? 0 : -1) : replaceHistoryIndex + delta
+        if (next < 0 || next >= replaceHistory.length)
+            return false
+        replaceHistoryIndex = next
+        replaceText = replaceHistory[next]
+        return true
+    }
+
     function applyReplace() {
         if (!panel.controller || !panel.searchModel)
             return
+        rememberReplaceHistory()
         const result = panel.controller.replaceInFound(panel.searchModel.query,
                                                        panel.replaceText,
                                                        panel.replaceCaseSensitive,
                                                        panel.replaceWholeWord,
                                                        panel.searchModel.regex,
                                                        panel.replaceOnlyThisFile
-                                                           ? panel.activeFilePath() : "")
+                                                       ? panel.activeFilePath() : "")
         panel.replaceNote = result.summary || ""
         panel.previewRows = []
         panel.previewSkipped = []
@@ -128,7 +187,29 @@ Rectangle {
     function openPanel() {
         if (!searchModel)
             return
+        // Прошлая замена — как и прошлый запрос: обычно повторяют то же, а
+        // пустое поле заставляет набирать заново.
+        loadReplaceHistory()
+        if (replaceText.length === 0 && replaceHistory.length > 0)
+            replaceText = replaceHistory[0]
         queryField.text = searchModel.query
+        // Поля области показывают то, что в модели: папку мог задать проводник
+        // («Искать в этой папке»), а маски — прошлый поиск.
+        scopeField.text = searchModel.scope
+        includeField.text = searchModel.include
+        excludeField.text = searchModel.exclude
+        filtersOpen = searchModel.filtered
+        focusQuery()
+    }
+
+    // «Искать в этой папке» из проводника: папка задаётся абсолютным путём,
+    // а модель хранит её от корня проекта.
+    function setScopePath(absolutePath) {
+        if (!searchModel)
+            return
+        searchModel.setScopePath(absolutePath)
+        scopeField.text = searchModel.scope
+        filtersOpen = true
         focusQuery()
     }
 
@@ -237,6 +318,40 @@ Rectangle {
                 }
             }
 
+            // Область поиска: папка, «файлы», «кроме». Заданная область видна
+            // сразу (подсвечена кнопка) — иначе «ничего не найдено» выглядело бы
+            // поломкой поиска, а не сужением.
+            ToolButton {
+                id: filtersButton
+                implicitWidth: 24
+                implicitHeight: 24
+                Layout.alignment: Qt.AlignVCenter
+                checkable: true
+                checked: panel.filtersOpen
+                onToggled: {
+                    panel.filtersOpen = checked
+                    if (!checked)
+                        panel.clearFilters()
+                }
+                ToolTip.text: qsTr("Область поиска: папка, файлы, кроме")
+                ToolTip.visible: hovered
+                contentItem: Text {
+                    text: "\u2261"
+                    font.pixelSize: 12
+                    font.bold: filtersButton.checked
+                    color: filtersButton.checked ? Theme.textHover : Theme.textDim
+                    horizontalAlignment: Text.AlignHCenter
+                    verticalAlignment: Text.AlignVCenter
+                }
+                background: Rectangle {
+                    radius: Theme.radius
+                    color: filtersButton.checked ? Theme.control
+                                                 : (filtersButton.hovered ? Theme.hover : "transparent")
+                    border.width: 1
+                    border.color: filtersButton.checked ? Theme.accent : Theme.border
+                }
+            }
+
             // Регулярка: запрос — это шаблон, а не подстрока. Тот же тумблер
             // работает и для замены (захваты \1…\9 в поле «Заменить на…»).
             ToolButton {
@@ -265,7 +380,7 @@ Rectangle {
                 background: Rectangle {
                     radius: Theme.radius
                     color: regexButton.checked ? Theme.control
-                         : (regexButton.hovered ? Theme.hover : "transparent")
+                                               : (regexButton.hovered ? Theme.hover : "transparent")
                     border.width: 1
                     border.color: regexButton.checked ? Theme.accent : Theme.border
                 }
@@ -295,6 +410,64 @@ Rectangle {
             }
         }
 
+        // Строка области поиска: папка, «файлы», «кроме». Появляется по кнопке
+        // «≡» и сама, если область уже задана (например из проводника).
+        ColumnLayout {
+            Layout.fillWidth: true
+            Layout.leftMargin: 6
+            Layout.rightMargin: 6
+            Layout.bottomMargin: 4
+            spacing: 4
+            visible: panel.filtersOpen
+
+            // Поле области: маски — в духе gitignore («src/**», «*.cpp»).
+            component FilterField: TextField {
+                id: filterField
+                property string hint: ""
+
+                Layout.fillWidth: true
+                Layout.preferredHeight: 22
+                placeholderText: filterField.hint
+                placeholderTextColor: Theme.placeholderText
+                color: Theme.text
+                font.pixelSize: 11
+                leftPadding: 6
+                rightPadding: 6
+                topPadding: 0
+                bottomPadding: 0
+                verticalAlignment: TextInput.AlignVCenter
+                selectByMouse: true
+                onTextChanged: panel.applyFilters()
+                // Enter в области — сразу искать, не ждать паузы.
+                Keys.onPressed: (event) => {
+                    if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+                        panel.runSearch()
+                        event.accepted = true
+                    }
+                }
+                ContextMenu.menu: AppTextContextMenu { editor: filterField }
+                background: Rectangle {
+                    radius: Theme.radius
+                    color: Theme.surface
+                    border.width: 1
+                    border.color: filterField.activeFocus ? Theme.accent : Theme.border
+                }
+            }
+
+            FilterField {
+                id: scopeField
+                hint: qsTr("Папка: весь проект или src/app")
+            }
+            FilterField {
+                id: includeField
+                hint: qsTr("Файлы: *.cpp, src/**")
+            }
+            FilterField {
+                id: excludeField
+                hint: qsTr("Кроме: build/**, *.min.js")
+            }
+        }
+
         // Строка замены: нужна только когда есть что искать — пустое поле
         // на каждом поиске только отвлекало бы.
         RowLayout {
@@ -321,10 +494,24 @@ Rectangle {
                 bottomPadding: 0
                 verticalAlignment: TextInput.AlignVCenter
                 text: panel.replaceText
-                onTextChanged: panel.replaceText = text
+                onTextChanged: {
+                    panel.replaceText = text
+                    // Набрали своё — листание начинается заново.
+                    if (panel.replaceHistoryIndex >= 0
+                            && panel.replaceHistory[panel.replaceHistoryIndex] !== text)
+                        panel.replaceHistoryIndex = -1
+                }
 
                 // Контекстное меню — своё, в стиле окна.
                 ContextMenu.menu: AppTextContextMenu { editor: replaceField }
+
+                // Up/Down — тот же лист истории, что в поле поиска файла.
+                Keys.onPressed: (event) => {
+                    if (event.key !== Qt.Key_Up && event.key !== Qt.Key_Down)
+                        return
+                    if (panel.cycleReplaceHistory(event.key === Qt.Key_Up ? 1 : -1))
+                        event.accepted = true
+                }
 
                 background: Rectangle {
                     radius: Theme.radius
@@ -473,12 +660,17 @@ Rectangle {
                 if (panel.searchModel.regexError.length > 0)
                     return qsTr("Шаблон не разобрался: %1").arg(panel.searchModel.regexError)
                 if (panel.searchModel.count === 0)
-                    return qsTr("Ничего не найдено")
+                    return panel.searchModel.filtered ? qsTr("Ничего не найдено в заданной области")
+                                                      : qsTr("Ничего не найдено")
                 let text = qsTr("Совпадений: %1").arg(panel.searchModel.count)
                 if (panel.searchModel.more)
                     text += qsTr(" · есть ещё, сузьте запрос")
                 if (panel.searchModel.listTruncated)
                     text += qsTr(" · индекс обрезан")
+                // Область задана — говорим какая: иначе счётчик выглядит
+                // полным, хотя искали в одной папке.
+                if (panel.searchModel.scope.length > 0)
+                    text += qsTr(" · папка: %1").arg(panel.searchModel.scope)
                 return text
             }
         }

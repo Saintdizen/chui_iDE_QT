@@ -42,7 +42,7 @@ Island {
     // Открыть контекстное меню композера (отладочный хук CHUI_DEBUG_TEXTMENU):
     // правый клик в offscreen мышью не сделать, а вид меню проверяется глазами.
     function openInputMenu() {
-        inputMenu.popup(input, 8, input.height)
+        composerInput.openContextMenu()
     }
 
     // Контекст активного файла — первый чип в общем ряду с вложениями:
@@ -81,8 +81,8 @@ Island {
         if (!selection || !selection.path)
             return;
         pinnedSelection = selection;
-        input.text = "/rewrite ";
-        input.cursorPosition = input.text.length;
+        composerInput.text = "/rewrite ";
+        composerInput.cursorPosition = composerInput.text.length;
         focusComposer();
     }
 
@@ -101,13 +101,13 @@ Island {
             text: "",
             diagnostic: info.diagnostic
         };
-        input.text = "Что не так в этом месте и как это починить?";
-        input.cursorPosition = input.text.length;
+        composerInput.text = "Что не так в этом месте и как это починить?";
+        composerInput.cursorPosition = composerInput.text.length;
         focusComposer();
     }
 
     function focusComposer() {
-        input.forceActiveFocus();
+        composerInput.focusInput();
     }
 
     // Композер не держит клавиатуру: после вопроса фокус уходит наружу
@@ -143,15 +143,15 @@ Island {
         if (text.length === 0)
             return
         editRow = row
-        input.text = text
-        input.cursorPosition = input.text.length
+        composerInput.text = text
+        composerInput.cursorPosition = composerInput.text.length
         suggestOpen = false
-        input.forceActiveFocus()
+        composerInput.focusInput()
     }
 
     function cancelEdit() {
         editRow = -1
-        input.text = ""
+        composerInput.text = ""
         suggestOpen = false
     }
 
@@ -455,8 +455,8 @@ Island {
 
     // Токен под курсором: «/…» в начале строки или «@…» после пробела.
     function suggestionToken() {
-        const pos = input.cursorPosition;
-        const head = input.text.substring(0, pos);
+        const pos = composerInput.cursorPosition;
+        const head = composerInput.text.substring(0, pos);
         const match = head.match(/(^|\s)([\/@])([^\s]*)$/);
         if (!match)
             return null;
@@ -468,7 +468,7 @@ Island {
 
     function refreshSuggestions() {
         const token = suggestionToken();
-        if (!token || !input.activeFocus) {
+        if (!token || !composerInput.inputActiveFocus) {
             suggestOpen = false;
             fileDebounce.stop();
             return;
@@ -498,7 +498,7 @@ Island {
 
     function loadFileSuggestions() {
         const token = suggestionToken();
-        if (!token || token.trigger !== "@" || !input.activeFocus) {
+        if (!token || token.trigger !== "@" || !composerInput.inputActiveFocus) {
             suggestOpen = false;
             return;
         }
@@ -530,15 +530,15 @@ Island {
             insert = "@" + item.relPath + " ";
             addMention(item);
         }
-        input.text = input.text.substring(0, token.start) + insert
-                + input.text.substring(token.end);
-        input.cursorPosition = token.start + insert.length;
+        composerInput.text = composerInput.text.substring(0, token.start) + insert
+                + composerInput.text.substring(token.end);
+        composerInput.cursorPosition = token.start + insert.length;
         suggestOpen = false;
-        input.forceActiveFocus();
+        composerInput.focusInput();
     }
 
     function submit() {
-        const text = input.text.trim();
+        const text = composerInput.text.trim();
         if (text.length === 0)
             return;
 
@@ -571,7 +571,7 @@ Island {
         ChatController.sendRequest(payload);
         panel.editRow = -1;
 
-        input.text = "";
+        composerInput.text = "";
         attachments = [];
         mentions = [];
         pinnedSelection = null;
@@ -580,7 +580,7 @@ Island {
         imagePreview.close();
         // Композер клавиатуру не держит: гасим фокус поля, а Main.qml отдаёт
         // его редактору — дальше работают горячие клавиши, без лишнего клика.
-        input.focus = false;
+        composerInput.inputFocus = false;
         panel.submitted();
     }
 
@@ -1297,51 +1297,14 @@ Island {
                             rightPadding: 0
                             spacing: 6
 
-                            // Правка своего вопроса и «ещё раз»: строка вопроса —
-                            // точка отката хода, поэтому кнопки есть у любого
-                            // вопроса (TASKS.md: «ещё раз» не должен плодить
-                            // вторую пару «вопрос-ответ» в ленте).
-                            Row {
-                                id: questionActions
+                            // Правка своего вопроса и «ещё раз» — отдельным
+                            // компонентом (QuestionActions): список кнопок не
+                            // знает ни модели, ни строки ленты, а решения уходят
+                            // сигналами.
+                            QuestionActions {
                                 visible: messageRow.mine
-                                height: visible ? implicitHeight : 0
-                                spacing: 10
-
-                                Label {
-                                    objectName: "questionEdit"
-                                    text: "править"
-                                    color: editQuestionMouse.containsMouse ? Theme.accent
-                                                                           : Theme.textTertiary
-                                    font.family: Theme.uiFont
-                                    font.pixelSize: 10
-
-                                    MouseArea {
-                                        id: editQuestionMouse
-                                        anchors.fill: parent
-                                        anchors.margins: -3
-                                        hoverEnabled: true
-                                        cursorShape: Qt.PointingHandCursor
-                                        onClicked: panel.beginEditQuestion(messageRow.index)
-                                    }
-                                }
-
-                                Label {
-                                    objectName: "questionRetry"
-                                    text: "ещё раз"
-                                    color: retryQuestionMouse.containsMouse ? Theme.accent
-                                                                            : Theme.textTertiary
-                                    font.family: Theme.uiFont
-                                    font.pixelSize: 10
-
-                                    MouseArea {
-                                        id: retryQuestionMouse
-                                        anchors.fill: parent
-                                        anchors.margins: -3
-                                        hoverEnabled: true
-                                        cursorShape: Qt.PointingHandCursor
-                                        onClicked: ChatController.retryQuestion(messageRow.index)
-                                    }
-                                }
+                                onEdited: panel.beginEditQuestion(messageRow.index)
+                                onRetried: ChatController.retryQuestion(messageRow.index)
                             }
 
                             // Размышления модели: свёрнутая полоска
@@ -1459,260 +1422,31 @@ Island {
                                 font.pixelSize: Theme.chatMetaFontSize
                             }
 
-                            // Карточка вызова инструмента: шапка
-                            // [✓/✗] [имя] [сводка] [время] [шеврон].
-                            // Имя, длительность, статус и сводка живут в модели,
-                            // поэтому пересоздание делегата ничего не теряет.
-                            Rectangle {
-                                id: toolCard
+                            // Карточка вызова инструмента: шапка вызова и дифф
+                            // правки. Вёрстка — в ToolCallCard: она не знает ни
+                            // строки ленты, ни контроллера, поэтому её поднимает
+                            // тест без модели (TestToolCallCard).
+                            ToolCallCard {
                                 anchors.left: parent.left
                                 anchors.right: parent.right
                                 visible: messageRow.isTool
-                                // Высота шапки — строка плюс поля сверху и снизу.
-                                height: toolHeaderRow.implicitHeight + 2 * Theme.chatCardPadding
-                                color: Theme.chatCard
-                                topLeftRadius: Theme.chatCardRadius
-                                topRightRadius: Theme.chatCardRadius
-                                bottomLeftRadius: Theme.chatCardRadius
-                                bottomRightRadius: Theme.chatCardRadius
-                                // Ошибку инструмента не прячем и не красим в
-                                // «предупреждение»: это сбой, а не совет.
-                                border.width: messageRow.toolOk ? 0 : 1
-                                border.color: Theme.red
-
-                                RowLayout {
-                                    id: toolHeaderRow
-                                    // Имена для «глаз» (CHUI_DEBUG_UI=chat-tools):
-                                    // шапка карточки и её части.
-                                    objectName: "toolCardHeader"
-                                    // Шапка выше хитбокса карточки (headerMouse
-                                    // лежит поверх неё): иначе клик по кнопке
-                                    // отката разворачивал бы карточку.
-                                    z: 1
-                                    anchors.left: parent.left
-                                    anchors.right: parent.right
-                                    anchors.top: parent.top
-                                    anchors.leftMargin: Theme.chatCardPadding
-                                    anchors.rightMargin: Theme.chatCardPadding
-                                    anchors.topMargin: Theme.chatCardPadding
-                                    spacing: 6
-
-                                    Label {
-                                        text: messageRow.toolOk ? "✓" : "✗"
-                                        color: messageRow.toolOk ? Theme.green : Theme.red
-                                        font.family: Theme.uiFont
-                                        font.pixelSize: Theme.chatMetaFontSize
-                                        font.bold: true
-                                    }
-
-                                    Label {
-                                        objectName: "toolCardName"
-                                        text: messageRow.toolName.length > 0 ? messageRow.toolName
-                                                                             : "инструмент"
-                                        color: Theme.textSecondary
-                                        font.family: Theme.monoFont
-                                        font.pixelSize: Theme.chatMetaFontSize
-                                    }
-
-                                    Label {
-                                        objectName: "toolCardSummary"
-                                        Layout.fillWidth: true
-                                        visible: messageRow.toolSummary.length > 0
-                                        text: messageRow.toolSummary
-                                        elide: Text.ElideRight
-                                        color: Theme.textTertiary
-                                        font.family: Theme.uiFont
-                                        font.pixelSize: Theme.chatMetaFontSize
-                                    }
-
-                                    Label {
-                                        visible: messageRow.toolMs > 0
-                                        text: panel.formatMs(messageRow.toolMs)
-                                        color: Theme.textTertiary
-                                        font.family: Theme.uiFont
-                                        font.pixelSize: 10
-                                    }
-
-                                    // Дифф у самой карточки: тот же текст, что в панели
-                                    // «Правки хода», но рядом с сообщением, которое правило
-                                    // файл. Текст считает контроллер (toggleToolDiff) —
-                                    // чтение файла и дифф на каждый пересчёт вёрстки были бы
-                                    // дороги.
-                                    Label {
-                                        objectName: "toolDiffToggle"
-                                        visible: messageRow.toolUndo.length > 0
-                                        text: messageRow.toolDiff.length > 0 ? "скрыть дифф"
-                                                                             : "дифф"
-                                        color: diffMouse.containsMouse ? Theme.accent
-                                                                       : Theme.textTertiary
-                                        font.family: Theme.uiFont
-                                        font.pixelSize: 10
-
-                                        MouseArea {
-                                            id: diffMouse
-                                            anchors.fill: parent
-                                            anchors.margins: -4
-                                            hoverEnabled: true
-                                            cursorShape: Qt.PointingHandCursor
-                                            onClicked: ChatController.toggleToolDiff(messageRow.index)
-                                        }
-                                    }
-
-                                    // Куда ведёт вывод: первый «путь:строка» из
-                                    // него (search_text, diagnostics, git_diff,
-                                    // шапка read_file). Переход делает Main: у
-                                    // контроллера нет ни вкладок, ни редактора.
-                                    Label {
-                                        objectName: "toolGoto"
-                                        visible: messageRow.toolTargets.length > 0
-                                        // Список может быть пустым: видимость
-                                        // не спасает от разыменования — текст
-                                        // считается всегда.
-                                        text: messageRow.toolTargets.length > 0
-                                              ? "перейти · " + messageRow.toolTargets[0].label
-                                              : ""
-                                        Layout.maximumWidth: 160
-                                        elide: Text.ElideMiddle
-                                        color: gotoMouse.containsMouse ? Theme.accent
-                                                                       : Theme.textTertiary
-                                        font.family: Theme.uiFont
-                                        font.pixelSize: 10
-
-                                        MouseArea {
-                                            id: gotoMouse
-                                            anchors.fill: parent
-                                            anchors.margins: -4
-                                            hoverEnabled: true
-                                            cursorShape: Qt.PointingHandCursor
-                                            onClicked: panel.gotoRequested(
-                                                           messageRow.toolTargets[0].path,
-                                                           messageRow.toolTargets[0].line)
-                                        }
-                                    }
-
-                                    // Откат правки: снимок прежнего текста сделан
-                                    // до записи (ai/FileHistory). Видимость и путь —
-                                    // из модели: состояние строки переживает reuseItems.
-                                    Label {
-                                        objectName: "toolUndo"
-                                        visible: messageRow.toolUndo.length > 0
-                                        text: "вернуть как было"
-                                        color: undoMouse.containsMouse ? Theme.accent
-                                                                       : Theme.textTertiary
-                                        font.family: Theme.uiFont
-                                        font.pixelSize: 10
-
-                                        MouseArea {
-                                            id: undoMouse
-                                            // Поле вокруг текста: попасть в строку
-                                            // высотой 10 px мышью нереально.
-                                            anchors.fill: parent
-                                            anchors.margins: -4
-                                            hoverEnabled: true
-                                            cursorShape: Qt.PointingHandCursor
-                                            onClicked: ChatController.revertToolWrite(messageRow.index)
-                                        }
-                                    }
-
-                                    // Раскрытие показывает только значок: слово
-                                    // «подробнее» дублировало то, что и так
-                                    // видно по повороту шеврона (тот же
-                                    // значок, что в проводнике — Chevron).
-                                    Chevron {
-                                        Layout.alignment: Qt.AlignVCenter
-                                        implicitWidth: 10
-                                        implicitHeight: 10
-                                        expanded: messageRow.toolExpanded
-                                        color: headerMouse.containsMouse ? Theme.accent
-                                                                         : Theme.textTertiary
-                                    }
-                                }
-
-                                // Хитбокс — по всей карточке: клик по пустому
-                                // месту шапки тоже разворачивает вывод.
-                                MouseArea {
-                                    id: headerMouse
-                                    anchors.fill: parent
-                                    hoverEnabled: true
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: ChatController.toggleTool(messageRow.index)
-                                }
-                            }
-
-                            // Дифф правки прямо в ленте: строики не пересказывают,
-                            // а показывают — здесь же рядом с карточкой шага, кнопки
-                            // «оставить» и «вернуть как было» относятся к этому файлу.
-                            // Состояние — в модели (toolDiff): делегаты
-                            // переиспользуются, и локальный bool уехал бы на соседнее
-                            // сообщение.
-                            Rectangle {
-                                id: toolDiffCard
-                                objectName: "toolDiffCard"
-                                anchors.left: parent.left
-                                anchors.right: parent.right
-                                visible: messageRow.isTool && messageRow.toolDiff.length > 0
-                                height: visible ? diffColumn.implicitHeight
-                                                  + 2 * Theme.chatCardPadding
-                                                : 0
-                                color: Theme.codeBlockBackground
-                                radius: Theme.chatCardRadius
-                                border.width: 1
-                                border.color: Theme.border
-                                clip: true
-
-                                Column {
-                                    id: diffColumn
-                                    anchors.left: parent.left
-                                    anchors.right: parent.right
-                                    anchors.top: parent.top
-                                    anchors.margins: Theme.chatCardPadding
-                                    spacing: 2
-
-                                    // Строки диффа разбираются по первому знаку, как в
-                                    // файле: «+» — добавлено, «-» — убрано, «@@» —
-                                    // заголовок блока. Потолок строк — у changedDiff,
-                                    // а высота карточки растёт вместе с ними.
-                                    Repeater {
-                                        model: messageRow.toolDiff.split("\n")
-
-                                        delegate: Text {
-                                            required property string modelData
-
-                                            width: diffColumn.width
-                                            text: modelData
-                                            textFormat: Text.PlainText
-                                            wrapMode: Text.WrapAnywhere
-                                            font.family: Theme.monoFont
-                                            font.pixelSize: Theme.chatMetaFontSize
-                                            color: modelData.charAt(0) === "+" ? Theme.green
-                                                                               : modelData.charAt(0) === "-" ? Theme.red
-                                                                                                             : modelData.charAt(0) === "@" ? Theme.textTertiary
-                                                                                                                                           : Theme.textDim
-                                        }
-                                    }
-
-                                    Row {
-                                        spacing: 6
-
-                                        AppButton {
-                                            objectName: "toolDiffAccept"
-                                            text: qsTr("Оставить")
-                                            implicitHeight: 22
-                                            onClicked: {
-                                                ChatController.acceptToolWrite(messageRow.index)
-                                            }
-                                        }
-
-                                        AppButton {
-                                            objectName: "toolDiffRevert"
-                                            text: qsTr("Вернуть как было")
-                                            implicitHeight: 22
-                                            danger: true
-                                            onClicked: {
-                                                ChatController.revertToolWrite(messageRow.index)
-                                            }
-                                        }
-                                    }
+                                name: messageRow.toolName
+                                summary: messageRow.toolSummary
+                                ok: messageRow.toolOk
+                                // Формат длительности — один на всю ленту.
+                                msText: panel.formatMs(messageRow.toolMs)
+                                undo: messageRow.toolUndo
+                                diff: messageRow.toolDiff
+                                expanded: messageRow.toolExpanded
+                                targets: messageRow.toolTargets
+                                onToggled: ChatController.toggleTool(messageRow.index)
+                                onDiffToggled: ChatController.toggleToolDiff(messageRow.index)
+                                onReverted: ChatController.revertToolWrite(messageRow.index)
+                                onAccepted: ChatController.acceptToolWrite(messageRow.index)
+                                // Переход делает Main: у контроллера нет ни
+                                // вкладок, ни редактора (см. EditorPane.gotoLine).
+                                onGotoRequested: function (path, line) {
+                                    panel.gotoRequested(path, line)
                                 }
                             }
 
@@ -1740,346 +1474,37 @@ Island {
                                 onSkipped: ChatController.answerPrompt(messageRow.index, "")
                             }
 
-                            // Тело вывода инструмента: свёрнутое — прячем целиком
-                            // (в списке файлов шапка и есть весь ответ), развёрнутое —
-                            // показываем блоки как есть, без обрезки по строкам.
-                            Column {
+                            // Тело вывода инструмента: свёрнутое — прячем
+                            // целиком (в списке файлов шапка и есть весь
+                            // ответ), развёрнутое — показываем блоки как есть,
+                            // без обрезки по строкам. Сама вёрстка блоков —
+                            // в MessageBody: она не знает ни строки ленты, ни
+                            // контроллера, поэтому её поднимает тест без модели
+                            // и без сети (TestMessageBody).
+                            MessageBody {
                                 id: messageBody
-                                objectName: "toolCardBody"
-                                // Анкоры, а не `parent.width`: у плоского полотна
-                                // ширина колонки не задана, и messageBody
-                                // схлопывался в нулевую ширину — текст ответа
+                                // Анкоры, а не `parent.width`: у плоского
+                                // полотна ширина колонки не задана, и тело
+                                // схлопывалось в нулевую ширину — текст ответа
                                 // агента просто не рисовался.
                                 anchors.left: parent.left
                                 anchors.right: parent.right
-                                // Карточка вопроса и цена шага рисуют текст сами:
-                                // второй раз (блоками markdown) он не нужен.
+                                // Карточка вопроса и цена шага рисуют текст
+                                // сами: второй раз (блоками markdown) он не
+                                // нужен.
                                 visible: (!messageRow.isTool || messageRow.toolExpanded)
                                          && !messageRow.isPrompt && !messageRow.isUsage
-                                topPadding: messageRow.isTool ? Theme.chatCardPadding : 0
-                                // Воздух между блоками зависит от пары соседей:
-                                // перед заголовком — больше, вокруг кода — больше.
-                                // Раньше spacing был плоский, поэтому заголовки
-                                // прилипали к предыдущему абзацу. Теперь воздух
-                                // добавляет сам делегат (см. topPad ниже).
-                                spacing: 0
-
-                                Repeater {
-                                    // Свёрнутый вывод (карточка инструмента) не
-                                    // должен держать делегаты блоков: их текст всё
-                                    // равно невидим, а markdown в нём — самый
-                                    // дорогой для вёрстки.
-                                    model: messageBody.visible ? messageRow.blocks : []
-
-                                    delegate: Item {
-                                        id: blockRow
-                                        required property var modelData
-                                        required property int index
-
-                                        readonly property string blockKind: modelData.kind || "text"
-                                        readonly property string marker: modelData.marker || "•"
-                                        readonly property string codeText: modelData.text || ""
-                                        // Готовая подсветка от Markdown (StyledText).
-                                        // Пустая — рисуем исходник как plain-текст.
-                                        readonly property string codeHtml: modelData.html || ""
-                                        readonly property bool done: modelData.done === true
-                                        readonly property string codeLang: modelData.lang || ""
-                                        readonly property int depth: modelData.depth || 0
-                                        readonly property int level: modelData.level || 1
-                                        // Таблица: ячейки приходят готовым html, ширины —
-                                        // относительными весами (см. Markdown::blocks).
-                                        readonly property var tableHeader: modelData.header || []
-                                        readonly property var tableRows: modelData.rows || []
-                                        readonly property var tableAligns: modelData.aligns || []
-                                        readonly property var colWeights: modelData.widths || []
-                                        // Заголовки расходятся по размеру: h1 > h2 > h3+,
-                                        // но остаются не мельче основного текста чата.
-                                        readonly property int fontSize: blockKind === "heading"
-                                                                        ? ([Theme.chatFontSize + 4, Theme.chatFontSize + 2,
-                                                                            Theme.chatFontSize][Math.min(level, 3) - 1])
-                                                                        : Theme.chatFontSize
-                                        readonly property color blockColor:
-                                            blockKind === "quote" ? Theme.textSecondary
-                                                                  : messageRow.isError ? Theme.textError
-                                                                                       : messageRow.notice ? Theme.warning
-                                                                                                           : Theme.text
-
-                                        width: messageBody.width
-                                        height: blockColumn.implicitHeight + topPad
-
-                                        // Воздух перед блоком: заголовок отделяется
-                                        // сильнее, код, цитата и таблица — заметно, текст —
-                                        // слабо, пункты списка — почти слитно (своего воздуха
-                                        // у них нет: строки идут одна за другой).
-                                        readonly property int topPad:
-                                            index === 0 ? 0
-                                                        : blockKind === "heading" ? (level <= 2 ? 14 : 10)
-                                                                                  : (blockKind === "code" || blockKind === "quote"
-                                                                                     || blockKind === "table") ? 10
-                                                                                                               : blockKind === "item" ? 3 : 8
-
-                                        // Акцентная черта цитаты — фоном, не элементом:
-                                        // Column не должна считать её отдельным блоком.
-                                        Rectangle {
-                                            visible: blockRow.blockKind === "quote"
-                                            x: -8
-                                            y: 1
-                                            width: 2
-                                            height: Math.max(0, blockColumn.implicitHeight - 2)
-                                            radius: width / 2
-                                            color: Theme.accent
-                                            opacity: 0.55
-                                        }
-
-                                        Column {
-                                            id: blockColumn
-                                            width: parent.width
-                                            y: blockRow.topPad
-                                            spacing: 4
-
-                                            // Абзац, заголовок и цитата — один Label:
-                                            // разница только в начертании.
-                                            Label {
-                                                width: parent.width
-                                                visible: blockRow.blockKind === "text"
-                                                         || blockRow.blockKind === "heading"
-                                                         || blockRow.blockKind === "quote"
-                                                text: modelData.html || ""
-                                                textFormat: Text.RichText
-                                                wrapMode: Text.Wrap
-                                                color: blockRow.blockKind === "quote" ? Theme.textSecondary : blockRow.blockColor
-                                                font.family: Theme.uiFont
-                                                font.pixelSize: blockRow.fontSize
-                                                font.bold: blockRow.blockKind === "heading"
-                                                font.italic: blockRow.blockKind === "quote"
-                                                lineHeight: Theme.chatLineHeight
-                                                // Заголовок отрывается от предыдущего блока,
-                                                // цитата — дышит по вертикали.
-                                                topPadding: blockRow.blockKind === "heading" ? 4 : 0
-                                                bottomPadding: blockRow.blockKind === "quote" ? 2 : 0
-                                            }
-
-                                            // Пункт списка: маркер и текст в строку.
-                                            Row {
-                                                x: blockRow.depth * 12
-                                                width: parent.width - x
-                                                visible: blockRow.blockKind === "item"
-                                                spacing: 6
-
-                                                Label {
-                                                    id: markerLabel
-                                                    text: blockRow.marker
-                                                    color: blockRow.done ? Theme.accent : Theme.textTertiary
-                                                    font.family: Theme.uiFont
-                                                    font.pixelSize: Theme.chatFontSize
-                                                    font.bold: blockRow.marker !== "•"
-                                                }
-
-                                                Label {
-                                                    width: parent.width - markerLabel.width - 6
-                                                    text: modelData.html || ""
-                                                    textFormat: Text.RichText
-                                                    wrapMode: Text.Wrap
-                                                    color: blockRow.done ? Theme.textTertiary : blockRow.blockColor
-                                                    font.strikeout: blockRow.done
-                                                    font.family: Theme.uiFont
-                                                    font.pixelSize: Theme.chatFontSize
-                                                    lineHeight: Theme.chatLineHeight
-                                                }
-                                            }
-
-                                            // Настоящий Rectangle, а не Label, поэтому
-                                            // высота 1 не сворачивается — для не-rule
-                                            // блоков прячем его упаковкой, а не visible.
-                                            Item {
-                                                width: parent.width
-                                                height: blockRow.blockKind === "rule" ? 1 : 0
-
-                                                Rectangle {
-                                                    width: parent.width
-                                                    height: 1
-                                                    color: Theme.border
-                                                }
-                                            }
-
-                                            // Таблица: ячейки и ширины колонок
-                                            // собирает ChatTable — компонент общий
-                                            // с тестами, поэтому вёрстка таблицы
-                                            // проверяется без скриншота.
-                                            ChatTable {
-                                                width: parent.width
-                                                visible: blockRow.blockKind === "table"
-                                                header: blockRow.tableHeader
-                                                rows: blockRow.tableRows
-                                                aligns: blockRow.tableAligns
-                                                weights: blockRow.colWeights
-                                                textColor: blockRow.blockColor
-                                            }
-
-                                            // Код: своя карточка, горизонтальный скролл
-                                            // (переносить код нельзя — теряются отступы)
-                                            // и кнопка копирования.
-                                            Rectangle {
-                                                width: parent.width
-                                                visible: blockRow.blockKind === "code"
-                                                // В свёрнутом выводе инструмента показываем
-                                                // только первые 12 строк: остальное — за
-                                                // разворотом. Обрезка по высоте Flickable,
-                                                // не по Label, иначе текст продолжает
-                                                // рисоваться за карточкой.
-                                                readonly property bool clipped:
-                                                    messageRow.isTool && !messageRow.toolExpanded
-                                                    && codeLabel.implicitHeight > 12 * codeLineStep
-                                                readonly property int codeLineStep:
-                                                    Math.round(codeLabel.font.pixelSize * Theme.lineHeight)
-                                                // Свёрнутый вывод: шапка + зазор + 12 строк.
-                                                // Считаем от вёрстки, а не магическим «26»:
-                                                // иначе высота обрезки разъезжается с полями
-                                                // карточки при смене шрифта.
-                                                readonly property real clippedHeight:
-                                                    codeHeaderRow.implicitHeight + codeInner.spacing
-                                                    + 12 * codeLineStep
-                                                height: visible ? Math.min(codeInner.implicitHeight,
-                                                                           clipped ? clippedHeight
-                                                                                   : codeInner.implicitHeight)
-                                                                  + 2 * Theme.chatCardPadding : 0
-                                                radius: Theme.radius
-                                                color: Theme.codeBlockBackground
-                                                border.width: 1
-                                                border.color: Theme.border
-                                                clip: true
-
-                                                Column {
-                                                    id: codeInner
-                                                    x: Theme.chatCardPadding
-                                                    y: Theme.chatCardPadding
-                                                    width: parent.width - 2 * Theme.chatCardPadding
-                                                    spacing: 4
-
-                                                    // Шапка блока: язык и «копировать».
-                                                    // Её высота нужна и обрезке свёрнутого
-                                                    // вывода (см. clippedHeight выше).
-                                                    RowLayout {
-                                                        id: codeHeaderRow
-                                                        width: parent.width
-                                                        spacing: 6
-
-                                                        Label {
-                                                            text: blockRow.codeLang.length > 0
-                                                                  ? blockRow.codeLang : "код"
-                                                            color: Theme.textTertiary
-                                                            font.family: Theme.uiFont
-                                                            font.pixelSize: 10
-                                                        }
-
-                                                        Item { Layout.fillWidth: true }
-
-                                                        Label {
-                                                            text: "копировать"
-                                                            color: copyMouse.containsMouse
-                                                                   ? Theme.text : Theme.textTertiary
-                                                            font.family: Theme.uiFont
-                                                            font.pixelSize: 10
-
-                                                            MouseArea {
-                                                                id: copyMouse
-                                                                anchors.fill: parent
-                                                                anchors.margins: -4
-                                                                hoverEnabled: true
-                                                                cursorShape: Qt.PointingHandCursor
-                                                                onClicked: {
-                                                                    panel.copyToClipboard(blockRow.codeText);
-                                                                    copiedTimer.restart();
-                                                                }
-                                                            }
-
-                                                            // Подтверждение в ту же строку — без тоста.
-                                                            Timer {
-                                                                id: copiedTimer
-                                                                interval: 1200
-                                                            }
-
-                                                            // Без Item-обёртки: top/bottom/verticalCenter
-                                                            // внутри Column запрещены, а RowLayout эту
-                                                            // подпись не растягивает — 0 по ширине безопасно.
-                                                            Item {
-                                                                width: 0
-                                                                height: copyHint.implicitHeight
-
-                                                                Label {
-                                                                    id: copyHint
-                                                                    anchors.left: parent.right
-                                                                    anchors.leftMargin: 6
-                                                                    anchors.verticalCenter: parent.verticalCenter
-                                                                    visible: copiedTimer.running
-                                                                    text: "скопировано"
-                                                                    color: Theme.accent
-                                                                    font.family: Theme.uiFont
-                                                                    font.pixelSize: 10
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-
-                                                    Flickable {
-                                                        width: parent.width
-                                                        height: codeLabel.implicitHeight
-                                                        contentWidth: codeLabel.implicitWidth
-                                                        contentHeight: codeLabel.implicitHeight
-                                                        clip: true
-                                                        boundsBehavior: Flickable.StopAtBounds
-
-                                                        ScrollBar.horizontal: ScrollBar {
-                                                            policy: codeLabel.implicitWidth > parent.width
-                                                                    ? ScrollBar.AlwaysOn
-                                                                    : ScrollBar.AlwaysOff
-                                                        }
-
-                                                        Label {
-                                                            id: codeLabel
-                                                            // Подсветку собирает Markdown, а исходник
-                                                            // для «копировать» остаётся в codeText:
-                                                            // разметка и буфер обмена не связаны.
-                                                            text: blockRow.codeHtml.length > 0
-                                                                  ? blockRow.codeHtml : blockRow.codeText
-                                                            textFormat: blockRow.codeHtml.length > 0
-                                                                        ? Text.RichText
-                                                                        : Text.PlainText
-                                                            wrapMode: Text.NoWrap
-                                                            color: Theme.text
-                                                            font.family: Theme.monoFont
-                                                            font.pixelSize: 12
-                                                            lineHeight: Theme.lineHeight
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-
-                                // Ответ ещё не пришёл (или разбирать нечего): единственное
-                                // что есть — сырой текст. Пока парсер не выдал ни одного
-                                // видимого блока (например, открытый ``` без содержимого),
-                                // он тоже остаётся единственным.
-                                Label {
-                                    anchors.left: parent.left
-                                    anchors.right: parent.right
-                                    // В стриме текст растёт на глазах, а блоки
-                                    // markdown до конца ответа не считаются: пока
-                                    // они пусты, показываем сырой текст, а «…» —
-                                    // только когда текста ещё нет вовсе.
-                                    visible: messageRow.blocks.length === 0
-                                             && (messageRow.text.length > 0 || messageRow.pending)
-                                    text: messageRow.pending && messageRow.text.length === 0
-                                          ? "…" : messageRow.text
-                                    textFormat: Text.PlainText
-                                    wrapMode: Text.Wrap
-                                    color: messageRow.isError ? Theme.textError
-                                                              : messageRow.notice ? Theme.warning : Theme.text
-                                    font.family: Theme.uiFont
-                                    font.pixelSize: Theme.chatFontSize
-                                    lineHeight: Theme.chatLineHeight
+                                blocks: messageRow.blocks
+                                text: messageRow.text
+                                pending: messageRow.pending
+                                isError: messageRow.isError
+                                notice: messageRow.notice
+                                isTool: messageRow.isTool
+                                toolExpanded: messageRow.toolExpanded
+                                // Буфер обмена и подпись «скопировано» —
+                                // панели: у тела ответа их нет.
+                                onCopyRequested: function (code) {
+                                    panel.copyToClipboard(code)
                                 }
                             }
 
@@ -2151,7 +1576,7 @@ Island {
                                     visible: messageRow.truncated
                                     text: "продолжить"
                                     color: answerContinueMouse.containsMouse ? Theme.accent
-                                                                            : Theme.textTertiary
+                                                                             : Theme.textTertiary
                                     font.family: Theme.uiFont
                                     font.pixelSize: 10
 
@@ -2400,130 +1825,26 @@ Island {
                     }
                 }
 
-                // Поле растёт от одной строки до десяти, дальше — вертикальный
-                // скролл: композер не должен съедать ленту. Пустая строка
-                // в простое — лишняя высота под курсором.
-                ScrollView {
-                    id: inputScroll
+                // Поле ввода — отдельный компонент (ComposerInput): оно само
+                // разбирает Enter, стрелки подсказок и вставку файла из буфера.
+                // Текст и каретка — alias: панель пишет их в подстановке
+                // вопроса и в правке, а читает в поиске токена «/…»/«@…».
+                ComposerInput {
+                    id: composerInput
                     Layout.fillWidth: true
-                    readonly property int lineHeight: Math.ceil(input.font.pixelSize * 1.45)
-                    Layout.preferredHeight: Math.min(Math.max(input.contentHeight,
-                                                              lineHeight),
-                                                     lineHeight * 10)
-                    clip: true
-                    ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
-                    ScrollBar.vertical.policy: ScrollBar.AsNeeded
-
-                    TextArea {
-                        id: input
-                        objectName: "chatInput"
-                        // Контекстное меню — своё, в стиле окна: штатное
-                        // базового стиля открывается системным попапом.
-                        ContextMenu.menu: AppTextContextMenu {
-                            id: inputMenu
-                            editor: input
-                        }
-                        // Tab из редактора не должен уводить клавиатуру в чат:
-                        // в композер попадают только кликом.
-                        activeFocusOnTab: false
-                        width: parent.width
-                        color: Theme.text
-                        font.family: Theme.uiFont
-                        font.pixelSize: 13
-                        wrapMode: TextEdit.Wrap
-                        padding: 0
-                        background: null
-                        selectByMouse: true
-
-                        // Подсказка набирается мельче вводимого текста: это справка,
-                        // а не вопрос, и так она помещается в строку целиком.
-                        Text {
-                            anchors.left: parent.left
-                            anchors.right: parent.right
-                            anchors.top: parent.top
-                            visible: input.text.length === 0
-                            text: "Спросите про код… Enter — отправить, "
-                                  + "Shift+Enter — новая строка"
-                            color: Theme.placeholderText
-                            font.family: Theme.uiFont
-                            font.pixelSize: 11
-                            wrapMode: Text.WordWrap
-                        }
-
-                        Keys.onPressed: function (event) {
-                            // Открытые подсказки забирают стрелки, Enter и Esc.
-                            if (panel.suggestOpen) {
-                                if (event.key === Qt.Key_Down) {
-                                    panel.suggestIndex = Math.min(panel.suggestIndex + 1,
-                                                                  panel.suggestItems.length - 1);
-                                    event.accepted = true;
-                                    return;
-                                }
-                                if (event.key === Qt.Key_Up) {
-                                    panel.suggestIndex = Math.max(panel.suggestIndex - 1, 0);
-                                    event.accepted = true;
-                                    return;
-                                }
-                                if (event.key === Qt.Key_Escape) {
-                                    panel.suggestOpen = false;
-                                    event.accepted = true;
-                                    return;
-                                }
-                                if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter
-                                        || event.key === Qt.Key_Tab) {
-                                    if (!(event.modifiers & Qt.ShiftModifier)) {
-                                        panel.applySuggestion(panel.suggestIndex);
-                                        event.accepted = true;
-                                        return;
-                                    }
-                                }
-                            }
-
-                            // Ctrl+V, когда в буфере файл или картинка, — это
-                            // вложение, а не текст: картинку вставить в поле
-                            // нечем, а путь файла — не вопрос. Текстовую
-                            // вставку не трогаем, она остаётся за TextArea.
-                            //
-                            // Alt — признак «нужен текст»: браузерное
-                            // «копировать картинку» кладёт в буфер и текст, и
-                            // без обходного пути (Ctrl+Alt+V) его не вставить.
-                            // QML сам такую комбинацию не обрабатывает, поэтому
-                            // вставляем вручную, а не пропускаем событие дальше.
-                            if (event.key === Qt.Key_V
-                                    && (event.modifiers & Qt.ControlModifier)) {
-                                if (event.modifiers & Qt.AltModifier) {
-                                    input.paste();
-                                    event.accepted = true;
-                                    return;
-                                }
-                                if (!(event.modifiers & Qt.ShiftModifier)
-                                        && panel.clipboardHasAttachment()) {
-                                    panel.attachFromClipboard();
-                                    event.accepted = true;
-                                    return;
-                                }
-                            }
-
-                            if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
-                                // Enter — отправить, Shift+Enter — новая строка.
-                                if (event.modifiers & Qt.ShiftModifier)
-                                    return;
-                                // Ctrl+Enter — тоже новая строка: привычка из
-                                // чатов, где Enter отправляет. TextArea такую
-                                // комбинацию сам не обрабатывает — вставляем.
-                                if (event.modifiers & Qt.ControlModifier) {
-                                    input.insert(input.cursorPosition, "\n");
-                                    event.accepted = true;
-                                    return;
-                                }
-                                panel.submit();
-                                event.accepted = true;
-                            }
-                        }
-
-                        onTextChanged: if (activeFocus) panel.refreshSuggestions()
-                        onCursorPositionChanged: if (activeFocus) panel.refreshSuggestions()
+                    suggestOpen: panel.suggestOpen
+                    suggestItems: panel.suggestItems
+                    suggestIndex: panel.suggestIndex
+                    clipboardHasAttachment: panel.clipboardHasAttachment()
+                    onSubmitted: panel.submit()
+                    onSuggestionApplied: function (index) { panel.applySuggestion(index) }
+                    onSuggestionMoved: function (delta) {
+                        panel.suggestIndex = Math.min(Math.max(panel.suggestIndex + delta, 0),
+                                                      panel.suggestItems.length - 1);
                     }
+                    onSuggestionsDismissed: panel.suggestOpen = false
+                    onAttachFromClipboardRequested: panel.attachFromClipboard()
+                    onSuggestionsRefreshRequested: panel.refreshSuggestions()
                 }
 
                 // Разовая подсказка композера и предупреждение о настройках.
@@ -2643,7 +1964,7 @@ Island {
                                                           : Theme.accent)
                                : (sendMouse.containsMouse ? Qt.lighter(Theme.dangerFill, 1.1)
                                                           : Theme.dangerFill)
-                        opacity: ChatController.busy || input.text.trim().length > 0 ? 1 : 0.55
+                        opacity: ChatController.busy || composerInput.text.trim().length > 0 ? 1 : 0.55
 
                         Label {
                             anchors.centerIn: parent
@@ -2753,73 +2074,19 @@ Island {
             }
 
             // Подсказки «/» и «@»: всплывают над карточкой, не отнимая места
-            // у поля. Enter/Tab или клик — выбрать, Esc — закрыть.
-            Rectangle {
+            // у поля. Enter/Tab или клик — выбрать, Esc — закрыть. Сам список —
+            // в ComposerSuggest: он не знает ни поля, ни панели, а выбор
+            // возвращает сигналом.
+            ComposerSuggest {
                 id: suggestPopup
-                visible: panel.suggestOpen && panel.suggestItems.length > 0
+                open: panel.suggestOpen
+                items: panel.suggestItems
+                currentIndex: panel.suggestIndex
                 // По ширине поля: внутренний отступ карточки — 8 px.
                 x: 8
                 y: -height - 6
                 width: composerCard.width - 16
-                height: Math.min(panel.suggestItems.length, 6) * 26 + 8
-                radius: Theme.popupRadius
-                color: Theme.surfacePopup
-                border.width: 1
-                border.color: Theme.border
-                z: 10
-
-                ListView {
-                    id: suggestList
-                    anchors.fill: parent
-                    anchors.margins: 4
-                    clip: true
-                    model: panel.suggestItems
-                    currentIndex: panel.suggestIndex
-                    boundsBehavior: Flickable.StopAtBounds
-                    onCurrentIndexChanged: positionViewAtIndex(currentIndex, ListView.Contain)
-
-                    delegate: Rectangle {
-                        required property var modelData
-                        required property int index
-
-                        width: suggestList.width
-                        height: 26
-                        radius: Theme.radius
-                        color: index === panel.suggestIndex ? Theme.control
-                               : (rowHover.hovered ? Theme.hover : "transparent")
-
-                        HoverHandler { id: rowHover }
-
-                        TapHandler {
-                            onTapped: panel.applySuggestion(index)
-                        }
-
-                        RowLayout {
-                            anchors.fill: parent
-                            anchors.leftMargin: 8
-                            anchors.rightMargin: 8
-                            spacing: 8
-
-                            Label {
-                                text: modelData.title
-                                elide: Text.ElideRight
-                                color: Theme.text
-                                font.family: Theme.uiFont
-                                font.pixelSize: 12
-                            }
-
-                            Label {
-                                Layout.fillWidth: true
-                                text: modelData.hint
-                                elide: Text.ElideMiddle
-                                horizontalAlignment: Text.AlignRight
-                                color: Theme.textTertiary
-                                font.family: Theme.uiFont
-                                font.pixelSize: 10
-                            }
-                        }
-                    }
-                }
+                onPicked: function (index) { panel.applySuggestion(index) }
             }
         }
     }

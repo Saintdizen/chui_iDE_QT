@@ -2,6 +2,7 @@
 
 #include "TerminalSession.h"
 
+#include <QtCore/QDir>
 #include <QtCore/QtGlobal>
 
 #include <utility>
@@ -16,8 +17,7 @@ QString shellName(const TerminalSession *session)
 }
 } // namespace
 
-TerminalTabs::TerminalTabs(QObject *parent)
-    : QObject(parent)
+TerminalTabs::TerminalTabs(QObject *parent) : QObject(parent)
 {
     // История читается один раз на панель: файл небольшой, а промах чтения
     // не должен мешать терминалу работать — он просто начнёт с пустой.
@@ -26,16 +26,17 @@ TerminalTabs::TerminalTabs(QObject *parent)
         qInfo("[INFO] TERMINAL history unreadable: %s", qUtf8Printable(error));
 }
 
-TerminalSession *TerminalTabs::createSession()
+TerminalSession *TerminalTabs::createSession(const QString &directory)
 {
     auto *session = new TerminalSession(this);
-    session->setWorkingDirectory(m_workingDirectory);
+    session->setWorkingDirectory(directory.isEmpty() ? m_workingDirectory : directory);
     connect(session, &TerminalSession::titleChanged, this, &TerminalTabs::titlesChanged);
     // Запись идёт в историю того каталога, где сессия на самом деле работает:
     // после смены проекта старая вкладка остаётся в старом каталоге.
-    connect(session, &TerminalSession::commandSubmitted, this, [this, session](const QString &command) {
-        appendCommand(session->workingDirectory(), command);
-    });
+    connect(session, &TerminalSession::commandSubmitted, this,
+            [this, session](const QString &command) {
+                appendCommand(session->workingDirectory(), command);
+            });
     return session;
 }
 
@@ -114,12 +115,26 @@ void TerminalTabs::setWorkingDirectory(const QString &path)
 
 int TerminalTabs::addTab()
 {
-    TerminalSession *session = createSession();
+    return appendSession(createSession());
+}
+
+int TerminalTabs::addTabIn(const QString &directory)
+{
+    // Каталог проверяется один раз и здесь, а не в сессии: относительный путь
+    // иначе считался бы от процесса, а не от проекта.
+    if (directory.isEmpty() || !QDir(directory).exists())
+        return addTab();
+    return appendSession(createSession(QDir(directory).absolutePath()));
+}
+
+int TerminalTabs::appendSession(TerminalSession *session)
+{
     m_sessions.append(session);
     emit countChanged();
     emit titlesChanged();
     setCurrentIndex(int(m_sessions.size()) - 1);
-    qInfo("[INFO] TERMINAL tab add count=%d", count());
+    qInfo("[INFO] TERMINAL tab add count=%d dir=\"%s\"", count(),
+          qUtf8Printable(session->workingDirectory()));
     return m_sessions.size() - 1;
 }
 

@@ -59,6 +59,10 @@ public:
     int append(CodeDocument *document);
     // Убирает документ из модели и возвращает его (владение — у вызывающего).
     CodeDocument *takeDocument(int row);
+    // Перестановка вкладки вдоль полосы (перетаскивание мышью): строка from
+    // встаёт на место to, активная вкладка остаётся собой — её номер
+    // пересчитывается. false — номера те же или вне полосы.
+    bool moveRow(int from, int to);
     void removeAt(int row);
     void clear();
 

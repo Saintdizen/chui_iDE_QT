@@ -218,7 +218,9 @@ if(CHUI_WITH_TREE_SITTER)
         ts_core ts_cpp ts_c ts_js ts_py ts_qmljs ts_typescript ts_tsx)
 endif()
 
-qt_add_executable(chui_ide
+# Список исходников приложения — один на два бинарника: продукт и смоук
+# (см. chui_app_target ниже). Разница между ними только в CHUI_SMOKE.
+set(CHUI_APP_SOURCES
     src/main.cpp
     src/app/ApplicationController.h
     src/app/ApplicationController.cpp
@@ -315,10 +317,21 @@ qt_add_executable(chui_ide
     src/project/ProjectReplace.cpp
     src/project/ProjectPath.h
     src/project/ProjectPath.cpp
+    # Правила .gitignore проекта: шаблоны, отрицание, вложенные файлы — один
+    # снимок для дерева, индекса, поиска и агента.
+    src/project/IgnoreRules.h
+    src/project/IgnoreRules.cpp
     src/project/GitStatus.h
     src/project/GitStatus.cpp
+    # Языковой клиент: ядро (процесс, транспорт, разводка), запросы, разбор
+    # ответов и JSON протокола — четыре единицы трансляции вместо одного файла
+    # на 2,7 тыс. строк.
     src/lsp/LspClient.h
     src/lsp/LspClient.cpp
+    src/lsp/LspClientRequests.cpp
+    src/lsp/LspClientResponses.cpp
+    src/lsp/LspJson.h
+    src/lsp/LspJson.cpp
     src/lsp/LspManager.h
     src/lsp/LspManager.cpp
     src/lsp/LspSettings.h
@@ -386,8 +399,23 @@ qt_add_executable(chui_ide
     src/ai/BrowserTools.cpp
     src/ai/BrowserSession.h
     src/ai/BrowserSession.cpp
+    # ChatController распилен по темам: ядро — настройки и композер, дальше
+    # лента, ход агента со стримом, контекст и бюджет, инструменты LSP,
+    # файловые инструменты и команды, web и браузер, разговоры, вопросы
+    # человеку. Общие помощники — ChatControllerPrivate.h (один заголовок,
+    # inline: отдельного .cpp у него нет).
     src/ai/ChatController.h
+    src/ai/ChatControllerPrivate.h
     src/ai/ChatController.cpp
+    src/ai/ChatControllerFeed.cpp
+    src/ai/ChatControllerTurn.cpp
+    src/ai/ChatControllerContext.cpp
+    src/ai/ChatControllerLsp.cpp
+    src/ai/ChatControllerTools.cpp
+    src/ai/ChatControllerWeb.cpp
+    src/ai/ChatControllerThreads.cpp
+    src/ai/ChatControllerPrompt.cpp
+    src/ai/ChatControllerDebug.cpp
     src/terminal/VtScreen.h
     src/terminal/VtScreen.cpp
     src/terminal/TerminalProcess.h
@@ -406,52 +434,69 @@ qt_add_executable(chui_ide
     src/terminal/TerminalSearch.cpp
 )
 
-target_include_directories(chui_ide PRIVATE
-    src
-    src/app
-    src/document
-    src/editor
-    src/project
-    src/lsp
-    src/python
-    src/ai
-    src/terminal
-    ${CMAKE_CURRENT_BINARY_DIR}
-)
+# Общие настройки приложения: продукты двух сборок — chui_ide и chui_smoke —
+# отличаются только определением CHUI_SMOKE. В src/main.cpp под ним живут все
+# сценарии CHUI_DEBUG_*, поэтому в боевом бинарнике нет ни одной отладочной
+# ветки и не линкуется Qt6::Test. Держать это функцией, а не двумя копиями
+# списков, — чтобы новое свойство проекта не появлялось только у одного.
+function(chui_app_target target)
+    add_executable(${target} ${ARGN} ${CHUI_APP_SOURCES})
 
-target_link_libraries(chui_ide PRIVATE
-    Qt6::Core
-    Qt6::Gui
-    Qt6::Widgets
-    Qt6::Qml
-    Qt6::Quick
-    Qt6::QuickControls2
-    # QtConcurrent::run — файловые инструменты агента считаются вне UI-потока.
-    Qt6::Concurrent
-    Qt6::Network
-    chui_skeleton
-    # Роли слов для подсветки: дерево разбора tree-sitter.
-    chui_ast
-    # -Wall -Wextra для src/: см. option(CHUI_STRICT_WARNINGS) выше.
-    chui_warnings
-)
+    target_include_directories(${target} PRIVATE
+        src
+        src/app
+        src/document
+        src/editor
+        src/project
+        src/lsp
+        src/python
+        src/ai
+        src/terminal
+        ${CMAKE_CURRENT_BINARY_DIR}
+    )
 
-if(TARGET Qt6::Test)
-    target_link_libraries(chui_ide PRIVATE Qt6::Test)
-    target_compile_definitions(chui_ide PRIVATE CHUI_HAVE_QTTEST=1)
-endif()
+    target_link_libraries(${target} PRIVATE
+        Qt6::Core
+        Qt6::Gui
+        Qt6::Widgets
+        Qt6::Qml
+        Qt6::Quick
+        Qt6::QuickControls2
+        # QtConcurrent::run — файловые инструменты агента считаются вне UI-потока.
+        Qt6::Concurrent
+        Qt6::Network
+        chui_skeleton
+        # Роли слов для подсветки: дерево разбора tree-sitter.
+        chui_ast
+        # -Wall -Wextra для src/: см. option(CHUI_STRICT_WARNINGS) выше.
+        chui_warnings
+    )
 
-if(TARGET Qt6::DBus)
-    target_link_libraries(chui_ide PRIVATE Qt6::DBus)
-    target_compile_definitions(chui_ide PRIVATE CHUI_HAVE_DBUS=1)
-endif()
+    if(TARGET Qt6::DBus)
+        target_link_libraries(${target} PRIVATE Qt6::DBus)
+        target_compile_definitions(${target} PRIVATE CHUI_HAVE_DBUS=1)
+    endif()
+
+    qt_add_qml_module(${target}
+        URI ChuiIde
+        VERSION 1.0
+        QML_FILES
+            ${CHUI_QML_FILES}
+        RESOURCES
+            ${CHUI_QML_RESOURCES}
+    )
+
+    set_target_properties(${target} PROPERTIES
+        WIN32_EXECUTABLE TRUE
+        MACOSX_BUNDLE TRUE
+    )
+endfunction()
 
 set_source_files_properties(qml/Theme.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
 
-qt_add_qml_module(chui_ide
-    URI ChuiIde
-    VERSION 1.0
-    QML_FILES
+# Файлы модуля — один список на оба бинарника: модуль у них общий (ChuiIde),
+# и расходиться списку незачем: новый экран сразу виден и продукту, и смоуку.
+set(CHUI_QML_FILES
         qml/Main.qml
         qml/CodeEditorView.qml
         qml/EditorPane.qml
@@ -472,6 +517,11 @@ qt_add_qml_module(chui_ide
         qml/TurnWritesSheet.qml
         qml/PromptCard.qml
         qml/ChatTable.qml
+        qml/ToolCallCard.qml
+        qml/QuestionActions.qml
+        qml/MessageBody.qml
+        qml/ComposerInput.qml
+        qml/ComposerSuggest.qml
         qml/Island.qml
         qml/TabStrip.qml
         qml/StatusBar.qml
@@ -495,15 +545,37 @@ qt_add_qml_module(chui_ide
         qml/Pill.qml
         qml/PillIcon.qml
         qml/Theme.qml
-    RESOURCES
-        qml/assets/icons.qrc
-        qml/assets/fonts.qrc
+)
+set(CHUI_QML_RESOURCES
+    qml/assets/icons.qrc
+    qml/assets/fonts.qrc
 )
 
-set_target_properties(chui_ide PROPERTIES
-    WIN32_EXECUTABLE TRUE
-    MACOSX_BUNDLE TRUE
-)
+# Продукт: без CHUI_SMOKE, то есть без единой отладочной ветки.
+chui_app_target(chui_ide)
+
+# Смоук: тот же редактор плюс сценарии CHUI_DEBUG_*. Отдельным бинарником, а не
+# режимом продукта: отладочные пути не уезжают в релиз, а в продукте не висят
+# двадцать хуков Main.qml и Qt6::Test. В обычную сборку не входит — только по
+# требованию:
+#   cmake --build build --target chui_smoke
+# Запуск — как раньше, только другим бинарником: CHUI_DEBUG_UI=1 ./build/chui_smoke
+if(TARGET Qt6::Test)
+    # Свой каталог модуля (build/smoke/ChuiIde): qt_add_qml_module раскладывает
+    # файлы модуля в каталог сборки и не разрешает двум таргетам один путь.
+    # На запуск это не влияет: QML читается из ресурсов по URI, а не с диска.
+    set(QT_QML_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/smoke)
+    chui_app_target(chui_smoke EXCLUDE_FROM_ALL)
+    unset(QT_QML_OUTPUT_DIRECTORY)
+    # CHUI_SMOKE — сценарии в src/main.cpp, CHUI_DEBUG_HOOKS — отладочные входы
+    # моделей (ChatController::debug*, пропуск боевой сессии в смоуке): их зовут
+    # и смоук, и тесты, а продукт собирается без них.
+    target_compile_definitions(chui_smoke PRIVATE
+        CHUI_SMOKE=1
+        CHUI_DEBUG_HOOKS=1
+        CHUI_HAVE_QTTEST=1)
+    target_link_libraries(chui_smoke PRIVATE Qt6::Test)
+endif()
 
 # Копии qml/ в каталоге модуля (build/ChuiIde/qml) делает сам Qt: сгенерированный
 # qmldir ссылается на файлы относительно каталога модуля («Main 1.0
@@ -519,14 +591,18 @@ set_target_properties(chui_ide PROPERTIES
 # qml/X.qml» — файл удаляли на середине чтения. Чего Qt не делает — не убирает
 # мусор от удалённых из qml/ файлов (AiSettingsSheet.qml линтовался как живой);
 # это снимаем на конфигурации, когда список файлов модуля всё равно перечитан.
-file(GLOB _chui_qml_copied
-     RELATIVE ${CMAKE_CURRENT_BINARY_DIR}/ChuiIde/qml
-     ${CMAKE_CURRENT_BINARY_DIR}/ChuiIde/qml/*.qml)
-foreach(_chui_qml_file IN LISTS _chui_qml_copied)
-    if(NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/qml/${_chui_qml_file})
-        message(STATUS "qml/: убираю из каталога модуля ${_chui_qml_file}")
-        file(REMOVE ${CMAKE_CURRENT_BINARY_DIR}/ChuiIde/qml/${_chui_qml_file})
-    endif()
+# Каталогов модуля два — продукт (build/ChuiIde) и смоук (build/smoke/ChuiIde),
+# поэтому мусор снимаем с обоих: иначе удалённый экран оставался бы в линте
+# смоука как живой.
+foreach(_chui_qml_dir IN ITEMS ${CMAKE_CURRENT_BINARY_DIR}/ChuiIde/qml
+                             ${CMAKE_CURRENT_BINARY_DIR}/smoke/ChuiIde/qml)
+    file(GLOB _chui_qml_copied RELATIVE ${_chui_qml_dir} ${_chui_qml_dir}/*.qml)
+    foreach(_chui_qml_file IN LISTS _chui_qml_copied)
+        if(NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/qml/${_chui_qml_file})
+            message(STATUS "qml/: убираю из каталога модуля ${_chui_qml_file}")
+            file(REMOVE ${_chui_qml_dir}/${_chui_qml_file})
+        endif()
+    endforeach()
 endforeach()
 
 install(TARGETS chui_ide

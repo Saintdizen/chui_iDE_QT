@@ -1,15 +1,14 @@
 #include "project/ProjectSearchModel.h"
 
+#include "project/ProjectPath.h"
+
 #include <QDir>
 #include <QFutureWatcher>
 #include <QRegularExpression>
 #include <QSet>
 #include <QtConcurrent/QtConcurrentRun>
 
-ProjectSearchModel::ProjectSearchModel(QObject *parent)
-    : QAbstractListModel(parent)
-{
-}
+ProjectSearchModel::ProjectSearchModel(QObject *parent) : QAbstractListModel(parent) {}
 
 int ProjectSearchModel::rowCount(const QModelIndex &parent) const
 {
@@ -25,16 +24,11 @@ QVariant ProjectSearchModel::data(const QModelIndex &index, int role) const
 
     const ProjectIndex::Match &match = m_matches.at(index.row());
     switch (role) {
-    case FileRole:
-        return match.file;
-    case PathRole:
-        return m_paths.value(index.row());
-    case LineRole:
-        return match.line;
-    case TextRole:
-        return match.text;
-    default:
-        return {};
+    case FileRole: return match.file;
+    case PathRole: return m_paths.value(index.row());
+    case LineRole: return match.line;
+    case TextRole: return match.text;
+    default: return {};
     }
 }
 
@@ -96,6 +90,81 @@ void ProjectSearchModel::setQuery(const QString &query)
         return;
     m_query = query;
     emit queryChanged();
+}
+
+void ProjectSearchModel::setScope(const QString &scope)
+{
+    // Хранится путь от корня — тем же его понимает индекс. Абсолютный путь в
+    // поле пришёл бы из QML, но удобнее одно представление.
+    QString clean = scope.trimmed();
+    while (clean.startsWith(QLatin1Char('/')))
+        clean.remove(0, 1);
+    while (clean.endsWith(QLatin1Char('/')))
+        clean.chop(1);
+    if (clean == QLatin1String("."))
+        clean.clear();
+    if (clean == m_scope)
+        return;
+    m_scope = clean;
+    // Результаты принадлежат прежней области: старые строки в новой только
+    // путали бы, а поиск перезапустит тот, кто поменял область.
+    clear();
+    emit scopeChanged();
+    emit resultChanged();
+}
+
+void ProjectSearchModel::setInclude(const QString &include)
+{
+    if (include == m_include)
+        return;
+    m_include = include;
+    emit filtersChanged();
+    emit resultChanged();
+}
+
+void ProjectSearchModel::setExclude(const QString &exclude)
+{
+    if (exclude == m_exclude)
+        return;
+    m_exclude = exclude;
+    emit filtersChanged();
+    emit resultChanged();
+}
+
+void ProjectSearchModel::setScopePath(const QString &absolutePath)
+{
+    const QString clean = absolutePath.trimmed();
+    if (clean.isEmpty() || m_root.isEmpty()) {
+        setScope(QString());
+        return;
+    }
+    // inside() канонизирует обе стороны: символические ссылки в пути папки не
+    // должны выглядеть как чужой каталог.
+    if (!ProjectPath::inside(m_root, clean)) {
+        setScope(QString());
+        return;
+    }
+    setScope(QDir(m_root).relativeFilePath(clean));
+}
+
+void ProjectSearchModel::clearFilters()
+{
+    setInclude(QString());
+    setExclude(QString());
+    setScope(QString());
+}
+
+ProjectIndex::Filters ProjectSearchModel::makeFilters() const
+{
+    ProjectIndex::Filters filters;
+    filters.subdir = m_scope;
+    // Запятая и пробел — разделители: в VS Code маски пишут и так, и так.
+    const auto split = [](const QString &text) {
+        return text.split(QRegularExpression(QStringLiteral("[,;\\s]+")), Qt::SkipEmptyParts);
+    };
+    filters.include = split(m_include);
+    filters.exclude = split(m_exclude);
+    return filters;
 }
 
 void ProjectSearchModel::setLimit(int limit)
@@ -177,8 +246,10 @@ void ProjectSearchModel::launch(const QString &query)
     const QString root = m_root;
     const int limit = m_limit;
     // Флаг берётся сейчас: переключённый во время прохода тумблер относится
-    // к следующему запуску, а не к этому.
+    // к следующему запуску, а не к этому. Область (папка и маски) — тоже:
+    // проход идёт в другом потоке, а модель могут поменять по дороге.
     const bool regex = m_regex;
+    const ProjectIndex::Filters filters = makeFilters();
 
     m_searching = true;
     m_pendingRestart = false;
@@ -205,14 +276,14 @@ void ProjectSearchModel::launch(const QString &query)
             });
     // Проход идёт вне UI-потока: индексация холодного дерева занимает секунды,
     // а окно всё это время должно рисоваться.
-    watcher->setFuture(QtConcurrent::run([root, query, limit, regex]() {
+    watcher->setFuture(QtConcurrent::run([root, query, limit, regex, filters]() {
         if (!regex)
-            return ProjectIndex::search(root, query, QString(), limit);
+            return ProjectIndex::search(root, query, filters, limit);
         // Регистр не важен по умолчанию: так же ведут себя подстрочный поиск
         // и замена (там это отдельный тумблер).
         return ProjectIndex::searchRegex(
-            root, QRegularExpression(query, QRegularExpression::CaseInsensitiveOption),
-            QString(), limit);
+            root, QRegularExpression(query, QRegularExpression::CaseInsensitiveOption), filters,
+            limit);
     }));
 }
 
