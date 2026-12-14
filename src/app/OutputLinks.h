@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QString>
+#include <QVariantMap>
 #include <QVector>
 
 // Ссылки «файл:строка» в выводе: панель «Вывод» (pytest, ruff, traceback) и
@@ -46,5 +47,12 @@ Link at(const QString &text, int position);
 // проекта), относительный считается от корня проекта, «~» разворачивается в
 // домашний каталог. Пустая строка — открывать нечего.
 QString absolute(const Link &link, const QString &projectRoot);
+
+// Карта для QML из ссылки: path (абсолютный), line, column и label — подпись
+// «файл:строка:столбец» для подсказки при наведении. Пустая карта — открывать
+// нечего (ссылки нет или путь пустой). Одно место на панель «Вывод» и на
+// терминал: две копии уже могли бы разойтись ключами, и подсказка в терминале
+// пропала бы вместе с переходом.
+QVariantMap toMap(const Link &link, const QString &projectRoot);
 
 } // namespace OutputLinks

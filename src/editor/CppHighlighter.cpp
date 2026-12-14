@@ -1,5 +1,7 @@
 #include "editor/CppHighlighter.h"
 
+#include "editor/WordChars.h"
+
 #include <QHash>
 #include <QSet>
 #include <QTextBlock>
@@ -8,8 +10,7 @@
 #include <algorithm>
 #include <utility>
 
-namespace
-{
+namespace {
 QTextCharFormat makeFormat(const QColor &color, bool bold = false, bool italic = false)
 {
     QTextCharFormat fmt;
@@ -47,8 +48,7 @@ bool semanticFormat(const QString &type, QTextCharFormat *format)
         {QStringLiteral("number"), makeFormat(QColor(QStringLiteral("#b5cea8")))},
         {QStringLiteral("string"), makeFormat(QColor(QStringLiteral("#ce9178")))},
         {QStringLiteral("regexp"), makeFormat(QColor(QStringLiteral("#ce9178")))},
-        {QStringLiteral("comment"),
-         makeFormat(QColor(QStringLiteral("#6a9955")), false, true)},
+        {QStringLiteral("comment"), makeFormat(QColor(QStringLiteral("#6a9955")), false, true)},
         {QStringLiteral("macro"), makeFormat(QColor(QStringLiteral("#c586c0")))},
         {QStringLiteral("decorator"), makeFormat(QColor(QStringLiteral("#c586c0")))},
         {QStringLiteral("operator"), makeFormat(QColor(QStringLiteral("#d4d4d4")))},
@@ -75,23 +75,15 @@ const QTextCharFormat &astFormat(Ast::Kind kind)
     static const QTextCharFormat preprocessor = makeFormat(QColor(QStringLiteral("#c586c0")));
 
     switch (kind) {
-    case Ast::Kind::Keyword:
-        return keyword;
-    case Ast::Kind::Type:
-        return type;
-    case Ast::Kind::Function:
-        return function;
+    case Ast::Kind::Keyword: return keyword;
+    case Ast::Kind::Type: return type;
+    case Ast::Kind::Function: return function;
     case Ast::Kind::Variable:
-    case Ast::Kind::Property:
-        return variable;
-    case Ast::Kind::Number:
-        return number;
-    case Ast::Kind::String:
-        return string;
-    case Ast::Kind::Comment:
-        return comment;
-    case Ast::Kind::Preprocessor:
-        return preprocessor;
+    case Ast::Kind::Property: return variable;
+    case Ast::Kind::Number: return number;
+    case Ast::Kind::String: return string;
+    case Ast::Kind::Comment: return comment;
+    case Ast::Kind::Preprocessor: return preprocessor;
     }
     return variable;
 }
@@ -104,10 +96,9 @@ QSet<int> changedLines(const QVector<Ast::Token> &before, const QVector<Ast::Tok
     int i = 0;
     int j = 0;
     while (i < before.size() || j < after.size()) {
-        if (i < before.size() && j < after.size() && before.at(i).line == after.at(j).line
-            && before.at(i).character == after.at(j).character
-            && before.at(i).length == after.at(j).length
-            && before.at(i).kind == after.at(j).kind) {
+        if (i < before.size() && j < after.size() && before.at(i).line == after.at(j).line &&
+            before.at(i).character == after.at(j).character &&
+            before.at(i).length == after.at(j).length && before.at(i).kind == after.at(j).kind) {
             ++i;
             ++j;
             continue;
@@ -124,15 +115,9 @@ QSet<int> changedLines(const QVector<Ast::Token> &before, const QVector<Ast::Tok
     return lines;
 }
 
-// Цвет волны по важности LSP: ошибка, предупреждение, всё остальное —
-// информация и подсказка. Оттенки те же, что у панели «Проблемы».
-// Границы слова — те же, что у \b в прежних правилах: [A-Za-z0-9_].
-bool isWordChar(QChar c)
-{
-    const ushort u = c.unicode();
-    return (u >= '0' && u <= '9') || (u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z')
-           || u == '_';
-}
+// Границы слова — те же, что у \b в прежних правилах: [A-Za-z0-9_]. Само
+// правило — в WordChars: им же режет слово редактор.
+using WordChars::isWordChar;
 
 // Слово может начинаться не с цифры: токен из одних цифр — это число.
 bool isWordStartChar(QChar c)

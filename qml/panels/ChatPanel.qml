@@ -389,13 +389,6 @@ Island {
         return 0;
     }
 
-    // Вложение из буфера — это файл или картинка? Нужно и Ctrl+V (перехватывать
-    // ли вставку), и меню «+» (гасить ли пункт).
-    function clipboardHasAttachment() {
-        const found = ClipboardHelper.classify();
-        return found.type === "file" || found.type === "image";
-    }
-
     // «1 файл / 2 файла / 5 файлов» — подсказка в меню «+» и в извещении
     // композера; в QML нет ни plural, ни tr с числом.
     function filesCountText(n) {
@@ -1023,7 +1016,7 @@ Island {
                 boundsBehavior: Flickable.StopAtBounds
                 model: ChatController
                 onCountChanged: requestStick()
-                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                ScrollBar.vertical: AppScrollBar { }
 
                 // Автоскролл: держимся за низ, пока пользователь сам не отлистал
                 // вверх. Отлистал — лента стоит, иначе читать невозможно.
@@ -1835,7 +1828,10 @@ Island {
                     suggestOpen: panel.suggestOpen
                     suggestItems: panel.suggestItems
                     suggestIndex: panel.suggestIndex
-                    clipboardHasAttachment: panel.clipboardHasAttachment()
+                    // Свойство буфера с сигналом, а не вызов classify(): привязка
+                    // без сигнала вычислялась один раз при создании панели, и
+                    // скриншот, скопированный позже, Ctrl+V не ловил.
+                    clipboardHasAttachment: ClipboardHelper.hasAttachment
                     onSubmitted: panel.submit()
                     onSuggestionApplied: function (index) { panel.applySuggestion(index) }
                     onSuggestionMoved: function (delta) {

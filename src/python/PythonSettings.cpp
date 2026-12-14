@@ -1,5 +1,7 @@
 #include "python/PythonSettings.h"
 
+#include "app/SettingsFile.h"
+
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -17,8 +19,8 @@ namespace {
 const char *const kVenvNames[] = {".venv", "venv", "env", ".env"};
 
 // Имена интерпретатора в venv: POSIX и Windows.
-const char *const kVenvBinaries[] = {"bin/python3", "bin/python",
-                                     "Scripts/python.exe", "Scripts/python3.exe"};
+const char *const kVenvBinaries[] = {"bin/python3", "bin/python", "Scripts/python.exe",
+                                     "Scripts/python3.exe"};
 
 // Версия процесса `python -c ...` — кэш на сеанс: список интерпретаторов
 // показывается в листе настроек при каждом открытии, а запуск процесса на
@@ -104,9 +106,9 @@ QString pythonVersion(const QString &interpreter)
     if (interpreter.isEmpty() || !pythonInterpreterUsable(interpreter))
         return QString();
 
-    const QString key = QFileInfo(interpreter).absoluteFilePath() + QLatin1Char('|')
-                        + QString::number(QFileInfo(interpreter).size()) + QLatin1Char('|')
-                        + QString::number(QFileInfo(interpreter).lastModified().toSecsSinceEpoch());
+    const QString key = QFileInfo(interpreter).absoluteFilePath() + QLatin1Char('|') +
+                        QString::number(QFileInfo(interpreter).size()) + QLatin1Char('|') +
+                        QString::number(QFileInfo(interpreter).lastModified().toSecsSinceEpoch());
     {
         const QMutexLocker lock(&cacheMutex());
         const auto cached = versionCache().constFind(key);
@@ -129,8 +131,8 @@ QString pythonVersion(const QString &interpreter)
         return QString();
     }
     QString version;
-    if (process.waitForFinished(3000) && process.exitStatus() == QProcess::NormalExit
-        && process.exitCode() == 0) {
+    if (process.waitForFinished(3000) && process.exitStatus() == QProcess::NormalExit &&
+        process.exitCode() == 0) {
         version = QString::fromLocal8Bit(process.readAllStandardOutput()).trimmed();
     }
     process.kill();
@@ -271,12 +273,7 @@ QString PythonSettings::filePath()
 {
     // CHUI_PYTHON_INI — отдельный файл: тесты и портативный запуск не должны
     // трогать настройки разработчика.
-    const QString override = qEnvironmentVariable("CHUI_PYTHON_INI");
-    if (!override.isEmpty())
-        return override;
-
-    const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
-    return dir + QStringLiteral("/python.ini");
+    return SettingsFile::path("CHUI_PYTHON_INI", QStringLiteral("python.ini"));
 }
 
 PythonSettings PythonSettings::load()
@@ -298,23 +295,13 @@ PythonSettings PythonSettings::load()
 bool PythonSettings::save(QString *error) const
 {
     const QString path = filePath();
-    if (!QDir().mkpath(QFileInfo(path).absolutePath())) {
-        if (error)
-            *error = QStringLiteral("Не удалось создать каталог настроек: %1")
-                         .arg(QFileInfo(path).absolutePath());
+    if (!SettingsFile::prepareDirectory(path, error))
         return false;
-    }
 
     QSettings ini(path, QSettings::IniFormat);
     ini.beginGroup(QStringLiteral("python"));
     ini.setValue(QStringLiteral("interpreter"), interpreter);
     ini.setValue(QStringLiteral("testArguments"), testArguments);
     ini.endGroup();
-    ini.sync();
-    if (ini.status() != QSettings::NoError) {
-        if (error)
-            *error = QStringLiteral("Не удалось записать %1").arg(path);
-        return false;
-    }
-    return true;
+    return SettingsFile::commit(ini, path, error);
 }

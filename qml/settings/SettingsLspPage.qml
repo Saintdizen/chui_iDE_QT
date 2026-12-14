@@ -104,7 +104,7 @@ Item {
             spacing: 8
             model: page.draft
             boundsBehavior: Flickable.StopAtBounds
-            ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+            ScrollBar.vertical: AppScrollBar { }
 
             delegate: Rectangle {
                 id: card

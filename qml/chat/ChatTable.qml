@@ -2,6 +2,9 @@ pragma ComponentBehavior: Bound
 
 import QtQuick
 import QtQuick.Controls
+// Свой модуль: файл лежит в qml/chat, и Theme из соседнего каталога больше
+// не виден неявно — только через import.
+import ChuiIde
 
 // Таблица ответа модели (kind: "table").
 // Ячейки приходят готовым html (инлайн-разметка собирается в Markdown.cpp),

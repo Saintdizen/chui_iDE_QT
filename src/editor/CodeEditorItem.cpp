@@ -1,6 +1,7 @@
 #include "editor/CodeEditorItem.h"
 
 #include "document/CodeDocument.h"
+#include "editor/WordChars.h"
 
 #include <QFontMetricsF>
 #include <QQuickTextDocument>
@@ -95,14 +96,9 @@ static int clampPosition(const QTextDocument *document, int position)
     return qBound(0, position, document->characterCount() - 1);
 }
 
-// Границы слова — те же, что у идентификатора в LSP: [A-Za-z0-9_]. Unicode-буквы
-// сюда не входят намеренно: прежний QML-вариант считал так же, а смена границы
-// поехала бы по уже набранному префиксу автодополнения.
-static bool isWordChar(QChar c)
-{
-    const ushort u = c.unicode();
-    return (u >= '0' && u <= '9') || (u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z') || u == '_';
-}
+// Границы слова — те же, что у идентификатора в LSP: [A-Za-z0-9_]. Само
+// правило — в WordChars: подсветка считает границу тем же кодом.
+using WordChars::isWordChar;
 
 // Границы слова под позицией. false — под кареткой не слово: Ctrl+D тогда
 // ищет нечего (выделение, наоборот, может быть любым текстом), а подсвечивать

@@ -1,5 +1,8 @@
 #include "lsp/LspSettings.h"
 
+#include "app/CommandText.h"
+#include "app/SettingsFile.h"
+
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -10,25 +13,6 @@
 #include <utility>
 
 namespace {
-// Аргументы — обратно в строку для ini: QProcess::splitCommand должен вернуть
-// тот же список, поэтому кавычки ставятся только там, где без них не разобрать.
-QString commandLine(const QStringList &arguments)
-{
-    QStringList parts;
-    parts.reserve(arguments.size());
-    for (const QString &argument : arguments) {
-        if (argument.isEmpty() || argument.contains(QLatin1Char(' '))
-            || argument.contains(QLatin1Char('"'))) {
-            QString quoted = argument;
-            quoted.replace(QLatin1Char('"'), QStringLiteral("\\\""));
-            parts.append(QLatin1Char('"') + quoted + QLatin1Char('"'));
-        } else {
-            parts.append(argument);
-        }
-    }
-    return parts.join(QLatin1Char(' '));
-}
-
 // Программа в корне проекта, из которого запускается сервер: локальная
 // установка npm кладёт бинарники в node_modules/.bin. Там лежат симлинки на .js
 // с шебангом (Unix) или обёртки .cmd/.exe (Windows) — отсюда суффиксы.
@@ -244,12 +228,7 @@ QString LspSettings::filePath()
 {
     // CHUI_LSP_INI — отдельный файл: тесты и портативный запуск не должны
     // трогать настройки разработчика.
-    const QString override = qEnvironmentVariable("CHUI_LSP_INI");
-    if (!override.isEmpty())
-        return override;
-
-    const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
-    return dir + QStringLiteral("/lsp.ini");
+    return SettingsFile::path("CHUI_LSP_INI", QStringLiteral("lsp.ini"));
 }
 
 LspSettings LspSettings::load()
@@ -293,12 +272,8 @@ LspSettings LspSettings::load()
 bool LspSettings::save(QString *error) const
 {
     const QString path = filePath();
-    if (!QDir().mkpath(QFileInfo(path).absolutePath())) {
-        if (error)
-            *error = QStringLiteral("Не удалось создать каталог настроек: %1")
-                         .arg(QFileInfo(path).absolutePath());
+    if (!SettingsFile::prepareDirectory(path, error))
         return false;
-    }
 
     QSettings ini(path, QSettings::IniFormat);
     for (const LspServerSettings &server : std::as_const(servers)) {
@@ -307,18 +282,12 @@ bool LspSettings::save(QString *error) const
         ini.beginGroup(server.language);
         ini.setValue(QStringLiteral("enabled"), server.enabled);
         ini.setValue(QStringLiteral("program"), server.program);
-        ini.setValue(QStringLiteral("arguments"), commandLine(server.arguments));
+        ini.setValue(QStringLiteral("arguments"), CommandText::join(server.arguments));
         ini.setValue(QStringLiteral("initializationOptions"), server.initializationOptions);
         ini.setValue(QStringLiteral("root"), server.root);
         ini.endGroup();
     }
-    ini.sync();
-    if (ini.status() != QSettings::NoError) {
-        if (error)
-            *error = QStringLiteral("Не удалось записать %1").arg(path);
-        return false;
-    }
-    return true;
+    return SettingsFile::commit(ini, path, error);
 }
 
 const LspServerSettings *LspSettings::serverFor(const QString &language) const

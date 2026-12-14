@@ -27,6 +27,8 @@
 #include "ai/WebSocket.h"
 #include "app/ClipboardHelper.h"
 #include "app/CommandRegistry.h"
+// Командная строка процесса одной строкой: аргументы из ini и шапка панели.
+#include "app/CommandText.h"
 // «Вкладка против диска»: строки readonly-диффа и состояния окна.
 #include "app/DiskDiffModel.h"
 #include "app/FilePaletteModel.h"
@@ -43,6 +45,9 @@
 #include "app/RecentFilesModel.h"
 // Снимок сессии (hot exit): формат JSON, потолки, запись и чтение файла.
 #include "app/SessionSnapshot.h"
+// Файл настроек узла: путь с переопределением из окружения, каталог и
+// проверенная запись ini — одно правило на восемь файлов.
+#include "app/SettingsFile.h"
 // Состояние дерева проводника (раскрытие, выбор, прокрутка) — своё для каждого
 // корня проекта, в tree.json.
 #include "app/TreeState.h"

@@ -2,6 +2,9 @@ pragma ComponentBehavior: Bound
 
 import QtQuick
 import QtQuick.Controls
+// Свой модуль: файл лежит в qml/panels, и Theme из соседнего каталога больше
+// не виден неявно — только через import.
+import ChuiIde
 
 // CommandPalette — палитра команд (Ctrl+Shift+P).
 //
@@ -140,6 +143,8 @@ Popup {
             height: Math.min(contentHeight, 360)
             clip: true
             model: paletteRoot.registry
+            // Полоса нужна, только когда строки не влезли в потолок высоты.
+            ScrollBar.vertical: AppScrollBar { }
             currentIndex: paletteRoot.current
 
             delegate: Rectangle {

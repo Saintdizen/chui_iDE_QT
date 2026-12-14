@@ -26,6 +26,7 @@ private slots:
     void imageIsResized();
     void imageIsDedupedByHash();
     void imageKeepsTextFlag();
+    void hasAttachmentFollowsClipboard();
     void imageIsPrivate();
     void staleSessionsArePurged();
 
@@ -172,6 +173,21 @@ void TestClipboard::imageKeepsTextFlag()
 // С umask 022 файл был бы 0644, каталог — 0755: любой локальный пользователь
 // читал бы вставленные картинки (а именно они уходят в модель). Права — 0600
 // на файл и 0700 на каталог.
+// Признак для Ctrl+V в композере — свойство с сигналом: скриншот,
+// скопированный уже после открытия окна, тоже должен ловиться.
+void TestClipboard::hasAttachmentFollowsClipboard()
+{
+    QSignalSpy changed(&m_helper, SIGNAL(clipboardChanged()));
+    QVERIFY(!m_helper.hasAttachment());
+
+    setClipboardImage(testImage(120, 90));
+    QVERIFY(changed.count() >= 1);
+    QVERIFY(m_helper.hasAttachment());
+
+    setClipboardText(QStringLiteral("просто текст"));
+    QVERIFY(!m_helper.hasAttachment());
+}
+
 void TestClipboard::imageIsPrivate()
 {
     setClipboardImage(testImage(800, 600));

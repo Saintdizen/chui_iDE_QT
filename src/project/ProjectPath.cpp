@@ -50,6 +50,18 @@ QString absolute(const QString &root, const QString &path)
     return QDir::cleanPath(QDir(root).absoluteFilePath(path));
 }
 
+QString relative(const QString &root, const QString &path)
+{
+    if (root.isEmpty())
+        return path;
+    const QString rel = QDir(root).relativeFilePath(path);
+    // Файл вне корня: «..» в начале — это не короткий путь, а признак того,
+    // что файл чужой, и показывать его надо полным.
+    if (rel.isEmpty() || rel.startsWith(QLatin1String("..")))
+        return path;
+    return rel;
+}
+
 QString canonical(const QString &absolute)
 {
     const QString resolved = QFileInfo(absolute).canonicalFilePath();

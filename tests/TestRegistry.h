@@ -51,6 +51,8 @@ int runTestBrowserSession(int argc, char **argv);
 int runTestPill(int argc, char **argv);
 int runTestSettingsDialog(int argc, char **argv);
 int runTestProjectPath(int argc, char **argv);
+// Файл настроек узла: путь из окружения, каталог и проверенная запись ini.
+int runTestSettingsFile(int argc, char **argv);
 int runTestIgnoreRules(int argc, char **argv);
 int runTestDocumentIO(int argc, char **argv);
 int runTestSessionSnapshot(int argc, char **argv);

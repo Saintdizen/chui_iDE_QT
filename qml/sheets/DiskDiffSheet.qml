@@ -100,7 +100,7 @@ AppDialog {
                 clip: true
                 spacing: 1
                 boundsBehavior: Flickable.StopAtBounds
-                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                ScrollBar.vertical: AppScrollBar { }
 
                 delegate: Rectangle {
                     id: diffRow

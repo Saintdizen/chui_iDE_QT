@@ -161,6 +161,12 @@ void purgeStaleSessions(const QString &base)
 
 ClipboardHelper::ClipboardHelper(QObject *parent) : QObject(parent)
 {
+    // Буфер меняется извне (скриншот, копия файла в проводнике) — QML должен
+    // узнать об этом, иначе Ctrl+V в композере судит по устаревшему признаку.
+    if (QClipboard *board = QGuiApplication::clipboard()) {
+        connect(board, &QClipboard::dataChanged, this, &ClipboardHelper::clipboardChanged);
+    }
+
     // Прошлый запуск мог оставить скриншоты: чистим сессии с мёртвым pid,
     // чтобы каталог не рос от запуска к запуску.
     const QString base = baseDir();
@@ -409,6 +415,16 @@ QVariantList ClipboardHelper::files() const
             files.append(file);
     }
     return files;
+}
+
+bool ClipboardHelper::hasAttachment() const
+{
+    const QClipboard *clipboard = QGuiApplication::clipboard();
+    const QMimeData *mime = clipboard ? clipboard->mimeData() : nullptr;
+    if (!mime)
+        return false;
+    // Порядок как в classify(): файловые url приоритетнее картинки.
+    return mime->hasUrls() || mime->hasImage();
 }
 
 QVariantMap ClipboardHelper::classify() const

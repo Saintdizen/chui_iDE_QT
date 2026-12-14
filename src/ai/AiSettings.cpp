@@ -1,10 +1,9 @@
 #include "ai/AiSettings.h"
 
-#include <QDir>
+#include "app/SettingsFile.h"
+
 #include <QFile>
-#include <QFileInfo>
 #include <QSettings>
-#include <QStandardPaths>
 #include <QStringList>
 
 #ifndef Q_OS_WIN
@@ -30,12 +29,7 @@ QString AiSettings::filePath()
 {
     // CHUI_AI_INI — отдельный файл настроек: смоук-тесты и портативный запуск
     // не должны трогать боевой ~/.config/.../ai.ini.
-    const QString override = qEnvironmentVariable("CHUI_AI_INI");
-    if (!override.isEmpty())
-        return override;
-
-    const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
-    return dir + QStringLiteral("/ai.ini");
+    return SettingsFile::path("CHUI_AI_INI", QStringLiteral("ai.ini"));
 }
 
 AiSettings AiSettings::load()
@@ -129,8 +123,8 @@ AiSettings AiSettings::load()
     settings.profile.clear();
     if (const Profile *item = settings.profileByName(activeProfile)) {
         settings.profile = item->name;
-        if (item->baseUrl != settings.baseUrl || item->apiKey != settings.apiKey
-            || item->model != settings.model)
+        if (item->baseUrl != settings.baseUrl || item->apiKey != settings.apiKey ||
+            item->model != settings.model)
             settings.profile.clear();
     }
     return settings;
@@ -139,7 +133,9 @@ AiSettings AiSettings::load()
 void AiSettings::save() const
 {
     const QString path = filePath();
-    QDir().mkpath(QFileInfo(path).absolutePath());
+    // Отказ показать некому: ai.ini пишется фоном. Каталог всё равно нужен —
+    // без него QSettings молча ничего не запишет.
+    SettingsFile::prepareDirectory(path, nullptr);
 
     // Ключ доступа — секрет: чужим читать файл незачем. Права ставим и до, и
     // после записи: QSettings пишет новый файл по umask (миг, когда он 0644

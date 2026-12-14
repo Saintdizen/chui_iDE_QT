@@ -187,7 +187,7 @@ Island {
         clip: true
         model: panel.runner ? panel.runner.failures : []
         boundsBehavior: Flickable.StopAtBounds
-        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+        ScrollBar.vertical: AppScrollBar { }
 
         delegate: Item {
             id: failureRow
@@ -240,7 +240,7 @@ Island {
         anchors.margins: 4
         clip: true
         boundsBehavior: Flickable.StopAtBounds
-        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+        ScrollBar.vertical: AppScrollBar { }
         contentWidth: width
         contentHeight: outputEdit.implicitHeight + 12
 

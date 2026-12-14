@@ -716,6 +716,8 @@ private slots:
     void ignoresProseAndNumbers();
     void findsLinkUnderPosition();
     void resolvesPathFromProjectRoot();
+    // Карта ссылки для подсказки: одна на панель «Вывод» и терминал.
+    void mapsLinkForHover();
     void terminalRowKeepsColumns();
 };
 
@@ -853,6 +855,35 @@ void TestOutputLinks::resolvesPathFromProjectRoot()
 
     // Пути нет — открывать нечего.
     QCOMPARE(OutputLinks::absolute(OutputLinks::Link{}, root), QString());
+}
+
+void TestOutputLinks::mapsLinkForHover()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = dir.path();
+
+    OutputLinks::Link link;
+    link.path = QStringLiteral("src/main.cpp");
+    link.line = 12;
+    link.column = 5;
+    link.length = 16;
+    const QVariantMap map = OutputLinks::toMap(link, root);
+    QCOMPARE(map.value(QStringLiteral("path")).toString(),
+             QDir(root).filePath(QStringLiteral("src/main.cpp")));
+    QCOMPARE(map.value(QStringLiteral("line")).toInt(), 12);
+    QCOMPARE(map.value(QStringLiteral("column")).toInt(), 5);
+    // Подпись — имя файла с номерами: полный путь в подсказке не влез бы.
+    QCOMPARE(map.value(QStringLiteral("label")).toString(), QStringLiteral("main.cpp:12:5"));
+
+    // «Файл целиком»: номера не пишутся, а не пишутся нулями.
+    link.line = 0;
+    link.column = 0;
+    QCOMPARE(OutputLinks::toMap(link, root).value(QStringLiteral("label")).toString(),
+             QStringLiteral("main.cpp"));
+
+    // Ссылки нет — и открывать нечего: пустая карта, а не путь из пустой строки.
+    QVERIFY(OutputLinks::toMap(OutputLinks::Link{}, root).isEmpty());
 }
 
 void TestOutputLinks::terminalRowKeepsColumns()

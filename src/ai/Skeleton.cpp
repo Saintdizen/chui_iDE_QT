@@ -6,53 +6,17 @@
 #include <cstring>
 #include <string_view>
 
-#if defined(CHUI_HAVE_TREE_SITTER)
-#include <tree_sitter/api.h>
-
-extern "C" {
-const TSLanguage *tree_sitter_c(void);
-const TSLanguage *tree_sitter_cpp(void);
-const TSLanguage *tree_sitter_javascript(void);
-const TSLanguage *tree_sitter_python(void);
-const TSLanguage *tree_sitter_qmljs(void);
-const TSLanguage *tree_sitter_typescript(void);
-const TSLanguage *tree_sitter_tsx(void);
-}
-#endif
+#include "ast/TsLanguages.h"
 
 namespace Skeleton {
 namespace {
 
-enum class Lang { None, Cpp, C, Qml, Js, Ts, Tsx, Py };
-
-Lang langForExt(const QString &ext)
-{
-    // .h в проекте на C++ (Qt/QML) — разбираем грамматикой C++: она понимает
-    // и заголовки, и объявления C.
-    if (ext == QLatin1String("cpp") || ext == QLatin1String("cc")
-        || ext == QLatin1String("cxx") || ext == QLatin1String("h")
-        || ext == QLatin1String("hpp") || ext == QLatin1String("hxx")
-        || ext == QLatin1String("hh") || ext == QLatin1String("mm"))
-        return Lang::Cpp;
-    if (ext == QLatin1String("c"))
-        return Lang::C;
-    if (ext == QLatin1String("qml"))
-        return Lang::Qml;
-    if (ext == QLatin1String("js") || ext == QLatin1String("mjs")
-        || ext == QLatin1String("cjs") || ext == QLatin1String("jsx"))
-        return Lang::Js;
-    // TypeScript и TSX — разные грамматики: TSX понимает JSX-разметку.
-    if (ext == QLatin1String("ts") || ext == QLatin1String("mts")
-        || ext == QLatin1String("cts"))
-        return Lang::Ts;
-    if (ext == QLatin1String("tsx"))
-        return Lang::Tsx;
-    if (ext == QLatin1String("py"))
-        return Lang::Py;
-    return Lang::None;
-}
-
+// Язык, расширения и грамматика — общие с подсветкой по AST (см. TsLanguages):
+// один список на два потребителя, новый язык заводится один раз.
+using TsLanguages::Lang;
+using TsLanguages::langForExt;
 #if defined(CHUI_HAVE_TREE_SITTER)
+using TsLanguages::languageFor;
 // JS-подобные языки: у них нет деклараторов и одинаковые имена узлов объявлений
 // (function_declaration, lexical_declaration, export_statement). Только для AST:
 // без tree-sitter по этой ветке не ходят, и функция стояла бы мёртвой (а
@@ -60,29 +24,6 @@ Lang langForExt(const QString &ext)
 bool jsLike(Lang lang)
 {
     return lang == Lang::Js || lang == Lang::Ts || lang == Lang::Tsx;
-}
-
-const TSLanguage *languageFor(Lang lang)
-{
-    switch (lang) {
-    case Lang::Cpp:
-        return tree_sitter_cpp();
-    case Lang::C:
-        return tree_sitter_c();
-    case Lang::Qml:
-        return tree_sitter_qmljs();
-    case Lang::Js:
-        return tree_sitter_javascript();
-    case Lang::Ts:
-        return tree_sitter_typescript();
-    case Lang::Tsx:
-        return tree_sitter_tsx();
-    case Lang::Py:
-        return tree_sitter_python();
-    case Lang::None:
-        break;
-    }
-    return nullptr;
 }
 
 using SV = std::string_view;
@@ -94,12 +35,12 @@ bool is(SV type, const char *name)
 
 // Что делать с узлом при обходе дерева.
 enum class Act {
-    Skip,        // не показывать и не заглядывать внутрь (тела, импорты, биндинги)
-    Descend,     // не показывать, но заглянуть внутрь
-    Show,        // показать объявление целиком (тело обрежется по «{»/«;»)
-    ShowHead,    // показать всё до тела и дописать «{»
+    Skip, // не показывать и не заглядывать внутрь (тела, импорты, биндинги)
+    Descend, // не показывать, но заглянуть внутрь
+    Show, // показать объявление целиком (тело обрежется по «{»/«;»)
+    ShowHead, // показать всё до тела и дописать «{»
     ShowDescend, // показать и заглянуть внутрь (класс, namespace, объект QML)
-    Wrap,        // обёртка (export, декоратор): показать префикс и заглянуть внутрь
+    Wrap, // обёртка (export, декоратор): показать префикс и заглянуть внутрь
 };
 
 struct Rule
@@ -118,8 +59,8 @@ Rule ruleFor(Lang lang, SV type, SV parent)
     case Lang::C:
         if (is(type, "namespace_definition"))
             return {Act::ShowDescend, "body"};
-        if (is(type, "class_specifier") || is(type, "struct_specifier")
-            || is(type, "union_specifier") || is(type, "enum_specifier"))
+        if (is(type, "class_specifier") || is(type, "struct_specifier") ||
+            is(type, "union_specifier") || is(type, "enum_specifier"))
             return {Act::ShowDescend, "body"};
         if (is(type, "function_definition"))
             return {Act::ShowHead, "body"};
@@ -131,13 +72,13 @@ Rule ruleFor(Lang lang, SV type, SV parent)
         if (is(type, "declaration")) {
             // Объявление внутри template_declaration — обычное объявление:
             // иначе шаблонная функция в теле класса пропадала бы целиком.
-            const bool topLevel = is(parent, "translation_unit") || is(parent, "declaration_list")
-                                  || is(parent, "linkage_specification")
-                                  || is(parent, "template_declaration");
+            const bool topLevel =
+                is(parent, "translation_unit") || is(parent, "declaration_list") ||
+                is(parent, "linkage_specification") || is(parent, "template_declaration");
             return topLevel ? Rule{Act::Show, nullptr} : Rule{Act::Skip, nullptr};
         }
-        if (is(type, "type_definition") || is(type, "alias_declaration")
-            || is(type, "using_declaration"))
+        if (is(type, "type_definition") || is(type, "alias_declaration") ||
+            is(type, "using_declaration"))
             return {Act::Show, nullptr};
         // Параметры шаблона и requires-условие — префикс к строке объявления
         // (склейка в visit): без них «struct Outer {» не отличить от обычного.
@@ -150,8 +91,8 @@ Rule ruleFor(Lang lang, SV type, SV parent)
         // без этой строки скелет Qt-класса теряет свойства и сигналы.
         if (is(type, "expression_statement"))
             return {Act::Show, nullptr};
-        if (is(type, "preproc_include") || is(type, "preproc_def")
-            || is(type, "preproc_function_def"))
+        if (is(type, "preproc_include") || is(type, "preproc_def") ||
+            is(type, "preproc_function_def"))
             return {Act::Skip, nullptr};
         break;
 
@@ -172,8 +113,8 @@ Rule ruleFor(Lang lang, SV type, SV parent)
     case Lang::Ts:
     case Lang::Tsx:
         // Общие узлы JS и TS: объявления функций и методов.
-        if (is(type, "function_declaration") || is(type, "generator_function_declaration")
-            || is(type, "method_definition"))
+        if (is(type, "function_declaration") || is(type, "generator_function_declaration") ||
+            is(type, "method_definition"))
             return {Act::ShowHead, "body"};
         if (is(type, "class_declaration") || is(type, "abstract_class_declaration"))
             return {Act::ShowDescend, "body"};
@@ -181,12 +122,12 @@ Rule ruleFor(Lang lang, SV type, SV parent)
             return {Act::Wrap, nullptr};
         // Только TypeScript: типы, интерфейсы, перечисления, пространства имён.
         // У этих узлов нет общих имён с JS, так что проверки безопасны для обоих.
-        if (is(type, "interface_declaration") || is(type, "enum_declaration")
-            || is(type, "internal_module") || is(type, "module"))
+        if (is(type, "interface_declaration") || is(type, "enum_declaration") ||
+            is(type, "internal_module") || is(type, "module"))
             return {Act::ShowDescend, "body"};
-        if (is(type, "type_alias_declaration") || is(type, "function_signature")
-            || is(type, "method_signature") || is(type, "property_signature")
-            || is(type, "public_field_definition"))
+        if (is(type, "type_alias_declaration") || is(type, "function_signature") ||
+            is(type, "method_signature") || is(type, "property_signature") ||
+            is(type, "public_field_definition"))
             return {Act::Show, nullptr};
         // declare-объявления (declare module, declare function) — внутрь.
         if (is(type, "ambient_declaration"))
@@ -195,8 +136,8 @@ Rule ruleFor(Lang lang, SV type, SV parent)
         // (проверяется в visit): иначе скелет забьётся константами.
         if (is(type, "lexical_declaration") || is(type, "variable_declaration"))
             return {Act::Show, nullptr};
-        if (is(type, "import_statement") || is(type, "arrow_function")
-            || is(type, "function_expression"))
+        if (is(type, "import_statement") || is(type, "arrow_function") ||
+            is(type, "function_expression"))
             return {Act::Skip, nullptr};
         break;
 
@@ -211,8 +152,7 @@ Rule ruleFor(Lang lang, SV type, SV parent)
             return {Act::Skip, nullptr};
         break;
 
-    case Lang::None:
-        break;
+    case Lang::None: break;
     }
     return {};
 }
@@ -782,16 +722,12 @@ void visit(Builder &b, TSNode node, const char *parentType, const QString &prefi
 
 bool supports(const QString &ext)
 {
-    return langForExt(ext) != Lang::None && compiledIn();
+    return TsLanguages::supports(ext);
 }
 
 bool compiledIn()
 {
-#if defined(CHUI_HAVE_TREE_SITTER)
-    return true;
-#else
-    return false;
-#endif
+    return TsLanguages::compiledIn();
 }
 
 Result signatures(const QString &ext, const QString &text, int maxLines, int lineLimit)

@@ -146,9 +146,23 @@ AppDialog {
                 clip: true
 
                 ScrollView {
+                    id: diffScroll
                     anchors.fill: parent
                     anchors.margins: 8
-                    ScrollBar.horizontal.policy: ScrollBar.AsNeeded
+                    // Место полос — сами: у ScrollView внутри свой Flickable,
+                    // и якоря полосе он не ставит (см. AppScrollBar).
+                    ScrollBar.horizontal: AppScrollBar {
+                        parent: diffScroll
+                        x: diffScroll.leftPadding
+                        y: diffScroll.height - height
+                        width: diffScroll.availableWidth
+                    }
+                    ScrollBar.vertical: AppScrollBar {
+                        parent: diffScroll
+                        x: diffScroll.mirrored ? 0 : diffScroll.width - width
+                        y: diffScroll.topPadding
+                        height: diffScroll.availableHeight
+                    }
 
                     Label {
                         objectName: "turnWritesDiff"

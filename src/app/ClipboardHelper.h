@@ -43,6 +43,13 @@ class ClipboardHelper : public QObject
     QML_ELEMENT
     QML_SINGLETON
 
+    // «В буфере вложение» для Ctrl+V в композере. Свойство с сигналом, а не
+    // вызов classify() из привязки QML: привязка без сигнала вычисляется
+    // один раз при создании панели, и скриншот, скопированный позже, Ctrl+V
+    // не ловил. classify() тут не годится и по цене: он кодирует PNG, а
+    // dataChanged летит на каждое копирование, в том числе текста.
+    Q_PROPERTY(bool hasAttachment READ hasAttachment NOTIFY clipboardChanged)
+
 public:
     explicit ClipboardHelper(QObject *parent = nullptr);
     ~ClipboardHelper() override;
@@ -60,6 +67,10 @@ public:
     // Порядок разбора важен: файловые url приоритетнее картинки, потому что
     // скопированный файл-картинка может отдавать и то, и другое.
     Q_INVOKABLE QVariantMap classify() const;
+
+    // Быстрая проверка по mime, без кодирования картинки: файловые url или
+    // изображение — ровно те два случая, в которых classify() даёт file/image.
+    bool hasAttachment() const;
 
     // Проверка файла из диалога или перетаскивания: существование, размер,
     // тип (image | file) и ссылка для превью. Зовётся по одному пути.
@@ -85,6 +96,10 @@ public:
     // reason — почему не скопировано ни одной (пусто при ok).
     Q_INVOKABLE QVariantMap copyPaths(const QStringList &paths, const QString &form,
                                       const QString &projectRoot = QString()) const;
+
+signals:
+    // Буфер поменялся извне (скриншот, копия файла в проводнике).
+    void clipboardChanged();
 
 private:
     // Вложение по файлу на диске. Пустой map — файл не подходит.

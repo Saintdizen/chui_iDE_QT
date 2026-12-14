@@ -75,7 +75,10 @@ add_library(chui_skeleton STATIC
     src/ai/Skeleton.h
     src/ai/Skeleton.cpp
 )
-target_link_libraries(chui_skeleton PUBLIC Qt6::Core PRIVATE chui_warnings)
+# Таблица языков и грамматики — в chui_ast (src/ast/TsLanguages.*): она нужна
+# и скелету, и подсветке по AST, поэтому список расширений один на двоих.
+# Цель объявлена ниже по файлу: CMake разрешает такую ссылку.
+target_link_libraries(chui_skeleton PUBLIC Qt6::Core chui_ast PRIVATE chui_warnings)
 target_include_directories(chui_skeleton PUBLIC src)
 
 if(CHUI_WITH_TREE_SITTER)
@@ -208,7 +211,9 @@ endif()
 add_library(chui_ast STATIC
     src/ast/AstTokens.h
     src/ast/AstTokens.cpp
+    # Таблица языков и грамматика по расширению — одна на скелет и подсветку.
     src/ast/TsLanguages.h
+    src/ast/TsLanguages.cpp
 )
 target_link_libraries(chui_ast PUBLIC Qt6::Core PRIVATE chui_warnings)
 target_include_directories(chui_ast PUBLIC src)
@@ -222,8 +227,21 @@ endif()
 # (см. chui_app_target ниже). Разница между ними только в CHUI_SMOKE.
 set(CHUI_APP_SOURCES
     src/main.cpp
+    # Контроллер окна целиком (2760 строк в одном файле до P2.6): класс один,
+    # части разложены по темам — как у ChatController. Указатели и модель
+    # документа общие, поэтому «вкладки», «язык», «правки», «прогон» и
+    # «настройки» — отдельные TU, а не отдельные классы.
     src/app/ApplicationController.h
     src/app/ApplicationController.cpp
+    src/app/ApplicationControllerTabs.cpp
+    src/app/ApplicationControllerSession.cpp
+    src/app/ApplicationControllerLsp.cpp
+    src/app/ApplicationControllerEdits.cpp
+    src/app/ApplicationControllerRun.cpp
+    src/app/ApplicationControllerSettings.cpp
+    # Сторожа форматирования: их ставят в конструкторе контроллера
+    # (ApplicationController.cpp) и ждут в правках (ApplicationControllerEdits.cpp).
+    src/app/FormatWaits.h
     src/app/ClipboardHelper.h
     src/app/ClipboardHelper.cpp
     # Права «только владелец» (каталог 0700, файл 0600) на переписку, снимки
@@ -279,6 +297,22 @@ set(CHUI_APP_SOURCES
     # дерева, из вкладки и из палитры команд — чистые строки, без окна.
     src/app/PathText.h
     src/app/PathText.cpp
+    # Командная строка процесса одной строкой (аргументы из ini с сервера,
+    # шапка панели «Вывод» и лог): правило квотирования одно — им же
+    # разбирается строка обратно QProcess::splitCommand.
+    src/app/CommandText.h
+    src/app/CommandText.cpp
+    # Файл настроек узла (editor.ini, lsp.ini, python.ini, ai.ini, terminal.ini,
+    # tree.json, find.json, session.json): путь в каталоге конфигурации с
+    # переопределением из окружения, создание каталога и проверенная запись ini —
+    # одно правило на все восемь файлов.
+    src/app/SettingsFile.h
+    src/app/SettingsFile.cpp
+    # Общий предок прогонов в панели «Вывод» (PythonRunner и NodeRunner):
+    # процесс, вывод с потолком, «стоп», свойства и сигналы панели — один код
+    # на два раннера.
+    src/app/ProcessRunner.h
+    src/app/ProcessRunner.cpp
     # Ссылки «файл:строка» в выводе (панель «Вывод» и терминал): разбор
     # строк компиляторов и инструментов — чистые строки, без окна.
     src/app/OutputLinks.h
@@ -299,6 +333,9 @@ set(CHUI_APP_SOURCES
     src/editor/CodeEditorItem.cpp
     src/editor/CppHighlighter.h
     src/editor/CppHighlighter.cpp
+    # Граница слова в коде ([A-Za-z0-9_]): одно правило для подсветки и для
+    # редактора — слово под кареткой, Ctrl+D, правка во всех каретках.
+    src/editor/WordChars.h
     src/editor/EditorSettings.h
     src/editor/EditorSettings.cpp
     # Выделение → диапазон строк для rangeFormatting: целые строки, конец в
@@ -405,6 +442,10 @@ set(CHUI_APP_SOURCES
     # человеку. Общие помощники — ChatControllerPrivate.h (один заголовок,
     # inline: отдельного .cpp у него нет).
     src/ai/ChatController.h
+    # Записи ленты и шага (ChatMessage, ChatToolFeed, ChatUndoInfo, ChatBatchCall):
+    # чистые данные, вынесенные из заголовка контроллера — он один держал их
+    # описания, хотя части контроллера видят их одинаково.
+    src/ai/ChatMessage.h
     src/ai/ChatControllerPrivate.h
     src/ai/ChatController.cpp
     src/ai/ChatControllerFeed.cpp
@@ -482,9 +523,16 @@ function(chui_app_target target)
         VERSION 1.0
         QML_FILES
             ${CHUI_QML_FILES}
-        RESOURCES
-            ${CHUI_QML_RESOURCES}
     )
+
+    # Значки и шрифты — обычные qrc, отданные AUTORCC (CMAKE_AUTORCC ON).
+    # В RESOURCES модуля их класть нельзя: qt_add_qml_module не компилирует
+    # .qrc, а кладёт сам файл ресурсом под префикс модуля
+    # (/ChuiIde/qml/assets/icons.qrc), и объявленных в нём /icons и /fonts в
+    # бинарнике не оказывается вовсе — FileIcon молча рисовал пустоту, а
+    # QFontDatabase не находил Inter и JetBrains Mono. Префиксы берутся из
+    # самих .qrc: правка списка файлов — только там, не в CMake.
+    target_sources(${target} PRIVATE ${CHUI_QML_RESOURCES})
 
     set_target_properties(${target} PROPERTIES
         WIN32_EXECUTABLE TRUE
@@ -492,59 +540,71 @@ function(chui_app_target target)
     )
 endfunction()
 
-set_source_files_properties(qml/Theme.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
+set_source_files_properties(qml/ui/Theme.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
 
 # Файлы модуля — один список на оба бинарника: модуль у них общий (ChuiIde),
 # и расходиться списку незачем: новый экран сразу виден и продукту, и смоуку.
+#
+# Раскладка по каталогам — про чтение исходников, не про имена типов: модуль
+# один, а qt_add_qml_module пишет в qmldir путь к файлу («Chevron 1.0
+# qml/ui/Chevron.qml»), поэтому тип по-прежнему зовётся Chevron и import
+# ChuiIde в QML не меняется. Новый файл — в свой раздел, в конец его группы.
 set(CHUI_QML_FILES
+        # Точка входа окна.
         qml/Main.qml
-        qml/CodeEditorView.qml
-        qml/EditorPane.qml
-        qml/ProjectPanel.qml
-        qml/ProjectSearchPanel.qml
-        qml/DiagnosticsPanel.qml
-        qml/ReferencesPanel.qml
-        qml/ChatPanel.qml
-        qml/TerminalPanel.qml
-        qml/SettingsDialog.qml
-        qml/SettingsLspPage.qml
-        qml/SettingsPythonPage.qml
-        qml/SettingsAiPage.qml
-        qml/SettingsEditorPage.qml
-        qml/RunPanel.qml
-        qml/SessionInfoSheet.qml
-        qml/ChatThreadsSheet.qml
-        qml/TurnWritesSheet.qml
-        qml/PromptCard.qml
-        qml/ChatTable.qml
-        qml/ToolCallCard.qml
-        qml/QuestionActions.qml
-        qml/MessageBody.qml
-        qml/ComposerInput.qml
-        qml/ComposerSuggest.qml
-        qml/Island.qml
-        qml/TabStrip.qml
-        qml/StatusBar.qml
-        qml/PhaseIcon.qml
-        qml/Chevron.qml
-        qml/FileIcon.qml
-        qml/WindowControls.qml
-        qml/AppButton.qml
-        qml/AppTextField.qml
-        qml/AppDialog.qml
-        qml/AppMenu.qml
-        qml/AppMenuItem.qml
-        qml/AppMenuSeparator.qml
-        qml/AppTextContextMenu.qml
-        qml/MenuList.qml
-        qml/CommandPalette.qml
-        qml/FilePalette.qml
-        qml/OutlinePanel.qml
-        qml/PeekPanel.qml
-        qml/DiskDiffSheet.qml
-        qml/Pill.qml
-        qml/PillIcon.qml
-        qml/Theme.qml
+        # ui/ — примитивы и оформление: то, из чего собраны панели.
+        qml/ui/Theme.qml
+        qml/ui/AppButton.qml
+        qml/ui/AppTextField.qml
+        qml/ui/AppDialog.qml
+        qml/ui/AppMenu.qml
+        qml/ui/AppMenuItem.qml
+        qml/ui/AppMenuSeparator.qml
+        qml/ui/AppTextContextMenu.qml
+        qml/ui/MenuList.qml
+        qml/ui/Pill.qml
+        qml/ui/PillIcon.qml
+        qml/ui/Chevron.qml
+        qml/ui/FileIcon.qml
+        qml/ui/PhaseIcon.qml
+        qml/ui/Island.qml
+        qml/ui/WindowControls.qml
+        qml/ui/AppScrollBar.qml
+        # panels/ — панели и хром окна.
+        qml/panels/CodeEditorView.qml
+        qml/panels/EditorPane.qml
+        qml/panels/ProjectPanel.qml
+        qml/panels/ProjectSearchPanel.qml
+        qml/panels/DiagnosticsPanel.qml
+        qml/panels/ReferencesPanel.qml
+        qml/panels/ChatPanel.qml
+        qml/panels/TerminalPanel.qml
+        qml/panels/RunPanel.qml
+        qml/panels/OutlinePanel.qml
+        qml/panels/PeekPanel.qml
+        qml/panels/TabStrip.qml
+        qml/panels/StatusBar.qml
+        qml/panels/CommandPalette.qml
+        qml/panels/FilePalette.qml
+        # chat/ — лента чата: карточки хода, тело ответа, композер и его шиты.
+        qml/chat/PromptCard.qml
+        qml/chat/ChatTable.qml
+        qml/chat/ToolCallCard.qml
+        qml/chat/QuestionActions.qml
+        qml/chat/MessageBody.qml
+        qml/chat/ComposerInput.qml
+        qml/chat/ComposerSuggest.qml
+        qml/chat/ChatThreadsSheet.qml
+        qml/chat/TurnWritesSheet.qml
+        # sheets/ — окна поверх окна, не привязанные к одной панели.
+        qml/sheets/SessionInfoSheet.qml
+        qml/sheets/DiskDiffSheet.qml
+        # settings/ — окно настроек и его страницы.
+        qml/settings/SettingsDialog.qml
+        qml/settings/SettingsLspPage.qml
+        qml/settings/SettingsPythonPage.qml
+        qml/settings/SettingsAiPage.qml
+        qml/settings/SettingsEditorPage.qml
 )
 set(CHUI_QML_RESOURCES
     qml/assets/icons.qrc
@@ -593,10 +653,12 @@ endif()
 # это снимаем на конфигурации, когда список файлов модуля всё равно перечитан.
 # Каталогов модуля два — продукт (build/ChuiIde) и смоук (build/smoke/ChuiIde),
 # поэтому мусор снимаем с обоих: иначе удалённый экран оставался бы в линте
-# смоука как живой.
+# смоука как живой. Обход рекурсивный: файлы модуля разложены по разделам
+# (qml/ui, qml/panels, ...), и мусор после переноса файла из раздела в раздел
+# лежит не в корне qml/ — нерекурсивный glob его не видел.
 foreach(_chui_qml_dir IN ITEMS ${CMAKE_CURRENT_BINARY_DIR}/ChuiIde/qml
                              ${CMAKE_CURRENT_BINARY_DIR}/smoke/ChuiIde/qml)
-    file(GLOB _chui_qml_copied RELATIVE ${_chui_qml_dir} ${_chui_qml_dir}/*.qml)
+    file(GLOB_RECURSE _chui_qml_copied RELATIVE ${_chui_qml_dir} ${_chui_qml_dir}/*.qml)
     foreach(_chui_qml_file IN LISTS _chui_qml_copied)
         if(NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/qml/${_chui_qml_file})
             message(STATUS "qml/: убираю из каталога модуля ${_chui_qml_file}")

@@ -55,8 +55,16 @@ ScrollView {
     readonly property int lineHeight: Math.ceil(input.font.pixelSize * 1.45)
     implicitHeight: Math.min(Math.max(input.contentHeight, lineHeight), lineHeight * 10)
     clip: true
-    ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
-    ScrollBar.vertical.policy: ScrollBar.AsNeeded
+    // Горизонтали композер не прокручивает — строки переносятся. Полосы —
+    // AppScrollBar: у ScrollView вложенный Flickable, и якоря полосе он не ставит,
+    // поэтому место полосы считаем сами, как в Basic/ScrollView.qml.
+    ScrollBar.horizontal: AppScrollBar { policy: ScrollBar.AlwaysOff }
+    ScrollBar.vertical: AppScrollBar {
+        parent: field
+        x: field.mirrored ? 0 : field.width - width
+        y: field.topPadding
+        height: field.availableHeight
+    }
 
     TextArea {
         id: input

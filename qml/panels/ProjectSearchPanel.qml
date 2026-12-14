@@ -683,7 +683,7 @@ Rectangle {
             model: panel.searchModel
             currentIndex: -1
             boundsBehavior: Flickable.StopAtBounds
-            ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+            ScrollBar.vertical: AppScrollBar { }
 
             delegate: Item {
                 id: rowItem
@@ -706,7 +706,7 @@ Rectangle {
                     anchors.rightMargin: 4
                     radius: Theme.radius
                     color: rowItem.current ? Theme.selection
-                         : (rowHover.hovered ? Theme.hover : "transparent")
+                                           : (rowHover.hovered ? Theme.hover : "transparent")
                 }
 
                 ColumnLayout {
@@ -789,8 +789,8 @@ Rectangle {
                 text: qsTr("%1 замен в %2 файлах. Файлы пишутся на диск: Ctrl+Z в редакторе "
                            + "это не откатит, но последнюю замену можно вернуть кнопкой "
                            + "«Отменить» в панели.")
-                          .arg(panel.previewTotal())
-                          .arg(panel.previewRows.length)
+                .arg(panel.previewTotal())
+                .arg(panel.previewRows.length)
                 color: Theme.textSecondary
                 font.pixelSize: 11
                 wrapMode: Text.WordWrap
@@ -803,7 +803,7 @@ Rectangle {
                 spacing: 6
                 model: panel.previewRows
                 boundsBehavior: Flickable.StopAtBounds
-                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                ScrollBar.vertical: AppScrollBar { }
 
                 delegate: Rectangle {
                     id: changeCard

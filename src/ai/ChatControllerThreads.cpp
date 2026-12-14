@@ -559,18 +559,9 @@ void ChatController::cancel()
     if (m_promptRow >= 0)
         closePrompt(QStringLiteral("прервано"));
     ++m_toolSeq;
-    // Запрос ссылок, если он в полёте, уже не наш: его ответ в ленту не нужен.
-    m_refCall = QJsonObject();
-    m_skelCall = QJsonObject();
-    m_skelTimer->stop();
-    m_callCall = QJsonObject();
-    m_renameCall = QJsonObject();
-    m_renamePrepared = false;
-    // Диагностику по запросу тоже больше не ждём: ответ в отменённый шаг не
-    // пойдёт (поколение сдвинуто), а таймер остановим, чтобы не сработал зря.
-    m_diagCall = QJsonObject();
-    m_diagPending.clear();
-    m_diagTimer->stop();
+    // Запросы ссылок, скелета, карты файла, переименования и диагностики, если
+    // они в полёте, уже не наши: их ответы в ленту не нужны.
+    resetPendingCalls();
     // Автопроверку правки тоже больше не ждём: вызов отменён вместе с ходом.
     dropPostEditCheck();
     m_calls = QJsonArray();

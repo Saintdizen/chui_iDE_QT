@@ -3,6 +3,7 @@
 #include "project/ProjectPath.h"
 
 #include <QDir>
+#include <QFileInfo>
 
 #include <algorithm>
 
@@ -12,20 +13,20 @@ namespace {
 // Символы пути. Точка и дефис входят: «src/my-file.cpp», «./x.py».
 bool isPathChar(QChar c)
 {
-    return c.isLetterOrNumber() || c == QLatin1Char('_') || c == QLatin1Char('.')
-        || c == QLatin1Char('-') || c == QLatin1Char('+') || c == QLatin1Char('/')
-        || c == QLatin1Char('\\') || c == QLatin1Char('~');
+    return c.isLetterOrNumber() || c == QLatin1Char('_') || c == QLatin1Char('.') ||
+           c == QLatin1Char('-') || c == QLatin1Char('+') || c == QLatin1Char('/') ||
+           c == QLatin1Char('\\') || c == QLatin1Char('~');
 }
 
 // Перед началом пути стоит что-то, что путём не является: пробел, кавычка,
 // скобка, двоеточие («--> src/x.rs») или начало строки.
 bool isBoundaryChar(QChar c)
 {
-    return c.isSpace() || c == QLatin1Char('"') || c == QLatin1Char('\'')
-        || c == QLatin1Char('(') || c == QLatin1Char('[') || c == QLatin1Char('{')
-        || c == QLatin1Char('<') || c == QLatin1Char('>') || c == QLatin1Char('=')
-        || c == QLatin1Char(',') || c == QLatin1Char(';') || c == QLatin1Char(':')
-        || c == QLatin1Char('`') || c == QLatin1Char('|');
+    return c.isSpace() || c == QLatin1Char('"') || c == QLatin1Char('\'') ||
+           c == QLatin1Char('(') || c == QLatin1Char('[') || c == QLatin1Char('{') ||
+           c == QLatin1Char('<') || c == QLatin1Char('>') || c == QLatin1Char('=') ||
+           c == QLatin1Char(',') || c == QLatin1Char(';') || c == QLatin1Char(':') ||
+           c == QLatin1Char('`') || c == QLatin1Char('|');
 }
 
 // Расширения из одной буквы, которые встречаются у исходников (main.c, x.h).
@@ -47,8 +48,8 @@ bool looksLikeFile(const QString &path)
     if (path.startsWith(QLatin1Char('-')) || path.startsWith(QLatin1Char('+')))
         return false;
 
-    const int slash = std::max(path.lastIndexOf(QLatin1Char('/')),
-                               path.lastIndexOf(QLatin1Char('\\')));
+    const int slash =
+        std::max(path.lastIndexOf(QLatin1Char('/')), path.lastIndexOf(QLatin1Char('\\')));
     const QString name = slash >= 0 ? path.mid(slash + 1) : path;
     const int dot = name.lastIndexOf(QLatin1Char('.'));
     if (dot <= 0 || dot == name.size() - 1)
@@ -80,7 +81,8 @@ bool looksLikeFile(const QString &path)
 
 // Номер строки и столбца сразу после пути. end — докуда тянется кликабельная
 // часть: только цифры, без завершающего двоеточия.
-struct Suffix {
+struct Suffix
+{
     int end = 0;
     int line = 0;
     int column = 0;
@@ -152,8 +154,7 @@ Suffix parseSuffix(const QString &line, int position)
 int lineAfterWord(const QString &line, int position)
 {
     int p = position;
-    if (p < line.size()
-        && (line.at(p) == QLatin1Char('"') || line.at(p) == QLatin1Char('\'')))
+    if (p < line.size() && (line.at(p) == QLatin1Char('"') || line.at(p) == QLatin1Char('\'')))
         ++p;
     while (p < line.size() && (line.at(p).isSpace() || line.at(p) == QLatin1Char(',')))
         ++p;
@@ -233,8 +234,8 @@ QVector<Link> inLine(const QString &line)
             number = lineAfterWord(line, stop);
         // Ссылкой считается либо «путь:строка», либо путь с каталогом:
         // одинокое «README.md» в прозе — слово, а не файл.
-        const bool hasDirectory = path.contains(QLatin1Char('/'))
-            || path.contains(QLatin1Char('\\'));
+        const bool hasDirectory =
+            path.contains(QLatin1Char('/')) || path.contains(QLatin1Char('\\'));
         if (number == 0 && !hasDirectory) {
             i = stop;
             continue;
@@ -282,6 +283,28 @@ QString absolute(const Link &link, const QString &projectRoot)
     if (path == QStringLiteral("~") || path.startsWith(QStringLiteral("~/")))
         path = QDir::homePath() + path.mid(1);
     return ProjectPath::absolute(projectRoot, path);
+}
+
+QVariantMap toMap(const Link &link, const QString &projectRoot)
+{
+    if (!link.isValid())
+        return {};
+    const QString absolute = OutputLinks::absolute(link, projectRoot);
+    if (absolute.isEmpty())
+        return {};
+    QString label = QFileInfo(absolute).fileName();
+    if (link.line > 0)
+        label += QStringLiteral(":%1").arg(link.line);
+    if (link.column > 0)
+        label += QStringLiteral(":%1").arg(link.column);
+    QVariantMap map;
+    map.insert(QStringLiteral("path"), absolute);
+    map.insert(QStringLiteral("line"), link.line);
+    map.insert(QStringLiteral("column"), link.column);
+    // Подпись — для подсказки при наведении: полный путь в строке вывода
+    // бывает втрое длиннее видимой части.
+    map.insert(QStringLiteral("label"), label);
+    return map;
 }
 
 } // namespace OutputLinks

@@ -1502,6 +1502,120 @@ void TestRecentFiles::popupChoosesRecentFile()
     QCOMPARE(palette->property("visible").toBool(), false);
 }
 
+// Файл настроек узла: восемь узлов (editor.ini, lsp.ini, python.ini, ai.ini,
+// terminal.ini, tree.json, find.json, session.json) держат одно правило — путь
+// в каталоге конфигурации, а переменная окружения перебивает его целиком.
+// На этом стоит вся изоляция тестов от боевых настроек.
+class TestSettingsFile : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void environmentOverridesPath();
+    void emptyEnvironmentFallsBackToConfigDir();
+    void prepareDirectoryCreatesParents();
+    void prepareDirectoryReportsFailure();
+    void commitWritesIni();
+    void commitReportsRefusal();
+};
+
+void TestSettingsFile::environmentOverridesPath()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString own = dir.filePath(QStringLiteral("own.ini"));
+
+    // Имя переменной своё, не из рабочих: CHUI_EDITOR_INI уже занят main().
+    // Значение берётся как есть — имя файла из аргумента не приклеивается.
+    qputenv("CHUI_SETTINGSFILE_INI", QFile::encodeName(own));
+    QCOMPARE(SettingsFile::path("CHUI_SETTINGSFILE_INI", QStringLiteral("editor.ini")), own);
+    qunsetenv("CHUI_SETTINGSFILE_INI");
+}
+
+void TestSettingsFile::emptyEnvironmentFallsBackToConfigDir()
+{
+    // Пустая переменная — то же, что незаданная: иначе «CHUI_EDITOR_INI=» в
+    // окружении увёл бы настройки в файл с именем каталог плюс «/».
+    qputenv("CHUI_SETTINGSFILE_INI", QByteArray());
+    const QString path = SettingsFile::path("CHUI_SETTINGSFILE_INI", QStringLiteral("editor.ini"));
+    qunsetenv("CHUI_SETTINGSFILE_INI");
+
+    QCOMPARE(QFileInfo(path).fileName(), QStringLiteral("editor.ini"));
+    QCOMPARE(QFileInfo(path).absolutePath(),
+             QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation));
+}
+
+void TestSettingsFile::prepareDirectoryCreatesParents()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = QDir(dir.path()).filePath(QStringLiteral("a/b/settings.ini"));
+
+    // Вложенных каталогов ещё нет — создаются вместе с родителями.
+    QString error;
+    QVERIFY(SettingsFile::prepareDirectory(path, &error));
+    QVERIFY(error.isEmpty());
+    QVERIFY(QDir(QFileInfo(path).absolutePath()).exists());
+
+    // Готовый каталог — не ошибка: сохранение второй раз идёт тем же путём.
+    QVERIFY(SettingsFile::prepareDirectory(path, &error));
+    QVERIFY(error.isEmpty());
+}
+
+void TestSettingsFile::prepareDirectoryReportsFailure()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    // На месте каталога лежит файл — mkpath откажет при любых правах.
+    const QString blocker = writeFile(dir, QStringLiteral("файл"), QByteArrayLiteral("x"));
+    QVERIFY(!blocker.isEmpty());
+
+    const QString path = blocker + QStringLiteral("/внутри/settings.ini");
+    QString error;
+    QVERIFY(!SettingsFile::prepareDirectory(path, &error));
+    QVERIFY2(error.contains(QStringLiteral("каталог")), qPrintable(error));
+
+    // nullptr вместо строки — тот же отказ, без падения: ai.ini пишется молча.
+    QVERIFY(!SettingsFile::prepareDirectory(path, nullptr));
+}
+
+void TestSettingsFile::commitWritesIni()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("editor.ini"));
+
+    {
+        QSettings ini(path, QSettings::IniFormat);
+        ini.beginGroup(QStringLiteral("editor"));
+        ini.setValue(QStringLiteral("fontSize"), 14);
+        ini.endGroup();
+
+        QString error;
+        QVERIFY(SettingsFile::commit(ini, path, &error));
+        QVERIFY(error.isEmpty());
+    }
+
+    // Запись видна на диске сразу после commit(), без второго sync().
+    QSettings reread(path, QSettings::IniFormat);
+    QCOMPARE(reread.value(QStringLiteral("editor/fontSize")).toInt(), 14);
+}
+
+void TestSettingsFile::commitReportsRefusal()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+
+    // Вместо файла — каталог: запись откажет при любых правах, в том числе у
+    // root (права на чужой файл проверять тестом было бы нельзя).
+    const QString path = dir.path();
+    QSettings ini(path, QSettings::IniFormat);
+    ini.setValue(QStringLiteral("key"), QStringLiteral("value"));
+
+    QString error;
+    QVERIFY(!SettingsFile::commit(ini, path, &error));
+    QVERIFY(error.contains(path));
+}
 
 // Запуск проверок этого файла: по функции на класс, чтобы порядок
 // прогонов в main остался прежним. Класс объявлен в этом файле, поэтому moc
@@ -1548,6 +1662,12 @@ int runTestFilePalette(int argc, char **argv)
 int runTestRecentFiles(int argc, char **argv)
 {
     TestRecentFiles test;
+    return QTest::qExec(&test, argc, argv);
+}
+
+int runTestSettingsFile(int argc, char **argv)
+{
+    TestSettingsFile test;
     return QTest::qExec(&test, argc, argv);
 }
 

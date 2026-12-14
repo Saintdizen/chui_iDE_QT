@@ -39,8 +39,9 @@ struct Token
     Kind kind = Kind::Variable;
 };
 
-// Язык по расширению без точки: C++, C, QML, JS, Python — ровно те грамматики,
-// что скачаны в проект (Skeleton::supports знает тот же список).
+// Язык по расширению без точки: C++, C, QML, JS/TS/TSX, Python — ровно те
+// грамматики, что скачаны в проект. Список один на всех — в TsLanguages
+// (его же берёт Skeleton), поэтому «язык поддержан» здесь и там — один ответ.
 bool supports(const QString &ext);
 
 // Собрана ли сборка с tree-sitter (иначе supports() всегда false).

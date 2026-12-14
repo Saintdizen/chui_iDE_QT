@@ -1,8 +1,8 @@
 #include "project/ProjectReplace.h"
 
+#include "ai/FileHistory.h"
 #include "project/ProjectPath.h"
 
-#include <QCryptographicHash>
 #include <QDir>
 #include <QRegularExpression>
 #include <QFile>
@@ -27,10 +27,9 @@ constexpr char kUtf8Bom[] = "\xEF\xBB\xBF";
 
 // Отпечаток содержимого файла ровно в том виде, в каком он лежит на диске:
 // по нему откат отличает свой результат от чужой правки, сделанной позже.
-QString fingerprint(const QByteArray &bytes)
-{
-    return QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha1).toHex());
-}
+// Реализация одна — в истории правок: тем же отпечатком подписан снимок
+// файла перед правкой агента.
+using FileHistory::fingerprint;
 
 // Файлы, которые трогать нельзя (открыты с несохранёнными правками), — в
 // каноническом виде. protectedPaths приходят из другого компонента обычными
@@ -48,7 +47,10 @@ QSet<QString> canonicalSet(const QStringList &paths)
 bool isWordChar(QChar character)
 {
     // Подчёркивание — часть имени, а не граница: find_all → get_all не должен
-    // склеиваться с find_all_x.
+    // склеиваться с find_all_x. Буквы — любые, Unicode: слово здесь ищется в
+    // тексте, а не в коде, и «кот» не должен находиться внутри «котик». Поэтому
+    // это не WordChars::isWordChar: там граница — только [A-Za-z0-9_] (ею режут
+    // префикс автодополнения и слово под кареткой в редакторе).
     return character.isLetterOrNumber() || character == QLatin1Char('_');
 }
 

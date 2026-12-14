@@ -1,6 +1,7 @@
 #include "lsp/ReferencesModel.h"
 
-#include <QDir>
+#include "project/ProjectPath.h"
+
 #include <QFile>
 #include <QFileInfo>
 #include <QHash>
@@ -11,24 +12,9 @@ namespace {
 // Потолок строк: панель читают глазами, а сервер на «общий» символ может
 // вернуть десятки тысяч мест. Пишем, что показаны не все, — не молчим.
 constexpr int kMaxRows = 500;
-
-// Путь строки — от корня проекта, как в панели поиска. Файл вне корня
-// («../чужое/a.cpp») остаётся абсолютным: сокращать его до «..» нечего.
-QString shorten(const QString &path, const QString &root)
-{
-    if (root.isEmpty())
-        return path;
-    const QString relative = QDir(root).relativeFilePath(path);
-    if (relative.isEmpty() || relative.startsWith(QLatin1String("..")))
-        return path;
-    return relative;
-}
 } // namespace
 
-ReferencesModel::ReferencesModel(QObject *parent)
-    : QAbstractListModel(parent)
-{
-}
+ReferencesModel::ReferencesModel(QObject *parent) : QAbstractListModel(parent) {}
 
 int ReferencesModel::rowCount(const QModelIndex &parent) const
 {
@@ -44,29 +30,20 @@ QVariant ReferencesModel::data(const QModelIndex &index, int role) const
 
     const Row &row = m_rows.at(index.row());
     switch (role) {
-    case FileRole:
-        return row.file;
-    case PathRole:
-        return row.path;
-    case LineRole:
-        return row.line;
-    case CharacterRole:
-        return row.character;
-    case TextRole:
-        return row.text;
-    default:
-        return {};
+    case FileRole: return row.file;
+    case PathRole: return row.path;
+    case LineRole: return row.line;
+    case CharacterRole: return row.character;
+    case TextRole: return row.text;
+    default: return {};
     }
 }
 
 QHash<int, QByteArray> ReferencesModel::roleNames() const
 {
     return {
-        {FileRole, "file"},
-        {PathRole, "path"},
-        {LineRole, "line"},
-        {CharacterRole, "character"},
-        {TextRole, "text"},
+        {FileRole, "file"},           {PathRole, "path"}, {LineRole, "line"},
+        {CharacterRole, "character"}, {TextRole, "text"},
     };
 }
 
@@ -76,10 +53,8 @@ QVariantMap ReferencesModel::rowInfo(int row) const
         return {};
     const Row &entry = m_rows.at(row);
     return {
-        {QStringLiteral("file"), entry.file},
-        {QStringLiteral("path"), entry.path},
-        {QStringLiteral("line"), entry.line},
-        {QStringLiteral("character"), entry.character},
+        {QStringLiteral("file"), entry.file}, {QStringLiteral("path"), entry.path},
+        {QStringLiteral("line"), entry.line}, {QStringLiteral("character"), entry.character},
         {QStringLiteral("text"), entry.text},
     };
 }
@@ -91,7 +66,8 @@ void ReferencesModel::setResults(const QString &root, const QString &symbol,
     m_rows.clear();
     m_symbol = symbol;
 
-    struct Place {
+    struct Place
+    {
         QString path;
         int line = 0;
         int character = 0;
@@ -136,7 +112,7 @@ void ReferencesModel::setResults(const QString &root, const QString &symbol,
 
         Row row;
         row.path = place.path;
-        row.file = shorten(place.path, root);
+        row.file = ProjectPath::relative(root, place.path);
         // В панели строки с единицы — так же, как в «Проблемах» и в поиске.
         row.line = place.line + 1;
         row.character = place.character;

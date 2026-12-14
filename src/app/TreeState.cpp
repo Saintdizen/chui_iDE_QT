@@ -1,8 +1,9 @@
 #include "app/TreeState.h"
 
+#include "app/SettingsFile.h"
+
 #include <QByteArray>
 #include <QDateTime>
-#include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
@@ -10,7 +11,6 @@
 #include <QJsonObject>
 #include <QJsonParseError>
 #include <QSaveFile>
-#include <QStandardPaths>
 
 #include <algorithm>
 
@@ -50,12 +50,7 @@ QString TreeState::filePath()
 {
     // CHUI_TREE_JSON — отдельный файл: тесты и смоук не должны трогать боевой
     // (и наоборот).
-    const QString override = qEnvironmentVariable("CHUI_TREE_JSON");
-    if (!override.isEmpty())
-        return override;
-
-    const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
-    return dir + QStringLiteral("/tree.json");
+    return SettingsFile::path("CHUI_TREE_JSON", QStringLiteral("tree.json"));
 }
 
 QString TreeState::toJson(const QHash<QString, TreeRestoreState> &projects)
@@ -170,12 +165,8 @@ bool TreeState::fromJson(const QString &json, QHash<QString, TreeRestoreState> *
 bool TreeState::write(const QString &json, QString *error)
 {
     const QString path = filePath();
-    const QString dir = QFileInfo(path).absolutePath();
-    if (!QDir().mkpath(dir)) {
-        if (error)
-            *error = QStringLiteral("Не удалось создать каталог состояния дерева: %1").arg(dir);
+    if (!SettingsFile::prepareDirectory(path, error))
         return false;
-    }
 
     QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly)) {

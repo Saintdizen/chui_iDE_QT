@@ -2493,6 +2493,8 @@ class TestLspSettings : public QObject
 private slots:
     void registryCoversLanguages();
     void roundTripKeepsValues();
+    // Строка аргументов для ini и обратно — тем же разбором, что читает файл.
+    void commandLineRoundTrip();
     void programAvailability();
     void versionedCandidatesResolve();
     void localNodeProgramFound();
@@ -2585,6 +2587,35 @@ void TestLspSettings::roundTripKeepsValues()
     QVERIFY(cpp->enabled);
     QCOMPARE(cpp->program, QStringLiteral("clangd"));
     qunsetenv("CHUI_LSP_INI");
+}
+
+void TestLspSettings::commandLineRoundTrip()
+{
+    // Строка аргументов из ini и обратно: собирает CommandText::join, разбирает
+    // QProcess::splitCommand — тот же разбор, что у настроек сервера. Аргумент с
+    // пробелом обязан вернуться целым, иначе сохранённый сервер не запустится.
+    const QStringList arguments{QStringLiteral("--no-cmake-calls"), QStringLiteral("--build dir")};
+    const QString line = CommandText::join(QStringLiteral("qmlls"), arguments);
+    QCOMPARE(line, QStringLiteral("qmlls --no-cmake-calls \"--build dir\""));
+    QCOMPARE(QProcess::splitCommand(line),
+             QStringList({QStringLiteral("qmlls"), QStringLiteral("--no-cmake-calls"),
+                          QStringLiteral("--build dir")}));
+
+    // А вот два случая разбор теряет — и терял до выделения общего места
+    // (копии квотировали так же). Фиксируем как есть: пустой аргумент
+    // splitCommand выбрасывает, а кавычку внутри аргумента закрывает без
+    // экранирования. Починится своим разбором ini, а не квотированием.
+    QCOMPARE(QProcess::splitCommand(
+                 CommandText::join({QStringLiteral("a"), QString(), QStringLiteral("b")})),
+             QStringList({QStringLiteral("a"), QStringLiteral("b")}));
+    QCOMPARE(QProcess::splitCommand(CommandText::join({QStringLiteral("--define=N=\"x y\"")})),
+             QStringList({QStringLiteral("--define=N=\\x"), QStringLiteral("y\\")}));
+
+    // Одна программа без аргументов — без хвостового пробела: строка уходит в
+    // шапку панели «Вывод» и читается глазами.
+    QCOMPARE(CommandText::join(QStringLiteral("qmlls"), {}), QStringLiteral("qmlls"));
+    // Аргумент без пробелов не берётся в кавычки: флаги читаются как в терминале.
+    QCOMPARE(CommandText::join({QStringLiteral("--stdio")}), QStringLiteral("--stdio"));
 }
 
 void TestLspSettings::versionedCandidatesResolve()

@@ -1,6 +1,7 @@
 #include "lsp/DefinitionPeekModel.h"
 
-#include <QDir>
+#include "project/ProjectPath.h"
+
 #include <QFile>
 #include <QHash>
 
@@ -17,18 +18,6 @@ constexpr int kPreviewAfter = 14;
 // Потолок отрывка: объявление на двести строк закрыло бы собой файл, ради
 // которого панель и открыли.
 constexpr int kPreviewMaxLines = 60;
-
-// Путь от корня проекта, как в панели поиска и в «Ссылках». Файл вне корня
-// («../чужое/a.cpp») остаётся абсолютным: сокращать его до «..» нечего.
-QString shorten(const QString &path, const QString &root)
-{
-    if (root.isEmpty())
-        return path;
-    const QString relative = QDir(root).relativeFilePath(path);
-    if (relative.isEmpty() || relative.startsWith(QLatin1String("..")))
-        return path;
-    return relative;
-}
 } // namespace
 
 DefinitionPeekModel::DefinitionPeekModel(QObject *parent) : QObject(parent) {}
@@ -82,8 +71,8 @@ void DefinitionPeekModel::setResults(const QString &root, const QString &symbol,
         // местом дважды: в списке оно должно быть одно.
         bool known = false;
         for (const Place &seen : m_places) {
-            if (seen.path == place.path && seen.line == place.line
-                && seen.character == place.character) {
+            if (seen.path == place.path && seen.line == place.line &&
+                seen.character == place.character) {
                 known = true;
                 break;
             }
@@ -107,7 +96,7 @@ void DefinitionPeekModel::setResults(const QString &root, const QString &symbol,
     for (const Place &place : m_places) {
         const QStringList lines = linesOf(place.path);
         m_targets.append(QVariantMap{
-            {QStringLiteral("file"), shorten(place.path, m_root)},
+            {QStringLiteral("file"), ProjectPath::relative(m_root, place.path)},
             {QStringLiteral("path"), place.path},
             {QStringLiteral("line"), place.line + 1},
             {QStringLiteral("character"), place.character},

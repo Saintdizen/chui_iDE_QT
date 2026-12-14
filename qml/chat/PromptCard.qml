@@ -158,10 +158,19 @@ Rectangle {
                               ? Theme.accent : Theme.border
 
                 ScrollView {
+                    id: answerScroll
                     anchors.fill: parent
                     anchors.margins: 6
                     clip: true
-                    ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+                    ScrollBar.horizontal: AppScrollBar { policy: ScrollBar.AlwaysOff }
+                    // Место полосы — сами: у ScrollView внутри свой Flickable,
+                    // и якоря полосе он не ставит (см. AppScrollBar).
+                    ScrollBar.vertical: AppScrollBar {
+                        parent: answerScroll
+                        x: answerScroll.mirrored ? 0 : answerScroll.width - width
+                        y: answerScroll.topPadding
+                        height: answerScroll.availableHeight
+                    }
 
                     TextArea {
                         id: promptAnswerField

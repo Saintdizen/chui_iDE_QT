@@ -143,19 +143,9 @@ void ChatController::beginTurn(const QString &prompt, bool appendUser)
     m_turnOpen = true;
     // Незавершённый ход из файла этот вопрос заменил: продолжать уже нечего.
     dropResume();
-    // Ожидание ссылок прошлого хода нового вопроса не касается: ответ старого
-    // запроса в чужой шаг не пишется, поколение вызова сдвигается.
-    m_refCall = QJsonObject();
-    m_skelCall = QJsonObject();
-    m_skelTimer->stop();
-    m_callCall = QJsonObject();
-    m_renameCall = QJsonObject();
-    m_renamePrepared = false;
-    // Диагностику по запросу тоже больше не ждём: ответ в отменённый шаг не
-    // пойдёт (поколение сдвинуто), а таймер остановим, чтобы не сработал зря.
-    m_diagCall = QJsonObject();
-    m_diagPending.clear();
-    m_diagTimer->stop();
+    // Ожидание ссылок и диагностики прошлого хода нового вопроса не касается:
+    // ответ старого запроса в чужой шаг не пишется, поколение вызова сдвигается.
+    resetPendingCalls();
     ++m_toolSeq;
     // Автопроверка правки прошлого хода к новому не относится: её ответ уже
     // не наш, а вызов, которого она ждёт, отменён новым вопросом.
@@ -488,7 +478,7 @@ void ChatController::dispatchCall(const QJsonObject &call, const QString &name,
 {
     // Статус: имя вызова и цена запроса, который его попросил. Номер шага
     // сюда не входит: он есть в ленте (`ChatUsage::formatStep`), а строка
-    // статусбара должна быть короткой (qml/StatusBar.qml).
+    // статусбара должна быть короткой (qml/panels/StatusBar.qml).
     const QString cost =
         m_stepUsage.isEmpty() ? QString() : QStringLiteral(" · %1 ток.").arg(m_stepUsage.total());
     setStatus(name + cost);

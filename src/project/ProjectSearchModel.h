@@ -109,7 +109,7 @@ public:
     // Номера ролей через границу QML тянуть не надо.
     Q_INVOKABLE QVariantMap rowInfo(int row) const;
     // Уникальные абсолютные пути файлов текущего результата: по ним работает
-    // «Заменить в найденном» (qml/ProjectSearchPanel.qml) — заменять по всему
+    // «Заменить в найденном» (qml/panels/ProjectSearchPanel.qml) — заменять по всему
     // проекту без списка страшнее, чем кажется.
     Q_INVOKABLE QStringList resultPaths() const;
 

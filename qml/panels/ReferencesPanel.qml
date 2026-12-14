@@ -116,7 +116,7 @@ Island {
         model: panel.model
         currentIndex: -1
         boundsBehavior: Flickable.StopAtBounds
-        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+        ScrollBar.vertical: AppScrollBar { }
 
         delegate: Item {
             id: rowItem

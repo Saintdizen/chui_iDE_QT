@@ -1,15 +1,15 @@
 #include "TerminalHistory.h"
 
+#include "app/SettingsFile.h"
+
 #include <QtCore/QByteArray>
 #include <QtCore/QDir>
 #include <QtCore/QFile>
-#include <QtCore/QFileInfo>
 #include <QtCore/QJsonArray>
 #include <QtCore/QJsonDocument>
 #include <QtCore/QJsonObject>
 #include <QtCore/QJsonValue>
 #include <QtCore/QSettings>
-#include <QtCore/QStandardPaths>
 #include <QtCore/QVariant>
 #include <QtCore/QtGlobal>
 
@@ -64,12 +64,7 @@ QString TerminalHistory::filePath()
 {
     // CHUI_TERMINAL_INI — отдельный файл: тесты не должны трогать историю
     // разработчика.
-    const QString override = qEnvironmentVariable("CHUI_TERMINAL_INI");
-    if (!override.isEmpty())
-        return override;
-
-    const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
-    return dir + QStringLiteral("/terminal.ini");
+    return SettingsFile::path("CHUI_TERMINAL_INI", QStringLiteral("terminal.ini"));
 }
 
 QString TerminalHistory::scopeKey(const QString &workingDirectory)
@@ -155,12 +150,8 @@ bool TerminalHistory::load(QString *error)
 bool TerminalHistory::save(QString *error) const
 {
     const QString path = filePath();
-    if (!QDir().mkpath(QFileInfo(path).absolutePath())) {
-        if (error)
-            *error = QStringLiteral("Не удалось создать каталог настроек: %1")
-                         .arg(QFileInfo(path).absolutePath());
+    if (!SettingsFile::prepareDirectory(path, error))
         return false;
-    }
 
     QSettings ini(path, QSettings::IniFormat);
     // Группа пишется целиком: удалённые проекты не должны оставаться в файле.
@@ -172,12 +163,5 @@ bool TerminalHistory::save(QString *error) const
         ini.setValue(it.key(), encodeCommands(it.value()));
     }
     ini.endGroup();
-    ini.sync();
-
-    if (ini.status() != QSettings::NoError) {
-        if (error)
-            *error = QStringLiteral("Не удалось записать %1").arg(path);
-        return false;
-    }
-    return true;
+    return SettingsFile::commit(ini, path, error);
 }

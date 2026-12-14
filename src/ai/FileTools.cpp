@@ -35,11 +35,9 @@ constexpr int kGlobScanLimit = 2000;
 
 // Отпечаток содержимого файла ровно в том виде, в каком он лежит на диске.
 // read_file отдаёт его модели, edit_file сверяет: правка поверх устаревшего
-// чтения молча затирала чужие изменения (см. TASKS.md).
-QString fingerprint(const QByteArray &bytes)
-{
-    return QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha1).toHex());
-}
+// чтения молча затирала чужие изменения (см. TASKS.md). Сама реализация
+// одна — в истории правок, где тем же отпечатком подписан снимок.
+using FileHistory::fingerprint;
 
 // Текст файла в том виде, в каком его видит модель: CRLF и одиночный CR — как \n
 // (эквивалент QIODevice::Text, но байты для отпечатка читаются без флагов).

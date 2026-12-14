@@ -200,22 +200,8 @@ OutputLinks::Link TerminalItem::linkInCell(int row, int column) const
 
 QVariantMap TerminalItem::linkMap(const OutputLinks::Link &link) const
 {
-    if (!link.isValid())
-        return {};
-    const QString absolute = OutputLinks::absolute(link, m_projectRoot);
-    if (absolute.isEmpty())
-        return {};
-    QString label = QFileInfo(absolute).fileName();
-    if (link.line > 0)
-        label += QStringLiteral(":%1").arg(link.line);
-    if (link.column > 0)
-        label += QStringLiteral(":%1").arg(link.column);
-    QVariantMap map;
-    map.insert(QStringLiteral("path"), absolute);
-    map.insert(QStringLiteral("line"), link.line);
-    map.insert(QStringLiteral("column"), link.column);
-    map.insert(QStringLiteral("label"), label);
-    return map;
+    // Карта — та же, что у панели «Вывод» (см. OutputLinks::toMap).
+    return OutputLinks::toMap(link, m_projectRoot);
 }
 
 void TerminalItem::applyFont()

@@ -16,19 +16,18 @@
 #include <algorithm>
 
 namespace FileHistory {
+
+QString fingerprint(const QByteArray &bytes)
+{
+    return QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha1).toHex());
+}
+
 namespace {
 
 // Потолок снимка: снимок многомегабайтной сборки — это мегабайт на диске ради
 // отката одной правки. Выше — снимка нет, и об этом сказано в выводе вызова,
 // а не молча.
 constexpr int kSnapLimit = 4 * 1024 * 1024;
-
-// Отпечаток ровно тех байтов, что лежат на диске. Тот же вид, что у
-// FileTools::fingerprint: значение уходит в журнал чтения и в ленту шага.
-QString fingerprint(const QByteArray &bytes)
-{
-    return QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha1).toHex());
-}
 
 // Ключ проекта и файла — отпечаток, а не путь: имя снимка не должно упираться
 // в предел длины имени файла и не должно зависеть от кириллицы в пути.

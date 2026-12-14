@@ -1,8 +1,8 @@
 #include "app/FindHistory.h"
 
 #include "app/PrivateFiles.h"
+#include "app/SettingsFile.h"
 
-#include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
@@ -10,7 +10,6 @@
 #include <QJsonObject>
 #include <QJsonParseError>
 #include <QSaveFile>
-#include <QStandardPaths>
 
 namespace {
 
@@ -58,12 +57,7 @@ QString FindHistory::filePath()
 {
     // CHUI_FIND_JSON — отдельный файл: тесты и смоук не должны трогать боевой
     // (и наоборот).
-    const QString override = qEnvironmentVariable("CHUI_FIND_JSON");
-    if (!override.isEmpty())
-        return override;
-
-    const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
-    return dir + QStringLiteral("/find.json");
+    return SettingsFile::path("CHUI_FIND_JSON", QStringLiteral("find.json"));
 }
 
 FindHistory::Lists FindHistory::remember(const Lists &lists, const QString &needle)
@@ -164,12 +158,9 @@ bool FindHistory::fromJson(const QString &json, Lists *lists, QString *error)
 bool FindHistory::write(const QString &json, QString *error)
 {
     const QString path = filePath();
-    const QString dirPath = QFileInfo(path).absolutePath();
-    if (!QDir().mkpath(dirPath)) {
-        if (error)
-            *error = QStringLiteral("Не удалось создать каталог %1").arg(dirPath);
+    if (!SettingsFile::prepareDirectory(path, error))
         return false;
-    }
+    const QString dirPath = QFileInfo(path).absolutePath();
     // Каталог — до записи: QSaveFile пишет новый файл по umask, и права нужны
     // на каталог тоже, иначе 0600 у файла не мешает узнать, где он лежит.
     PrivateFiles::keepOwnerOnly(dirPath, true);

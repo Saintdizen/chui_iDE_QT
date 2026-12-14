@@ -103,9 +103,9 @@ void ChatController::debugSeedFeed()
     seeded.cached = 3600;
     appendMessage(QStringLiteral("usage"), ChatUsage::formatStep(2, seeded));
     appendToolResult(QStringLiteral("search_text"),
-                     QStringLiteral("qml/ChatPanel.qml:547: model: messageBody.visible ? "
+                     QStringLiteral("qml/panels/ChatPanel.qml:547: model: messageBody.visible ? "
                                     "messageRow.blocks : []\n"
-                                    "qml/ChatPanel.qml:799: visible: messageRow.pending"),
+                                    "qml/panels/ChatPanel.qml:799: visible: messageRow.pending"),
                      180, true);
     appendToolResult(QStringLiteral("read_file"),
                      QStringLiteral("нет такого файла: qml/ChatPane.qml"), 8, false);

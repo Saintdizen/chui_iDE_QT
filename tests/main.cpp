@@ -77,6 +77,7 @@ int main(int argc, char **argv)
     failed += test_support::runTestPill(argc, argv);
     failed += test_support::runTestSettingsDialog(argc, argv);
     failed += test_support::runTestProjectPath(argc, argv);
+    failed += test_support::runTestSettingsFile(argc, argv);
     failed += test_support::runTestIgnoreRules(argc, argv);
     failed += test_support::runTestDocumentIO(argc, argv);
     failed += test_support::runTestSessionSnapshot(argc, argv);

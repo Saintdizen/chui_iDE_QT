@@ -6,7 +6,7 @@ namespace {
 
 // Строка списка: имя файла, каталог (по нему различаются одинаковые имена) и
 // место каретки, если оно известно. Те же поля, что у строк палитры файлов, —
-// попап у них общий (qml/FilePalette.qml).
+// попап у них общий (qml/panels/FilePalette.qml).
 QVariantMap entryRow(const QString &path, int line)
 {
     const QFileInfo info(path);

@@ -131,7 +131,7 @@ Rectangle {
             boundsBehavior: Flickable.StopAtBounds
             model: outline.model ? outline.model.rows : []
             currentIndex: outline.current
-            ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+            ScrollBar.vertical: AppScrollBar { }
 
             delegate: Rectangle {
                 id: outlineRow

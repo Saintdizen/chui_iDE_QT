@@ -2015,6 +2015,8 @@ private slots:
     void trailingSlashRootWorks();
     // Путь файла из строки: абсолютный — как есть, относительный — от корня.
     void resolvesPathFromProjectRoot();
+    // Путь для показа в панелях: от корня, а файл вне корня — полным.
+    void relativePathFromProjectRoot();
 };
 
 void TestProjectPath::rootOfFilesystemIsInside()
@@ -2076,6 +2078,24 @@ void TestProjectPath::resolvesPathFromProjectRoot()
     // Пустая строка — открывать нечего, а не текущий каталог.
     QVERIFY(ProjectPath::absolute(root, QString()).isEmpty());
     QVERIFY(ProjectPath::absolute(root, QStringLiteral("   ")).isEmpty());
+}
+
+void TestProjectPath::relativePathFromProjectRoot()
+{
+    const QString root = QStringLiteral("/tmp/project");
+    // Внутри корня — короткий путь, как он и просится в панели.
+    QCOMPARE(ProjectPath::relative(root, QStringLiteral("/tmp/project/src/main.cpp")),
+             QStringLiteral("src/main.cpp"));
+    // Файл вне корня остаётся полным: «../чужое» в панели не подскажет, где он.
+    // Именно на этом расходилась диагностика с «Ссылками» и «Объявлением».
+    QCOMPARE(ProjectPath::relative(root, QStringLiteral("/tmp/other/a.cpp")),
+             QStringLiteral("/tmp/other/a.cpp"));
+    // Сосед с тем же префиксом имени — тоже вне корня.
+    QCOMPARE(ProjectPath::relative(root, QStringLiteral("/tmp/project2/a.cpp")),
+             QStringLiteral("/tmp/project2/a.cpp"));
+    // Корня нет (проект не открыт) — путь как есть.
+    QCOMPARE(ProjectPath::relative(QString(), QStringLiteral("/tmp/project/src/main.cpp")),
+             QStringLiteral("/tmp/project/src/main.cpp"));
 }
 
 // Правила .gitignore: шаблоны, `!`-отрицание, вложенные файлы и совпадение по

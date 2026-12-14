@@ -1,0 +1,154 @@
+// Листы настроек для QML: редактор, python.
+//
+// Часть класса ApplicationController: класс один, разложен по файлам по темам
+// (тот же приём, что у ChatController) — объявления по-прежнему в
+// ApplicationController.h.
+#include "app/ApplicationController.h"
+#include "ai/FileTools.h"
+#include "ai/ProjectIndex.h"
+#include "ai/Skeleton.h"
+#include "app/OutputLinks.h"
+#include "document/CodeDocument.h"
+#include "editor/CppHighlighter.h"
+#include "editor/DocumentEdits.h"
+#include "editor/EditorSettings.h"
+#include "editor/FormatRange.h"
+#include "lsp/LspManager.h"
+#include "lsp/LspSettings.h"
+#include "lsp/ReferencesModel.h"
+#include "project/FileTreeModel.h"
+#include "project/ProjectPath.h"
+#include "python/PythonSettings.h"
+
+#include <QCoreApplication>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QFileSystemWatcher>
+#include <QFutureWatcher>
+#include <QJsonDocument>
+#include <QProcess>
+#include <QRegularExpression>
+#include <QTextBlock>
+#include <QTextDocument>
+#include <QThreadPool>
+#include <QTimer>
+#include <QtConcurrent/QtConcurrentMap>
+
+
+QVariantMap ApplicationController::pythonSettings() const
+{
+    const PythonSettings settings = PythonSettings::load();
+    QVariantMap map;
+    map.insert(QStringLiteral("interpreter"), settings.interpreter);
+    map.insert(QStringLiteral("testArguments"), settings.testArguments);
+    map.insert(QStringLiteral("resolved"), pythonResolveInterpreter(settings, m_projectPath));
+    map.insert(QStringLiteral("path"), PythonSettings::filePath());
+    return map;
+}
+
+bool ApplicationController::savePythonSettings(const QVariantMap &values)
+{
+    PythonSettings settings = PythonSettings::load();
+    if (values.contains(QStringLiteral("interpreter")))
+        settings.interpreter = values.value(QStringLiteral("interpreter")).toString().trimmed();
+    if (values.contains(QStringLiteral("testArguments")))
+        settings.testArguments = values.value(QStringLiteral("testArguments")).toString().trimmed();
+
+    QString error;
+    if (!settings.save(&error)) {
+        postStatus(error);
+        return false;
+    }
+    applyPythonSettings();
+    postStatus(QStringLiteral("Python: %1").arg(m_python->interpreter()));
+    return true;
+}
+
+QString ApplicationController::pythonSettingsPath() const
+{
+    return PythonSettings::filePath();
+}
+
+QVariantMap ApplicationController::editorSettings() const
+{
+    const EditorSettings settings = EditorSettings::load();
+    QVariantMap map;
+    map.insert(QStringLiteral("fontSize"), settings.fontSize);
+    map.insert(QStringLiteral("wrapLines"), settings.wrapLines);
+    map.insert(QStringLiteral("indentWidth"), settings.indentWidth);
+    map.insert(QStringLiteral("autoClosingBrackets"), settings.autoClosingBrackets);
+    map.insert(QStringLiteral("trimTrailingWhitespace"), settings.trimTrailingWhitespace);
+    map.insert(QStringLiteral("insertFinalNewline"), settings.insertFinalNewline);
+    map.insert(QStringLiteral("formatOnSave"), settings.formatOnSave);
+    map.insert(QStringLiteral("autosaveSeconds"), settings.autosaveSeconds);
+    map.insert(QStringLiteral("path"), EditorSettings::filePath());
+    return map;
+}
+
+bool ApplicationController::saveEditorSettings(const QVariantMap &values)
+{
+    // Загрузка-правка-запись, как у прочих настроек: незнакомые ключи черновика
+    // не затирают то, чего в окне нет.
+    EditorSettings settings = EditorSettings::load();
+    if (values.contains(QStringLiteral("fontSize")))
+        settings.fontSize = values.value(QStringLiteral("fontSize")).toInt();
+    if (values.contains(QStringLiteral("wrapLines")))
+        settings.wrapLines = values.value(QStringLiteral("wrapLines")).toBool();
+    if (values.contains(QStringLiteral("indentWidth")))
+        settings.indentWidth = values.value(QStringLiteral("indentWidth")).toInt();
+    if (values.contains(QStringLiteral("autoClosingBrackets")))
+        settings.autoClosingBrackets = values.value(QStringLiteral("autoClosingBrackets")).toBool();
+    if (values.contains(QStringLiteral("trimTrailingWhitespace")))
+        settings.trimTrailingWhitespace =
+            values.value(QStringLiteral("trimTrailingWhitespace")).toBool();
+    if (values.contains(QStringLiteral("insertFinalNewline")))
+        settings.insertFinalNewline = values.value(QStringLiteral("insertFinalNewline")).toBool();
+    if (values.contains(QStringLiteral("formatOnSave")))
+        settings.formatOnSave = values.value(QStringLiteral("formatOnSave")).toBool();
+    if (values.contains(QStringLiteral("autosaveSeconds")))
+        settings.autosaveSeconds = values.value(QStringLiteral("autosaveSeconds")).toInt();
+
+    QString error;
+    if (!settings.save(&error)) {
+        postStatus(error);
+        return false;
+    }
+    // Границы — в EditorSettings::save: из окна пришло уже обрезанное.
+    const EditorSettings saved = EditorSettings::load();
+    emit editorSettingsChanged();
+    postStatus(
+        QStringLiteral("Редактор: шрифт %1 px, шаг %2").arg(saved.fontSize).arg(saved.indentWidth));
+    return true;
+}
+
+QString ApplicationController::editorSettingsPath() const
+{
+    return EditorSettings::filePath();
+}
+
+int ApplicationController::zoomEditorFont(int delta)
+{
+    EditorSettings settings = EditorSettings::load();
+    const int before = settings.fontSize;
+    // 0 — сброс к значению по умолчанию: так же ведёт себя Ctrl+0 в чужих IDE.
+    // Берём его у самой структуры, чтобы умолчание осталось в одном месте.
+    settings.fontSize = delta == 0 ? EditorSettings{}.fontSize
+                                   : qBound(EditorSettings::kMinFontSize, before + delta,
+                                            EditorSettings::kMaxFontSize);
+    // Уже на границе (или сброс в тот же размер): файл не трогаем и сигнал не
+    // будим — иначе Ctrl+колесо на 9 px переписывало бы ini на каждый щелчок.
+    if (settings.fontSize == before)
+        return before;
+
+    QString error;
+    if (!settings.save(&error)) {
+        postStatus(error);
+        return before;
+    }
+    // Значение после записи — из файла: у save свои границы.
+    const int saved = EditorSettings::load().fontSize;
+    emit editorSettingsChanged();
+    postStatus(QStringLiteral("Редактор: шрифт %1 px").arg(saved));
+    return saved;
+}

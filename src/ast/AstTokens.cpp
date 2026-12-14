@@ -8,67 +8,17 @@
 #include <cstring>
 #include <string_view>
 
-#if defined(CHUI_HAVE_TREE_SITTER)
 #include "ast/TsLanguages.h"
-#endif
 
 namespace Ast {
 namespace {
 
-enum class Lang { None, Cpp, C, Js, Ts, Tsx, Py, Qml };
-
-Lang langForExt(const QString &ext)
-{
-    // Список расширений тот же, что у Skeleton::signatures: новый язык
-    // заводится в двух местах сразу (грамматика + правила обхода).
-    // .h в проекте на C++ (Qt/QML) — разбираем грамматикой C++.
-    if (ext == QLatin1String("cpp") || ext == QLatin1String("cc")
-        || ext == QLatin1String("cxx") || ext == QLatin1String("h")
-        || ext == QLatin1String("hpp") || ext == QLatin1String("hxx")
-        || ext == QLatin1String("hh") || ext == QLatin1String("mm"))
-        return Lang::Cpp;
-    if (ext == QLatin1String("c"))
-        return Lang::C;
-    if (ext == QLatin1String("qml"))
-        return Lang::Qml;
-    if (ext == QLatin1String("js") || ext == QLatin1String("mjs")
-        || ext == QLatin1String("cjs") || ext == QLatin1String("jsx"))
-        return Lang::Js;
-    // .tsx — отдельная грамматика: в plain TypeScript JSX-узлов нет.
-    if (ext == QLatin1String("ts") || ext == QLatin1String("mts")
-        || ext == QLatin1String("cts"))
-        return Lang::Ts;
-    if (ext == QLatin1String("tsx"))
-        return Lang::Tsx;
-    if (ext == QLatin1String("py"))
-        return Lang::Py;
-    return Lang::None;
-}
-
+// Язык, расширения и грамматика — общие с обходом дерева в скелете
+// (см. TsLanguages): один список на два потребителя.
+using TsLanguages::Lang;
+using TsLanguages::langForExt;
 #if defined(CHUI_HAVE_TREE_SITTER)
-
-const TSLanguage *languageFor(Lang lang)
-{
-    switch (lang) {
-    case Lang::Cpp:
-        return tree_sitter_cpp();
-    case Lang::C:
-        return tree_sitter_c();
-    case Lang::Qml:
-        return tree_sitter_qmljs();
-    case Lang::Js:
-        return tree_sitter_javascript();
-    case Lang::Ts:
-        return tree_sitter_typescript();
-    case Lang::Tsx:
-        return tree_sitter_tsx();
-    case Lang::Py:
-        return tree_sitter_python();
-    case Lang::None:
-        break;
-    }
-    return nullptr;
-}
+using TsLanguages::languageFor;
 
 using SV = std::string_view;
 
@@ -164,17 +114,16 @@ bool wholeNodeKind(SV type, Kind *kind)
         *kind = Kind::Comment;
         return true;
     }
-    if (is(type, "string") || is(type, "string_literal") || is(type, "string_content")
-        || is(type, "string_start") || is(type, "string_end")
-        || is(type, "raw_string_literal") || is(type, "char_literal")
-        || is(type, "system_lib_string") || is(type, "template_string")
-        || is(type, "heredoc_body")) {
+    if (is(type, "string") || is(type, "string_literal") || is(type, "string_content") ||
+        is(type, "string_start") || is(type, "string_end") || is(type, "raw_string_literal") ||
+        is(type, "char_literal") || is(type, "system_lib_string") || is(type, "template_string") ||
+        is(type, "heredoc_body")) {
         *kind = Kind::String;
         return true;
     }
     // C/C++ зовут число number_literal, JS — number, Python — integer/float.
-    if (is(type, "number_literal") || is(type, "number") || is(type, "integer")
-        || is(type, "float")) {
+    if (is(type, "number_literal") || is(type, "number") || is(type, "integer") ||
+        is(type, "float")) {
         *kind = Kind::Number;
         return true;
     }
@@ -234,9 +183,9 @@ bool contextKind(TSNode node, SV parent, SV field, Kind *kind)
     }
     if (is(field, "name")) {
         // Языки без деклараторов (Python, JS) называют функцию полем name.
-        if (is(parent, "function_definition") || is(parent, "function_declaration")
-            || is(parent, "generator_function_declaration")
-            || is(parent, "method_definition") || is(parent, "function_item")) {
+        if (is(parent, "function_definition") || is(parent, "function_declaration") ||
+            is(parent, "generator_function_declaration") || is(parent, "method_definition") ||
+            is(parent, "function_item")) {
             *kind = Kind::Function;
             return true;
         }
@@ -268,8 +217,8 @@ bool contextKind(TSNode node, SV parent, SV field, Kind *kind)
 class Writer
 {
 public:
-    Writer(const QByteArray &bytes, const Locator &locator, uint32_t from, uint32_t to,
-           int lowLine, int highLine)
+    Writer(const QByteArray &bytes, const Locator &locator, uint32_t from, uint32_t to, int lowLine,
+           int highLine)
         : m_bytes(bytes), m_locator(locator), m_from(from), m_to(to), m_lowLine(lowLine),
           m_highLine(highLine)
     {
@@ -378,8 +327,8 @@ void visit(TSTreeCursor *cursor, SV parentType, Writer *out)
     // Ребёнок, накрывающий начало окна, ищется сразу: спуск от первого значил
     // бы перебрать всех соседей над окном — ту же цену, что и весь обход.
     const bool entered = ts_node_start_byte(node) < out->windowFrom()
-        ? ts_tree_cursor_goto_first_child_for_byte(cursor, out->windowFrom())
-        : ts_tree_cursor_goto_first_child(cursor);
+                             ? ts_tree_cursor_goto_first_child_for_byte(cursor, out->windowFrom())
+                             : ts_tree_cursor_goto_first_child(cursor);
     if (!entered)
         return;
     do {
@@ -404,16 +353,12 @@ void collect(TSNode root, Writer *out)
 
 bool supports(const QString &ext)
 {
-    return langForExt(ext) != Lang::None && compiledIn();
+    return TsLanguages::supports(ext);
 }
 
 bool compiledIn()
 {
-#if defined(CHUI_HAVE_TREE_SITTER)
-    return true;
-#else
-    return false;
-#endif
+    return TsLanguages::compiledIn();
 }
 
 QVector<Token> tokens(const QString &ext, const QString &text)

@@ -31,6 +31,13 @@ add_executable(chui_tests
     ${CMAKE_SOURCE_DIR}/src/app/PrivateFiles.cpp
     # Текст пути для копирования (путь / относительный / имя) — чистые строки.
     ${CMAKE_SOURCE_DIR}/src/app/PathText.cpp
+    # Командная строка процесса одной строкой: нужно раннерам python/node и
+    # настройкам LSP, которые тестовый бинарник тоже линкует.
+    ${CMAKE_SOURCE_DIR}/src/app/CommandText.cpp
+    # Файл настроек узла: путь с переопределением из окружения, каталог и
+    # проверенная запись ini. Нужен всем восьми настроечным файлам, которые
+    # тестовый бинарник линкует.
+    ${CMAKE_SOURCE_DIR}/src/app/SettingsFile.cpp
     # Ссылки «файл:строка» в выводе: разбор строк gcc/ruff/pytest/traceback,
     # MSVC и стека node — без окна и без терминала.
     ${CMAKE_SOURCE_DIR}/src/app/OutputLinks.cpp
@@ -138,6 +145,9 @@ add_executable(chui_tests
     # «Определение в просмотре» (Alt+F12): цели ответа definition, отрывок
     # текста и причины, по которым отрывка нет — без окна и без сервера.
     ${CMAKE_SOURCE_DIR}/src/lsp/DefinitionPeekModel.cpp
+    # Общий предок раннеров (процесс, вывод, «стоп»): без него ни Python, ни
+    # Node в тестовом бинарнике не собрать.
+    ${CMAKE_SOURCE_DIR}/src/app/ProcessRunner.cpp
     # Python: выбор интерпретатора (venv проекта, PATH) и разбор вывода pytest —
     # файлы и строки, без запуска процессов и окна.
     ${CMAKE_SOURCE_DIR}/src/python/PythonSettings.cpp
@@ -236,94 +246,95 @@ find_package(Qt6 6.5 REQUIRED COMPONENTS Quick QuickControls2)
 # Файлы берутся по абсолютному пути, поэтому каждому нужен alias: без него
 # ресурс получает абсолютный путь и URL компонента в тесте с ним не совпадёт.
 set(CHUI_TEST_QML_FILES
-    ${CMAKE_SOURCE_DIR}/qml/Theme.qml
-    ${CMAKE_SOURCE_DIR}/qml/AppButton.qml
-    ${CMAKE_SOURCE_DIR}/qml/PromptCard.qml
+    ${CMAKE_SOURCE_DIR}/qml/ui/Theme.qml
+    ${CMAKE_SOURCE_DIR}/qml/ui/AppButton.qml
+    ${CMAKE_SOURCE_DIR}/qml/ui/AppScrollBar.qml
+    ${CMAKE_SOURCE_DIR}/qml/chat/PromptCard.qml
     # Карточка вызова инструмента, строка вопроса и тело ответа блоками
     # markdown: части панели чата вынесены в свои файлы (TestToolCallCard,
     # TestQuestionActions, TestMessageBody) — без них ChatPanel в тестовом
     # модуле не соберётся.
-    ${CMAKE_SOURCE_DIR}/qml/ToolCallCard.qml
-    ${CMAKE_SOURCE_DIR}/qml/QuestionActions.qml
-    ${CMAKE_SOURCE_DIR}/qml/MessageBody.qml
+    ${CMAKE_SOURCE_DIR}/qml/chat/ToolCallCard.qml
+    ${CMAKE_SOURCE_DIR}/qml/chat/QuestionActions.qml
+    ${CMAKE_SOURCE_DIR}/qml/chat/MessageBody.qml
     # Поле ввода композера и список подсказок «/» и «@» (TestComposerInput,
     # TestComposerSuggest): тоже части панели чата.
-    ${CMAKE_SOURCE_DIR}/qml/ComposerInput.qml
-    ${CMAKE_SOURCE_DIR}/qml/ComposerSuggest.qml
-    ${CMAKE_SOURCE_DIR}/qml/Pill.qml
-    ${CMAKE_SOURCE_DIR}/qml/PillIcon.qml
-    ${CMAKE_SOURCE_DIR}/qml/ChatTable.qml
+    ${CMAKE_SOURCE_DIR}/qml/chat/ComposerInput.qml
+    ${CMAKE_SOURCE_DIR}/qml/chat/ComposerSuggest.qml
+    ${CMAKE_SOURCE_DIR}/qml/ui/Pill.qml
+    ${CMAKE_SOURCE_DIR}/qml/ui/PillIcon.qml
+    ${CMAKE_SOURCE_DIR}/qml/chat/ChatTable.qml
     # Контекстное меню поля ввода: карточка подключает его своему TextArea,
     # без файлов AppMenu* модуль в тесте не соберётся.
-    ${CMAKE_SOURCE_DIR}/qml/AppMenu.qml
-    ${CMAKE_SOURCE_DIR}/qml/AppMenuItem.qml
-    ${CMAKE_SOURCE_DIR}/qml/AppMenuSeparator.qml
-    ${CMAKE_SOURCE_DIR}/qml/AppTextContextMenu.qml
+    ${CMAKE_SOURCE_DIR}/qml/ui/AppMenu.qml
+    ${CMAKE_SOURCE_DIR}/qml/ui/AppMenuItem.qml
+    ${CMAKE_SOURCE_DIR}/qml/ui/AppMenuSeparator.qml
+    ${CMAKE_SOURCE_DIR}/qml/ui/AppTextContextMenu.qml
     # Окно настроек: разделы слева, страницы справа. Проверяется на тех же
     # файлах, что и в приложении (TestSettingsDialog): openSection, сброс на
     # первый раздел и листание стрелками/Tab — то, что иначе видно только
     # глазами по снимкам.
-    ${CMAKE_SOURCE_DIR}/qml/AppDialog.qml
-    ${CMAKE_SOURCE_DIR}/qml/AppTextField.qml
-    ${CMAKE_SOURCE_DIR}/qml/SettingsDialog.qml
-    ${CMAKE_SOURCE_DIR}/qml/SettingsLspPage.qml
-    ${CMAKE_SOURCE_DIR}/qml/SettingsPythonPage.qml
-    ${CMAKE_SOURCE_DIR}/qml/SettingsAiPage.qml
+    ${CMAKE_SOURCE_DIR}/qml/ui/AppDialog.qml
+    ${CMAKE_SOURCE_DIR}/qml/ui/AppTextField.qml
+    ${CMAKE_SOURCE_DIR}/qml/settings/SettingsDialog.qml
+    ${CMAKE_SOURCE_DIR}/qml/settings/SettingsLspPage.qml
+    ${CMAKE_SOURCE_DIR}/qml/settings/SettingsPythonPage.qml
+    ${CMAKE_SOURCE_DIR}/qml/settings/SettingsAiPage.qml
     # Раздел «Редактор»: шаг отступа, шрифт и перенос — четвёртый лист окна.
-    ${CMAKE_SOURCE_DIR}/qml/SettingsEditorPage.qml
+    ${CMAKE_SOURCE_DIR}/qml/settings/SettingsEditorPage.qml
     # Панель «Проблемы»: быстрые правки к строке (TestDiagnostics). Корень
     # панели — Island, без него модуль в тесте не соберётся.
-    ${CMAKE_SOURCE_DIR}/qml/Island.qml
-    ${CMAKE_SOURCE_DIR}/qml/DiagnosticsPanel.qml
+    ${CMAKE_SOURCE_DIR}/qml/ui/Island.qml
+    ${CMAKE_SOURCE_DIR}/qml/panels/DiagnosticsPanel.qml
     # Панель «Ссылки» (Shift+F12): строки той же формы, что у поиска по проекту.
-    ${CMAKE_SOURCE_DIR}/qml/ReferencesPanel.qml
+    ${CMAKE_SOURCE_DIR}/qml/panels/ReferencesPanel.qml
     # Иконка строки проводника: правила «расширение → значок» проверяются
     # экземпляром компонента (TestFileIcons), а не снимком дерева.
-    ${CMAKE_SOURCE_DIR}/qml/FileIcon.qml
+    ${CMAKE_SOURCE_DIR}/qml/ui/FileIcon.qml
     # Редактор кода: ширина таба и шаг отступа меряются у настоящего TextEdit
     # (TestCodeEditor) — ошибиться в них иначе видно только глазами. Панель
     # редактора нужна меню «Спросить об этом»: выделение и путь файла собирает она.
-    ${CMAKE_SOURCE_DIR}/qml/CodeEditorView.qml
-    ${CMAKE_SOURCE_DIR}/qml/EditorPane.qml
+    ${CMAKE_SOURCE_DIR}/qml/panels/CodeEditorView.qml
+    ${CMAKE_SOURCE_DIR}/qml/panels/EditorPane.qml
     # Панель чата: полоска поиска по переписке и чип выделения из меню
     # редактора (TestChatFind) — те же файлы, что в приложении.
-    ${CMAKE_SOURCE_DIR}/qml/ChatPanel.qml
+    ${CMAKE_SOURCE_DIR}/qml/panels/ChatPanel.qml
     # Выпадающее меню окна: строки рисует MenuList (TestMenuList) — он же
     # второй уровень, подменю раздела. Угол подменю — общий Chevron.
-    ${CMAKE_SOURCE_DIR}/qml/Chevron.qml
-    ${CMAKE_SOURCE_DIR}/qml/MenuList.qml
+    ${CMAKE_SOURCE_DIR}/qml/ui/Chevron.qml
+    ${CMAKE_SOURCE_DIR}/qml/ui/MenuList.qml
     # Палитра команд: строки берёт из реестра (свойство registry), поэтому
     # в тесте ей подсовывается настоящий CommandRegistry без всего окна.
-    ${CMAKE_SOURCE_DIR}/qml/CommandPalette.qml
+    ${CMAKE_SOURCE_DIR}/qml/panels/CommandPalette.qml
     # Палитра файлов: строки — из FilePaletteModel (свойство model), так что
     # выбор строки проверяется без контроллера приложения.
-    ${CMAKE_SOURCE_DIR}/qml/FilePalette.qml
+    ${CMAKE_SOURCE_DIR}/qml/panels/FilePalette.qml
     # Островок карты файла (Ctrl+Shift+O): строки — из FileSymbolsModel (свойство
     # model), как у палитры файлов.
-    ${CMAKE_SOURCE_DIR}/qml/OutlinePanel.qml
+    ${CMAKE_SOURCE_DIR}/qml/panels/OutlinePanel.qml
     # Островок просмотра определения (Alt+F12): строки, отрывок и выбор цели —
     # из DefinitionPeekModel (свойство model), как у списка символов.
-    ${CMAKE_SOURCE_DIR}/qml/PeekPanel.qml
+    ${CMAKE_SOURCE_DIR}/qml/panels/PeekPanel.qml
     # Окно «Вкладка и диск»: строки списка, подпись состояния и кнопка возврата —
     # проверяются с настоящей DiskDiffModel, как у палитры с её моделью.
-    ${CMAKE_SOURCE_DIR}/qml/DiskDiffSheet.qml
+    ${CMAKE_SOURCE_DIR}/qml/sheets/DiskDiffSheet.qml
     # Панель проекта: раскрытие файла в дереве (TestRevealInTree) меряется по
     # строкам настоящего TreeView и настоящей FileTreeModel — иначе видно
     # только глазами, раскрылись ли родители.
-    ${CMAKE_SOURCE_DIR}/qml/ProjectPanel.qml
+    ${CMAKE_SOURCE_DIR}/qml/panels/ProjectPanel.qml
     # Полоса вкладок: контекстное меню копирования пути (TestCopyPath) —
     # вкладка, по которой щёлкнули, а не активная.
-    ${CMAKE_SOURCE_DIR}/qml/TabStrip.qml
+    ${CMAKE_SOURCE_DIR}/qml/panels/TabStrip.qml
     # Статусбар: имя вкладки с пометкой изменения и вид записи (TestStatusBar).
     # Иконки стадии хода (PhaseIcon) — его второй ряд; без них модуль не соберётся.
-    ${CMAKE_SOURCE_DIR}/qml/StatusBar.qml
-    ${CMAKE_SOURCE_DIR}/qml/PhaseIcon.qml
+    ${CMAKE_SOURCE_DIR}/qml/panels/StatusBar.qml
+    ${CMAKE_SOURCE_DIR}/qml/ui/PhaseIcon.qml
 )
 foreach(_chui_qml IN LISTS CHUI_TEST_QML_FILES)
     get_filename_component(_chui_qml_name ${_chui_qml} NAME)
     set_source_files_properties(${_chui_qml} PROPERTIES QT_RESOURCE_ALIAS qml/${_chui_qml_name})
 endforeach()
-set_source_files_properties(${CMAKE_SOURCE_DIR}/qml/Theme.qml
+set_source_files_properties(${CMAKE_SOURCE_DIR}/qml/ui/Theme.qml
     PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
 qt_add_qml_module(chui_tests
     URI ChuiIde

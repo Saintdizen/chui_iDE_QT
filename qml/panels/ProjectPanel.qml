@@ -355,7 +355,7 @@ Rectangle {
                     treeView.selectionModel.setCurrentIndex(idx, ItemSelectionModel.ClearAndSelect)
             }
 
-            ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+            ScrollBar.vertical: AppScrollBar { }
 
             // Раскрытие и прокрутка — повод запомнить состояние: отдельных
             // сигналов expand/collapse у TreeView до 6.6 нет, а эти два

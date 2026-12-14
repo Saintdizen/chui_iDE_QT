@@ -746,6 +746,22 @@ void ChatController::dropPostEditCheck()
     m_editBaseline = -1;
 }
 
+void ChatController::resetPendingCalls()
+{
+    // Ответ старого запроса в чужой шаг не пишется: поколение сдвинуто, а
+    // сам вызов забыт. Таймеры гасим: сработав, они искали бы ответ на
+    // вызов, которого уже нет.
+    m_refCall = QJsonObject();
+    m_skelCall = QJsonObject();
+    m_skelTimer->stop();
+    m_callCall = QJsonObject();
+    m_renameCall = QJsonObject();
+    m_renamePrepared = false;
+    m_diagCall = QJsonObject();
+    m_diagPending.clear();
+    m_diagTimer->stop();
+}
+
 // rename_symbol — переименование символа по всему проекту средствами сервера.
 // Своими силами это была бы серия edit_file, и одноимённые чужие символы
 // переименовались бы заодно; сервер знает, где именно тот же символ.

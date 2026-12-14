@@ -309,7 +309,7 @@ Column {
                             clip: true
                             boundsBehavior: Flickable.StopAtBounds
 
-                            ScrollBar.horizontal: ScrollBar {
+                            ScrollBar.horizontal: AppScrollBar {
                                 policy: codeLabel.implicitWidth > parent.width
                                         ? ScrollBar.AlwaysOn
                                         : ScrollBar.AlwaysOff

@@ -43,6 +43,7 @@ Rectangle {
         model: popup.items
         currentIndex: popup.currentIndex
         boundsBehavior: Flickable.StopAtBounds
+        ScrollBar.vertical: AppScrollBar { }
         onCurrentIndexChanged: positionViewAtIndex(currentIndex, ListView.Contain)
 
         delegate: Rectangle {

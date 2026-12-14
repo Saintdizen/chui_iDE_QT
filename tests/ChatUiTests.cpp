@@ -10,7 +10,7 @@
 
 // ── ask_user: вёрстка карточки вопроса ───────────────────────────────────────
 // Пиксельных тестов в проекте нет, поэтому карточка проверяется живьём:
-// qml/PromptCard.qml собирается в модуль ChuiIde (см. tests/CMakeLists.txt),
+// qml/chat/PromptCard.qml собирается в модуль ChuiIde (см. tests/CMakeLists.txt),
 // поднимается QML-движком без окна — и тест смотрит то, что иначе видно только
 // на снимке CHUI_DEBUG_SHOT: шапку с остатком времени, нумерацию вариантов,
 // поле ответа, подпись после ответа и то, что клик уходит сигналом.
@@ -597,7 +597,7 @@ void TestChatTable::headerIsBoldAndRowsAreSeparated()
 }
 
 // Карточка вызова инструмента и строка вопроса — самостоятельные компоненты
-// (qml/ToolCallCard.qml, qml/QuestionActions.qml), как карточка вопроса и
+// (qml/chat/ToolCallCard.qml, qml/chat/QuestionActions.qml), как карточка вопроса и
 // таблица: берутся из модуля ChuiIde и поднимаются движком без сети и без
 // ChatController. Состояние приходит свойствами, решения уходят сигналами —
 // это и проверяется щелчками в настоящем (offscreen) окне.
@@ -619,7 +619,7 @@ private slots:
     void editsAndRetriesGoBySignals();
 };
 
-// Тело ответа блоками markdown — тоже свой файл (qml/MessageBody.qml).
+// Тело ответа блоками markdown — тоже свой файл (qml/chat/MessageBody.qml).
 // Блоки приходят готовыми от Markdown::blocks, поэтому проверяются начертания,
 // обрезка кода и сигнал копирования, а не разбор markdown.
 class TestMessageBody : public QObject
@@ -632,8 +632,8 @@ private slots:
     void rawTextIsTheFallbackWhileThereAreNoBlocks();
 };
 
-// Поле ввода композера (qml/ComposerInput.qml) и список подсказок «/» и «@»
-// (qml/ComposerSuggest.qml): клавиши разбирает поле, выбор несёт сигнал, поэтому
+// Поле ввода композера (qml/chat/ComposerInput.qml) и список подсказок «/» и «@»
+// (qml/chat/ComposerSuggest.qml): клавиши разбирает поле, выбор несёт сигнал, поэтому
 // проверяются настоящими нажатиями в offscreen-окне — без панели и без сети.
 class TestComposerInput : public QObject
 {

@@ -515,6 +515,7 @@ Island {
                 visible: tabs.history.length > 0
                 clip: true
                 model: tabs.history
+                ScrollBar.vertical: AppScrollBar { }
 
                 delegate: Item {
                     id: historyRow

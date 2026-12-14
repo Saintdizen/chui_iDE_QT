@@ -27,25 +27,16 @@ QVariant DiagnosticsModel::data(const QModelIndex &index, int role) const
     switch (role) {
     case FileRole:
         // От корня: в панели нужен короткий путь, а не абсолютный.
-        return m_root.isEmpty() ? entry.path : QDir(m_root).relativeFilePath(entry.path);
-    case PathRole:
-        return entry.path;
-    case LineRole:
-        return entry.line;
-    case ColumnRole:
-        return entry.column;
-    case EndLineRole:
-        return entry.endLine;
-    case EndCharacterRole:
-        return entry.endCharacter;
-    case SeverityRole:
-        return entry.severity;
-    case MessageRole:
-        return entry.message;
-    case SourceRole:
-        return entry.source;
-    default:
-        return {};
+        return ProjectPath::relative(m_root, entry.path);
+    case PathRole: return entry.path;
+    case LineRole: return entry.line;
+    case ColumnRole: return entry.column;
+    case EndLineRole: return entry.endLine;
+    case EndCharacterRole: return entry.endCharacter;
+    case SeverityRole: return entry.severity;
+    case MessageRole: return entry.message;
+    case SourceRole: return entry.source;
+    default: return {};
     }
 }
 
@@ -146,8 +137,7 @@ QVariantMap DiagnosticsModel::rowInfo(int row) const
         return {};
     const Entry &entry = m_entries.at(row);
     return {
-        {QStringLiteral("file"),
-         m_root.isEmpty() ? entry.path : QDir(m_root).relativeFilePath(entry.path)},
+        {QStringLiteral("file"), ProjectPath::relative(m_root, entry.path)},
         {QStringLiteral("path"), entry.path},
         {QStringLiteral("line"), entry.line},
         {QStringLiteral("column"), entry.column},

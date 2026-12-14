@@ -1344,8 +1344,8 @@ CodeEditorItem {
         }
         boundsBehavior: Flickable.StopAtBounds
         flickableDirection: Flickable.AutoFlickDirection
-        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
-        ScrollBar.horizontal: ScrollBar { policy: ScrollBar.AsNeeded }
+        ScrollBar.vertical: AppScrollBar { }
+        ScrollBar.horizontal: AppScrollBar { }
 
         // Направляющие отступов — слой под текстом, а не часть его отрисовки:
         // строки рисует Qt внутри TextEdit, своего холста у него нет. Холст живёт
@@ -2008,7 +2008,7 @@ CodeEditorItem {
         // Под кареткой, а если места нет — над ней.
         y: {
             const below = view.cursorRectangle.y + view.cursorRectangle.height
-                          - fl.contentY + 2
+                  - fl.contentY + 2
             if (below + height + 4 <= root.height)
                 return below
             return Math.max(4, view.cursorRectangle.y - fl.contentY - height - 2)
@@ -2029,7 +2029,7 @@ CodeEditorItem {
             currentIndex: root.completionIndex
             clip: true
             boundsBehavior: Flickable.StopAtBounds
-            ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+            ScrollBar.vertical: AppScrollBar { }
 
             delegate: Rectangle {
                 id: completionRow

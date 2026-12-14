@@ -1,10 +1,9 @@
 #include "editor/EditorSettings.h"
 
-#include <QDir>
+#include "app/SettingsFile.h"
+
 #include <QFile>
-#include <QFileInfo>
 #include <QSettings>
-#include <QStandardPaths>
 #include <QtGlobal>
 
 // Всё, что пришло из файла или из окна настроек, проходит через эти границы:
@@ -29,12 +28,7 @@ QString EditorSettings::filePath()
 {
     // CHUI_EDITOR_INI — отдельный файл: тесты и портативный запуск не должны
     // трогать настройки разработчика.
-    const QString override = qEnvironmentVariable("CHUI_EDITOR_INI");
-    if (!override.isEmpty())
-        return override;
-
-    const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
-    return dir + QStringLiteral("/editor.ini");
+    return SettingsFile::path("CHUI_EDITOR_INI", QStringLiteral("editor.ini"));
 }
 
 EditorSettings EditorSettings::load()
@@ -69,12 +63,8 @@ EditorSettings EditorSettings::load()
 bool EditorSettings::save(QString *error) const
 {
     const QString path = filePath();
-    if (!QDir().mkpath(QFileInfo(path).absolutePath())) {
-        if (error)
-            *error = QStringLiteral("Не удалось создать каталог настроек: %1")
-                         .arg(QFileInfo(path).absolutePath());
+    if (!SettingsFile::prepareDirectory(path, error))
         return false;
-    }
 
     QSettings ini(path, QSettings::IniFormat);
     ini.beginGroup(QStringLiteral("editor"));
@@ -87,11 +77,5 @@ bool EditorSettings::save(QString *error) const
     ini.setValue(QStringLiteral("formatOnSave"), formatOnSave);
     ini.setValue(QStringLiteral("autosaveSeconds"), boundedAutosave(autosaveSeconds));
     ini.endGroup();
-    ini.sync();
-    if (ini.status() != QSettings::NoError) {
-        if (error)
-            *error = QStringLiteral("Не удалось записать %1").arg(path);
-        return false;
-    }
-    return true;
+    return SettingsFile::commit(ini, path, error);
 }

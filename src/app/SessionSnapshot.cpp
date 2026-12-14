@@ -1,27 +1,21 @@
 #include "app/SessionSnapshot.h"
 
+#include "app/SettingsFile.h"
+
 #include <QByteArray>
-#include <QDir>
 #include <QFile>
-#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonParseError>
 #include <QSaveFile>
-#include <QStandardPaths>
 
 QString SessionSnapshot::filePath()
 {
     // CHUI_SESSION_JSON — отдельный файл: тесты и смоук не должны трогать
     // боевой снимок (и наоборот — снимок разработчика не должен подменять
     // проверку).
-    const QString override = qEnvironmentVariable("CHUI_SESSION_JSON");
-    if (!override.isEmpty())
-        return override;
-
-    const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
-    return dir + QStringLiteral("/session.json");
+    return SettingsFile::path("CHUI_SESSION_JSON", QStringLiteral("session.json"));
 }
 
 bool SessionSnapshot::needsText(const QString &path, bool modified)
@@ -57,9 +51,8 @@ QString SessionSnapshot::toJson(const Session &session, const SessionLimits &lim
         // а не превратиться в чтение с диска (читать нечего).
         const QByteArray utf8 = entry.hasText ? entry.text.toUtf8() : QByteArray();
         bool keepText = entry.hasText;
-        if (keepText &&
-            (utf8.size() > limits.maxTextBytes ||
-             total + qint64(utf8.size()) > limits.maxTotalBytes)) {
+        if (keepText && (utf8.size() > limits.maxTextBytes ||
+                         total + qint64(utf8.size()) > limits.maxTotalBytes)) {
             keepText = false;
         }
         if (keepText) {
@@ -125,9 +118,8 @@ bool SessionSnapshot::fromJson(const QString &json, Session *session, QString *e
     const int version = root.value(QStringLiteral("version")).toInt(0);
     if (version != kVersion) {
         if (error) {
-            *error = QStringLiteral("Снимок сессии версии %1 — ожидалась %2")
-                         .arg(version)
-                         .arg(kVersion);
+            *error =
+                QStringLiteral("Снимок сессии версии %1 — ожидалась %2").arg(version).arg(kVersion);
         }
         return false;
     }
@@ -172,12 +164,8 @@ bool SessionSnapshot::fromJson(const QString &json, Session *session, QString *e
 bool SessionSnapshot::write(const QString &json, QString *error)
 {
     const QString path = filePath();
-    const QString dir = QFileInfo(path).absolutePath();
-    if (!QDir().mkpath(dir)) {
-        if (error)
-            *error = QStringLiteral("Не удалось создать каталог снимка: %1").arg(dir);
+    if (!SettingsFile::prepareDirectory(path, error))
         return false;
-    }
 
     QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly)) {

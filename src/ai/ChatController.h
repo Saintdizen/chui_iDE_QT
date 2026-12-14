@@ -22,6 +22,7 @@
 // Общие помощники этих частей — ChatControllerPrivate.h, наружу он не выходит.
 #include "ai/AiBalance.h"
 #include "ai/AiSettings.h"
+#include "ai/ChatMessage.h"
 #include "ai/ChatUsage.h"
 
 #include <QAbstractListModel>
@@ -128,7 +129,7 @@ class ChatController : public QAbstractListModel
     Q_PROPERTY(bool reasoningAvailable READ reasoningAvailable NOTIFY availableModelsChanged)
     Q_PROPERTY(QString reasoningModel READ reasoningModel NOTIFY availableModelsChanged)
     Q_PROPERTY(QString statusText READ statusText NOTIFY statusTextChanged)
-    // Стадия агентского хода для статусбара (qml/StatusBar.qml): idle |
+    // Стадия агентского хода для статусбара (qml/panels/StatusBar.qml): idle |
     // thinking | tool | answer. statusText — свободный текст («edit_file ·
     // 1200 ток.») без номера шага: номер остался в ленте. Стадия нужна
     // структурой: по ней видно, чем ход занят сейчас, и не встал ли он на
@@ -229,28 +230,14 @@ public:
         AttachmentsRole,
     };
 
-    // Готовый к показу вывод инструмента. Собирается в потоке агента
-    // (prepareToolFeed: обрезка + разбор markdown + сводка), а в UI-поток
-    // приезжает уже готовым: главный поток только вставляет строку в модель.
-    struct ToolFeed
-    {
-        QString text; // markdown-текст карточки, обрезанный для ленты
-        QVariantList blocks; // разобранные блоки (Markdown::blocks)
-        QString summary;     // первая строка вывода для шапки
-    };
+    // Готовый вывод инструмента и снимок отката — отдельные типы
+    // (ai/ChatMessage.h): данные в них чистые, а заголовок контроллера держать
+    // их описания незачем. Имена внутри класса остались прежними.
+    using ToolFeed = ChatToolFeed;
+    using UndoInfo = ChatUndoInfo;
 
     // Чистая функция без состояния модели: вызывается и в потоке агента.
     static ToolFeed prepareToolFeed(const QString &output);
-
-    // Чем вызов может откатиться: снимок прежнего текста (FileHistory) и
-    // отпечаток того, что вызов записал. Отпечаток сверяется при откате:
-    // файл, изменённый после правки, не затирается.
-    struct UndoInfo
-    {
-        QString path; // путь относительно корня проекта (пусто — отката нет)
-        QString snapshot; // id снимка
-        QString stamp;    // sha1 записанного файла
-    };
 
     // «Вернуть как было» в карточке шага: файл возвращается к снимку, который
     // сделала эта правка. Снимки файла лежат стеком (ai/FileHistory), поэтому
@@ -543,75 +530,10 @@ signals:
     void threadsChanged();
 
 private:
-    struct Message
-    {
-        // Снимок прежнего текста для кнопки отката: путь, id и отпечаток того,
-        // что записала правка. У несохранивших файл вызовов пусто.
-        QString toolUndo;
-        QString toolUndoSnapshot;
-        QString toolUndoStamp;
-        // Дифф «на диске сейчас» против снимка — текст открытого блока ленты
-        // (см. toggleToolDiff). В файл разговора не пишется: это вид, а не
-        // состояние правки; открытая заново карточка считает его снова.
-        QString toolDiff;
-        QString kind;
-        QString text;
-        QString thinking;
-        bool pending = false;
-        // Разобранный markdown. Считаем один раз — по концу ответа: делегат
-        // запрашивает роль на каждом пересчёте вёрстки, а в стриме текст растёт
-        // по дельтам и разбирать его на каждой — дороже самого ответа. Пока
-        // blocks пуст, делегат показывает сырой text (см. flushStreamText).
-        // Длинный текст разбирается в пуле агента (updateBlocks/applyAnswer).
-        QVariantList blocks;
-        QString toolName;
-        // Сводка для шапки: первая строка вывода, обрезанная по длине.
-        // Считается один раз при записи — делегат не должен резать строки сам.
-        QString toolSummary;
-        int toolMs = 0;
-        bool toolOk = true;
-        bool toolExpanded = false;
-        // Куда ведёт вывод: разобранные «путь:строка» (путь абсолютный,
-        // строка с 1). Пусто — переходить некуда, кнопки в карточке нет.
-        QVariantList toolTargets;
-        bool thinkingExpanded = false;
-        // Карточка вопроса ask_user: варианты — кнопками, ответ — текстом.
-        QStringList promptOptions;
-        bool promptAnswered = false;
-        QString promptAnswer;
-        // Та же карточка в роли подтверждения вызова (доступ «у каждого
-        // вызова»): шапка другая, смысл ответа — разрешено/отклонено.
-        bool promptApproval = false;
-        // Текст, который модель написала в шаге с tool_calls. В ленте он нужен,
-        // а в историю запроса не идёт: те же слова уже едут в m_stepMessages
-        // вместе с вызовами, дублировать их модели незачем.
-        bool preamble = false;
-        // Длительность размышлений: reasoning_content приходит вместе с ответом
-        // (в стриме — теми же дельтами), поэтому мерим по часам запроса — это
-        // честное «сколько модель думала перед тем, как ответить».
-        int thinkingMs = 0;
-        // Ответ пришёл с finish_reason=length: текст оборван, и человеку
-        // предлагается «продолжить» (см. continueAnswer). Это состояние
-        // строки, а не разговора: в файл треда не пишется — досылать после
-        // перезапуска нечего, ответ уже закрыт.
-        bool truncated = false;
-
-        // Контекст хода (активный файл, вложения, упоминания) и команда
-        // композера — как они ушли модели. По ним «ещё раз» и правка вопроса
-        // собирают тот же запрос, даже если композер уже показывает другое.
-        QString contextBlock;
-        QString command;
-        // Вложения вопроса так, как их прислал композер: путь, имя, тип,
-        // размеры и оценка токенов — без байтов и превью. Картинка читается с
-        // диска заново, поэтому «ещё раз» и правка вопроса уходят с теми же
-        // файлами и после перезапуска (TASKS.md, P2.6).
-        QVariantList attachments;
-        // Токены этого вопроса (usage хода). Пишутся по ходу ответа, поэтому
-        // итог по разговору — простая сумма по строкам, и она переживает
-        // перезапуск вместе с файлом треда.
-        int turnTokens = 0;
-    };
-
+    // Строка ленты — тот же ChatMessage (ai/ChatMessage.h). Псевдоним внутри
+    // класса: части контроллера зовут её просто Message, как и раньше.
+    using Message = ChatMessage;
+    using BatchCall = ChatBatchCall;
     // Вложения строки в виде чипов ленты: имя, путь, тип и ссылка на превью у
     // картинки. Файлов не читает — миниатюру грузит Image по sourceSize.
     QVariantList attachmentChips(const Message &message) const;
@@ -876,6 +798,12 @@ private:
     void completePostEditCheck();
     // Ход отменён или начат новый: ждать ответ сервера больше не для кого.
     void dropPostEditCheck();
+    // Забыть висящие вызовы сервера (ссылки, скелет, карта файла, переименование,
+    // диагностика) и погасить их таймеры. Одно место на два повода — новый
+    // вопрос и «стоп»: поколение вызова (m_toolSeq) сдвигает вызывающий, а
+    // список забываемых полей обязан быть один, иначе один из поводов
+    // оставит чужой ответ в шаге.
+    void resetPendingCalls();
     // Вывод инструмента — отдельной записью в ленте (kind "tool"), чтобы шаг
     // агента было видно, а не только в подсказке статуса. Вставка идёт только
     // из готового ToolFeed: разбор markdown живёт в потоке агента.
@@ -902,18 +830,6 @@ private:
     // карточки и ответы инструментов пишутся в порядке вызовов.
     void runNextCall();
 
-    // Один вызов пачки: что запущено, что вернулось и сколько это заняло.
-    // Вывод готовится в потоке агента (ToolFeed), поэтому UI-поток только вставляет
-    // строку — так же, как у одиночного вызова.
-    struct BatchCall
-    {
-        QJsonObject call;
-        ToolFeed feed;
-        QString output; // дословный ответ инструмента для m_stepMessages
-        bool ok = true;
-        bool done = false;
-        int elapsedMs = 0;
-    };
     // Можно ли звать инструмент одновременно с соседями: только чтение, ничего
     // не пишется и не ждёт одного на всех ресурса (процесса, сети, сервера).
     static bool parallelSafe(const QString &name);

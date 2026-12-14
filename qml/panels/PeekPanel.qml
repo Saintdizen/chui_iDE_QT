@@ -200,7 +200,7 @@ Rectangle {
             boundsBehavior: Flickable.StopAtBounds
             model: peek.model ? peek.model.targets : []
             currentIndex: peek.model ? peek.model.current : -1
-            ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+            ScrollBar.vertical: AppScrollBar { }
 
             delegate: Item {
                 id: targetRow
@@ -275,7 +275,7 @@ Rectangle {
             clip: true
             boundsBehavior: Flickable.StopAtBounds
             model: peek.model ? peek.model.preview : []
-            ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+            ScrollBar.vertical: AppScrollBar { }
 
             delegate: Rectangle {
                 id: previewRow
