@@ -69,6 +69,9 @@ private slots:
     // Каретка в спрятанном разворачивает область: править невидимый текст
     // нельзя. Плюс «свернуть всё» / «развернуть всё».
     void foldingUnfoldsAtCaret();
+    // Ghost-text: ответ модели показывается у каретки, Tab вставляет его одной
+    // правкой, Esc и уход каретки снимают; ответ на прежнее место не виден.
+    void ghostTextAcceptAndCancel();
 };
 
 // Выделение → диапазон для форматирования: чистая арифметика по документу.
@@ -131,6 +134,8 @@ void TestEditorSettings::defaultsWithoutFile()
     QCOMPARE(settings.autosaveSeconds, 0);
     // Автозакрытие пар включено по умолчанию — как в VS Code.
     QCOMPARE(settings.autoClosingBrackets, true);
+    // Ghost-text выключен: текст файла уходит провайдеру, включают осознанно.
+    QCOMPARE(settings.ghostText, false);
     qputenv("CHUI_EDITOR_INI", savedIni);
 }
 
@@ -150,6 +155,7 @@ void TestEditorSettings::roundTripAndBounds()
     settings.formatOnSave = true;
     settings.autosaveSeconds = 30;
     settings.autoClosingBrackets = false;
+    settings.ghostText = true;
     QString error;
     QVERIFY2(settings.save(&error), qPrintable(error));
     const EditorSettings loaded = EditorSettings::load();
@@ -161,6 +167,7 @@ void TestEditorSettings::roundTripAndBounds()
     QCOMPARE(loaded.formatOnSave, true);
     QCOMPARE(loaded.autosaveSeconds, 30);
     QCOMPARE(loaded.autoClosingBrackets, false);
+    QCOMPARE(loaded.ghostText, true);
 
     // Из файла может прийти что угодно (правили руками) — значения зажимаются:
     // иначе шрифт в 1 px или шаг в 40 развалили бы раскладку редактора.
@@ -1474,6 +1481,130 @@ void TestCodeEditor::foldingUnfoldsAtCaret()
     QCOMPARE(editor.foldedLineCount(), 0);
     QCOMPARE(editor.contentHeight(), fullHeight);
     QVERIFY(!editor.isFoldedAt(inside));
+}
+
+// Ghost-text: серая подсказка у каретки. Проверяется проводка QML: запрос
+// уходит контроллеру на движении каретки, ответ клиента (сигнал changed)
+// показывается только для текущего места, Tab вставляет его в документ, Esc
+// и уход каретки снимают.
+void TestCodeEditor::ghostTextAcceptAndCancel()
+{
+    CodeDocument document;
+    const QString text = QStringLiteral("int x = \n");
+    document.setFileContent(QStringLiteral("/tmp/chui-ghost.cpp"), text);
+
+    QQmlEngine engine;
+    QQmlComponent component(&engine);
+    component.setData(
+        QByteArrayLiteral("import QtQuick\n"
+                          "import ChuiIde\n"
+                          "CodeEditorView {\n"
+                          "    width: 400; height: 200\n"
+                          "    ghostEnabled: true\n"
+                          "    controller: QtObject {\n"
+                          "        property int askedPosition: -1\n"
+                          "        property int cancelCount: 0\n"
+                          "        property var ghostText: QtObject {\n"
+                          "            property string suggestion: \"\"\n"
+                          "            property int anchor: -1\n"
+                          "            signal changed()\n"
+                          "            function publish(text, at) {\n"
+                          "                suggestion = text\n"
+                          "                anchor = at\n"
+                          "                changed()\n"
+                          "            }\n"
+                          "        }\n"
+                          "        function requestGhostText(pos) { askedPosition = pos }\n"
+                          "        function cancelGhostText() { cancelCount += 1 }\n"
+                          "    }\n"
+                          "    function putCaret(pos) { view.cursorPosition = pos }\n"
+                          "    function focusMe() { view.forceActiveFocus() }\n"
+                          "    function caret() { return view.cursorPosition }\n"
+                          "    function suggestion() { return ghostSuggestion }\n"
+                          "}\n"),
+        QUrl());
+    QScopedPointer<QObject> editor(component.create());
+    QVERIFY2(editor, qPrintable(component.errorString()));
+    editor->setProperty("document", QVariant::fromValue(static_cast<QObject *>(&document)));
+
+    QQuickWindow window;
+    window.resize(500, 300);
+    auto *item = qobject_cast<QQuickItem *>(editor.data());
+    QVERIFY(item);
+    item->setParentItem(window.contentItem());
+    window.show();
+    QVERIFY(QMetaObject::invokeMethod(editor.data(), "focusMe"));
+
+    QObject *controller = editor->property("controller").value<QObject *>();
+    QVERIFY(controller);
+    QObject *ghost = controller->property("ghostText").value<QObject *>();
+    QVERIFY(ghost);
+
+    const auto caretOf = [&editor]() {
+        QVariant caret;
+        QMetaObject::invokeMethod(editor.data(), "caret", Q_RETURN_ARG(QVariant, caret));
+        return caret.toInt();
+    };
+    const auto suggestionOf = [&editor]() {
+        QVariant value;
+        QMetaObject::invokeMethod(editor.data(), "suggestion", Q_RETURN_ARG(QVariant, value));
+        return value.toString();
+    };
+    const auto publish = [ghost](const QString &value, int at) {
+        return QMetaObject::invokeMethod(ghost, "publish", Q_ARG(QVariant, QVariant(value)),
+                                         Q_ARG(QVariant, QVariant(at)));
+    };
+
+    // Каретка встала — редактор просит подсказку именно для этого места.
+    const int caret = text.indexOf(QLatin1Char('\n'));
+    QVERIFY(QMetaObject::invokeMethod(editor.data(), "putCaret", Q_ARG(QVariant, QVariant(caret))));
+    QTRY_COMPARE(controller->property("askedPosition").toInt(), caret);
+
+    // Ответ на текущее место — подсказка видна серым текстом у каретки.
+    QVERIFY(publish(QStringLiteral("42;"), caret));
+    QCOMPARE(suggestionOf(), QStringLiteral("42;"));
+    auto *label = editor->findChild<QObject *>(QStringLiteral("editorGhostText"));
+    QVERIFY2(label, "в редакторе нет ghost-text подсказки");
+    QCOMPARE(label->property("visible").toBool(), true);
+
+    // Ответ на прежнее место (каретка уже не там) не показывается.
+    QVERIFY(publish(QStringLiteral("старое"), caret + 2));
+    QCOMPARE(suggestionOf(), QString());
+    QCOMPARE(label->property("visible").toBool(), false);
+
+    // Tab принимает подсказку: текст лёг в документ, каретка за ним.
+    QVERIFY(publish(QStringLiteral("42;"), caret));
+    QCOMPARE(suggestionOf(), QStringLiteral("42;"));
+    QTest::keyClick(&window, Qt::Key_Tab);
+    QTRY_COMPARE(document.contents(), QStringLiteral("int x = 42;\n"));
+    QTRY_COMPARE(caretOf(), caret + 3);
+    QCOMPARE(suggestionOf(), QString());
+
+    // Esc снимает подсказку, текст не меняет, а запрос обрывается.
+    const int nextCaret = caretOf();
+    QVERIFY(publish(QStringLiteral("return 0;"), nextCaret));
+    QCOMPARE(suggestionOf(), QStringLiteral("return 0;"));
+    const int cancelledBefore = controller->property("cancelCount").toInt();
+    QTest::keyClick(&window, Qt::Key_Escape);
+    QTRY_COMPARE(suggestionOf(), QString());
+    QCOMPARE(document.contents(), QStringLiteral("int x = 42;\n"));
+    QVERIFY(controller->property("cancelCount").toInt() > cancelledBefore);
+
+    // Уход каретки тоже снимает подсказку: она про прежнее место.
+    QVERIFY(publish(QStringLiteral("return 0;"), nextCaret));
+    QCOMPARE(suggestionOf(), QStringLiteral("return 0;"));
+    QVERIFY(QMetaObject::invokeMethod(editor.data(), "putCaret",
+                                      Q_ARG(QVariant, QVariant(nextCaret - 1))));
+    QTRY_COMPARE(suggestionOf(), QString());
+
+    // Настройка выключена — новая подсказка не показывается и не просится.
+    editor->setProperty("ghostEnabled", false);
+    QVERIFY(QMetaObject::invokeMethod(editor.data(), "putCaret", Q_ARG(QVariant, QVariant(0))));
+    QTRY_COMPARE(caretOf(), 0);
+    QVERIFY(publish(QStringLiteral("42;"), 0));
+    QTest::qWait(50);
+    QCOMPARE(suggestionOf(), QString());
+    QVERIFY(controller->property("askedPosition").toInt() != 0);
 }
 
 // Выделение с середины строки до середины строки — это целые строки: сервер

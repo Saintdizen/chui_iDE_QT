@@ -42,6 +42,9 @@ Island {
     // «Спросить об этом»: путь, строка и готовая подпись диагностики едут
     // в чат (TASKS.md, «Чат»). Связывает их Main — панель с чатом не знакома.
     signal askRequested(string path, int line, string diagnostic)
+    // «Править в буфере»: проблемы одним правимым буфером (MultiBuffer).
+    // Собирает его контроллер — панель про него не знает.
+    signal multiBufferRequested()
 
     backgroundColor: Theme.islandBg
     headerVisible: true
@@ -276,6 +279,12 @@ Island {
                     if (panel.filterFieldRef === filterField)
                         panel.filterFieldRef = null
                 }
+            }
+
+            HeaderButton {
+                glyph: "✎"
+                tip: qsTr("Править в буфере (Ctrl+S запишет в файлы)")
+                onClicked: panel.multiBufferRequested()
             }
 
             HeaderButton {

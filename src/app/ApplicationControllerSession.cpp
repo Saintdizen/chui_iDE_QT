@@ -46,8 +46,12 @@ SessionSnapshot::Session ApplicationController::currentSession() const
         CodeDocument *doc = m_documents->documentAt(i);
         if (!doc)
             continue;
+        // Буфер правок — взгляд на результаты поиска, а не файл: после
+        // перезапуска он собирается заново, а снимок его текста восстановил бы
+        // вкладку «Без имени» без связи с поиском и файлами.
+        if (m_multiBuffer && doc == m_multiBuffer->document())
+            continue;
         SessionSnapshot::Entry entry;
-        entry.path = doc->filePath();
         // Имя есть только у вкладки без файла: у остальных оно берётся из пути.
         if (entry.path.isEmpty())
             entry.displayName = doc->fileName();

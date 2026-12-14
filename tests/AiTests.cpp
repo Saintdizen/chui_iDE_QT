@@ -1267,6 +1267,635 @@ void TestUsage::stepFormat()
     QCOMPARE(ChatUsage::formatStep(7, step), QStringLiteral("шаг 7 · 876 ток. (812 → 64)"));
 }
 
+// Ghost-text: подсказка продолжения строки моделью. Проверяется без сети и без
+// редактора: чистая чистка ответа, тело запроса, пауза набора, отмена по
+// вводу и поток SSE — на подменённом транспорте (как у ChatController).
+class TestGhostText : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void cleanStripsFencesAndDuplicates();
+    void cleanLimitsAndTrims();
+    void buildBodyCarriesCursorMark();
+    void debounceAndPlainReply();
+    void requestSendsWindowAroundCaret();
+    void streamingGrowsAndNewRequestReplaces();
+    void cancelClearsSuggestion();
+    void errorKeepsQuiet();
+};
+
+void TestGhostText::cleanStripsFencesAndDuplicates()
+{
+    // Заборы markdown — не код файла: снимаем верхний с языком и закрывающий.
+    QCOMPARE(
+        GhostTextClient::cleanContinuation(QStringLiteral("```cpp\nint x = 1;\n```"), QString()),
+        QStringLiteral("int x = 1;"));
+    QCOMPARE(GhostTextClient::cleanContinuation(QStringLiteral("```\nreturn 0;\n```\n"), QString()),
+             QStringLiteral("return 0;"));
+    // Модель повторяет то, что уже стоит справа от каретки: хвост уходит
+    // целиком, иначе Tab вставил бы «return 0;return 0;».
+    QCOMPARE(GhostTextClient::cleanContinuation(QStringLiteral("return 0;"),
+                                                QStringLiteral("return 0;\n}")),
+             QString());
+    QCOMPARE(GhostTextClient::cleanContinuation(QStringLiteral(");"), QStringLiteral(");\n}")),
+             QString());
+    // А частичное совпадение режется ровно по нему.
+    QCOMPARE(GhostTextClient::cleanContinuation(QStringLiteral("urn 0;"),
+                                                QStringLiteral("return 0;\n}")),
+             QStringLiteral("urn 0;"));
+    // Хвост « + 1» уже стоит справа — в подсказке остаётся только «x».
+    QCOMPARE(GhostTextClient::cleanContinuation(QStringLiteral("x + 1"), QStringLiteral(" + 1;")),
+             QStringLiteral("x"));
+    // Закрывающая скобка уже есть в файле — в подсказке она лишняя.
+    QCOMPARE(GhostTextClient::cleanContinuation(QStringLiteral("foo(x);"), QStringLiteral(");")),
+             QStringLiteral("foo(x"));
+}
+
+void TestGhostText::cleanLimitsAndTrims()
+{
+    // Хвостовые пробелы и пустые строки — не подсказка.
+    QCOMPARE(GhostTextClient::cleanContinuation(QStringLiteral("x = 1;   \n\n"), QString()),
+             QStringLiteral("x = 1;"));
+    // Потолок в три строки: четвёртая отрезается.
+    QCOMPARE(GhostTextClient::cleanContinuation(QStringLiteral("a\nb\nc\nd"), QString()),
+             QStringLiteral("a\nb\nc"));
+    // Потолок длины.
+    const QString longLine(GhostTextClient::kMaxChars + 100, QLatin1Char('x'));
+    QCOMPARE(GhostTextClient::cleanContinuation(longLine, QString()).size(),
+             GhostTextClient::kMaxChars);
+    // Недописанный забор (ответ ещё идёт кусками) — подсказки нет, а не «``».
+    QCOMPARE(GhostTextClient::cleanContinuation(QStringLiteral("``"), QString()), QString());
+}
+
+void TestGhostText::buildBodyCarriesCursorMark()
+{
+    const QJsonObject body =
+        GhostTextClient::buildBody(QStringLiteral("m1"), QStringLiteral("cpp"),
+                                   QStringLiteral("int a"), QStringLiteral(";\n"));
+    QCOMPARE(body.value(QStringLiteral("model")).toString(), QStringLiteral("m1"));
+    QCOMPARE(body.value(QStringLiteral("stream")).toBool(), true);
+    QCOMPARE(body.value(QStringLiteral("max_tokens")).toInt(), GhostTextClient::kMaxTokens);
+    // Temperature не шлём: размышляющие модели её не принимают.
+    QVERIFY(!body.contains(QStringLiteral("temperature")));
+    const QJsonArray messages = body.value(QStringLiteral("messages")).toArray();
+    QCOMPARE(messages.size(), 2);
+    QVERIFY(messages.first()
+                .toObject()
+                .value(QStringLiteral("content"))
+                .toString()
+                .contains(QStringLiteral("cpp")));
+    // Место каретки — меткой между префиксом и суффиксом.
+    QCOMPARE(messages.last().toObject().value(QStringLiteral("content")).toString(),
+             QStringLiteral("int a<CURSOR>;\n"));
+}
+
+void TestGhostText::debounceAndPlainReply()
+{
+    FakeNetwork network;
+    // Ответ целым телом (прокси мог проигнорировать stream).
+    network.replies.append(
+        FakeReplySpec(QStringLiteral(R"({"choices":[{"message":{"content":"return 0;"}}]})")));
+    GhostTextClient client;
+    client.setTransport(&network);
+    client.setProvider(QStringLiteral("https://api.example.com"), QStringLiteral("key"),
+                       QStringLiteral("model-1"));
+
+    const QString text = QStringLiteral("int main() {\n    \n}\n");
+    const int at = text.indexOf(QLatin1Char('\n')) + 5; // после отступа второй строки
+    QVERIFY(text.mid(at, 2) == QStringLiteral("\n}"));
+    // Три просьбы подряд (набор буквы): запрос уходит один — по паузе.
+    client.request(QStringLiteral("/tmp/a.cpp"), QStringLiteral("cpp"), text, at - 1);
+    client.request(QStringLiteral("/tmp/a.cpp"), QStringLiteral("cpp"), text, at);
+    client.request(QStringLiteral("/tmp/a.cpp"), QStringLiteral("cpp"), text, at);
+    QTRY_COMPARE_WITH_TIMEOUT(network.requests.size(), 1, 2000);
+    QTRY_COMPARE_WITH_TIMEOUT(client.suggestion(), QStringLiteral("return 0;"), 2000);
+    QCOMPARE(client.anchor(), at);
+    // Тело — тот же провайдер и та же модель, что у чата.
+    const QJsonObject body = QJsonDocument::fromJson(network.requests.first()).object();
+    QCOMPARE(body.value(QStringLiteral("model")).toString(), QStringLiteral("model-1"));
+    QVERIFY(body.value(QStringLiteral("messages"))
+                .toArray()
+                .last()
+                .toObject()
+                .value(QStringLiteral("content"))
+                .toString()
+                .contains(GhostTextClient::kCursorMark));
+}
+
+void TestGhostText::requestSendsWindowAroundCaret()
+{
+    FakeNetwork network;
+    network.replies.append(
+        FakeReplySpec(QStringLiteral(R"({"choices":[{"message":{"content":"y"}}]})")));
+    GhostTextClient client;
+    client.setTransport(&network);
+    client.setProvider(QStringLiteral("http://127.0.0.1:11434"), QString(), QStringLiteral("m"));
+
+    // Большой файл: модели уходит окно вокруг каретки, а не текст целиком.
+    const QString filler(GhostTextClient::kPrefixChars + 2000, QLatin1Char('a'));
+    const QString text = filler + QStringLiteral("\nint x = ") + QStringLiteral(";\n") +
+                         QString(GhostTextClient::kSuffixChars + 2000, QLatin1Char('b'));
+    const int at = filler.size() + 1 + 8; // после «int x = »
+    client.request(QStringLiteral("/tmp/big.cpp"), QStringLiteral("cpp"), text, at);
+    QTRY_COMPARE_WITH_TIMEOUT(network.requests.size(), 1, 2000);
+    const QJsonObject body = QJsonDocument::fromJson(network.requests.first()).object();
+    const QString user = body.value(QStringLiteral("messages"))
+                             .toArray()
+                             .last()
+                             .toObject()
+                             .value(QStringLiteral("content"))
+                             .toString();
+    QVERIFY2(user.size() < GhostTextClient::kPrefixChars + GhostTextClient::kSuffixChars + 64,
+             qPrintable(QStringLiteral("в запрос ушёл весь файл: %1 символов").arg(user.size())));
+    // Каретка на месте: префикс кончается «int x = », суффикс начинается с «;\n».
+    QVERIFY(user.contains(QStringLiteral("int x = ") + QStringLiteral("<CURSOR>;\n")));
+}
+
+void TestGhostText::streamingGrowsAndNewRequestReplaces()
+{
+    FakeNetwork network;
+    // Первый ответ приходит кусками и висит: подсказка растёт, а отмена по
+    // новой просьбе обрывает именно его, а не ждёт конца.
+    FakeReplySpec first;
+    first.hang = true;
+    first.chunks = {QStringLiteral("data: {\"choices\":[{\"delta\":{\"content\":\"ret\"}}]}\n\n")};
+    network.replies.append(first);
+    network.replies.append(
+        FakeReplySpec(QStringLiteral(R"({"choices":[{"message":{"content":"value = 42;"}}]})")));
+
+    GhostTextClient client;
+    client.setTransport(&network);
+    client.setProvider(QStringLiteral("https://api.example.com"), QString(), QStringLiteral("m"));
+
+    const QString text = QStringLiteral("int x = \n");
+    const int firstAt = text.indexOf(QLatin1Char('\n'));
+    client.request(QStringLiteral("/tmp/a.cpp"), QStringLiteral("cpp"), text, firstAt);
+    QTRY_COMPARE_WITH_TIMEOUT(client.suggestion(), QStringLiteral("ret"), 2000);
+    QCOMPARE(client.anchor(), firstAt);
+
+    // Набор продолжается: каретка уже в другом месте, прежний ответ не в счёт.
+    const QString typed = QStringLiteral("int x = va\n");
+    const int secondAt = typed.indexOf(QStringLiteral("va")) + 2;
+    client.request(QStringLiteral("/tmp/a.cpp"), QStringLiteral("cpp"), typed, secondAt);
+    QTRY_COMPARE_WITH_TIMEOUT(network.requests.size(), 2, 2000);
+    QTRY_COMPARE_WITH_TIMEOUT(client.suggestion(), QStringLiteral("value = 42;"), 2000);
+    QCOMPARE(client.anchor(), secondAt);
+}
+
+void TestGhostText::cancelClearsSuggestion()
+{
+    FakeNetwork network;
+    FakeReplySpec spec;
+    spec.hang = true;
+    network.replies.append(spec);
+    GhostTextClient client;
+    client.setTransport(&network);
+    client.setProvider(QStringLiteral("https://api.example.com"), QString(), QStringLiteral("m"));
+
+    const QString text = QStringLiteral("int x = 1;");
+    client.request(QStringLiteral("/tmp/a.cpp"), QStringLiteral("cpp"), text, text.size());
+    // Отмена до паузы: запрос вообще не уходит.
+    client.cancel();
+    QTest::qWait(GhostTextClient::kIdleMs + 100);
+    QCOMPARE(network.requests.size(), 0);
+    QCOMPARE(client.suggestion(), QString());
+    QCOMPARE(client.anchor(), -1);
+
+    // Отмена посреди ответа: подсказка снята, хвост не приходит.
+    network.replies.append(
+        FakeReplySpec(QStringLiteral(R"({"choices":[{"message":{"content":"x"}}]})")));
+    client.request(QStringLiteral("/tmp/a.cpp"), QStringLiteral("cpp"), text, text.size());
+    QTRY_COMPARE_WITH_TIMEOUT(network.requests.size(), 1, 2000);
+    client.cancel();
+    QCOMPARE(client.suggestion(), QString());
+    QCOMPARE(client.anchor(), -1);
+    QVERIFY(!client.busy());
+}
+
+void TestGhostText::errorKeepsQuiet()
+{
+    FakeNetwork network;
+    FakeReplySpec denied{QStringLiteral(R"({"error":{"message":"нет ключа"}})")};
+    denied.status = 401;
+    network.replies.append(denied);
+    GhostTextClient client;
+    client.setTransport(&network);
+    client.setProvider(QStringLiteral("https://api.example.com"), QStringLiteral("bad"),
+                       QStringLiteral("m"));
+    const QString text = QStringLiteral("int x = 1;");
+    client.request(QStringLiteral("/tmp/a.cpp"), QStringLiteral("cpp"), text, text.size());
+    QTRY_COMPARE_WITH_TIMEOUT(network.requests.size(), 1, 2000);
+    QTest::qWait(100);
+    // Ошибка провайдера — тишина: подсказку спрашивают сами, без действия
+    // человека, и строка в статусбаре тут была бы шумом.
+    QCOMPARE(client.suggestion(), QString());
+    QCOMPARE(client.anchor(), -1);
+}
+
+// Заглушка контроллера чата для окна «Правила подтверждений»: свойства и
+// методы те же, что у ChatController, а списки — простые поля теста.
+class FakeApprovals : public QObject
+{
+    Q_OBJECT
+    Q_PROPERTY(QVariantList approvalRules READ approvalRules NOTIFY approvalsChanged)
+    Q_PROPERTY(QStringList approvalToolNames READ approvalToolNames CONSTANT)
+    Q_PROPERTY(QVariantList approvalKinds READ approvalKinds CONSTANT)
+public:
+    explicit FakeApprovals(QObject *parent = nullptr) : QObject(parent) {}
+
+    QVariantList rows;
+    QStringList removed;
+
+    QVariantList approvalRules() const { return rows; }
+    QStringList approvalToolNames() const { return ToolSchema::approvalTools(); }
+    QVariantList approvalKinds() const
+    {
+        QVariantList list;
+        for (const QString &kind : ApprovalRules::kinds())
+            list.append(QVariantMap{{QStringLiteral("key"), kind},
+                                    {QStringLiteral("title"), ApprovalRules::kindTitle(kind)}});
+        return list;
+    }
+    Q_INVOKABLE QString addApprovalRule(const QString &scope, const QString &tool,
+                                        const QString &kind, const QString &value)
+    {
+        if (kind != QLatin1String("tool") && value.trimmed().isEmpty())
+            return QStringLiteral("значение не может быть пустым");
+        rows.append(QVariantMap{{QStringLiteral("scope"), scope},
+                                {QStringLiteral("scopeTitle"), scope == QLatin1String("always")
+                                                                   ? QStringLiteral("всегда")
+                                                                   : QStringLiteral("сессия")},
+                                {QStringLiteral("tool"), tool},
+                                {QStringLiteral("kind"), kind},
+                                {QStringLiteral("value"), value},
+                                {QStringLiteral("label"),
+                                 tool + QStringLiteral(" · ") + ApprovalRules::kindTitle(kind) +
+                                     QStringLiteral(" «") + value + QStringLiteral("»")}});
+        emit approvalsChanged();
+        return QString();
+    }
+    Q_INVOKABLE bool removeApprovalRule(const QString &scope, const QString &tool,
+                                        const QString &kind, const QString &value)
+    {
+        removed.append(scope + QLatin1Char('|') + tool + QLatin1Char('|') + kind +
+                       QLatin1Char('|') + value);
+        return true;
+    }
+
+signals:
+    void approvalsChanged();
+};
+
+namespace {
+// Поиск по имени в дереве QObject и элементов вёрстки: делегаты ListView
+// с Bound-контекстом живут отдельно от QObject-детей корня.
+QObject *findNamed(QObject *root, const QString &name)
+{
+    if (!root)
+        return nullptr;
+    if (root->objectName() == name)
+        return root;
+    for (QObject *child : root->children()) {
+        if (QObject *found = findNamed(child, name))
+            return found;
+    }
+    if (auto *item = qobject_cast<QQuickItem *>(root)) {
+        for (QQuickItem *child : item->childItems()) {
+            if (QObject *found = findNamed(child, name))
+                return found;
+        }
+    }
+    return nullptr;
+}
+} // namespace
+
+// Правила подтверждений (TASKS.md, P6): виды совпадения, разбор ответа
+// карточки по вызову и хранение «всегда» в ai.ini — без окна и без сети.
+class TestApprovalRules : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void matchKinds();
+    void validateExplainsRefusals();
+    void fromCallBuildsRule();
+    void saveLoadRoundTrip();
+    void sheetShowsRulesAndAddsThem();
+};
+
+void TestApprovalRules::matchKinds()
+{
+    using ApprovalRules::Rule;
+    const auto args = [](const QString &key, const QString &value) {
+        return QJsonObject{{key, value}};
+    };
+
+    // Точная команда — только вся строка целиком.
+    const Rule exact{QStringLiteral("run_command"), QStringLiteral("exact"),
+                     QStringLiteral("ctest -R test")};
+    QVERIFY(
+        ApprovalRules::matches(exact, QStringLiteral("run_command"),
+                               args(QStringLiteral("command"), QStringLiteral("ctest -R test"))));
+    QVERIFY(!ApprovalRules::matches(
+        exact, QStringLiteral("run_command"),
+        args(QStringLiteral("command"), QStringLiteral("ctest -R test -V"))));
+    // Правило другого инструмента — не про этот вызов.
+    QVERIFY(!ApprovalRules::matches(exact, QStringLiteral("write_file"),
+                                    args(QStringLiteral("path"), QStringLiteral("ctest -R test"))));
+
+    // Префикс: «ctest» покрывает «ctest -R test», но не «ctest2» и не чужую команду.
+    const Rule prefix{QStringLiteral("run_command"), QStringLiteral("prefix"),
+                      QStringLiteral("ctest")};
+    QVERIFY(ApprovalRules::matches(prefix, QStringLiteral("run_command"),
+                                   args(QStringLiteral("command"), QStringLiteral("ctest"))));
+    QVERIFY(
+        ApprovalRules::matches(prefix, QStringLiteral("run_command"),
+                               args(QStringLiteral("command"), QStringLiteral("ctest -R test"))));
+    QVERIFY(!ApprovalRules::matches(prefix, QStringLiteral("run_command"),
+                                    args(QStringLiteral("command"), QStringLiteral("ctest2 -R"))));
+    QVERIFY(!ApprovalRules::matches(
+        prefix, QStringLiteral("run_command"),
+        args(QStringLiteral("command"), QStringLiteral("cmake --build build"))));
+
+    // Регулярка — по всей строке: «^ctest$» — только без аргументов.
+    const Rule anchored{QStringLiteral("run_command"), QStringLiteral("regex"),
+                        QStringLiteral("^ctest$")};
+    QVERIFY(ApprovalRules::matches(anchored, QStringLiteral("run_command"),
+                                   args(QStringLiteral("command"), QStringLiteral("ctest"))));
+    QVERIFY(!ApprovalRules::matches(anchored, QStringLiteral("run_command"),
+                                    args(QStringLiteral("command"), QStringLiteral("ctest -R"))));
+    // Без якорей всё равно вся строка: «git status --short» не проходит.
+    const Rule regex{QStringLiteral("run_command"), QStringLiteral("regex"),
+                     QStringLiteral("git (status|diff)")};
+    QVERIFY(ApprovalRules::matches(regex, QStringLiteral("run_command"),
+                                   args(QStringLiteral("command"), QStringLiteral("git status"))));
+    QVERIFY(!ApprovalRules::matches(
+        regex, QStringLiteral("run_command"),
+        args(QStringLiteral("command"), QStringLiteral("git status --short"))));
+    // Кривая регулярка не разрешает ничего — спрашивает, как раньше.
+    QVERIFY(!ApprovalRules::matches(
+        {QStringLiteral("run_command"), QStringLiteral("regex"), QStringLiteral("[")},
+        QStringLiteral("run_command"), args(QStringLiteral("command"), QStringLiteral("ctest"))));
+
+    // Хост — без схемы, пути и поддоменного чуда.
+    const Rule host{QStringLiteral("web_fetch"), QStringLiteral("host"),
+                    QStringLiteral("example.com")};
+    QVERIFY(ApprovalRules::matches(
+        host, QStringLiteral("web_fetch"),
+        args(QStringLiteral("url"), QStringLiteral("https://example.com/a?b=1"))));
+    QVERIFY(!ApprovalRules::matches(
+        host, QStringLiteral("web_fetch"),
+        args(QStringLiteral("url"), QStringLiteral("https://example.org/a"))));
+    QVERIFY(!ApprovalRules::matches(
+        host, QStringLiteral("web_fetch"),
+        args(QStringLiteral("url"), QStringLiteral("https://sub.example.com/a"))));
+
+    // Файл или папка: папка покрывает всё внутри и не цепляет соседнюю с тем же началом.
+    const Rule folder{QStringLiteral("write_file"), QStringLiteral("path"), QStringLiteral("src")};
+    QVERIFY(ApprovalRules::matches(folder, QStringLiteral("write_file"),
+                                   args(QStringLiteral("path"), QStringLiteral("src/a.cpp"))));
+    QVERIFY(ApprovalRules::matches(folder, QStringLiteral("write_file"),
+                                   args(QStringLiteral("path"), QStringLiteral("./src/a.cpp"))));
+    QVERIFY(!ApprovalRules::matches(folder, QStringLiteral("write_file"),
+                                    args(QStringLiteral("path"), QStringLiteral("src2/a.cpp"))));
+    const Rule file{QStringLiteral("edit_file"), QStringLiteral("path"),
+                    QStringLiteral("src/a.cpp")};
+    QVERIFY(ApprovalRules::matches(file, QStringLiteral("edit_file"),
+                                   args(QStringLiteral("path"), QStringLiteral("src/a.cpp"))));
+    QVERIFY(!ApprovalRules::matches(file, QStringLiteral("edit_file"),
+                                    args(QStringLiteral("path"), QStringLiteral("src/a.cpp2"))));
+
+    // Любой вызов инструмента — без цели.
+    const Rule any{QStringLiteral("browser"), QStringLiteral("tool"), QString()};
+    QVERIFY(ApprovalRules::matches(any, QStringLiteral("browser"),
+                                   args(QStringLiteral("action"), QStringLiteral("click"))));
+
+    // Список: достаточно одного подходящего.
+    QVERIFY(ApprovalRules::allows({exact, folder}, QStringLiteral("write_file"),
+                                  args(QStringLiteral("path"), QStringLiteral("src/b.cpp"))));
+    QVERIFY(!ApprovalRules::allows({exact, folder}, QStringLiteral("write_file"),
+                                   args(QStringLiteral("path"), QStringLiteral("docs/b.md"))));
+}
+
+void TestApprovalRules::validateExplainsRefusals()
+{
+    using ApprovalRules::Rule;
+    // Инструмент без подтверждения правилу не с чем сверять.
+    QVERIFY(!ApprovalRules::validate(
+                 {QStringLiteral("read_file"), QStringLiteral("exact"), QStringLiteral("x")})
+                 .isEmpty());
+    QVERIFY(!ApprovalRules::validate(
+                 {QStringLiteral("run_command"), QStringLiteral("glob"), QStringLiteral("x")})
+                 .isEmpty());
+    QVERIFY(!ApprovalRules::validate(
+                 {QStringLiteral("run_command"), QStringLiteral("prefix"), QString()})
+                 .isEmpty());
+    // Кривая регулярка — своя причина, а не общая «негодное правило».
+    QVERIFY(ApprovalRules::validate(
+                {QStringLiteral("run_command"), QStringLiteral("regex"), QStringLiteral("[")})
+                .contains(QStringLiteral("регулярка")));
+    // В хост адрес не пишут — для адреса есть exact и prefix.
+    QVERIFY(!ApprovalRules::validate({QStringLiteral("web_fetch"), QStringLiteral("host"),
+                                      QStringLiteral("https://example.com")})
+                 .isEmpty());
+    QVERIFY(!ApprovalRules::validate(
+                 {QStringLiteral("write_file"), QStringLiteral("path"), QStringLiteral(".")})
+                 .isEmpty());
+
+    QVERIFY(ApprovalRules::validate({QStringLiteral("browser"), QStringLiteral("tool"), QString()})
+                .isEmpty());
+    QVERIFY(ApprovalRules::validate(
+                {QStringLiteral("run_command"), QStringLiteral("prefix"), QStringLiteral("ctest")})
+                .isEmpty());
+
+    // Вид приводится к одному: хост в нижнем регистре, путь без «./» и хвостовой «/».
+    QCOMPARE(ApprovalRules::canonical({QStringLiteral("web_fetch"), QStringLiteral("host"),
+                                       QStringLiteral(" Example.COM ")})
+                 .value,
+             QStringLiteral("example.com"));
+    QCOMPARE(ApprovalRules::canonical({QStringLiteral("write_file"), QStringLiteral("path"),
+                                       QStringLiteral("./src/..//a.cpp/")})
+                 .value,
+             QStringLiteral("src/../a.cpp"));
+    // У «любого вызова» значения нет, даже если его вписали.
+    QVERIFY(ApprovalRules::canonical(
+                {QStringLiteral("browser"), QStringLiteral("tool"), QStringLiteral("мусор")})
+                .value.isEmpty());
+}
+
+void TestApprovalRules::fromCallBuildsRule()
+{
+    const QJsonObject command{{QStringLiteral("command"), QStringLiteral(" ctest -R test ")}};
+    const ApprovalRules::Rule exact =
+        ApprovalRules::fromCall(QStringLiteral("run_command"), command);
+    QCOMPARE(exact.kind, QStringLiteral("exact"));
+    QCOMPARE(exact.value, QStringLiteral("ctest -R test"));
+
+    const ApprovalRules::Rule fetch = ApprovalRules::fromCall(
+        QStringLiteral("web_fetch"),
+        QJsonObject{{QStringLiteral("url"), QStringLiteral("https://Docs.Example.com/a")}});
+    QCOMPARE(fetch.kind, QStringLiteral("host"));
+    QCOMPARE(fetch.value, QStringLiteral("docs.example.com"));
+
+    const ApprovalRules::Rule write = ApprovalRules::fromCall(
+        QStringLiteral("write_file"),
+        QJsonObject{{QStringLiteral("path"), QStringLiteral("./src//a.cpp")}});
+    QCOMPARE(write.kind, QStringLiteral("path"));
+    QCOMPARE(write.value, QStringLiteral("src/a.cpp"));
+
+    // У браузера и web_answer цель меняется от шага к шагу — правило на
+    // инструмент, а не на одну страницу.
+    const ApprovalRules::Rule browser = ApprovalRules::fromCall(
+        QStringLiteral("browser"), QJsonObject{{QStringLiteral("action"), QStringLiteral("open")}});
+    QCOMPARE(browser.kind, QStringLiteral("tool"));
+    QVERIFY(browser.value.isEmpty());
+    QCOMPARE(ApprovalRules::fromCall(QStringLiteral("web_answer"),
+                                     QJsonObject{{QStringLiteral("query"), QStringLiteral("что")}})
+                 .kind,
+             QStringLiteral("tool"));
+
+    // Вызов без цели правила не даёт — карточка на другой раз честнее пустого «всегда».
+    QVERIFY(!ApprovalRules::validate(
+                 ApprovalRules::fromCall(QStringLiteral("run_command"), QJsonObject()))
+                 .isEmpty());
+    // А описание правила говорит, что оно значит.
+    QCOMPARE(
+        ApprovalRules::describe(ApprovalRules::fromCall(QStringLiteral("run_command"), command)),
+        QStringLiteral("run_command · точно «ctest -R test»"));
+}
+
+void TestApprovalRules::saveLoadRoundTrip()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QByteArray saved = qgetenv("CHUI_AI_INI");
+    qputenv("CHUI_AI_INI", QFile::encodeName(dir.filePath(QStringLiteral("ai.ini"))));
+
+    QVector<ApprovalRules::Rule> rules;
+    rules.append(
+        {QStringLiteral("run_command"), QStringLiteral("prefix"), QStringLiteral("ctest")});
+    rules.append(
+        {QStringLiteral("web_fetch"), QStringLiteral("host"), QStringLiteral("example.com")});
+    QString error;
+    QVERIFY2(ApprovalRules::saveAlways(rules, &error), qPrintable(error));
+    const QVector<ApprovalRules::Rule> loaded = ApprovalRules::loadAlways();
+    QCOMPARE(loaded.size(), 2);
+    QCOMPARE(loaded.at(0).tool, QStringLiteral("run_command"));
+    QCOMPARE(loaded.at(0).kind, QStringLiteral("prefix"));
+    QCOMPARE(loaded.at(0).value, QStringLiteral("ctest"));
+    QCOMPARE(loaded.at(1).tool, QStringLiteral("web_fetch"));
+    QCOMPARE(loaded.at(1).value, QStringLiteral("example.com"));
+
+    // Ключ и прочие настройки AI в том же файле — и правило не мешает им,
+    // а они правилу: одна группа не переписывает другую.
+    AiSettings settings = AiSettings::fromEnvironment();
+    settings.apiKey = QStringLiteral("test-key");
+    settings.save();
+    QCOMPARE(ApprovalRules::loadAlways().size(), 2);
+    QCOMPARE(AiSettings::load().apiKey, QStringLiteral("test-key"));
+
+    // Снятое правило уходит и с диска.
+    rules.removeLast();
+    QVERIFY(ApprovalRules::saveAlways(rules, &error));
+    QCOMPARE(ApprovalRules::loadAlways().size(), 1);
+
+    // Испорченную руками строку пропускаем, а не ломаем остальные.
+    {
+        QSettings ini(ApprovalRules::filePath(), QSettings::IniFormat);
+        ini.beginGroup(QStringLiteral("approvals"));
+        ini.remove(QStringLiteral("rules"));
+        ini.beginWriteArray(QStringLiteral("rules"), 2);
+        ini.setArrayIndex(0);
+        ini.setValue(QStringLiteral("tool"), QStringLiteral("run_command"));
+        ini.setValue(QStringLiteral("kind"), QStringLiteral("exact"));
+        ini.setValue(QStringLiteral("value"), QStringLiteral("ctest"));
+        ini.setArrayIndex(1);
+        ini.setValue(QStringLiteral("tool"), QStringLiteral("run_command"));
+        ini.setValue(QStringLiteral("kind"), QStringLiteral("regex"));
+        ini.setValue(QStringLiteral("value"), QStringLiteral("["));
+        ini.endArray();
+        ini.endGroup();
+    }
+    const QVector<ApprovalRules::Rule> filtered = ApprovalRules::loadAlways();
+    QCOMPARE(filtered.size(), 1);
+    QCOMPARE(filtered.at(0).value, QStringLiteral("ctest"));
+
+    if (saved.isEmpty())
+        qunsetenv("CHUI_AI_INI");
+    else
+        qputenv("CHUI_AI_INI", saved);
+}
+
+// Окно «Правила подтверждений»: список из модели, «снять» отдаёт правило,
+// форма показывает ошибку. Своей логики сверки в окне нет — она в
+// ApprovalRules и в контроллере, здесь только показ и вызов.
+void TestApprovalRules::sheetShowsRulesAndAddsThem()
+{
+    FakeApprovals chat;
+    QQmlEngine engine;
+    QQmlComponent component(&engine);
+    component.setData(QByteArrayLiteral("import QtQuick\n"
+                                        "import ChuiIde\n"
+                                        "Window {\n"
+                                        "    width: 900; height: 600\n"
+                                        "    visible: true\n"
+                                        "    ApprovalsSheet { id: sheet }\n"
+                                        "    property alias sheetAlias: sheet\n"
+                                        "}\n"),
+                      QUrl());
+    std::unique_ptr<QObject> window(component.create());
+    QVERIFY2(window, qUtf8Printable(component.errorString()));
+    QObject *sheet = window->property("sheetAlias").value<QObject *>();
+    QVERIFY(sheet);
+    sheet->setProperty("chat", QVariant::fromValue(static_cast<QObject *>(&chat)));
+    // Окно открыто: у закрытого попапа visible вложенных строк всегда false.
+    QVERIFY(QMetaObject::invokeMethod(sheet, "open"));
+    QTest::qWait(50);
+
+    // Список пуст — окно говорит это словами, а не пустым полем.
+    QCOMPARE(sheet->property("rules").toList().size(), 0);
+    auto *empty = sheet->findChild<QObject *>(QStringLiteral("approvalRulesEmpty"));
+    QVERIFY2(empty, "в окне нет подписи пустого списка");
+    QCOMPARE(empty->property("visible").toBool(), true);
+
+    // Правило из контроллера пришло в список: строка — из модели.
+    QCOMPARE(chat.addApprovalRule(QStringLiteral("session"), QStringLiteral("run_command"),
+                                  QStringLiteral("prefix"), QStringLiteral("ctest")),
+             QString());
+    QTRY_COMPARE(sheet->property("rules").toList().size(), 1);
+    QCOMPARE(empty->property("visible").toBool(), false);
+    auto *list = sheet->findChild<QObject *>(QStringLiteral("approvalRuleList"));
+    QVERIFY2(list, "в окне нет списка правил");
+    QTRY_COMPARE(list->property("count").toInt(), 1);
+
+    // Кнопка «снять» в строке отдаёт правило контроллеру целиком: область,
+    // инструмент, вид и значение.
+    QObject *remove = nullptr;
+    QTRY_VERIFY((remove = findNamed(sheet, QStringLiteral("approvalRuleRemove"))) != nullptr);
+    QVERIFY(QMetaObject::invokeMethod(remove, "clicked"));
+    QCOMPARE(chat.removed, QStringList{QStringLiteral("session|run_command|prefix|ctest")});
+
+    // Форма: без значения «Добавить» не отправляет, а с ошибкой контроллера
+    // окно её показывает.
+    sheet->setProperty("kindKey", QStringLiteral("prefix"));
+    sheet->setProperty("newValue", QString());
+    QVERIFY(QMetaObject::invokeMethod(sheet, "submitRule"));
+    QCOMPARE(sheet->property("errorText").toString(),
+             QStringLiteral("значение не может быть пустым"));
+    auto *error = sheet->findChild<QObject *>(QStringLiteral("approvalError"));
+    QVERIFY2(error, "в окне нет строки ошибки");
+    QCOMPARE(error->property("visible").toBool(), true);
+
+    sheet->setProperty("newValue", QStringLiteral("ctest"));
+    QVERIFY(QMetaObject::invokeMethod(sheet, "submitRule"));
+    QCOMPARE(sheet->property("errorText").toString(), QString());
+    QCOMPARE(chat.rows.size(), 2);
+    QCOMPARE(error->property("visible").toBool(), false);
+    // После удачного добавления поле очищается — следующее правило пишется с нуля.
+    QCOMPARE(sheet->property("newValue").toString(), QString());
+}
+
 // Запуск проверок этого файла: по функции на класс, чтобы порядок
 // прогонов в main остался прежним. Класс объявлен в этом файле, поэтому moc
 // видит его целиком, а имя функции видно main через TestRegistry.h.
@@ -1306,6 +1935,18 @@ int runTestContextBudget(int argc, char **argv)
 int runTestWebTools(int argc, char **argv)
 {
     TestWebTools test;
+    return QTest::qExec(&test, argc, argv);
+}
+
+int runTestGhostText(int argc, char **argv)
+{
+    TestGhostText test;
+    return QTest::qExec(&test, argc, argv);
+}
+
+int runTestApprovalRules(int argc, char **argv)
+{
+    TestApprovalRules test;
     return QTest::qExec(&test, argc, argv);
 }
 

@@ -327,17 +327,173 @@ bool ChatController::approvalRequired(const QString &tool)
     return gated.contains(tool);
 }
 
-// Ответ человека = разрешение? Кнопка «Разрешить», «разрешаю»/«да»/«ок» своим
-// ответом — да. Пустое, «Отклонить» и любое пояснение — нет: пояснение уйдёт
-// модели причиной отказа.
-bool ChatController::approvalAllowed(const QString &answer)
+// Ответ человека — какое из трёх разрешений? Кнопка «Разрешить» и своё
+// «разрешаю»/«да»/«ок» — только этот вызов; «В этой сессии» — правило в
+// памяти; «Всегда» — оно же в ai.ini. Пустое, «Отклонить» и любое пояснение —
+// отказ: пояснение уйдёт модели причиной отказа.
+ChatController::ApprovalScope ChatController::approvalDecision(const QString &answer)
 {
     const QString value = answer.trimmed().toLower();
     if (value.isEmpty())
+        return ApprovalScope::Deny;
+    // Длинные ответы раньше коротких: «в этой сессии» содержит «сессии», а
+    // «всегда» с «разреш...» не спутать — но порядок всё равно важен.
+    if (value == kApprovalAlways.toLower() || value == QStringLiteral("всегда") ||
+        value == QStringLiteral("always"))
+        return ApprovalScope::Always;
+    if (value == kApprovalSession.toLower() || value.startsWith(QStringLiteral("в этой сессии")) ||
+        value.startsWith(QStringLiteral("в сессии")))
+        return ApprovalScope::Session;
+    if (value == kApprovalAllow.toLower() || value.startsWith(QStringLiteral("разреш")) ||
+        value == QStringLiteral("да") || value == QStringLiteral("ok") ||
+        value == QStringLiteral("ок"))
+        return ApprovalScope::Once;
+    return ApprovalScope::Deny;
+}
+
+// Проходит ли вызов без вопроса: подходит под правило сессии или «всегда».
+// Правила — не только память, но и ai.ini, поэтому новое правило переживает
+// перезапуск окна, а сессионное — нет.
+bool ChatController::approvalGranted(const QString &name, const QJsonObject &arguments) const
+{
+    return ApprovalRules::allows(m_sessionApprovals, name, arguments) ||
+           ApprovalRules::allows(m_alwaysApprovals, name, arguments);
+}
+
+// Запомнить одобрение вызова правилом. «В этой сессии» — в память, «всегда» —
+// ещё и в ai.ini. Возвращает причину, если запись на диск не удалась: правило
+// при этом остаётся в памяти (вызов уже разрешён, терять одобрение шага
+// незачем), но человек видит, что оно не сохранилось.
+QString ChatController::rememberApproval(const QString &scope, const QString &name,
+                                         const QJsonObject &arguments)
+{
+    const ApprovalRules::Rule rule = ApprovalRules::fromCall(name, arguments);
+    // У вызова нет цели (пустая команда, пустой путь) — правило запоминать
+    // нечем: карточка на другой раз честнее пустого «всегда».
+    const QString bad = ApprovalRules::validate(rule);
+    if (!bad.isEmpty())
+        return bad;
+    QVector<ApprovalRules::Rule> &list =
+        scope == QLatin1String("always") ? m_alwaysApprovals : m_sessionApprovals;
+    for (const ApprovalRules::Rule &existing : std::as_const(list)) {
+        if (ApprovalRules::same(existing, rule))
+            return QString();
+    }
+    list.append(rule);
+    QString error;
+    if (scope == QLatin1String("always"))
+        ApprovalRules::saveAlways(m_alwaysApprovals, &error);
+    emit approvalsChanged();
+    return error;
+}
+
+// Список правил для окна «Правила подтверждений»: сначала сессия, потом
+// «всегда» — то, что исчезнет вместе с окном, выше того, что останется.
+QVariantList ChatController::approvalRules() const
+{
+    QVariantList rows;
+    const auto append = [&rows](const QString &scope, const QString &scopeTitle,
+                                const QVector<ApprovalRules::Rule> &list) {
+        for (const ApprovalRules::Rule &rule : list) {
+            rows.append(QVariantMap{
+                {QStringLiteral("scope"), scope},
+                {QStringLiteral("scopeTitle"), scopeTitle},
+                {QStringLiteral("tool"), rule.tool},
+                {QStringLiteral("kind"), rule.kind},
+                {QStringLiteral("value"), rule.value},
+                {QStringLiteral("label"), ApprovalRules::describe(rule)},
+            });
+        }
+    };
+    append(QStringLiteral("session"), QStringLiteral("сессия"), m_sessionApprovals);
+    append(QStringLiteral("always"), QStringLiteral("всегда"), m_alwaysApprovals);
+    return rows;
+}
+
+QStringList ChatController::approvalToolNames() const
+{
+    return ToolSchema::approvalTools();
+}
+
+QVariantList ChatController::approvalKinds() const
+{
+    QVariantList list;
+    for (const QString &kind : ApprovalRules::kinds()) {
+        list.append(QVariantMap{{QStringLiteral("key"), kind},
+                                {QStringLiteral("title"), ApprovalRules::kindTitle(kind)}});
+    }
+    return list;
+}
+
+namespace {
+QVector<ApprovalRules::Rule> *approvalList(QVector<ApprovalRules::Rule> &session,
+                                           QVector<ApprovalRules::Rule> &always,
+                                           const QString &scope)
+{
+    if (scope == QLatin1String("session"))
+        return &session;
+    if (scope == QLatin1String("always"))
+        return &always;
+    return nullptr;
+}
+} // namespace
+
+QString ChatController::addApprovalRule(const QString &scope, const QString &tool,
+                                        const QString &kind, const QString &value)
+{
+    const QString where = scope.trimmed();
+    QVector<ApprovalRules::Rule> *list = approvalList(m_sessionApprovals, m_alwaysApprovals, where);
+    if (!list)
+        return QStringLiteral("неизвестная область правила: %1").arg(scope);
+    const ApprovalRules::Rule rule = ApprovalRules::canonical({tool, kind, value});
+    const QString bad = ApprovalRules::validate(rule);
+    if (!bad.isEmpty())
+        return bad;
+    for (const ApprovalRules::Rule &existing : std::as_const(*list)) {
+        if (ApprovalRules::same(existing, rule))
+            return QString(); // такое правило уже есть
+    }
+    list->append(rule);
+    if (where == QLatin1String("always")) {
+        QString error;
+        if (!ApprovalRules::saveAlways(*list, &error)) {
+            list->removeLast();
+            return error;
+        }
+    }
+    emit approvalsChanged();
+    return QString();
+}
+
+bool ChatController::removeApprovalRule(const QString &scope, const QString &tool,
+                                        const QString &kind, const QString &value)
+{
+    const QString where = scope.trimmed();
+    QVector<ApprovalRules::Rule> *list = approvalList(m_sessionApprovals, m_alwaysApprovals, where);
+    if (!list)
         return false;
-    return value == kApprovalAllow.toLower() || value.startsWith(QStringLiteral("разреш")) ||
-           value == QStringLiteral("да") || value == QStringLiteral("ok") ||
-           value == QStringLiteral("ок");
+    const ApprovalRules::Rule rule = ApprovalRules::canonical({tool, kind, value});
+    for (int i = 0; i < list->size(); ++i) {
+        if (!ApprovalRules::same(list->at(i), rule))
+            continue;
+        list->removeAt(i);
+        if (where == QLatin1String("always")) {
+            QString error;
+            if (!ApprovalRules::saveAlways(*list, &error))
+                qWarning("[WARN] approvals save failed: %s", qUtf8Printable(error));
+        }
+        emit approvalsChanged();
+        return true;
+    }
+    return false;
+}
+
+void ChatController::clearSessionApprovals()
+{
+    if (m_sessionApprovals.isEmpty())
+        return;
+    m_sessionApprovals.clear();
+    emit approvalsChanged();
 }
 
 // Что именно разрешают, одной строкой. Без цели карточка «Разрешить вызов?»
@@ -388,7 +544,7 @@ void ChatController::startApproval(const QJsonObject &call, const QString &name,
     removeEmptyAnswerRow();
     m_promptRow =
         appendPrompt(QStringLiteral("Разрешить вызов? %1").arg(approvalText(name, arguments)),
-                     {kApprovalAllow, kApprovalDeny});
+                     {kApprovalAllow, kApprovalSession, kApprovalAlways, kApprovalDeny});
     m_messages[m_promptRow].promptApproval = true;
     m_approvalCall = call;
     m_approvalName = name;
@@ -427,7 +583,20 @@ void ChatController::finishApproval(const QString &answer, const QString &cardAn
 
     // Шаг был на паузе: и разрешение, и отказ возвращают его в работу.
     setBusy(true);
-    if (approvalAllowed(answer)) {
+    const ApprovalScope decision = approvalDecision(answer);
+    if (decision != ApprovalScope::Deny) {
+        // «В этой сессии» и «Всегда» — правило, по которому тот же вызов в
+        // следующих шагах пройдёт без карточки. Ошибку записи не прячем, но
+        // разрешённый вызов всё равно идёт: человек его разрешил.
+        if (decision == ApprovalScope::Session || decision == ApprovalScope::Always) {
+            const QString scope = decision == ApprovalScope::Always ? QStringLiteral("always")
+                                                                    : QStringLiteral("session");
+            const QString note = rememberApproval(scope, name, arguments);
+            qInfo("[INFO] TOOL approval rule %s %s %s", qUtf8Printable(scope), qUtf8Printable(name),
+                  qUtf8Printable(note.isEmpty() ? "saved" : "failed"));
+            if (!note.isEmpty())
+                setStatus(QStringLiteral("правило не записалось: %1").arg(note));
+        }
         qInfo("[INFO] TOOL approval allowed %s", qUtf8Printable(name));
         dispatchCall(call, name, arguments);
         return;

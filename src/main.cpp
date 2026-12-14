@@ -212,6 +212,12 @@ int main(int argc, char *argv[])
         // Что сервер говорит о модели сам (глубина, окно, модальности) — до
         // первого вопроса, а не после похода в настройки: тихий /models.
         chat->refreshModelCaps();
+        // Правка агента в самом редакторе: тот же снимок, что у карточки
+        // ленты, — редактор показывает участки прямо в файле (EditReviewModel).
+        QObject::connect(chat, &ChatController::fileEdited, &controller,
+                         [&controller](const QString &path, const QString &snapshot) {
+                             controller.openAgentReview(path, snapshot);
+                         });
     }
 
     if (auto *root = engine.rootObjects().constFirst()) {
@@ -660,11 +666,13 @@ int main(int argc, char *argv[])
         });
     }
 
-    // CHUI_DEBUG_AI_THREADS=1 / CHUI_DEBUG_AI_WRITES=1 — окна «Разговоры» и
-    // «Правки хода» перед снимком: в offscreen пункт гамбургер-меню не нажать,
-    // а вёрстку списков надо видеть глазами. Хуки — в Main.qml.
+    // CHUI_DEBUG_AI_THREADS=1 / CHUI_DEBUG_AI_WRITES=1 / CHUI_DEBUG_AI_APPROVALS=1
+    // — окна «Разговоры», «Правки хода» и «Правила подтверждений» перед снимком:
+    // в offscreen пункт гамбургер-меню не нажать, а вёрстку видно глазами.
+    // Хуки — в Main.qml.
     for (const auto &hook : {std::pair{"CHUI_DEBUG_AI_THREADS", "openThreadsSheet"},
-                             std::pair{"CHUI_DEBUG_AI_WRITES", "openTurnWritesSheet"}}) {
+                             std::pair{"CHUI_DEBUG_AI_WRITES", "openTurnWritesSheet"},
+                             std::pair{"CHUI_DEBUG_AI_APPROVALS", "openApprovalsSheet"}}) {
         if (!qEnvironmentVariableIsSet(hook.first))
             continue;
         const QString name = QLatin1String(hook.second);

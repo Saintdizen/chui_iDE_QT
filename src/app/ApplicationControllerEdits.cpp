@@ -5,6 +5,7 @@
 // ApplicationController.h.
 #include "app/ApplicationController.h"
 #include "app/FormatWaits.h"
+#include "ai/FileHistory.h"
 #include "ai/FileTools.h"
 #include "ai/ProjectIndex.h"
 #include "ai/Skeleton.h"
@@ -644,3 +645,166 @@ void ApplicationController::finishFormatting(const QString &path, const QVariant
                               .arg(relative)
                               .arg(edits.size()));
 }
+
+// Правка агента в самом редакторе (TASKS.md, «Дорого»): обзор открывается по
+// тому же снимку FileHistory, что помнит карточка ленты, и только для открытой
+// вкладки — «не уходя из файла». Файл, который агент правит, но который не
+// открыт, не трогаем: открывать вкладку ради обзора было бы решением за
+// человека, а карточка шага в ленте у него и так есть.
+void ApplicationController::openAgentReview(const QString &relativePath, const QString &snapshot)
+{
+    if (relativePath.isEmpty() || snapshot.isEmpty() || m_projectPath.isEmpty() || !m_editReview)
+        return;
+    const QString absolute = QDir(m_projectPath).absoluteFilePath(relativePath);
+    CodeDocument *document = nullptr;
+    for (int i = 0; i < m_documents->count(); ++i) {
+        CodeDocument *candidate = m_documents->documentAt(i);
+        if (candidate && candidate->filePath() == absolute) {
+            document = candidate;
+            break;
+        }
+    }
+    if (!document)
+        return;
+
+    bool absent = false;
+    QString error;
+    const QString before = FileHistory::preview(m_projectPath, relativePath, snapshot, &absent, &error);
+    if (!error.isEmpty()) {
+        // Снимка нет (его уже израсходовали откатом): обзор открывать не на чем.
+        m_editReview->clear();
+        postStatus(error);
+        return;
+    }
+    m_editReview->openFor(document, relativePath, before);
+    // Показываем ту вкладку, которую правили: иначе подсветка легла бы на
+    // документ, которого не видно.
+    const int index = m_documents->indexOfDocument(document);
+    if (index >= 0 && index != m_documents->activeIndex())
+        setActiveIndex(index);
+    postStatus(m_editReview->note());
+    }
+
+    // «История файла» (TASKS.md, Local History): версии активного файла по времени.
+    // Снимки — тот же FileHistory, что у отката правок агента: правки агента и
+    // сохранения из редактора лежат в одном стеке файла. Модель решает, что
+    // показать (нет вкладки, нет версий) — она же говорит это словами в окне.
+    void ApplicationController::openHistory()
+    {
+        if (!m_history)
+            return;
+        if (!m_activeDocument) {
+            m_history->clear();
+            return;
+        }
+        m_history->open(m_projectPath, m_activeDocument->filePath());
+    }
+
+    QString ApplicationController::restoreHistoryVersion()
+    {
+        if (!m_history)
+            return QStringLiteral("история файла не готова");
+        const QString relative = m_history->relativePath();
+        const QString id = m_history->selectedId();
+        if (relative.isEmpty() || id.isEmpty()) {
+            postStatus(QStringLiteral("История файла: версия не выбрана"));
+            return QStringLiteral("версия не выбрана");
+        }
+        // Несохранённые правки вкладки восстановление не затирает: сначала их
+        // надо сохранить (тогда они сами попадут в историю) или перечитать файл.
+        CodeDocument *document = documentByPath(m_history->path());
+        if (document && document->isModified()) {
+            const QString why = QStringLiteral(
+                "во вкладке есть несохранённые правки: сохраните их или перечитайте файл с диска");
+            postStatus(QStringLiteral("%1: %2").arg(QFileInfo(m_history->path()).fileName(), why));
+            return why;
+        }
+
+        QString absolute;
+        QString sha1;
+        // Отпечаток диска — тот, что человек видел, когда открывал окно: файл,
+        // изменённый после этого, не затирается (та же сверка, что у отката агента).
+        const QString error = FileHistory::restoreVersion(m_history->root(), relative, id,
+                                                          m_history->diskSha1(), &absolute, &sha1);
+        if (!error.isEmpty()) {
+            postStatus(error);
+            return error;
+        }
+        if (!absolute.isEmpty()) {
+            // Вкладка, сервер и индекс узнают о записи тем же путём, что после
+            // правки языкового сервера: иначе буфер остался бы со старым текстом.
+            reloadAfterServerEdit(QStringList{absolute});
+        }
+        m_history->refresh();
+        postStatus(
+            QStringLiteral("%1 возвращён к версии из истории")
+                .arg(QFileInfo(absolute.isEmpty() ? m_history->path() : absolute).fileName()));
+        return {};
+    }
+
+    // Буфер правок (TASKS.md, «Дорого»): результаты поиска и «Проблем» одним
+    // правимым буфером, а не панелью и диалогом замены. Вкладка одна на всё окно:
+    // повторная сборка переписывает её содержимое, а не заводит вторую.
+    void ApplicationController::openSearchMultiBuffer()
+    {
+    if (!m_multiBuffer || !m_projectSearch)
+        return;
+    QVector<MultiBufferModel::Hit> hits;
+    for (int row = 0; row < m_projectSearch->count(); ++row) {
+        const QVariantMap info = m_projectSearch->rowInfo(row);
+        const QString path = info.value(QStringLiteral("path")).toString();
+        const int line = info.value(QStringLiteral("line")).toInt();
+        if (path.isEmpty() || line <= 0)
+            continue;
+        hits.append(MultiBufferModel::Hit{path, line});
+    }
+    if (hits.isEmpty()) {
+        postStatus(QStringLiteral("Поиск пуст — в буфер нечего собрать"));
+        return;
+    }
+    const QString query = m_projectSearch->query().trimmed();
+    m_multiBuffer->open(m_projectPath,
+                        query.isEmpty() ? QStringLiteral("Поиск")
+                                        : QStringLiteral("Поиск: %1").arg(query),
+                        hits);
+    activateMultiBuffer();
+    postStatus(m_multiBuffer->note());
+    }
+
+    void ApplicationController::openDiagnosticsMultiBuffer()
+    {
+    if (!m_multiBuffer || !m_diagnostics)
+        return;
+    QVector<MultiBufferModel::Hit> hits;
+    const QVariantList all = m_diagnostics->allDiagnostics();
+    for (const QVariant &entry : all) {
+        const QVariantMap info = entry.toMap();
+        const QString path = info.value(QStringLiteral("path")).toString();
+        const int line = info.value(QStringLiteral("line")).toInt();
+        if (path.isEmpty())
+            continue;
+        // У диагностики строка с нуля (LSP), а буфер живёт строками с единицы.
+        hits.append(MultiBufferModel::Hit{path, line + 1});
+    }
+    if (hits.isEmpty()) {
+        postStatus(QStringLiteral("Проблем нет — в буфер нечего собрать"));
+        return;
+    }
+    m_multiBuffer->open(m_projectPath, QStringLiteral("Проблемы: %1").arg(hits.size()), hits);
+    activateMultiBuffer();
+    postStatus(m_multiBuffer->note());
+    }
+
+    void ApplicationController::activateMultiBuffer()
+    {
+    if (!m_multiBuffer || !m_multiBuffer->active())
+        return;
+    CodeDocument *document = m_multiBuffer->document();
+    if (!document)
+        return;
+    int index = m_documents->indexOfDocument(document);
+    if (index < 0)
+        index = adoptDocument(document);
+    if (index >= 0 && index != m_documents->activeIndex())
+        setActiveIndex(index);
+    }

@@ -45,6 +45,8 @@ ApplicationController::ApplicationController(QObject *parent)
       m_node(new NodeRunner(this)), m_projectSearch(new ProjectSearchModel(this)),
       m_paletteSearch(new ProjectSearchModel(this)), m_filePalette(new FilePaletteModel(this)),
       m_recent(new RecentFilesModel(this)), m_diskDiff(new DiskDiffModel(this)),
+      m_editReview(new EditReviewModel(this)), m_multiBuffer(new MultiBufferModel(this)),
+      m_history(new LocalHistoryModel(this)), m_ghostText(new GhostTextClient(this)),
       m_lsp(new LspManager(this)), m_diagnostics(new DiagnosticsModel(this)),
       m_diagnosticGroups(new DiagnosticsGroupsModel(m_diagnostics, this)),
       m_fileSymbols(new FileSymbolsModel(this)), m_references(new ReferencesModel(this)),

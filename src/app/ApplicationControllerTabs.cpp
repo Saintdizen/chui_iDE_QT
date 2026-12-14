@@ -4,6 +4,7 @@
 // (тот же приём, что у ChatController) — объявления по-прежнему в
 // ApplicationController.h.
 #include "app/ApplicationController.h"
+#include "ai/FileHistory.h"
 #include "ai/FileTools.h"
 #include "ai/ProjectIndex.h"
 #include "ai/Skeleton.h"
@@ -619,6 +620,18 @@ bool ApplicationController::save()
         postStatus(QStringLiteral("Нет активного документа"));
         return false;
     }
+    if (m_multiBuffer && doc == m_multiBuffer->document()) {
+        // Буфер правок — вкладка без файла: Ctrl+S раскладывает его строки по
+        // настоящим файлам, а не пишет один файл. Открытые вкладки, сервер и
+        // индекс узнают о записи тем же reloadAfterServerEdit, что у правок
+        // языкового сервера.
+        QStringList written;
+        const QString error = m_multiBuffer->save(&written);
+        if (!written.isEmpty())
+            reloadAfterServerEdit(written);
+        postStatus(error.isEmpty() ? m_multiBuffer->note() : error);
+        return error.isEmpty();
+    }
     if (doc->filePath().isEmpty()) {
         postStatus(QStringLiteral("У документа нет пути — используйте «Сохранить как…»"));
         return false;
@@ -633,10 +646,29 @@ bool ApplicationController::save()
 // Запись файла без форматирования: сюда приходят и Ctrl+S при выключенной
 // настройке, и запуск/линт/форматирование — им ждать выравнивания незачем,
 // а файл на диске должен совпасть с буфером.
+// Local History (TASKS.md): перед обычным сохранением то, что лежит на диске
+// сейчас, уходит в тот же стек FileHistory, что у правок агента — один
+// механизм на два дела. Снимок — страховка, а не условие записи: его отказ
+// (файл больше потолка, путь вне проекта) запись не отменяет.
+void ApplicationController::recordLocalHistory(CodeDocument *document)
+{
+    if (!document || document->filePath().isEmpty() || m_projectPath.isEmpty())
+        return;
+    if (!QFileInfo::exists(document->filePath()))
+        return;
+    QFile disk(document->filePath());
+    if (!disk.open(QIODevice::ReadOnly))
+        return;
+    // Повторное сохранение без правок версий не плодит: recordSave сам
+    // сверяет байты с верхним слоем и возвращает его id.
+    FileHistory::recordSave(m_projectPath, document->filePath(), disk.readAll());
+}
+
 bool ApplicationController::writeDocument(CodeDocument *document)
 {
     if (!document)
         return false;
+    recordLocalHistory(document);
     if (!document->save()) {
         postStatus(QStringLiteral("Не удалось сохранить: %1").arg(document->filePath()));
         return false;
@@ -655,6 +687,9 @@ int ApplicationController::autosaveModified()
     for (CodeDocument *doc : std::as_const(m_ownedDocuments)) {
         if (!doc || !doc->isModified() || doc->filePath().isEmpty() || doc->isReadOnly())
             continue;
+        // Автосохранение — то же сохранение, только без Ctrl+S: версия «как
+        // было» тоже уходит в историю (без повторов — recordSave сверяет).
+        recordLocalHistory(doc);
         if (doc->save()) {
             // QSaveFile пишет через переименование — наблюдение возвращаем.
             watchDocument(doc);
@@ -678,6 +713,13 @@ bool ApplicationController::saveAs(const QUrl &url)
     if (local.isEmpty())
         return false;
     const QString before = doc->filePath();
+    // «Сохранить как…» поверх существующего файла — тоже версия «как было»
+    // для того файла, куда пишем: его старое содержимое уходит в историю.
+    if (QFileInfo::exists(local) && !m_projectPath.isEmpty()) {
+        QFile disk(local);
+        if (disk.open(QIODevice::ReadOnly))
+            FileHistory::recordSave(m_projectPath, local, disk.readAll());
+    }
     if (!doc->saveAs(local)) {
         postStatus(QStringLiteral("Не удалось сохранить: %1").arg(local));
         return false;

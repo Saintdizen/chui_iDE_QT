@@ -11,6 +11,10 @@ import ChuiIde
 Item {
     id: page
 
+    // Окно «Правила подтверждений» живёт в Main (там же, где остальные окна):
+    // страница только сообщает, что его просят — сама она ничего не открывает.
+    signal approvalsRequested()
+
     property string draftKey: ""
     property string draftBase: ""
     property string draftModel: ""
@@ -697,7 +701,7 @@ Item {
                             opacity: tempBox.enabled ? 1 : 0.5
                             border.width: 1
                             border.color: tempBox.activeFocus ? Theme.accent
-                                        : tempBox.hovered ? Theme.borderHover : Theme.border
+                                                              : tempBox.hovered ? Theme.borderHover : Theme.border
                         }
 
                         contentItem: Label {
@@ -873,6 +877,29 @@ Item {
                 color: Theme.textTertiary
                 font.pixelSize: 10
                 wrapMode: Text.Wrap
+            }
+
+            // —— Правила подтверждений ——
+            // В режиме «По одному вызову» одобренный вызов больше не
+            // спрашивает; что именно одобрено и что снять — в своём окне
+            // (qml/sheets/ApprovalsSheet.qml).
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                Label {
+                    Layout.fillWidth: true
+                    text: "Правила подтверждений: что в режиме «По одному вызову» проходит без вопроса"
+                    color: Theme.textTertiary
+                    font.pixelSize: 10
+                    wrapMode: Text.Wrap
+                }
+
+                AppButton {
+                    objectName: "aiApprovalsButton"
+                    text: "Правила подтверждений…"
+                    onClicked: page.approvalsRequested()
+                }
             }
 
             // Сохранённые наборы: первый пункт presetOptions — «свой набор»,

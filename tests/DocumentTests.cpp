@@ -920,6 +920,738 @@ void TestDiskDiff::sheetShowsRowsAndAsksToRevert()
     QCOMPARE(empty->property("text").toString(), model.note());
 }
 
+// Правка агента прямо в редакторе: участки против снимка FileHistory,
+// приёмка по кускам и «было/стало» (EditReviewModel). Проверяется то, что
+// иначе видно только глазами: номера строк участков, откат одного куска и
+// память о принятом.
+class TestEditReview : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void hunksAgainstSnapshot();
+    void acceptDropsMarksAndStepsOn();
+    void revertOneHunkLeavesOthers();
+    void revertPureDeletionPutsLinesBack();
+    void revertAllReturnsWholeBuffer();
+    void beforeAfterSpeaksBothSides();
+    void closingClearsEverything();
+};
+
+namespace {
+
+// Документ на диске и в буфере: путь, текст и загруженный CodeDocument.
+struct ReviewFixture
+{
+    QTemporaryDir dir;
+    QString path;
+    CodeDocument document;
+};
+
+bool makeFixture(ReviewFixture &fixture, const QByteArray &text)
+{
+    if (!fixture.dir.isValid())
+        return false;
+    fixture.path = writeFile(fixture.dir, QStringLiteral("a.cpp"), text);
+    if (fixture.path.isEmpty())
+        return false;
+    if (!fixture.document.load(fixture.path, nullptr))
+        return false;
+    // Документ после загрузки чист — так же, как сразу после правки агента
+    // (вкладка перечитала файл сама).
+    return true;
+}
+
+} // namespace
+
+void TestEditReview::hunksAgainstSnapshot()
+{
+    ReviewFixture fixture;
+    // Агент заменил «two» на «TWO» и убрал «four» — два участка.
+    QVERIFY(makeFixture(fixture, QByteArrayLiteral("one\nTWO\nthree\n")));
+
+    EditReviewModel model;
+    model.openFor(&fixture.document, QStringLiteral("a.cpp"),
+                  QStringLiteral("one\ntwo\nthree\nfour\n"));
+    QVERIFY(model.active());
+    QCOMPARE(model.hunkCount(), 2);
+    QCOMPARE(model.pendingCount(), 2);
+    QCOMPARE(model.currentIndex(), 0);
+    QCOMPARE(model.currentLine(), 2);
+    QCOMPARE(model.document(), &fixture.document);
+
+    // Первый участок — замена второй строки: старые и новые строки видны.
+    const QVariantMap first = model.current();
+    QCOMPARE(first.value(QStringLiteral("oldFirst")).toInt(), 2);
+    QCOMPARE(first.value(QStringLiteral("newFirst")).toInt(), 2);
+    QCOMPARE(first.value(QStringLiteral("oldText")).toString(), QStringLiteral("two"));
+    QCOMPARE(first.value(QStringLiteral("newText")).toString(), QStringLiteral("TWO"));
+
+    // Метки для редактора: строка 2 зелёная, место удаления — строка 4 красная.
+    const QVariantList marks = model.marks();
+    QCOMPARE(int(marks.size()), 2);
+    const QVariantMap mark0 = marks.at(0).toMap();
+    QCOMPARE(mark0.value(QStringLiteral("firstLine")).toInt(), 2);
+    QCOMPARE(mark0.value(QStringLiteral("lastLine")).toInt(), 2);
+    QCOMPARE(mark0.value(QStringLiteral("kind")).toString(), QStringLiteral("added"));
+    const QVariantMap mark1 = marks.at(1).toMap();
+    QCOMPARE(mark1.value(QStringLiteral("firstLine")).toInt(), 4);
+    QCOMPARE(mark1.value(QStringLiteral("kind")).toString(), QStringLiteral("removed"));
+}
+
+void TestEditReview::acceptDropsMarksAndStepsOn()
+{
+    ReviewFixture fixture;
+    QVERIFY(makeFixture(fixture, QByteArrayLiteral("one\nTWO\nthree\n")));
+
+    EditReviewModel model;
+    model.openFor(&fixture.document, QStringLiteral("a.cpp"),
+                  QStringLiteral("one\ntwo\nthree\nfour\n"));
+    QVERIFY(model.accept(0).isEmpty());
+    // Принятый участок остаётся в списке, но решать по нему больше нечего,
+    // и подсветка его гаснет.
+    QCOMPARE(model.hunkCount(), 2);
+    QCOMPARE(model.pendingCount(), 1);
+    QCOMPARE(model.currentIndex(), 1);
+    QCOMPARE(int(model.marks().size()), 1);
+    QCOMPARE(model.current().value(QStringLiteral("state")).toString(), QStringLiteral("pending"));
+    // Буфер после «оставить» не трогается: в файле уже то, что записал агент.
+    QCOMPARE(fixture.document.contents(), QStringLiteral("one\nTWO\nthree\n"));
+}
+
+void TestEditReview::revertOneHunkLeavesOthers()
+{
+    ReviewFixture fixture;
+    QVERIFY(makeFixture(fixture, QByteArrayLiteral("one\nTWO\nthree\n")));
+
+    EditReviewModel model;
+    model.openFor(&fixture.document, QStringLiteral("a.cpp"),
+                  QStringLiteral("one\ntwo\nthree\nfour\n"));
+    QVERIFY(model.revert(0).isEmpty());
+    // Первый кусок вернулся, второй остался — и это уже правка буфера.
+    QCOMPARE(fixture.document.contents(), QStringLiteral("one\ntwo\nthree\n"));
+    QVERIFY(fixture.document.isModified());
+    QCOMPARE(model.hunkCount(), 1);
+    QCOMPARE(model.currentIndex(), 0);
+}
+
+void TestEditReview::revertPureDeletionPutsLinesBack()
+{
+    ReviewFixture fixture;
+    QVERIFY(makeFixture(fixture, QByteArrayLiteral("one\nTWO\nthree\n")));
+
+    EditReviewModel model;
+    model.openFor(&fixture.document, QStringLiteral("a.cpp"),
+                  QStringLiteral("one\ntwo\nthree\nfour\n"));
+    // Второй участок — чистого удаления: новых строк нет, возвращаем на место.
+    QVERIFY(model.revert(1).isEmpty());
+    QCOMPARE(fixture.document.contents(), QStringLiteral("one\nTWO\nthree\nfour\n"));
+    QCOMPARE(model.hunkCount(), 1);
+}
+
+void TestEditReview::revertAllReturnsWholeBuffer()
+{
+    ReviewFixture fixture;
+    QVERIFY(makeFixture(fixture, QByteArrayLiteral("one\nTWO\nthree\n")));
+
+    EditReviewModel model;
+    model.openFor(&fixture.document, QStringLiteral("a.cpp"),
+                  QStringLiteral("one\ntwo\nthree\nfour\n"));
+    QVERIFY(model.revertAll().contains(QStringLiteral("вернул")));
+    QCOMPARE(fixture.document.contents(), QStringLiteral("one\ntwo\nthree\nfour\n"));
+    QVERIFY(!model.active());
+    QCOMPARE(int(model.marks().size()), 0);
+}
+
+void TestEditReview::beforeAfterSpeaksBothSides()
+{
+    ReviewFixture fixture;
+    QVERIFY(makeFixture(fixture, QByteArrayLiteral("one\nTWO\nthree\n")));
+
+    EditReviewModel model;
+    model.openFor(&fixture.document, QStringLiteral("a.cpp"),
+                  QStringLiteral("one\ntwo\nthree\nfour\n"));
+    QVERIFY(!model.showBefore());
+    QVERIFY(model.toggleBefore());
+    QVERIFY(model.showBefore());
+    model.setShowBefore(false);
+    QVERIFY(!model.showBefore());
+    // Обе стороны участка есть у модели — плашка не лезет в снимок сама.
+    const QVariantMap hunk = model.current();
+    QCOMPARE(hunk.value(QStringLiteral("oldText")).toString(), QStringLiteral("two"));
+    QCOMPARE(hunk.value(QStringLiteral("newText")).toString(), QStringLiteral("TWO"));
+    // Переход по участкам: второй — удаление, у него нового текста нет.
+    QVERIFY(model.next());
+    QCOMPARE(model.currentIndex(), 1);
+    QCOMPARE(model.current().value(QStringLiteral("newText")).toString(), QString());
+    QCOMPARE(model.current().value(QStringLiteral("oldText")).toString(), QStringLiteral("four"));
+    QVERIFY(model.prev());
+    QCOMPARE(model.currentIndex(), 0);
+}
+
+void TestEditReview::closingClearsEverything()
+{
+    ReviewFixture fixture;
+    QVERIFY(makeFixture(fixture, QByteArrayLiteral("one\nTWO\nthree\n")));
+
+    EditReviewModel model;
+    model.openFor(&fixture.document, QStringLiteral("a.cpp"),
+                  QStringLiteral("one\ntwo\nthree\nfour\n"));
+    QVERIFY(model.active());
+    model.close();
+    QVERIFY(!model.active());
+    QCOMPARE(model.hunkCount(), 0);
+    QCOMPARE(int(model.marks().size()), 0);
+    QVERIFY(model.path().isEmpty());
+    // Закрытый обзор больше не смотрит в документ.
+    QCOMPARE(model.document(), nullptr);
+}
+
+// Буфер правок (MultiBuffer): совпадения поиска и «Проблем» — куски файлов в
+// одной вкладке. Проверяется то, что иначе видно только глазами: какие строки
+// попали в участок, что запись ложится в нужные файлы и строки, и что
+// испорченный буфер или изменившийся диск не затираются.
+class TestMultiBuffer : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void collectsExcerptsAroundHits();
+    void mergesNearbyHitsIntoOneExcerpt();
+    void savesEditsToFiles();
+    void addsLinesAndKeepsLaterExcerptInPlace();
+    void refusesEditedHeaders();
+    void refusesStaleDisk();
+    void cleanBufferWritesNothing();
+    void emptyHitsLeaveBufferInactive();
+    void keepsBomAndCrlf();
+};
+
+void TestMultiBuffer::collectsExcerptsAroundHits()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString a = writeFile(dir, QStringLiteral("a.cpp"),
+                                QByteArrayLiteral("l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\n"));
+    const QString b = writeFile(dir, QStringLiteral("b.cpp"), QByteArrayLiteral("x1\nx2\nx3\n"));
+    QVERIFY(!a.isEmpty() && !b.isEmpty());
+
+    MultiBufferModel model;
+    model.open(dir.path(), QStringLiteral("Поиск"), {{a, 4}, {b, 2}});
+    QVERIFY(model.active());
+    QCOMPARE(model.excerptCount(), 2);
+    const QString text = model.document()->contents();
+    // Окно вокруг четвёртой строки — строки 2..6: с заголовком и без строк,
+    // которые в окно не влезли.
+    QVERIFY(text.contains(QStringLiteral("── a.cpp:2 ──\nl2\nl3\nl4\nl5\nl6\n")));
+    QVERIFY(!text.contains(QStringLiteral("l1")));
+    QVERIFY(!text.contains(QStringLiteral("l7")));
+    QVERIFY(text.contains(QStringLiteral("── b.cpp:1 ──\nx1\nx2\nx3\n")));
+    // Пояснение — первой строкой буфера, чтобы человек видел, что заголовки
+    // трогать нельзя, ещё до первой правки.
+    QVERIFY(text.startsWith(QStringLiteral("# Буфер правок")));
+}
+
+void TestMultiBuffer::mergesNearbyHitsIntoOneExcerpt()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString a = writeFile(dir, QStringLiteral("a.cpp"),
+                                QByteArrayLiteral("l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n"));
+    QVERIFY(!a.isEmpty());
+
+    MultiBufferModel model;
+    model.open(dir.path(), QStringLiteral("Поиск"), {{a, 3}, {a, 5}});
+    // Окна [1..5] и [3..7] пересекаются — один участок, а не два заголовка на
+    // один кусок файла.
+    QCOMPARE(model.excerptCount(), 1);
+    QVERIFY(model.document()->contents().contains(QStringLiteral("── a.cpp:1 ──\nl1\n")));
+}
+
+void TestMultiBuffer::savesEditsToFiles()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString a =
+        writeFile(dir, QStringLiteral("a.cpp"), QByteArrayLiteral("one\ntwo\nthree\nfour\nfive\n"));
+    QVERIFY(!a.isEmpty());
+
+    MultiBufferModel model;
+    model.open(dir.path(), QStringLiteral("Поиск"), {{a, 2}});
+    QVERIFY(model.active());
+    QString text = model.document()->contents();
+    QVERIFY(text.contains(QStringLiteral("two")));
+    text.replace(QStringLiteral("two"), QStringLiteral("TWO"));
+    model.document()->setContents(text);
+
+    QStringList written;
+    const QString error = model.save(&written);
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+    QCOMPARE(written, QStringList{a});
+    // Изменилась только вторая строка: остальные и перевод в конце на месте.
+    QFile file(a);
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    QCOMPARE(file.readAll(), QByteArrayLiteral("one\nTWO\nthree\nfour\nfive\n"));
+    file.close();
+    // После записи вкладка чистая, и второй Ctrl+S писать нечего.
+    QVERIFY(!model.document()->isModified());
+    const QString again = model.save(&written);
+    QVERIFY(again.isEmpty());
+    QVERIFY(written.isEmpty());
+}
+
+void TestMultiBuffer::addsLinesAndKeepsLaterExcerptInPlace()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QByteArray content;
+    for (int i = 1; i <= 20; ++i)
+        content += QByteArrayLiteral("r") + QByteArray::number(i) + '\n';
+    const QString a = writeFile(dir, QStringLiteral("a.cpp"), content);
+    QVERIFY(!a.isEmpty());
+
+    MultiBufferModel model;
+    model.open(dir.path(), QStringLiteral("Поиск"), {{a, 2}, {a, 18}});
+    QCOMPARE(model.excerptCount(), 2);
+
+    QString text = model.document()->contents();
+    // В первый участок добавили строку, во втором заменили строку: второй
+    // участок уехал вниз, но правка всё равно должна лечь на r18.
+    text.replace(QStringLiteral("\nr1\n"), QStringLiteral("\nr1\nr1b\n"));
+    text.replace(QStringLiteral("r18"), QStringLiteral("R18"));
+    model.document()->setContents(text);
+
+    QStringList written;
+    const QString error = model.save(&written);
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+    QCOMPARE(written, QStringList{a});
+
+    QByteArray expected;
+    for (int i = 1; i <= 20; ++i) {
+        if (i == 2)
+            expected += QByteArrayLiteral("r1b\n");
+        if (i == 18)
+            expected += QByteArrayLiteral("R18\n");
+        else
+            expected += QByteArrayLiteral("r") + QByteArray::number(i) + '\n';
+    }
+    QFile file(a);
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    QCOMPARE(file.readAll(), expected);
+    // Участки после записи помнят новый текст: ещё одна правка ложится
+    // поверх уже записанного, а не поверх старого.
+    QCOMPARE(model.excerptCount(), 2);
+}
+
+void TestMultiBuffer::refusesEditedHeaders()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString a =
+        writeFile(dir, QStringLiteral("a.cpp"), QByteArrayLiteral("one\ntwo\nthree\nfour\n"));
+    QVERIFY(!a.isEmpty());
+
+    MultiBufferModel model;
+    model.open(dir.path(), QStringLiteral("Поиск"), {{a, 2}});
+    QString text = model.document()->contents();
+    text.replace(QStringLiteral("── a.cpp:1 ──\n"), QString());
+    text.replace(QStringLiteral("two"), QStringLiteral("TWO"));
+    model.document()->setContents(text);
+
+    QStringList written;
+    const QString error = model.save(&written);
+    QVERIFY(error.contains(QStringLiteral("заголов")));
+    QVERIFY(written.isEmpty());
+    // Не записано ничего: файл остался прежним.
+    QFile file(a);
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    QCOMPARE(file.readAll(), QByteArrayLiteral("one\ntwo\nthree\nfour\n"));
+}
+
+void TestMultiBuffer::refusesStaleDisk()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString a =
+        writeFile(dir, QStringLiteral("a.cpp"), QByteArrayLiteral("one\ntwo\nthree\nfour\n"));
+    QVERIFY(!a.isEmpty());
+
+    MultiBufferModel model;
+    model.open(dir.path(), QStringLiteral("Поиск"), {{a, 2}});
+    // Файл изменили снаружи (другой редактор, генератор) уже после сборки
+    // буфера: правка легла бы на чужие строки.
+    QVERIFY(
+        !writeFile(dir, QStringLiteral("a.cpp"), QByteArrayLiteral("one\nCHANGED\nthree\nfour\n"))
+             .isEmpty());
+    QString text = model.document()->contents();
+    text.replace(QStringLiteral("two"), QStringLiteral("TWO"));
+    model.document()->setContents(text);
+
+    QStringList written;
+    const QString error = model.save(&written);
+    QVERIFY(error.contains(QStringLiteral("изменился на диске")));
+    QVERIFY(written.isEmpty());
+    QFile file(a);
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    QCOMPARE(file.readAll(), QByteArrayLiteral("one\nCHANGED\nthree\nfour\n"));
+}
+
+void TestMultiBuffer::cleanBufferWritesNothing()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString a = writeFile(dir, QStringLiteral("a.cpp"), QByteArrayLiteral("one\ntwo\n"));
+    QVERIFY(!a.isEmpty());
+
+    MultiBufferModel model;
+    model.open(dir.path(), QStringLiteral("Поиск"), {{a, 1}});
+    QStringList written;
+    const QString error = model.save(&written);
+    QVERIFY(error.isEmpty());
+    QVERIFY(written.isEmpty());
+    QVERIFY(model.note().contains(QStringLiteral("изменений нет")));
+    QVERIFY(!model.document()->isModified());
+}
+
+void TestMultiBuffer::emptyHitsLeaveBufferInactive()
+{
+    MultiBufferModel model;
+    model.open(QDir::tempPath(), QStringLiteral("Поиск"), {});
+    QVERIFY(!model.active());
+    QVERIFY(!model.note().isEmpty());
+    QVERIFY(model.save().isEmpty());
+}
+
+void TestMultiBuffer::keepsBomAndCrlf()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QByteArray original("\xEF\xBB\xBFone\r\ntwo\r\nthree\r\n");
+    const QString a = writeFile(dir, QStringLiteral("a.cpp"), original);
+    QVERIFY(!a.isEmpty());
+
+    MultiBufferModel model;
+    model.open(dir.path(), QStringLiteral("Поиск"), {{a, 2}});
+    QString text = model.document()->contents();
+    text.replace(QStringLiteral("two"), QStringLiteral("TWO"));
+    model.document()->setContents(text);
+
+    QStringList written;
+    const QString error = model.save(&written);
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+    QFile file(a);
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    QCOMPARE(file.readAll(), QByteArray("\xEF\xBB\xBFone\r\nTWO\r\nthree\r\n"));
+}
+
+// «История файла» (Local History): версии файла по времени на том же стеке
+// снимков, что у отката правок агента (FileHistory), и окно со списком
+// версий и диффом выбранной. Один механизм на два дела — проверяется то, что
+// иначе видно только глазами: порядок и происхождение слоёв, обратимость
+// восстановления и отказ на изменённом диске.
+class TestLocalHistory : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void recordSaveKeepsVersionAndDedupes();
+    void entriesListBothOrigins();
+    void restoreVersionIsReversible();
+    void restoreVersionRefusesChangedDisk();
+    void restoreVersionOfAbsentDeletesFile();
+    void modelDiffsVersionAgainstDisk();
+    void modelSaysWhyThereIsNoHistory();
+    void sheetShowsVersionsAndAsksToRestore();
+};
+
+void TestLocalHistory::recordSaveKeepsVersionAndDedupes()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = writeFile(dir, QStringLiteral("a.txt"), QByteArrayLiteral("one\n"));
+    QVERIFY(!path.isEmpty());
+
+    // Снимок перед обычным сохранением — слой «save» со временем и размером.
+    const QString first = FileHistory::recordSave(dir.path(), path, QByteArrayLiteral("one\n"));
+    QVERIFY(!first.isEmpty());
+    const QVector<FileHistory::Entry> list =
+        FileHistory::entries(dir.path(), QStringLiteral("a.txt"));
+    QCOMPARE(list.size(), 1);
+    QCOMPARE(list.at(0).id, first);
+    QCOMPARE(list.at(0).origin, QStringLiteral("save"));
+    QVERIFY(list.at(0).at.isValid());
+    QCOMPARE(list.at(0).size, qint64(4));
+    QVERIFY(!list.at(0).absent);
+
+    // Повторное сохранение тех же байтов — второй копии нет, возвращается тот же id.
+    QCOMPARE(FileHistory::recordSave(dir.path(), path, QByteArrayLiteral("one\n")), first);
+    QCOMPARE(FileHistory::entries(dir.path(), QStringLiteral("a.txt")).size(), 1);
+}
+
+void TestLocalHistory::entriesListBothOrigins()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = writeFile(dir, QStringLiteral("a.txt"), QByteArrayLiteral("one\n"));
+    QVERIFY(!path.isEmpty());
+
+    // Правка агента — слой «agent».
+    const FileTools::Context context{dir.path(), QStringLiteral("full")};
+    QJsonObject arguments = toolArgs(QStringLiteral("a.txt"));
+    arguments.insert(QStringLiteral("find"), QStringLiteral("one"));
+    arguments.insert(QStringLiteral("replace"), QStringLiteral("two"));
+    const FileTools::Result edited =
+        FileTools::run(context, QStringLiteral("edit_file"), arguments);
+    QVERIFY(edited.ok);
+
+    // Сохранение из редактора — слой «save» поверх того же стека.
+    const QString saved = FileHistory::recordSave(dir.path(), path, QByteArrayLiteral("two\n"));
+    QVERIFY(!saved.isEmpty());
+
+    const QVector<FileHistory::Entry> list =
+        FileHistory::entries(dir.path(), QStringLiteral("a.txt"));
+    QCOMPARE(list.size(), 2);
+    // Сверху — свежее; происхождение различается, шаг назад идёт по тому же стеку.
+    QCOMPARE(list.at(0).origin, QStringLiteral("save"));
+    QCOMPARE(list.at(1).origin, QStringLiteral("agent"));
+    QCOMPARE(list.at(0).size, qint64(4));
+    QCOMPARE(FileHistory::previous(dir.path(), QStringLiteral("a.txt"), saved), edited.snapshotId);
+}
+
+void TestLocalHistory::restoreVersionIsReversible()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = writeFile(dir, QStringLiteral("a.txt"), QByteArrayLiteral("one\n"));
+    QVERIFY(!path.isEmpty());
+
+    // История: версия «one». На диске уже «two» (сохранение после правки).
+    const QString version = FileHistory::recordSave(dir.path(), path, QByteArrayLiteral("one\n"));
+    QVERIFY(!version.isEmpty());
+    QVERIFY(!writeFile(dir, QStringLiteral("a.txt"), QByteArrayLiteral("two\n")).isEmpty());
+
+    QString absolute;
+    QString sha1;
+    const QString error = FileHistory::restoreVersion(
+        dir.path(), QStringLiteral("a.txt"), version,
+        FileHistory::fingerprint(QByteArrayLiteral("two\n")), &absolute, &sha1);
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+    QCOMPARE(readFileText(path), QStringLiteral("one\n"));
+
+    // Выбранный слой остался, а бывший диск («two») записан в историю — есть
+    // куда вернуться.
+    const QVector<FileHistory::Entry> list =
+        FileHistory::entries(dir.path(), QStringLiteral("a.txt"));
+    QCOMPARE(list.size(), 2);
+    QCOMPARE(list.at(0).size, qint64(4));
+    QVERIFY(list.at(0).id != version);
+    QCOMPARE(list.at(1).id, version);
+}
+
+void TestLocalHistory::restoreVersionRefusesChangedDisk()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = writeFile(dir, QStringLiteral("a.txt"), QByteArrayLiteral("one\n"));
+    QVERIFY(!path.isEmpty());
+    const QString version = FileHistory::recordSave(dir.path(), path, QByteArrayLiteral("one\n"));
+    QVERIFY(!version.isEmpty());
+
+    // Человек видел один диск, а на диске уже другое — затирать нельзя.
+    const QString error =
+        FileHistory::restoreVersion(dir.path(), QStringLiteral("a.txt"), version,
+                                    FileHistory::fingerprint(QByteArrayLiteral("other\n")));
+    QVERIFY(error.contains(QStringLiteral("изменён")));
+    QCOMPARE(readFileText(path), QStringLiteral("one\n"));
+    QCOMPARE(FileHistory::entries(dir.path(), QStringLiteral("a.txt")).size(), 1);
+}
+
+void TestLocalHistory::restoreVersionOfAbsentDeletesFile()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+
+    // Файл создан агентом: слой «файла не было».
+    const FileTools::Context context{dir.path(), QStringLiteral("full")};
+    QJsonObject arguments = toolArgs(QStringLiteral("new.txt"));
+    arguments.insert(QStringLiteral("content"), QStringLiteral("hello\n"));
+    const FileTools::Result created =
+        FileTools::run(context, QStringLiteral("write_file"), arguments);
+    QVERIFY(created.ok);
+    QVERIFY(!created.snapshotId.isEmpty());
+    const QString path = dir.filePath(QStringLiteral("new.txt"));
+    QVERIFY(QFileInfo::exists(path));
+    QVERIFY(FileHistory::entries(dir.path(), QStringLiteral("new.txt")).at(0).absent);
+
+    // Восстановление версии «файла не было» убирает файл и пишет текущее
+    // состояние в историю — файл можно вернуть.
+    const QString error =
+        FileHistory::restoreVersion(dir.path(), QStringLiteral("new.txt"), created.snapshotId,
+                                    FileHistory::fingerprint(QByteArrayLiteral("hello\n")));
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+    QVERIFY(!QFileInfo::exists(path));
+    const QVector<FileHistory::Entry> list =
+        FileHistory::entries(dir.path(), QStringLiteral("new.txt"));
+    QCOMPARE(list.size(), 2);
+    QVERIFY(!list.at(0).absent);
+
+    const QString back = FileHistory::restoreVersion(dir.path(), QStringLiteral("new.txt"),
+                                                     list.at(0).id, QString());
+    QVERIFY2(back.isEmpty(), qPrintable(back));
+    QCOMPARE(readFileText(path), QStringLiteral("hello\n"));
+}
+
+void TestLocalHistory::modelDiffsVersionAgainstDisk()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = writeFile(dir, QStringLiteral("a.txt"), QByteArrayLiteral("one\ntwo\n"));
+    QVERIFY(!path.isEmpty());
+
+    // Версия «как было» перед сохранением: на диск легла третья строка.
+    QVERIFY(!FileHistory::recordSave(dir.path(), path, QByteArrayLiteral("one\ntwo\n")).isEmpty());
+    QVERIFY(
+        !writeFile(dir, QStringLiteral("a.txt"), QByteArrayLiteral("one\ntwo\nthree\n")).isEmpty());
+
+    LocalHistoryModel model;
+    model.open(dir.path(), path);
+    QCOMPARE(model.state(), LocalHistoryModel::Differs);
+    QCOMPARE(model.selected(), 0);
+    QCOMPARE(model.versions().size(), 1);
+    QVERIFY(model.canRestore());
+
+    // «−» — выбранная версия, «+» — файл на диске сейчас: добавлена «three».
+    QCOMPARE(model.added(), 1);
+    QCOMPARE(model.removed(), 0);
+    QCOMPARE(model.hunks(), 1);
+    bool sawAdded = false;
+    for (int row = 0; row < model.count(); ++row) {
+        const QVariantMap info = model.rowAt(row);
+        if (info.value(QStringLiteral("kind")).toString() == QLatin1String("added") &&
+            info.value(QStringLiteral("text")).toString() == QLatin1String("three"))
+            sawAdded = true;
+    }
+    QVERIFY(sawAdded);
+
+    // Происхождение и время слоя — в строке списка версий, а не в разметке окна.
+    const QVariantMap version = model.versions().at(0).toMap();
+    QVERIFY(!version.value(QStringLiteral("label")).toString().isEmpty());
+    QVERIFY(version.value(QStringLiteral("originLabel"))
+                .toString()
+                .contains(QStringLiteral("сохранение")));
+    QCOMPARE(version.value(QStringLiteral("selected")).toBool(), true);
+
+    // Восстановление: файл снова в версии, выбранный слой остался, а бывший
+    // диск записан в историю — восстановление обратимо.
+    const QString versionId = model.selectedId();
+    const QString error = FileHistory::restoreVersion(dir.path(), QStringLiteral("a.txt"),
+                                                      versionId, model.diskSha1());
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+    QCOMPARE(readFileText(path), QStringLiteral("one\ntwo\n"));
+    model.refresh();
+    QCOMPARE(model.versions().size(), 2);
+    // Выбранная версия теперь совпадает с диском — восстанавливать нечего.
+    QCOMPARE(model.selected(), 1);
+    QCOMPARE(model.state(), LocalHistoryModel::Same);
+    QVERIFY(!model.canRestore());
+    // А верхний слой — бывший диск: к нему можно вернуться.
+    model.select(0);
+    QCOMPARE(model.state(), LocalHistoryModel::Differs);
+    QVERIFY(model.canRestore());
+    QCOMPARE(model.added(), 0);
+    QCOMPARE(model.removed(), 1);
+}
+
+void TestLocalHistory::modelSaysWhyThereIsNoHistory()
+{
+    LocalHistoryModel model;
+    // Вкладка без файла: истории у неё нет — и это сказано словами.
+    model.open(QString(), QString());
+    QCOMPARE(model.state(), LocalHistoryModel::Untitled);
+    QVERIFY(!model.note().isEmpty());
+    QVERIFY(model.versions().isEmpty());
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = writeFile(dir, QStringLiteral("a.txt"), QByteArrayLiteral("one\n"));
+    QVERIFY(!path.isEmpty());
+    model.open(dir.path(), path);
+    QCOMPARE(model.state(), LocalHistoryModel::NoHistory);
+    QVERIFY(!model.note().isEmpty());
+    QVERIFY(model.versions().isEmpty());
+    QVERIFY(!model.canRestore());
+    QCOMPARE(model.count(), 0);
+
+    model.clear();
+    QCOMPARE(model.state(), LocalHistoryModel::Empty);
+    QVERIFY(model.path().isEmpty());
+}
+
+void TestLocalHistory::sheetShowsVersionsAndAsksToRestore()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path =
+        writeFile(dir, QStringLiteral("code.cpp"), QByteArrayLiteral("one\ntwo\nthree\n"));
+    QVERIFY(!path.isEmpty());
+    QVERIFY(!FileHistory::recordSave(dir.path(), path, QByteArrayLiteral("one\ntwo\n")).isEmpty());
+
+    LocalHistoryModel model;
+    model.open(dir.path(), path);
+    QCOMPARE(model.state(), LocalHistoryModel::Differs);
+
+    QQmlEngine engine;
+    QQmlComponent component(&engine);
+    component.setData(QByteArrayLiteral("import QtQuick\n"
+                                        "import ChuiIde\n"
+                                        "Window {\n"
+                                        "    width: 900; height: 600\n"
+                                        "    visible: true\n"
+                                        "    FileHistorySheet { id: sheet }\n"
+                                        "    property alias sheetAlias: sheet\n"
+                                        "}\n"),
+                      QUrl());
+    std::unique_ptr<QObject> window(component.create());
+    QVERIFY2(window, qUtf8Printable(component.errorString()));
+
+    QObject *sheet = window->property("sheetAlias").value<QObject *>();
+    QVERIFY(sheet);
+    sheet->setProperty("model", QVariant::fromValue(static_cast<QObject *>(&model)));
+
+    QCOMPARE(sheet->property("hasVersions").toBool(), true);
+    QCOMPARE(sheet->property("hasDiff").toBool(), true);
+
+    // Путь и заметка — данные модели, а не текст в разметке.
+    auto *pathLabel = sheet->findChild<QObject *>(QStringLiteral("historyPath"));
+    QVERIFY2(pathLabel, "в окне нет строки пути");
+    QCOMPARE(pathLabel->property("text").toString(), model.relativePath());
+    auto *noteLabel = sheet->findChild<QObject *>(QStringLiteral("historyDiffNote"));
+    QVERIFY2(noteLabel, "в окне нет подписи диффа");
+    QCOMPARE(noteLabel->property("text").toString(), model.note());
+
+    // Кнопка восстановления — только когда есть что восстанавливать.
+    auto *restore = sheet->findChild<QObject *>(QStringLiteral("historyRestore"));
+    QVERIFY2(restore, "в окне нет кнопки восстановления");
+    QCOMPARE(restore->property("enabled").toBool(), true);
+    QSignalSpy requested(sheet, SIGNAL(restoreRequested()));
+    QVERIFY(requested.isValid());
+    // Кнопка жмётся сигналом clicked — сам возврат делает Main.qml.
+    QMetaObject::invokeMethod(restore, "clicked");
+    QCOMPARE(requested.count(), 1);
+
+    // Версия совпала с диском — кнопка гаснет, дифф пуст и объясняет почему,
+    // а список версий остаётся: бывший диск теперь его верхняя строка.
+    QVERIFY(FileHistory::restoreVersion(dir.path(), QStringLiteral("code.cpp"), model.selectedId(),
+                                        model.diskSha1())
+                .isEmpty());
+    model.refresh();
+    QCOMPARE(restore->property("enabled").toBool(), false);
+    QCOMPARE(sheet->property("hasDiff").toBool(), false);
+    QCOMPARE(sheet->property("hasVersions").toBool(), true);
+    auto *empty = sheet->findChild<QObject *>(QStringLiteral("historyDiffEmpty"));
+    QVERIFY2(empty, "в окне нет подписи пустого диффа");
+    QCOMPARE(empty->property("text").toString(), model.note());
+}
 
 // Запуск проверок этого файла: по функции на класс, чтобы порядок
 // прогонов в main остался прежним. Класс объявлен в этом файле, поэтому moc
@@ -948,6 +1680,24 @@ int runTestDocumentModel(int argc, char **argv)
 int runTestDiskDiff(int argc, char **argv)
 {
     TestDiskDiff test;
+    return QTest::qExec(&test, argc, argv);
+}
+
+int runTestEditReview(int argc, char **argv)
+{
+    TestEditReview test;
+    return QTest::qExec(&test, argc, argv);
+}
+
+int runTestMultiBuffer(int argc, char **argv)
+{
+    TestMultiBuffer test;
+    return QTest::qExec(&test, argc, argv);
+}
+
+int runTestLocalHistory(int argc, char **argv)
+{
+    TestLocalHistory test;
     return QTest::qExec(&test, argc, argv);
 }
 

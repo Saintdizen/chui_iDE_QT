@@ -122,6 +122,17 @@ public:
     Q_INVOKABLE void highlightMatches(const QString &needle, const QVariantList &hits, int current);
     Q_INVOKABLE void clearHighlights();
 
+    // ── Дифф правки в самом редакторе (F7) ────────────────────────────────
+    // Строки, которые правка агента тронула, помечаются фоном блока целиком:
+    // «added» — зелёным, «removed» — красным (место, откуда строки ушли),
+    // «changed» — тем же зелёным. Список {firstLine, lastLine, kind} — строки
+    // с единицы, как у lineAt; подсветка живёт на QTextBlockFormat, поэтому
+    // переезжает вместе со строкой при правках выше. Пустой список — снять.
+    Q_INVOKABLE void setDiffMarks(const QVariantList &marks);
+    Q_INVOKABLE void clearDiffMarks();
+    // Сколько участков правки подсвечено сейчас (0 — обзора нет).
+    Q_INVOKABLE int diffMarkCount() const;
+
     // Парная скобка у каретки: {found, at, match} — позиции самих скобок.
     // Считается по тексту в пределах файла, без дерева разбора: вложенность
     // честная (счёт той же пары), скобки в строках и комментариях при этом
@@ -304,6 +315,20 @@ private:
     // Вхождения слова под кареткой — свой список: снятие поиска не должно
     // гасить чужой фон и наоборот.
     QVector<HighlightRange> m_occurrenceRanges;
+
+    // Участки правки агента для подсветки в редакторе. Строки — с единицы;
+    // список хранится, чтобы перерисовать фон после смены текста (правка
+    // формата блока не переживает пересоздание документа) и снять его ровно
+    // там, где он был наложен.
+    struct DiffMark
+    {
+        int firstLine = 0;
+        int lastLine = 0;
+        bool removed = false;
+    };
+    QVector<DiffMark> m_diffMarks;
+    // Наложить фон участков на документ (по m_diffMarks).
+    void paintDiffMarks();
     // Наложено ли уже чужое (поиска или пары скобок) на этот диапазон: второй
     // фон не кладём, иначе снятие одного стёрло бы другое.
     bool coveredByOtherHighlight(int start, int end) const;

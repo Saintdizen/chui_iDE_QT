@@ -56,6 +56,7 @@ EditorSettings EditorSettings::load()
         ini.value(QStringLiteral("formatOnSave"), settings.formatOnSave).toBool();
     settings.autosaveSeconds = boundedAutosave(
         ini.value(QStringLiteral("autosaveSeconds"), settings.autosaveSeconds).toInt());
+    settings.ghostText = ini.value(QStringLiteral("ghostText"), settings.ghostText).toBool();
     ini.endGroup();
     return settings;
 }
@@ -76,6 +77,7 @@ bool EditorSettings::save(QString *error) const
     ini.setValue(QStringLiteral("insertFinalNewline"), insertFinalNewline);
     ini.setValue(QStringLiteral("formatOnSave"), formatOnSave);
     ini.setValue(QStringLiteral("autosaveSeconds"), boundedAutosave(autosaveSeconds));
+    ini.setValue(QStringLiteral("ghostText"), ghostText);
     ini.endGroup();
     return SettingsFile::commit(ini, path, error);
 }

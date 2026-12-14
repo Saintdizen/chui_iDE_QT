@@ -22,6 +22,7 @@
 // Общие помощники этих частей — ChatControllerPrivate.h, наружу он не выходит.
 #include "ai/AiBalance.h"
 #include "ai/AiSettings.h"
+#include "ai/ApprovalRules.h"
 #include "ai/ChatMessage.h"
 #include "ai/ChatUsage.h"
 
@@ -94,6 +95,14 @@ class ChatController : public QAbstractListModel
     // «хост · модель» в подсказке и пустой ключ «свои настройки». Ключа
     // в подсказке нет никогда: её видно на скриншоте.
     Q_PROPERTY(QVariantList profileOptions READ profileOptions NOTIFY settingsChanged)
+    // Правила подтверждений (TASKS.md, P6): по ним вызов в режиме «По одному
+    // вызову» проходит без вопроса. Строки — [{ scope, scopeTitle, tool, kind,
+    // value, label }]: «в этой сессии» живут в памяти, «всегда» — в ai.ini.
+    Q_PROPERTY(QVariantList approvalRules READ approvalRules NOTIFY approvalsChanged)
+    // Инструменты, которым правило осмысленно, и виды совпадения [{ key, title }]
+    // — для формы добавления в окне «Правила подтверждений».
+    Q_PROPERTY(QStringList approvalToolNames READ approvalToolNames CONSTANT)
+    Q_PROPERTY(QVariantList approvalKinds READ approvalKinds CONSTANT)
 
     // Понимает ли выбранная модель картинки (vision). По имени id не угадать:
     // OpenAI-совместимый сервер без vision отвечает 400 на часть image_url,
@@ -400,6 +409,19 @@ public:
     // модели. Лента при этом не меняется — из запроса уходит, а не с экрана.
     Q_INVOKABLE void compactNow();
 
+    // Правила подтверждений: добавить и снять. scope — "session" (до закрытия
+    // окна) или "always" (ai.ini). addApprovalRule возвращает пустую строку,
+    // если правило добавлено (или уже было), иначе причину отказа — её видно в
+    // окне. removeApprovalRule и clearSessionApprovals — то же хозяйство.
+    QVariantList approvalRules() const;
+    QStringList approvalToolNames() const;
+    QVariantList approvalKinds() const;
+    Q_INVOKABLE QString addApprovalRule(const QString &scope, const QString &tool,
+                                        const QString &kind, const QString &value);
+    Q_INVOKABLE bool removeApprovalRule(const QString &scope, const QString &tool,
+                                        const QString &kind, const QString &value);
+    Q_INVOKABLE void clearSessionApprovals();
+
     // contextName/contextText — активный файл: уходит перед вопросом отдельным
     // блоком, чтобы модель видела код. Пустые строки — вопрос без контекста.
     Q_INVOKABLE void send(const QString &text, const QString &contextName = QString(),
@@ -528,6 +550,14 @@ signals:
     void balanceChanged();
     // Список разговоров, заголовок текущего или его итог токенов изменились.
     void threadsChanged();
+    // Правка агента легла на диск: относительный путь и id снимка FileHistory.
+    // По ним редактор открывает обзор правки прямо в файле (EditReviewModel),
+    // а не карточкой в ленте. Испускается и у отменённого шага: запись уже
+    // состоялась, и в файле она есть.
+    void fileEdited(const QString &path, const QString &snapshot);
+    // Список правил подтверждений изменился: добавили, сняли или очистили
+    // сессию. Окно «Правила подтверждений» перечитывает список по нему.
+    void approvalsChanged();
 
 private:
     // Строка ленты — тот же ChatMessage (ai/ChatMessage.h). Псевдоним внутри
@@ -603,15 +633,29 @@ private:
     // Третий режим доступа (TASKS.md, P2.6): вызовы, которые «Спрашивать»
     // запрещает целиком, в режиме confirm ждут разрешения человека.
     static bool approvalRequired(const QString &tool);
-    // Карточка подтверждения: вопрос, два варианта, шаг на паузе (busy = false).
+    // Проходит ли вызов без вопроса: подходит под правило сессии или «всегда»
+    // (см. ai/ApprovalRules.h). Правила спрашиваются только в режиме confirm —
+    // в полном доступе вопроса и так нет, а в «Спрашивать» правила не разрешают
+    // запрещённое.
+    bool approvalGranted(const QString &name, const QJsonObject &arguments) const;
+    // Запомнить одобрение вызова: rule для "session" ложится в память, для
+    // "always" — ещё и в ai.ini. Возвращает причину, если запись на диск не
+    // удалась (пусто — записано или незачем).
+    QString rememberApproval(const QString &scope, const QString &name,
+                             const QJsonObject &arguments);
+    // Решение по ответу карточки: только этот вызов, в этой сессии, всегда или
+    // отказ. «Разрешить»/«разрешаю»/«да» — этот вызов; «В этой сессии» — правило
+    // в памяти; «Всегда» — оно же в ai.ini. Пустое, «Отклонить» и любое
+    // пояснение — отказ (пояснение уйдёт модели причиной).
+    enum class ApprovalScope { Deny, Once, Session, Always };
+    static ApprovalScope approvalDecision(const QString &answer);
+    // Карточка подтверждения: вопрос, четыре ответа, шаг на паузе (busy = false).
     // Стоит в m_promptRow — форма и механика те же, что у ask_user.
     void startApproval(const QJsonObject &call, const QString &name, const QJsonObject &arguments);
-    // Хвост закрытия: разрешено — вызов идёт своим обычным путём, отклонено —
-    // модели уходит отказ решением человека, а шаг продолжается.
+    // Хвост закрытия: разрешено — вызов идёт своим обычным путём (а «сессия» и
+    // «всегда» ещё и запоминаются правилом), отклонено — модели уходит отказ
+    // решением человека, а шаг продолжается.
     void finishApproval(const QString &answer, const QString &cardAnswer);
-    // Ответ человека = разрешение? «Разрешить»/«разрешаю»/«да» — да; пустое,
-    // «Отклонить» и любое пояснение — нет (пояснение уйдёт модели причиной).
-    static bool approvalAllowed(const QString &answer);
     // Что именно разрешают, одной строкой: «edit_file · src/a.cpp»,
     // «run_command · ctest -R TestChat», «web_fetch · https://…».
     static QString approvalText(const QString &name, const QJsonObject &arguments);
@@ -934,6 +978,11 @@ private:
     QJsonObject m_approvalCall;
     QString m_approvalName;
     QJsonObject m_approvalArguments;
+    // Правила подтверждений: сессия (в памяти) и «всегда» (ai.ini, читается в
+    // конструкторе). Спрашиваются в runNextCall до карточки — вызов, который
+    // подходит под правило, идёт сразу.
+    QVector<ApprovalRules::Rule> m_sessionApprovals;
+    QVector<ApprovalRules::Rule> m_alwaysApprovals;
     // Таймаут висящего вопроса: без него ход замирает навсегда (см. startAskUser).
     int m_promptTimeoutMs = 0;
     // Поколение вопроса: таймер ставится на номер, поэтому запоздавшее

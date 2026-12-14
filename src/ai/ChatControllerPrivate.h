@@ -347,9 +347,11 @@ constexpr int kPromptAnswerLimit = 2000;
 // вечный висяк незачем — по таймауту вопрос уходит как «пропущено».
 constexpr int kPromptTimeoutMs = 15 * 60 * 1000;
 // Карточка подтверждения вызова (доступ «у каждого вызова»): варианты и потолок
-// цели. Кнопки — те же слова, что читает approvalAllowed: по ним и решается,
-// разрешено или нет (свой ответ «разрешаю» тоже годится).
+// цели. Кнопки — те же слова, что читает approvalDecision: только этот вызов,
+// в этой сессии, всегда (свой ответ «разрешаю» годится для первого).
 inline const QString kApprovalAllow = QStringLiteral("Разрешить");
+inline const QString kApprovalSession = QStringLiteral("В этой сессии");
+inline const QString kApprovalAlways = QStringLiteral("Всегда");
 inline const QString kApprovalDeny = QStringLiteral("Отклонить");
 // Сколько символов цели видно в шапке карточки: полная команда или адрес
 // бывают в абзац, а модели её аргументы и так известны.

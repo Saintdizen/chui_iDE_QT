@@ -4,6 +4,7 @@
 // (тот же приём, что у ChatController) — объявления по-прежнему в
 // ApplicationController.h.
 #include "app/ApplicationController.h"
+#include "ai/AiSettings.h"
 #include "ai/FileTools.h"
 #include "ai/ProjectIndex.h"
 #include "ai/Skeleton.h"
@@ -34,7 +35,6 @@
 #include <QThreadPool>
 #include <QTimer>
 #include <QtConcurrent/QtConcurrentMap>
-
 
 QVariantMap ApplicationController::pythonSettings() const
 {
@@ -82,6 +82,7 @@ QVariantMap ApplicationController::editorSettings() const
     map.insert(QStringLiteral("insertFinalNewline"), settings.insertFinalNewline);
     map.insert(QStringLiteral("formatOnSave"), settings.formatOnSave);
     map.insert(QStringLiteral("autosaveSeconds"), settings.autosaveSeconds);
+    map.insert(QStringLiteral("ghostText"), settings.ghostText);
     map.insert(QStringLiteral("path"), EditorSettings::filePath());
     return map;
 }
@@ -108,6 +109,8 @@ bool ApplicationController::saveEditorSettings(const QVariantMap &values)
         settings.formatOnSave = values.value(QStringLiteral("formatOnSave")).toBool();
     if (values.contains(QStringLiteral("autosaveSeconds")))
         settings.autosaveSeconds = values.value(QStringLiteral("autosaveSeconds")).toInt();
+    if (values.contains(QStringLiteral("ghostText")))
+        settings.ghostText = values.value(QStringLiteral("ghostText")).toBool();
 
     QString error;
     if (!settings.save(&error)) {
@@ -151,4 +154,31 @@ int ApplicationController::zoomEditorFont(int delta)
     emit editorSettingsChanged();
     postStatus(QStringLiteral("Редактор: шрифт %1 px").arg(saved));
     return saved;
-}
+    }
+
+    // Ghost-text: подсказка продолжения строки. Настройка — в editor.ini
+    // (editor.ghostText), провайдер — тот же, что у чата (ai.ini): второго места с
+    // ключом и моделью не заводим. Выключено или провайдер не настроен — клиент
+    // молчит и снимает прежнюю подсказку.
+    void ApplicationController::requestGhostText(int position)
+    {
+    const EditorSettings editor = EditorSettings::load();
+    const AiSettings ai = AiSettings::load();
+    const bool provider = !ai.apiKey.isEmpty() || ai.isCustomBase();
+    if (!editor.ghostText || !m_activeDocument || !provider
+            || m_activeDocument->filePath().isEmpty()) {
+        m_ghostText->cancel();
+        return;
+    }
+    m_ghostText->setProvider(ai.baseUrl, ai.apiKey, ai.model);
+    // Язык — тот же, что у языковых серверов: второй таблицы расширений не
+    // заводим, да и модели он нужен только для подсказки о синтаксисе.
+    const QString path = m_activeDocument->filePath();
+    m_ghostText->request(path, LspManager::languageForPath(path),
+                         m_activeDocument->contents(), position);
+    }
+
+    void ApplicationController::cancelGhostText()
+    {
+    m_ghostText->cancel();
+    }

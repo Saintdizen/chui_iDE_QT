@@ -332,6 +332,9 @@ private slots:
     void confirmModeSkipsReadOnlyCalls();
     void confirmModeRefusalGoesBackToModel();
     void confirmModeTimeoutDeniesCall();
+    void confirmSessionApprovalSkipsNextQuestion();
+    void confirmAlwaysApprovalPersistsToDisk();
+    void confirmRulesAddAndRemove();
     // Браузер — в том же разряде, что сеть и run_command: процесс, чужие
     // скрипты, исходящий трафик. Проверяется без Chrome: отказ и карточка
     // случаются раньше запуска процесса (живой браузер — TestBrowserSession).
@@ -3520,9 +3523,11 @@ void TestChatController::confirmModeAsksBeforeWrite()
     const int row = f.promptRow();
     QVERIFY(row >= 0);
     QCOMPARE(f.role(row, ChatController::PromptApprovalRole).toBool(), true);
-    // Форма та же, что у ask_user: варианты кнопками.
+    // Форма та же, что у ask_user: варианты кнопками. Ответов три — только
+    // этот вызов, в этой сессии, всегда — и четвёртая кнопка «Отклонить».
     QCOMPARE(f.role(row, ChatController::PromptOptionsRole).toStringList(),
-             (QStringList{QStringLiteral("Разрешить"), QStringLiteral("Отклонить")}));
+             (QStringList{QStringLiteral("Разрешить"), QStringLiteral("В этой сессии"),
+                          QStringLiteral("Всегда"), QStringLiteral("Отклонить")}));
     // В шапке видно, что именно разрешают: инструмент и путь.
     const QString question = f.role(row, ChatController::TextRole).toString();
     QVERIFY2(question.contains(QStringLiteral("write_file")), qPrintable(question));
@@ -3636,6 +3641,181 @@ void TestChatController::confirmModeTimeoutDeniesCall()
     QVERIFY2(
         f.role(toolRow, ChatController::TextRole).toString().contains(QStringLiteral("отклонён")),
         qPrintable(f.role(toolRow, ChatController::TextRole).toString()));
+}
+
+// «В этой сессии»: одобренный вызов запоминается правилом на время окна и в
+// том же ходе второй такой вызов идёт уже без карточки (TASKS.md, P6).
+void TestChatController::confirmSessionApprovalSkipsNextQuestion()
+{
+    ChatFixture f;
+    f.chat->setAccess(QStringLiteral("confirm"));
+    const QString path = f.project.filePath(QStringLiteral("n.txt"));
+
+    // Два вызова одного инструмента по одному пути в одном шаге: первый
+    // спрашивает, второй проходит по правилу.
+    f.network.replies = {
+        chatReply(QString(),
+                  {toolCall(QStringLiteral("call_one"), QStringLiteral("write_file"),
+                            QJsonObject{{QStringLiteral("path"), QStringLiteral("n.txt")},
+                                        {QStringLiteral("content"), QStringLiteral("a\n")}}),
+                   toolCall(QStringLiteral("call_two"), QStringLiteral("write_file"),
+                            QJsonObject{{QStringLiteral("path"), QStringLiteral("n.txt")},
+                                        {QStringLiteral("content"), QStringLiteral("b\n")},
+                                        {QStringLiteral("overwrite"), true}})}),
+        chatReply(QStringLiteral("готово"))};
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("запиши файл")}});
+
+    QTRY_VERIFY(f.chat->promptPending());
+    const int row = f.promptRow();
+    QVERIFY(row >= 0);
+    f.chat->answerPrompt(row, QStringLiteral("В этой сессии"));
+    QTRY_VERIFY_WITH_TIMEOUT(!f.chat->busy(), 20000);
+
+    // Вторая карточка не появилась: шаг дошёл до ответа модели двумя запросами.
+    QCOMPARE(f.network.requests.size(), 2);
+    QCOMPARE(readFileText(path), QStringLiteral("b\n"));
+    int prompts = 0;
+    for (int r = 0; r < f.chat->rowCount(); ++r) {
+        if (f.role(r, ChatController::KindRole).toString() == QLatin1String("prompt"))
+            ++prompts;
+    }
+    QCOMPARE(prompts, 1);
+
+    // Правило одно и сессионное — на диск оно не ложится.
+    const QVariantList rules = f.chat->approvalRules();
+    QCOMPARE(rules.size(), 1);
+    const QVariantMap rule = rules.at(0).toMap();
+    QCOMPARE(rule.value(QStringLiteral("scope")).toString(), QStringLiteral("session"));
+    QCOMPARE(rule.value(QStringLiteral("tool")).toString(), QStringLiteral("write_file"));
+    QCOMPARE(rule.value(QStringLiteral("kind")).toString(), QStringLiteral("path"));
+    QCOMPARE(rule.value(QStringLiteral("value")).toString(), QStringLiteral("n.txt"));
+    QVERIFY(ApprovalRules::loadAlways().isEmpty());
+}
+
+// «Всегда»: правило ложится в ai.ini и переживает перезапуск — второй
+// контроллер с тем же файлом читает его в конструкторе и не спрашивает.
+void TestChatController::confirmAlwaysApprovalPersistsToDisk()
+{
+    ChatFixture f;
+    f.chat->setAccess(QStringLiteral("confirm"));
+    const QString path = f.project.filePath(QStringLiteral("n.txt"));
+
+    f.network.replies = {
+        chatReply(QString(),
+                  {toolCall(QStringLiteral("call_write"), QStringLiteral("write_file"),
+                            QJsonObject{{QStringLiteral("path"), QStringLiteral("n.txt")},
+                                        {QStringLiteral("content"), QStringLiteral("привет\n")}})}),
+        chatReply(QStringLiteral("готово"))};
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("создай файл")}});
+    QTRY_VERIFY(f.chat->promptPending());
+    const int row = f.promptRow();
+    QVERIFY(row >= 0);
+    f.chat->answerPrompt(row, QStringLiteral("Всегда"));
+    QTRY_VERIFY_WITH_TIMEOUT(!f.chat->busy(), 20000);
+    QCOMPARE(readFileText(path), QStringLiteral("привет\n"));
+
+    const QVariantList rules = f.chat->approvalRules();
+    QCOMPARE(rules.size(), 1);
+    QCOMPARE(rules.at(0).toMap().value(QStringLiteral("scope")).toString(),
+             QStringLiteral("always"));
+    const QVector<ApprovalRules::Rule> saved = ApprovalRules::loadAlways();
+    QCOMPARE(saved.size(), 1);
+    QCOMPARE(saved.at(0).tool, QStringLiteral("write_file"));
+    QCOMPARE(saved.at(0).kind, QStringLiteral("path"));
+    QCOMPARE(saved.at(0).value, QStringLiteral("n.txt"));
+
+    // Второй контроллер с тем же ai.ini (CHUI_AI_INI из ChatFixture):
+    // правило читается при старте, и вызов идёт без карточки.
+    FakeNetwork second;
+    second.replies = {
+        chatReply(QString(),
+                  {toolCall(QStringLiteral("call_again"), QStringLiteral("write_file"),
+                            QJsonObject{{QStringLiteral("path"), QStringLiteral("n.txt")},
+                                        {QStringLiteral("content"), QStringLiteral("ещё\n")},
+                                        {QStringLiteral("overwrite"), true}})}),
+        chatReply(QStringLiteral("перезаписал"))};
+    ChatController fresh;
+    fresh.setTransport(&second);
+    fresh.applySettings(QStringLiteral("test-key"), QStringLiteral("http://127.0.0.1:9"),
+                        QStringLiteral("test-model"), 0, -1);
+    fresh.setMode(QStringLiteral("agent"));
+    fresh.setAccess(QStringLiteral("confirm"));
+    fresh.setProjectRoot(f.project.path());
+    QCOMPARE(fresh.approvalRules().size(), 1);
+    fresh.sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("перепиши файл")}});
+    QTRY_VERIFY_WITH_TIMEOUT(!fresh.busy(), 20000);
+    QVERIFY(!fresh.promptPending());
+    QCOMPARE(second.requests.size(), 2);
+    QCOMPARE(readFileText(path), QStringLiteral("ещё\n"));
+}
+
+// Свои правила: префикс команды пропускает подходящие вызовы без вопроса,
+// не подходящие — спрашивает; снятое правило возвращает вопрос.
+void TestChatController::confirmRulesAddAndRemove()
+{
+    ChatFixture f;
+    f.chat->setAccess(QStringLiteral("confirm"));
+
+    // Негодные правила не добавляются и объясняют причину.
+    QVERIFY(!f.chat
+                 ->addApprovalRule(QStringLiteral("session"), QStringLiteral("read_file"),
+                                   QStringLiteral("exact"), QStringLiteral("x"))
+                 .isEmpty());
+    QVERIFY(!f.chat
+                 ->addApprovalRule(QStringLiteral("session"), QStringLiteral("run_command"),
+                                   QStringLiteral("regex"), QStringLiteral("["))
+                 .isEmpty());
+    QVERIFY(!f.chat
+                 ->addApprovalRule(QStringLiteral("session"), QStringLiteral("run_command"),
+                                   QStringLiteral("prefix"), QString())
+                 .isEmpty());
+    QVERIFY(f.chat->approvalRules().isEmpty());
+
+    // Префикс «echo» покрывает «echo ok», но не «printf x».
+    QVERIFY(f.chat
+                ->addApprovalRule(QStringLiteral("session"), QStringLiteral("run_command"),
+                                  QStringLiteral("prefix"), QStringLiteral("echo"))
+                .isEmpty());
+    const QVariantList rules = f.chat->approvalRules();
+    QCOMPARE(rules.size(), 1);
+    QCOMPARE(rules.at(0).toMap().value(QStringLiteral("label")).toString(),
+             QStringLiteral("run_command · префикс «echo»"));
+
+    f.network.replies = {
+        chatReply(QString(),
+                  {toolCall(QStringLiteral("call_echo"), QStringLiteral("run_command"),
+                            QJsonObject{{QStringLiteral("command"), QStringLiteral("echo ok")}})}),
+        chatReply(QString(),
+                  {toolCall(QStringLiteral("call_printf"), QStringLiteral("run_command"),
+                            QJsonObject{{QStringLiteral("command"), QStringLiteral("printf x")}})}),
+        chatReply(QStringLiteral("готово"))};
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("скажи ok")}});
+
+    // Первый вызов прошёл без вопроса, второй — нет.
+    QTRY_VERIFY(f.chat->promptPending());
+    const int row = f.promptRow();
+    QVERIFY(row >= 0);
+    const QString question = f.role(row, ChatController::TextRole).toString();
+    QVERIFY2(question.contains(QStringLiteral("printf x")), qPrintable(question));
+    f.chat->answerPrompt(row, QStringLiteral("Отклонить"));
+    QTRY_VERIFY_WITH_TIMEOUT(!f.chat->busy(), 20000);
+    QCOMPARE(f.network.requests.size(), 3);
+
+    // Правило снято — тот же префикс снова спрашивает.
+    QVERIFY(f.chat->removeApprovalRule(QStringLiteral("session"), QStringLiteral("run_command"),
+                                       QStringLiteral("prefix"), QStringLiteral("echo")));
+    QVERIFY(f.chat->approvalRules().isEmpty());
+
+    // «Всегда» — на диск, и снятие убирает его оттуда же.
+    QVERIFY(f.chat
+                ->addApprovalRule(QStringLiteral("always"), QStringLiteral("web_fetch"),
+                                  QStringLiteral("host"), QStringLiteral("Example.COM"))
+                .isEmpty());
+    QCOMPARE(ApprovalRules::loadAlways().size(), 1);
+    QCOMPARE(ApprovalRules::loadAlways().at(0).value, QStringLiteral("example.com"));
+    QVERIFY(f.chat->removeApprovalRule(QStringLiteral("always"), QStringLiteral("web_fetch"),
+                                       QStringLiteral("host"), QStringLiteral("example.com")));
+    QVERIFY(ApprovalRules::loadAlways().isEmpty());
 }
 
 void TestChatController::browserRefusedWhenAsking()

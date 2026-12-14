@@ -274,6 +274,18 @@ set(CHUI_APP_SOURCES
     # возвращать» — сравниваются без окна.
     src/app/DiskDiffModel.h
     src/app/DiskDiffModel.cpp
+    # Правка агента в самом редакторе: участки против снимка, приёмка по
+    # кускам и «было/стало» — проверяются тестом без окна.
+    src/app/EditReviewModel.h
+    src/app/EditReviewModel.cpp
+    # Буфер правок из поиска и «Проблем» (MultiBuffer): участки файлов рядом,
+    # правка на месте и запись по файлам — проверяются тестом без окна.
+    src/app/MultiBufferModel.h
+    src/app/MultiBufferModel.cpp
+    # «История файла» (Local History): версии файла по времени на снимках
+    # FileHistory — список, дифф и восстановление проверяются без окна.
+    src/app/LocalHistoryModel.h
+    src/app/LocalHistoryModel.cpp
     # История сессии: «недавние файлы» (Ctrl+E) и стек закрытых вкладок с
     # местом каретки (Ctrl+Shift+U) — потолки и строки проверяются без окна.
     src/app/RecentFilesModel.h
@@ -397,6 +409,10 @@ set(CHUI_APP_SOURCES
     src/ai/AiSettings.cpp
     src/ai/AiBalance.h
     src/ai/AiBalance.cpp
+    # Ghost-text: предсказание продолжения строки моделью — свой поток сети
+    # (не шаг чата), пауза набора и отмена по вводу.
+    src/ai/GhostTextClient.h
+    src/ai/GhostTextClient.cpp
     src/ai/ChatImages.h
     src/ai/ChatImages.cpp
     src/ai/ChatUsage.h
@@ -425,6 +441,10 @@ set(CHUI_APP_SOURCES
     src/ai/Markdown.cpp
     src/ai/ToolSchema.h
     src/ai/ToolSchema.cpp
+    # Правила подтверждений агента: виды совпадения, сверка с вызовом и
+    # хранение «всегда» в ai.ini рядом с остальными настройками.
+    src/ai/ApprovalRules.h
+    src/ai/ApprovalRules.cpp
     src/ai/WebTools.h
     src/ai/WebTools.cpp
     # Браузер агента: Chrome без окна по Chrome DevTools Protocol. Клиент
@@ -599,6 +619,8 @@ set(CHUI_QML_FILES
         # sheets/ — окна поверх окна, не привязанные к одной панели.
         qml/sheets/SessionInfoSheet.qml
         qml/sheets/DiskDiffSheet.qml
+        qml/sheets/FileHistorySheet.qml
+        qml/sheets/ApprovalsSheet.qml
         # settings/ — окно настроек и его страницы.
         qml/settings/SettingsDialog.qml
         qml/settings/SettingsLspPage.qml

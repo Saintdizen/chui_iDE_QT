@@ -87,6 +87,10 @@ struct Snapshot
     // Порядок в стеке: правки идут одна за другой, и «шаг назад» должен
     // брать именно предыдущую версию, а не любую с похожим временем.
     qint64 seq = 0;
+    // Когда снят (UTC) и откуда: «agent» — правка агента, «save» — сохранение
+    // из редактора (Local History). Старые снимки без поля — от агента.
+    QDateTime at;
+    QString origin;
     bool absent = false;
     // Непусто — снимок сделан перемещением: файл лежит по этому пути (от корня),
     // и откат — обратный mv, а не запись байтов на старое место.
@@ -96,6 +100,7 @@ struct Snapshot
 
 QByteArray encode(const Snapshot &snapshot)
 {
+    const QDateTime at = snapshot.at.isValid() ? snapshot.at : QDateTime::currentDateTimeUtc();
     const QJsonObject header{
         {QStringLiteral("v"), 1},
         {QStringLiteral("path"), snapshot.path},
@@ -104,7 +109,11 @@ QByteArray encode(const Snapshot &snapshot)
         {QStringLiteral("absent"), snapshot.absent},
         {QStringLiteral("moveTo"), snapshot.movedTo},
         {QStringLiteral("seq"), snapshot.seq},
-        {QStringLiteral("at"), QDateTime::currentDateTimeUtc().toString(Qt::ISODate)},
+        {QStringLiteral("at"), at.toString(Qt::ISODate)},
+        // origin — с какого механизма слой: у старых снимков поля нет, и
+        // читается он как «agent» (см. decode).
+        {QStringLiteral("origin"),
+         snapshot.origin.isEmpty() ? QStringLiteral("agent") : snapshot.origin},
     };
     const QByteArray line = QJsonDocument(header).toJson(QJsonDocument::Compact);
     QByteArray out = line;
@@ -131,6 +140,15 @@ bool decode(const QByteArray &raw, Snapshot *snapshot, QString *error)
     snapshot->absent = header.value(QStringLiteral("absent")).toBool();
     snapshot->movedTo = header.value(QStringLiteral("moveTo")).toString();
     snapshot->seq = header.value(QStringLiteral("seq")).toInteger();
+    snapshot->origin = header.value(QStringLiteral("origin")).toString();
+    if (snapshot->origin.isEmpty())
+        snapshot->origin = QStringLiteral("agent");
+    // Время — из шапки; у древних снимков его нет — тогда хотя бы по seq
+    // (это время записи в миллисекундах), чтобы список не показывал пустоту.
+    snapshot->at =
+        QDateTime::fromString(header.value(QStringLiteral("at")).toString(), Qt::ISODate);
+    if (!snapshot->at.isValid())
+        snapshot->at = QDateTime::fromMSecsSinceEpoch(snapshot->seq);
     snapshot->bytes = raw.mid(eol + 1);
     return true;
 }
@@ -157,9 +175,10 @@ bool readSnapshot(const QString &path, Snapshot *snapshot, QString *error)
     return decode(raw, snapshot, error);
 }
 
-// Потолок стека: двадцать версий на файл — это больше, чем «несколько шагов
-// назад», и всё ещё десятки килобайт на файл. Уходят самые старые слои.
-constexpr int kStackLimit = 20;
+// Потолок стека: пятьдесят версий на файл — и на Local History (версии по
+// времени), и на «несколько шагов назад», и всё ещё десятки-сотни килобайт
+// на файл. Уходят самые старые слои.
+constexpr int kStackLimit = 50;
 
 // Слои стека от старых к новым: порядок задаёт seq из шапки (время записи
 // снимка), а не имя файла — id это отпечаток, по нему порядок не прочитать.
@@ -228,7 +247,7 @@ QString findSnapshot(const QString &canonicalRoot, const QString &relativePath,
 // путь). Разница только в шапке: откат перемещения — обратный mv, и новому
 // пути надо знать, откуда возвращать файл.
 QString store(const QString &root, const QString &filePath, const QByteArray &before, bool absent,
-              const QString &movedTo, QString *error)
+              const QString &movedTo, const QString &origin, QString *error)
 {
     const QString cleanRoot = ProjectPath::canonical(QDir(root).absolutePath());
     const QString clean = ProjectPath::canonical(filePath);
@@ -247,6 +266,8 @@ QString store(const QString &root, const QString &filePath, const QByteArray &be
     snapshot.path = QDir(cleanRoot).relativeFilePath(clean);
     snapshot.sha1 = fingerprint(before);
     snapshot.absent = absent;
+    snapshot.origin = origin;
+    snapshot.at = QDateTime::currentDateTimeUtc();
     // Порядок в стеке — время записи, но строго больше верхнего слоя: две
     // правки в одну миллисекунду (быстрый шаг агента) иначе поменялись бы
     // местами, и «шаг назад» пошёл бы вперёд.
@@ -313,20 +334,42 @@ QString dirPath()
     const QString override = qEnvironmentVariable("CHUI_HISTORY_DIR");
     if (!override.isEmpty())
         return override;
-    return QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)
-           + QStringLiteral("/history");
+    return QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) +
+           QStringLiteral("/history");
 }
 
 QString save(const QString &root, const QString &filePath, const QByteArray &before, bool absent,
              QString *error)
 {
-    return store(root, filePath, before, absent, QString(), error);
+    return store(root, filePath, before, absent, QString(), QStringLiteral("agent"), error);
 }
 
 QString saveMove(const QString &root, const QString &fromPath, const QString &toPath,
                  const QByteArray &before, QString *error)
 {
-    return store(root, fromPath, before, false, toPath, error);
+    return store(root, fromPath, before, false, toPath, QStringLiteral("agent"), error);
+}
+
+QString recordSave(const QString &root, const QString &filePath, const QByteArray &before,
+                   QString *error)
+{
+    const QString cleanRoot = ProjectPath::canonical(QDir(root).absolutePath());
+    const QString clean = ProjectPath::canonical(filePath);
+    if (!ProjectPath::insideCanonical(cleanRoot, clean)) {
+        if (error)
+            *error = QStringLiteral("путь вне проекта: %1").arg(filePath);
+        return {};
+    }
+    const QString relative = QDir(cleanRoot).relativeFilePath(clean);
+    // Верхний слой уже ровно эти байты — версия не новая (сохранение без
+    // правок): второй копии не пишем, возвращаем id верхнего слоя.
+    const QVector<Snapshot> layers = stack(cleanRoot, relative);
+    if (!layers.isEmpty()) {
+        const Snapshot &top = layers.last();
+        if (top.movedTo.isEmpty() && !top.absent && top.sha1 == fingerprint(before))
+            return top.id;
+    }
+    return store(root, filePath, before, false, QString(), QStringLiteral("save"), error);
 }
 
 QString restore(const QString &root, const QString &relativePath, const QString &snapshotId,
@@ -355,8 +398,7 @@ QString restore(const QString &root, const QString &relativePath, const QString 
         const QString to =
             ProjectPath::canonical(QDir(cleanRoot).absoluteFilePath(snapshot.movedTo));
         if (!ProjectPath::insideCanonical(cleanRoot, to))
-            return QStringLiteral("снимок перемещения ведёт вне проекта: %1")
-                .arg(snapshot.movedTo);
+            return QStringLiteral("снимок перемещения ведёт вне проекта: %1").arg(snapshot.movedTo);
         QByteArray moved;
         if (!QFile::exists(to))
             return QStringLiteral("%1 больше нет по новому пути — вернуть нечего")
@@ -487,6 +529,92 @@ QString previous(const QString &root, const QString &relativePath, const QString
             continue;
         return i > 0 ? layers.at(i - 1).id : QString();
     }
+    return {};
+}
+
+QVector<Entry> entries(const QString &root, const QString &relativePath)
+{
+    const QString cleanRoot = ProjectPath::canonical(QDir(root).absolutePath());
+    const QVector<Snapshot> layers = stack(cleanRoot, relativePath);
+    QVector<Entry> list;
+    // От новых к старым — тот же порядок, что у snapshots().
+    for (int i = layers.size() - 1; i >= 0; --i) {
+        const Snapshot &layer = layers.at(i);
+        Entry entry;
+        entry.id = layer.id;
+        entry.at = layer.at;
+        entry.origin = layer.origin;
+        entry.size = layer.bytes.size();
+        entry.absent = layer.absent;
+        entry.movedTo = layer.movedTo;
+        list.append(entry);
+    }
+    return list;
+}
+
+QString restoreVersion(const QString &root, const QString &relativePath, const QString &snapshotId,
+                       const QString &writtenSha1, QString *absolute, QString *sha1)
+{
+    const QString cleanRoot = ProjectPath::canonical(QDir(root).absolutePath());
+    const QString path = ProjectPath::canonical(QDir(cleanRoot).absoluteFilePath(relativePath));
+    if (!ProjectPath::insideCanonical(cleanRoot, path))
+        return QStringLiteral("путь вне проекта: %1").arg(relativePath);
+
+    Snapshot snapshot;
+    QString error;
+    if (findSnapshot(cleanRoot, relativePath, snapshotId, &snapshot, &error).isEmpty())
+        return error;
+
+    // Слой перемещения — обратный mv: тем же restore(). Текст файла тот же,
+    // вернуть его можно только на старое место, и слой при этом расходуется.
+    if (!snapshot.movedTo.isEmpty())
+        return restore(root, relativePath, snapshotId, writtenSha1, absolute, sha1);
+
+    // Что сейчас на диске. Сверка с тем, что видел человек в момент выбора:
+    // файл, изменённый после этого, не затирается — в нём может быть работа,
+    // которой в истории нет.
+    QByteArray current;
+    const bool exists = QFile::exists(path);
+    if (exists && !readAll(path, &current))
+        return QStringLiteral("%1 не читается: восстановление не начато").arg(relativePath);
+    const QString disk = exists ? fingerprint(current) : QString();
+    if (disk.compare(writtenSha1, Qt::CaseInsensitive) != 0) {
+        return QStringLiteral("%1 изменён после того, как его видели (на диске %2, было %3) — "
+                              "восстановить нельзя: версия на диске новее")
+            .arg(relativePath, exists ? disk : QStringLiteral("нет файла"), writtenSha1);
+    }
+
+    // Текущее состояние — тоже в историю: восстановление обратимо. Если сверху
+    // лежит ровно оно, recordSave второй копии не пишет.
+    if (exists)
+        recordSave(cleanRoot, path, current, nullptr);
+
+    if (snapshot.absent) {
+        // Версия «файла не было» — восстановление его убирает.
+        if (exists && !QFile::remove(path))
+            return QStringLiteral("%1 не удалился").arg(relativePath);
+        if (absolute)
+            *absolute = path;
+        if (sha1)
+            sha1->clear();
+        return {};
+    }
+
+    if (!QDir().mkpath(QFileInfo(path).absolutePath()))
+        return QStringLiteral("не создался каталог для %1").arg(relativePath);
+    QSaveFile out(path);
+    if (!out.open(QIODevice::WriteOnly))
+        return QStringLiteral("%1 не записался: %2").arg(relativePath, out.errorString());
+    if (out.write(snapshot.bytes) != snapshot.bytes.size())
+        return QStringLiteral("запись %1 прервалась").arg(relativePath);
+    if (!out.commit())
+        return QStringLiteral("%1 не записался: %2").arg(relativePath, out.errorString());
+    if (absolute)
+        *absolute = path;
+    if (sha1)
+        *sha1 = snapshot.sha1.isEmpty() ? fingerprint(snapshot.bytes) : snapshot.sha1;
+    // Выбранный слой остаётся в истории: он снова на диске, и его видно в
+    // списке рядом с только что записанным текущим состоянием.
     return {};
 }
 

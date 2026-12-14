@@ -79,6 +79,7 @@ ApplicationWindow {
         Theme.editorWrapLines = settings.wrapLines
         Theme.editorIndentWidth = settings.indentWidth
         Theme.editorAutoClosingBrackets = settings.autoClosingBrackets === true
+        Theme.editorGhostText = settings.ghostText === true
         root.autosaveMs = (settings.autosaveSeconds || 0) * 1000
     }
 
@@ -398,6 +399,7 @@ ApplicationWindow {
         case "reopenClosed": root.reopenClosedTab(); break;
         case "recent": root.openRecentFiles(); break;
         case "compareDisk": root.compareWithDisk(); break;
+        case "fileHistory": root.openFileHistory(); break;
         case "revertDisk": root.reloadFromDisk(); break;
         case "eol":
             if (root.ctrl && root.ctrl.activeDocument)
@@ -455,6 +457,7 @@ ApplicationWindow {
         case "aiFind": root.openChatSearch(); break;
         case "aiThreads": threadsSheet.open(); break;
         case "aiWrites": writesSheet.open(); break;
+        case "aiApprovals": root.openApprovalsSheet(); break;
         }
     }
 
@@ -538,6 +541,21 @@ ApplicationWindow {
 
     function openDiskDiffSheet() {
         root.compareWithDisk()
+    }
+
+    // «История файла» (Local History): версии активной вкладки по времени и
+    // восстановление выбранной. Список собирает контроллер (снимки FileHistory),
+    // окно только показывает — та же дорожка у пункта меню, палитры и хука.
+    function openFileHistory() {
+        if (root.ctrl)
+            root.ctrl.openHistory()
+        historySheet.open()
+    }
+
+    // «Правила подтверждений» (TASKS.md, P6): что уже одобрено на сессию и
+    // навсегда. Окно спрашивает список у ChatController — ему же и снимать.
+    function openApprovalsSheet() {
+        approvalsSheet.open()
     }
 
     // Хук для скриншот-тестов (main.cpp, CHUI_DEBUG_SEARCH): открыть панель
@@ -847,6 +865,12 @@ ApplicationWindow {
     SettingsDialog {
         id: settingsDialog
         controller: root.controller
+        // «Правила подтверждений…» со страницы AI: настройки закрываются,
+        // чтобы два модальных окна не лежали друг на друге.
+        onApprovalsRequested: {
+            settingsDialog.close()
+            approvalsSheet.open()
+        }
     }
 
     // «Информация о сессии»: модель, сервер, режим, токены хода и остаток
@@ -883,6 +907,26 @@ ApplicationWindow {
             if (root.ctrl && root.ctrl.revertToDisk())
                 diskDiffSheet.close()
         }
+    }
+
+    // «История файла» (Local History): версии активной вкладки по времени и
+    // дифф выбранной версии с диском. Окно остаётся открытым после
+    // восстановления: список и дифф перечитываются, видно новый верхний слой —
+    // только что записанное текущее состояние (восстановление обратимо).
+    FileHistorySheet {
+        id: historySheet
+        model: root.ctrl ? root.ctrl.history : null
+        onRestoreRequested: {
+            if (root.ctrl)
+                root.ctrl.restoreHistoryVersion()
+        }
+    }
+
+    // «Правила подтверждений»: что агент прошёл без вопроса в этой сессии и
+    // что одобрено навсегда (ai.ini). Форма снизу добавляет правило вручную.
+    ApprovalsSheet {
+        id: approvalsSheet
+        chat: ChatController
     }
 
     FileDialog {
@@ -1366,6 +1410,12 @@ ApplicationWindow {
             onCodeActionChosen: (index) => {
                 if (root.ctrl)
                     root.ctrl.applyCodeAction(index)
+            }
+            // «Править в буфере»: проблемы — одним правимым буфером, правка
+            // на месте, Ctrl+S раскладывает её по файлам (MultiBufferModel).
+            onMultiBufferRequested: {
+                if (root.ctrl)
+                    root.ctrl.openDiagnosticsMultiBuffer()
             }
         }
     }

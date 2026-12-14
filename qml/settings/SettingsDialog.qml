@@ -24,6 +24,10 @@ AppDialog {
     // разделов читают из него свои настройки и пишут их обратно.
     property var controller: null
 
+    // Страница AI попросила окно «Правила подтверждений»: его открывает Main
+    // (окно живёт рядом с остальными, а не внутри настроек).
+    signal approvalsRequested()
+
     // Разделы в порядке списка слева; key — им же раздел открывают снаружи.
     // Порядок разделов — он же порядок страниц в StackLayout (currentIndex).
     readonly property var sections: [
@@ -191,6 +195,7 @@ AppDialog {
             SettingsAiPage {
                 id: aiPage
                 objectName: "settingsAiPage"
+                onApprovalsRequested: dialog.approvalsRequested()
             }
 
             SettingsEditorPage {

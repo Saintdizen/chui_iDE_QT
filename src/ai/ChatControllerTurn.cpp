@@ -462,8 +462,11 @@ void ChatController::runNextCall()
     // Третий режим доступа (TASKS.md, P2.6): вызов, который «Спрашивать»
     // запрещает целиком, здесь сначала спрашивает человека. Номер в очереди
     // уже сдвинут — после разрешения вызов идёт тем же путём, что и обычный
-    // (см. finishApproval), и заново его не выбирает.
-    if (m_settings.access == QLatin1String("confirm") && approvalRequired(name)) {
+    // (см. finishApproval), и заново его не выбирает. Одобренный раньше — на
+    // этот вызов, на сессию или навсегда — карточку не получает
+    // (см. ai/ApprovalRules.h).
+    if (m_settings.access == QLatin1String("confirm") && approvalRequired(name) &&
+        !approvalGranted(name, arguments)) {
         startApproval(call, name, arguments);
         return;
     }

@@ -1,8 +1,10 @@
 #pragma once
 
 #include <QByteArray>
+#include <QDateTime>
 #include <QString>
 #include <QStringList>
+#include <QVector>
 
 // Снимки файла перед правкой агента (Local History в одну сторону): прежнее
 // содержимое правимого файла ложится в каталог приложения, поэтому откат
@@ -12,12 +14,22 @@
 // Снимки одного файла лежат стеком: правка не затирает предыдущую, поэтому
 // «шаг назад» можно сделать несколько раз — откат берёт самый верхний слой,
 // а следующий за ним становится новым верхним (см. previous). Глубина стека
-// ограничена (kStackLimit): история — страховка, а не архив. У каждого снимка
+// ограничена (kStackLimit): пятидесяти версий на файл хватает и на Local
+// History, и на несколько шагов назад, а дальше это уже архив, не страховка.
+// У каждого снимка
 // есть id, и карточка вызова помнит свой: откат возвращает именно ту версию,
 // которую оставила эта правка. От чужой версии её отличает отпечаток того, что
 // вызов записал: файл, изменённый после правки (руками, командой, другим
 // инструментом), не затирается — иначе «вернуть как было» отняло бы работу,
 // сделанную после агента.
+//
+// Механизм один на два дела: откат правок агента и Local History (версии файла
+// по времени). Второй каталог, второй формат и вторая сверка разошлись бы
+// правилами — здесь же снимки редактора (recordSave, origin «save») лежат в том
+// же стеке файла, что и снимки агента (origin «agent»): одна история, один
+// отпечаток, одно восстановление. Отличается только правило расхода слоя:
+// откат правки агента слой забирает (restore), а восстановление версии из
+// истории оставляет его и сначала записывает текущее состояние (restoreVersion).
 namespace FileHistory {
 
 // Каталог снимков. CHUI_HISTORY_DIR подменяет его: тесты и замеры не должны
@@ -46,6 +58,13 @@ QString save(const QString &root, const QString &filePath, const QByteArray &bef
 QString saveMove(const QString &root, const QString &fromPath, const QString &toPath,
                  const QByteArray &before, QString *error = nullptr);
 
+// Снимок перед обычным сохранением из редактора (Local History): тот же
+// каталог и тот же стек, что у правок агента. Если верхний слой файла уже
+// хранит ровно эти байты, новый не пишется — возвращается id верхнего
+// (повторное сохранение без правок версий не плодит).
+QString recordSave(const QString &root, const QString &filePath, const QByteArray &before,
+                   QString *error = nullptr);
+
 // Вернуть файл к снимку. Пустая строка — вернули, иначе причина отказа.
 // relativePath — путь так, как его видит модель (относительно корня), id —
 // то, что вернул save, writtenSha1 — отпечаток того, что записал вызов.
@@ -54,8 +73,8 @@ QString saveMove(const QString &root, const QString &fromPath, const QString &to
 // alsoChanged — остальные тронутые пути (у отката перемещения — новый путь,
 // откуда файл убран): их надо сообщить языковому серверу.
 QString restore(const QString &root, const QString &relativePath, const QString &snapshotId,
-                const QString &writtenSha1, QString *absolute = nullptr,
-                QString *sha1 = nullptr, QStringList *alsoChanged = nullptr);
+                const QString &writtenSha1, QString *absolute = nullptr, QString *sha1 = nullptr,
+                QStringList *alsoChanged = nullptr);
 
 // Содержимое снимка без отката — для панели «правки хода»: там нужен дифф
 // «что на диске» против снимка, а не сама запись. absent — файла до правки не
@@ -72,4 +91,29 @@ QStringList snapshots(const QString &root, const QString &relativePath);
 // Предыдущий (более старый) слой для этого id — id, к которому откатится
 // следующее «вернуть как было». Пусто — это был последний шаг назад.
 QString previous(const QString &root, const QString &relativePath, const QString &snapshotId);
+
+// Слой истории для списка «История файла»: когда снят, откуда и сколько весит.
+struct Entry
+{
+    QString id;
+    QDateTime at; // UTC, как в шапке снимка
+    QString origin; // "agent" — правка агента, "save" — сохранение из редактора
+    qint64 size = 0;     // байт в снимке
+    bool absent = false; // файла до правки не было
+    QString movedTo;     // непусто — снимок перемещения
+};
+
+// Слои файла от новых к старым — в том же порядке, что snapshots().
+QVector<Entry> entries(const QString &root, const QString &relativePath);
+
+// Вернуть файл к любой версии из истории, не израсходовав слой: текущее
+// состояние сначала уходит в историю (origin «save») — восстановление
+// обратимо, — а выбранная версия остаётся в списке. Слой перемещения
+// откатывается обратным mv через restore() (текст тот же, вернуть можно
+// только на старое место). writtenSha1 — отпечаток того, что человек видел на
+// диске в момент выбора: файл, изменённый после этого, не затирается (та же
+// сверка, что у restore). Пустая строка — вернули, иначе причина отказа.
+QString restoreVersion(const QString &root, const QString &relativePath, const QString &snapshotId,
+                       const QString &writtenSha1, QString *absolute = nullptr,
+                       QString *sha1 = nullptr);
 } // namespace FileHistory

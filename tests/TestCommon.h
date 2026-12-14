@@ -7,6 +7,8 @@
 
 #include "ai/ChatController.h"
 #include "ai/AiBalance.h"
+// Правила подтверждений агента: виды совпадения и хранение «всегда» в ai.ini.
+#include "ai/ApprovalRules.h"
 #include "ai/ChatImages.h"
 #include "ai/ChatThreads.h"
 #include "ai/ChatUsage.h"
@@ -14,6 +16,9 @@
 #include "ai/ContextBudget.h"
 #include "ai/FileHistory.h"
 #include "ai/FileTools.h"
+// Ghost-text: предсказание продолжения строки моделью — тело запроса, чистка
+// ответа, пауза набора и отмена по вводу (без сети, на подменённом транспорте).
+#include "ai/GhostTextClient.h"
 #include "ai/ModelCaps.h"
 #include "ai/ProjectIndex.h"
 #include "ai/PromptOptions.h"
@@ -31,6 +36,13 @@
 #include "app/CommandText.h"
 // «Вкладка против диска»: строки readonly-диффа и состояния окна.
 #include "app/DiskDiffModel.h"
+// Правка агента в самом редакторе: участки против снимка и приёмка по кускам.
+#include "app/EditReviewModel.h"
+// Буфер правок из поиска и «Проблем»: участки файлов рядом, правка на месте
+// и запись по файлам — без окна, на настоящих файлах.
+#include "app/MultiBufferModel.h"
+// «История файла» (Local History): версии по времени на снимках FileHistory.
+#include "app/LocalHistoryModel.h"
 #include "app/FilePaletteModel.h"
 // Карта файла: островок символов (Ctrl+Shift+O), крошки и закреплённая строка.
 #include "app/FileSymbolsModel.h"

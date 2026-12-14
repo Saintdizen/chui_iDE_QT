@@ -595,6 +595,23 @@ Rectangle {
                 ToolTip.visible: hovered
             }
 
+            // Буфер правок: все совпадения кусками файлов в одной вкладке,
+            // правка на месте, Ctrl+S раскладывает по файлам. Не замена
+            // «Заменить…» разом, а правка по месту — каждая строка перед
+            // глазами и с контекстом.
+            AppButton {
+                text: qsTr("В буфер…")
+                implicitHeight: 24
+                enabled: !!panel.controller && panel.searchModel
+                         && panel.searchModel.count > 0
+                ToolTip.text: qsTr("Открыть совпадения правимым буфером (Ctrl+S запишет в файлы)")
+                ToolTip.visible: hovered
+                onClicked: {
+                    if (panel.controller)
+                        panel.controller.openSearchMultiBuffer()
+                }
+            }
+
             AppButton {
                 text: qsTr("Заменить…")
                 implicitHeight: 24

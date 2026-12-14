@@ -30,7 +30,8 @@ Item {
                              trimTrailingWhitespace: false,
                              insertFinalNewline: false,
                              formatOnSave: false,
-                             autosaveSeconds: 0
+                             autosaveSeconds: 0,
+                             ghostText: false
                          })
 
     // Периоды автосохранения: 0 — выключено. Секунды — те же, что в editor.ini.
@@ -54,7 +55,8 @@ Item {
             trimTrailingWhitespace: settings.trimTrailingWhitespace === true,
             insertFinalNewline: settings.insertFinalNewline === true,
             formatOnSave: settings.formatOnSave === true,
-            autosaveSeconds: settings.autosaveSeconds || 0
+            autosaveSeconds: settings.autosaveSeconds || 0,
+            ghostText: settings.ghostText === true
         }
         indentBox.currentIndex = page.draft.indentWidth - 1
         autosaveBox.currentIndex = Math.max(0,
@@ -84,7 +86,8 @@ Item {
                                                trimTrailingWhitespace: page.draft.trimTrailingWhitespace,
                                                insertFinalNewline: page.draft.insertFinalNewline,
                                                formatOnSave: page.draft.formatOnSave,
-                                               autosaveSeconds: page.draft.autosaveSeconds
+                                               autosaveSeconds: page.draft.autosaveSeconds,
+                                               ghostText: page.draft.ghostText
                                            })
     }
 
@@ -139,7 +142,8 @@ Item {
                         trimTrailingWhitespace: false,
                         insertFinalNewline: false,
                         formatOnSave: false,
-                        autosaveSeconds: 0
+                        autosaveSeconds: 0,
+                        ghostText: false
                     }
                     indentBox.currentIndex = 3
                     autosaveBox.currentIndex = 0
@@ -382,6 +386,50 @@ Item {
             text: qsTr("Уборка идёт только при записи файла и одним шагом отмены: "
                        + "Ctrl+Z после Ctrl+S снимает её целиком. Автосохранение пишет "
                        + "вкладки с путём — несохранённые остаются несохранёнными.")
+            color: Theme.textTertiary
+            font.pixelSize: 10
+            wrapMode: Text.WordWrap
+        }
+
+        Rectangle {
+            Layout.fillWidth: true
+            implicitHeight: 1
+            color: Theme.border
+        }
+
+        Label {
+            Layout.fillWidth: true
+            text: qsTr("Подсказка модели (ghost-text)")
+            color: Theme.textDim
+            font.pixelSize: 11
+            font.bold: true
+        }
+
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 8
+
+            Switch {
+                id: ghostSwitch
+                checked: page.draft.ghostText
+                onToggled: page.update("ghostText", checked)
+            }
+
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("Предсказывать продолжение строки")
+                color: Theme.textSecondary
+                font.pixelSize: Theme.fontSize
+                wrapMode: Text.WordWrap
+            }
+        }
+
+        Label {
+            Layout.fillWidth: true
+            text: qsTr("Серая подсказка после каретки; Tab вставляет её, Esc снимает. "
+                       + "Запрос идёт отдельным потоком сети тем же провайдером, что у чата "
+                       + "(ai.ini), и обрывается на наборе. Текст файла вокруг каретки уходит "
+                       + "модели — включайте осознанно.")
             color: Theme.textTertiary
             font.pixelSize: 10
             wrapMode: Text.WordWrap

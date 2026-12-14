@@ -122,6 +122,10 @@ public:
     void setModified(bool modified);
     // Переносит текст в общий QTextDocument (правка приходит извне, например reload).
     void setContents(const QString &contents);
+    // Буфер без файла, чьё содержимое уже разложено по файлам (MultiBuffer):
+    // снять отметку «изменён», не переписывая текст и не сбивая каретку.
+    // Следующий undo после сохранения снова пометит вкладку изменённой.
+    void markClean();
 
 signals:
     void filePathChanged();

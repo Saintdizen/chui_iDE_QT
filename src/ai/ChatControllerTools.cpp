@@ -50,6 +50,18 @@ void ChatController::startFileTool(const QJsonObject &call, const QString &name,
         // Правка агента прошла мимо редактора: говорим серверу, а не ждём,
         // что он заметит файл сам (правка заголовка меняет диагностику .cpp).
         notifyLspFilesChanged(outcome.writtenPaths);
+        // Правка легла на диск — редактор показывает её обзором прямо в файле:
+        // тот же снимок, что помнит карточка ленты. Здесь, до проверки номера
+        // хода: запись уже состоялась, и файл правлен даже у отменённого шага.
+        if (outcome.ok && !outcome.snapshotId.isEmpty() && !outcome.stampPath.isEmpty()) {
+            const QString editedName = call.value(QStringLiteral("function"))
+                                           .toObject()
+                                           .value(QStringLiteral("name"))
+                                           .toString();
+            if (editedName == QLatin1String("edit_file") ||
+                editedName == QLatin1String("write_file"))
+                emit fileEdited(outcome.stampPath, outcome.snapshotId);
+        }
 
         // Пока задача считалась, мог наступить «стоп» или новый ход: результат
         // устаревшего запуска в чужой шаг не пишем. Сравнение по номеру, а не по

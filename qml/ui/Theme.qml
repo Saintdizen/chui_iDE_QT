@@ -151,6 +151,9 @@ QtObject {
     property int editorIndentWidth: 4
     // Автозакрытие скобок и кавычек — тоже настройка редактора, а не константа.
     property bool editorAutoClosingBrackets: true
+    // Ghost-text (editor.ghostText): подсказка продолжения строки от модели.
+    // По умолчанию выключено — текст файла уходит провайдеру.
+    property bool editorGhostText: false
     // Высота строки дерева проекта — настройка проводника.
     readonly property int treeRowHeight: 24
     // Высота шапки островка: она же высота полосы табов. Одно значение на

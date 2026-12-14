@@ -62,6 +62,9 @@ CommandRegistry::CommandRegistry(QObject *parent)
     // а что в буфере».
     add(QStringLiteral("compareDisk"), tr("Сравнить с диском…"), file,
         QStringLiteral("Ctrl+Shift+D"));
+    // Local History — рядом со сравнением с диском: обе про то, каким файл
+    // был раньше. Без сочетания: Ctrl+Shift+H — «заменить» в терминале.
+    add(QStringLiteral("fileHistory"), tr("История файла…"), file, QString());
     // «Перечитать с диска» и вид записи — рядом со сравнением: всё это про то,
     // что лежит на диске, а не в буфере. Из статусбара то же самое одним щелчком.
     add(QStringLiteral("revertDisk"), tr("Перечитать с диска"), file, QString());
@@ -146,6 +149,9 @@ CommandRegistry::CommandRegistry(QObject *parent)
     add(QStringLiteral("aiFind"), tr("Поиск по переписке"), ai, QStringLiteral("Ctrl+Shift+K"));
     add(QStringLiteral("aiThreads"), tr("Разговоры…"), ai, QString());
     add(QStringLiteral("aiWrites"), tr("Правки хода…"), ai, QString());
+    // Правила подтверждений — рядом с правками хода: то, что агент прошёл
+    // без вопроса, и то, что можно снять (TASKS.md, P6). Без сочетания.
+    add(QStringLiteral("aiApprovals"), tr("Правила подтверждений…"), ai, QString());
 
     // Проводник — отдельный раздел: команды про файлы на диске, а не про
     // текст в буфере. Своих сочетаний нет: те же клавиши работают в дереве

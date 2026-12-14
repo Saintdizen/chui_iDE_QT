@@ -644,11 +644,12 @@ void TestCommandRegistry::menuSectionsFollowCommands()
                           QStringLiteral("Python"), QStringLiteral("NodeJS"), QStringLiteral("AI"),
                           QStringLiteral("Проект"), QStringLiteral("Настройки")}));
 
-    // «Файл»: десять команд и разделитель перед выходом. История сессии (вернуть
-    // закрытую вкладку и недавние файлы), сравнение с диском, перечитывание и
-    // вид записи стоят рядом с сохранением: это тоже про файлы, а не про вид.
+    // «Файл»: одиннадцать команд и разделитель перед выходом. История сессии
+    // (вернуть закрытую вкладку и недавние файлы), сравнение с диском, история
+    // файла (Local History), перечитывание и вид записи стоят рядом с
+    // сохранением: это тоже про файлы, а не про вид.
     const QVariantList file = sections.at(0).toMap().value(QStringLiteral("items")).toList();
-    QCOMPARE(file.size(), 11);
+    QCOMPARE(file.size(), 12);
     QCOMPARE(file.at(1).toMap().value(QStringLiteral("a")).toString(), QStringLiteral("save"));
     QCOMPARE(file.at(2).toMap().value(QStringLiteral("k")).toString(),
              QStringLiteral("Ctrl+Shift+S"));
@@ -661,14 +662,19 @@ void TestCommandRegistry::menuSectionsFollowCommands()
              QStringLiteral("compareDisk"));
     QCOMPARE(file.at(5).toMap().value(QStringLiteral("k")).toString(),
              QStringLiteral("Ctrl+Shift+D"));
+    // История файла (Local History) — без сочетания: Ctrl+Shift+H занят
+    // «заменить» в терминале.
+    QCOMPARE(file.at(6).toMap().value(QStringLiteral("a")).toString(),
+             QStringLiteral("fileHistory"));
+    QVERIFY(file.at(6).toMap().value(QStringLiteral("k")).toString().isEmpty());
     // «Перечитать с диска» и вид записи (CRLF/BOM) — без сочетаний: в статусбаре
     // они одним щелчком, а сочетания расходятся с Ctrl+S и Ctrl+Shift+D.
-    QCOMPARE(file.at(6).toMap().value(QStringLiteral("a")).toString(),
+    QCOMPARE(file.at(7).toMap().value(QStringLiteral("a")).toString(),
              QStringLiteral("revertDisk"));
-    QCOMPARE(file.at(7).toMap().value(QStringLiteral("a")).toString(), QStringLiteral("eol"));
-    QCOMPARE(file.at(8).toMap().value(QStringLiteral("a")).toString(), QStringLiteral("bom"));
-    QVERIFY(file.at(9).toMap().value(QStringLiteral("sep")).toBool());
-    QCOMPARE(file.at(10).toMap().value(QStringLiteral("a")).toString(), QStringLiteral("quit"));
+    QCOMPARE(file.at(8).toMap().value(QStringLiteral("a")).toString(), QStringLiteral("eol"));
+    QCOMPARE(file.at(9).toMap().value(QStringLiteral("a")).toString(), QStringLiteral("bom"));
+    QVERIFY(file.at(10).toMap().value(QStringLiteral("sep")).toBool());
+    QCOMPARE(file.at(11).toMap().value(QStringLiteral("a")).toString(), QStringLiteral("quit"));
 
     // Каждая строка несёт ключ действия: его выполняет runMenuAction в Main.qml.
     int rows = 0;
@@ -721,19 +727,21 @@ void TestCommandRegistry::filterNarrowsAndScores()
     // Совпадение по разделу — ниже совпадения по заголовку: «файл» приносит
     // команды с этим словом (первыми), а потом весь раздел «Файл».
     registry.setQuery(QStringLiteral("файл"));
-    // Семь строк с «файл» в заголовке (в порядке объявления: новый, недавние,
-    // символ в файле, формат, запуск, запуск через node, новый в проводнике),
-    // потом раздел «Файл» целиком, кроме тех, что уже выше; перечитывание и вид
-    // записи — из него.
-    QCOMPARE(registry.count(), 15);
+    // Восемь строк с «файл» в заголовке (в порядке объявления: новый, недавние,
+    // история файла, символ в файле, формат, запуск, запуск через node, новый
+    // в проводнике), потом раздел «Файл» целиком, кроме тех, что уже выше;
+    // перечитывание и вид записи — из него.
+    QCOMPARE(registry.count(), 16);
     QCOMPARE(registry.commandAt(0).value(QStringLiteral("id")).toString(), QStringLiteral("new"));
     QCOMPARE(registry.commandAt(1).value(QStringLiteral("id")).toString(),
              QStringLiteral("recent"));
     QCOMPARE(registry.commandAt(2).value(QStringLiteral("id")).toString(),
+             QStringLiteral("fileHistory"));
+    QCOMPARE(registry.commandAt(3).value(QStringLiteral("id")).toString(),
              QStringLiteral("outline"));
-    QCOMPARE(registry.commandAt(6).value(QStringLiteral("id")).toString(),
+    QCOMPARE(registry.commandAt(7).value(QStringLiteral("id")).toString(),
              QStringLiteral("treeNewFile"));
-    QCOMPARE(registry.commandAt(7).value(QStringLiteral("id")).toString(), QStringLiteral("save"));
+    QCOMPARE(registry.commandAt(8).value(QStringLiteral("id")).toString(), QStringLiteral("save"));
 
     // Запрос по разделу целиком: «вид» — весь раздел, 11 команд («показать в
     // дереве» стоит рядом с поиском по проекту, «ссылки» — рядом с проблемами).
@@ -835,14 +843,15 @@ void TestCommandRegistry::paletteFiltersAndChooses()
     registry.setQuery(QStringLiteral("сохр"));
     QVERIFY(QMetaObject::invokeMethod(palette, "open"));
     QCOMPARE(registry.query(), QString());
-    // 48 строк: к «Правке» добавились три формы копирования пути и имени,
+    // 49 строк: к «Файлу» — история файла (Local History), к «Правке» — три
+    // формы копирования пути и имени,
     // карта файла (Ctrl+Shift+O), просмотр определения (Alt+F12), переход к
     // реализации (Ctrl+F12), переход к типу (Ctrl+Alt+F12), подсветка
     // вхождений (Ctrl+Shift+F7) и три команды сворачивания (Ctrl+Shift+[,
     // Ctrl+Alt+[ и ]), к «Виду» — «Ссылки» (Shift+F12), к «Файлу» —
     // перечитать с диска, перевод строки и BOM, а к «Проекту» — четыре
-    // команды проводника.
-    QCOMPARE(registry.count(), 48);
+    // команды проводника, к «AI» — правила подтверждений (TASKS.md, P6).
+    QCOMPARE(registry.count(), 50);
 
     // Поле поиска — единственное с подсказкой в палитре.
     QObject *field = nullptr;

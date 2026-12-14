@@ -105,6 +105,59 @@ CodeEditorItem {
         editMenu.popup()
     }
 
+    // ── Правка агента в самом редакторе (F7) ─────────────────────────────
+    // Модель обзора — у контроллера (EditReviewModel): одна правка за раз.
+    // У заглушки контроллера в тестах её может не быть.
+    readonly property var review: root.controller && root.controller.editReview !== undefined
+                                  ? root.controller.editReview : null
+
+    // Метки участков в документе — только для своей вкладки: обзор один на всё
+    // окно, а вкладок много, и подсветка чужих строк — это подсветка наугад.
+    function syncReviewMarks() {
+        if (!root.review || !root.document || !root.review.active
+                || root.review.document !== root.document) {
+            root.clearDiffMarks()
+            return
+        }
+        root.setDiffMarks(root.review.marks)
+    }
+
+    // Каретка к текущему участку — по нему же и «было/стало».
+    function jumpToReviewHunk() {
+        if (!root.review || !root.review.active || !root.document
+                || root.review.document !== root.document)
+            return
+        const line = root.review.currentLine
+        if (line > 0)
+            root.gotoLine(line)
+    }
+
+    function reviewStep(delta) {
+        if (!root.review || !root.review.active)
+            return
+        const moved = delta < 0 ? root.review.prev() : root.review.next()
+        if (moved)
+            root.jumpToReviewHunk()
+    }
+
+    // Решения по текущему участку — одна дорога для плашки и клавиш: после
+    // решения участок мог исчезнуть вместе с обзором, поэтому проверка внутри.
+    function reviewAccept() {
+        if (!root.review || !root.review.active)
+            return
+        root.review.accept(root.review.currentIndex)
+        root.syncReviewMarks()
+        root.jumpToReviewHunk()
+    }
+
+    function reviewRevert() {
+        if (!root.review || !root.review.active)
+            return
+        root.review.revert(root.review.currentIndex)
+        root.syncReviewMarks()
+        root.jumpToReviewHunk()
+    }
+
     // ── Мультикурсор ───────────────────────────────────────────────────
     // Каретка, которой владеет TextEdit, остаётся одна (нативный ввод, IME,
     // выделение мышью), а дополнительные живут в C++: там же и правки — одной
@@ -1064,6 +1117,59 @@ CodeEditorItem {
     // включено, как в VS Code.
     autoClosingBrackets: Theme.editorAutoClosingBrackets
 
+    // ── Ghost-text: предсказание продолжения строки моделью ──────────────
+    // Подсказка приходит от контроллера (GhostTextClient: свой поток сети,
+    // своя пауза и отмена), а показывается здесь серым текстом у каретки.
+    // Tab вставляет её одной записью undo, Esc снимает; набор и уход каретки
+    // снимают тоже, а запрос обрывается.
+    property string ghostSuggestion: ""
+    property int ghostAnchor: -1
+    // Не readonly: в приложении это настройка из Theme, а тест включает её
+    // свойством — поднимать ради одной проверки окно настроек незачем.
+    property bool ghostEnabled: Theme.editorGhostText
+    readonly property var ghostClient: root.controller
+                                       && root.controller.ghostText !== undefined
+                                       ? root.controller.ghostText : null
+
+    // Снять показ и оборвать запрос: подсказка относится к прежнему месту.
+    function clearGhostText() {
+        if (root.ghostSuggestion.length > 0)
+            root.ghostSuggestion = ""
+        root.ghostAnchor = -1
+        if (root.controller && typeof root.controller.cancelGhostText === "function")
+            root.controller.cancelGhostText()
+    }
+
+    // Просьба подсказать продолжение. Паузу набора держит клиент: сюда он
+    // приходит на каждое движение, а запрос уходит один — когда набор стих.
+    function requestGhostText() {
+        if (!root.ghostEnabled || !view.activeFocus || view.length === 0
+                || view.selectionStart !== view.selectionEnd) {
+            root.clearGhostText()
+            return
+        }
+        if (!root.controller || typeof root.controller.requestGhostText !== "function")
+            return
+        const position = view.cursorPosition
+        root.ghostAnchor = position
+        root.controller.requestGhostText(position)
+    }
+
+    // Tab по подсказке: вставка через документ, одной записью undo — как у
+    // обычного ввода. false — подсказки нет, клавиша идёт дальше.
+    function acceptGhostText() {
+        if (root.ghostSuggestion.length === 0)
+            return false
+        const text = root.ghostSuggestion
+        root.clearGhostText()
+        root.syncSelection()
+        root.insertPlainText(text)
+        return true
+    }
+
+    // Настройку выключили в окне — подсказка и запрос гаснут сразу.
+    onGhostEnabledChanged: if (!root.ghostEnabled) root.clearGhostText()
+
     // Табуляция: при выделении — по строкам, без выделения — шаг отступа.
     // Шаг отступа — строкой из свойства indentWidth (C++): одна ширина на
     // Enter, на сдвиг выделения и на рисование таба (tabStopDistance).
@@ -1207,6 +1313,7 @@ CodeEditorItem {
         view.cursorPosition = 0
         attachTextDocument(view.textDocument)
         setEditorFont(view.font)
+        root.clearGhostText()
         findHits = []
         findCurrent = -1
         // Вхождения прежнего файла к новому отношения не имеют (C++ свои
@@ -1221,6 +1328,9 @@ CodeEditorItem {
         // восстановления сессии.
         if (pendingLine <= 0 && rememberedLine > 0)
             gotoLine(rememberedLine, rememberedColumn)
+        // Подсветка правки агента — на тот документ, который открыт сейчас:
+        // у обзора своя вкладка, и на чужой она не ложится.
+        root.syncReviewMarks()
     }
 
     // Текущая позиция каретки — строкой и столбцом (1-based), как в статусбаре IDE.
@@ -1457,10 +1567,14 @@ CodeEditorItem {
             // и набираемый текст не виден.
             onCursorRectangleChanged: view.followCursor()
             onActiveFocusChanged: {
-                if (activeFocus)
+                if (activeFocus) {
                     view.followCursor()
-                else
+                    root.requestGhostText()
+                } else {
                     root.closeCompletion()
+                    // Окно ушло — серая подсказка не должна висеть в файле.
+                    root.clearGhostText()
+                }
             }
 
             function followCursor() {
@@ -1588,6 +1702,22 @@ CodeEditorItem {
                     // Остальные клавиши идут дальше: буквы сужают список
                     // фильтром, Backspace может его и закрыть.
                 }
+                // Ghost-text: Tab принимает подсказку, Esc снимает. Стоит
+                // после попапа дополнения: пока открыт список сервера,
+                // Tab принадлежит ему.
+                if (root.ghostSuggestion.length > 0) {
+                    if (event.key === Qt.Key_Tab
+                            && (event.modifiers & (Qt.ShiftModifier | Qt.ControlModifier)) === 0) {
+                        root.acceptGhostText()
+                        event.accepted = true
+                        return
+                    }
+                    if (event.key === Qt.Key_Escape) {
+                        root.clearGhostText()
+                        event.accepted = true
+                        return
+                    }
+                }
                 // Ctrl+D — следующее вхождение слова под кареткой: первое
                 // нажатие слово выделяет, следующие добавляют каретки (VS Code,
                 // Helix).
@@ -1623,6 +1753,14 @@ CodeEditorItem {
                 if (event.key === Qt.Key_F7 && (event.modifiers & Qt.ControlModifier)
                         && (event.modifiers & Qt.ShiftModifier)) {
                     root.toggleOccurrences()
+                    event.accepted = true
+                    return
+                }
+                // F7 / Shift+F7 — следующий/предыдущий участок правки агента
+                // (Ctrl+Shift+F7 выше занят вхождениями слова).
+                if (event.key === Qt.Key_F7 && (event.modifiers & Qt.ControlModifier) === 0
+                        && root.review && root.review.active) {
+                    root.reviewStep((event.modifiers & Qt.ShiftModifier) ? -1 : 1)
                     event.accepted = true
                     return
                 }
@@ -1808,6 +1946,10 @@ CodeEditorItem {
                     searchTimer.restart()
                 root.textChangedForCompletion()
                 root.textChangedForSignature()
+                // Ghost-text про прежний текст: снимаем и просим новую —
+                // пауза набора у клиента, так что на букву запрос не уходит.
+                root.clearGhostText()
+                root.requestGhostText()
                 // Скобки могли сдвинуться или появиться — пара пересчитывается.
                 // Отложенно: покраска пары — это mergeCharFormat и
                 // markBlocksDirty, а они дают contentsChanged сразу, здесь же,
@@ -1835,6 +1977,11 @@ CodeEditorItem {
                 // Место каретки — в документ вкладки: без него «вернуть
                 // закрытую вкладку» открыло бы файл с первой строки.
                 root.rememberCaret()
+                // Ghost-text привязан к месту: каретка ушла — подсказка снята,
+                // а новая просится с той же паузой.
+                if (root.ghostAnchor >= 0 && view.cursorPosition !== root.ghostAnchor)
+                    root.clearGhostText()
+                root.requestGhostText()
                 // Каретка ушла из слова, про которое спрашивали, — попап
                 // больше не про это место.
                 if (root.completionOpen && !root.completionFits())
@@ -1877,6 +2024,50 @@ CodeEditorItem {
                                                  0.35)
                 z: 2
             }
+        }
+    }
+
+    // Обзор правки агента (EditReviewModel у контроллера): участки сменились
+    // или выбрали другой — красим строки и ведём каретку. Функции onChanged и
+    // onCurrentChanged — по именам сигналов changed/currentChanged.
+    Connections {
+        target: root.review
+        ignoreUnknownSignals: true
+
+        function onChanged() {
+            root.syncReviewMarks()
+            // Обзор только что открылся (или сменил участки) — каретка к
+            // первому изменённому месту, а не к началу файла.
+            root.jumpToReviewHunk()
+        }
+
+        function onCurrentChanged() {
+            root.jumpToReviewHunk()
+        }
+    }
+
+    // Ghost-text: ответ модели приходит сигналом changed у клиента. Показываем
+    // только ответ на текущее место каретки: прежний (каретка уже ушла) —
+    // подсказка про другой текст.
+    Connections {
+        target: root.ghostClient
+        ignoreUnknownSignals: true
+
+        function onChanged() {
+            if (!root.ghostClient)
+                return
+            const text = root.ghostClient.suggestion
+            const anchor = root.ghostClient.anchor
+            if (text.length === 0 || !root.ghostEnabled
+                    || anchor !== view.cursorPosition
+                    || view.selectionStart !== view.selectionEnd) {
+                root.ghostSuggestion = ""
+                if (text.length === 0)
+                    root.ghostAnchor = -1
+                return
+            }
+            root.ghostAnchor = anchor
+            root.ghostSuggestion = text
         }
     }
 
@@ -1965,6 +2156,173 @@ CodeEditorItem {
     Component.onCompleted: {
         inlayTimer.restart()
         root.loadFindHistory()
+    }
+
+    // ── Плашка обзора правки агента (F7) ─────────────────────────────────
+    // Изменённые строки подсвечены фоном в самом документе; здесь — кто это,
+    // «было/стало», переход по участкам и приёмка по кускам. Старый текст
+    // показывает плашка, а не сам документ: подмена текста сбила бы каретку,
+    // undo и языковой сервер.
+    Rectangle {
+        id: reviewBar
+        objectName: "editReviewBar"
+        readonly property var model: root.review
+        readonly property var hunk: model !== null && model.current !== undefined
+                                    ? model.current : ({})
+        readonly property bool open: model !== null && model.active
+                                     && root.document !== null
+                                     && model.document === root.document
+        readonly property string shownText: {
+            if (!open || hunk.oldText === undefined)
+                return ""
+            const text = model.showBefore ? hunk.oldText : hunk.newText
+            if (text.length > 0)
+                return text
+            return model.showBefore ? qsTr("(до правки этих строк не было)")
+                                    : qsTr("(правка убрала эти строки)")
+        }
+        visible: open
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        anchors.leftMargin: 8
+        anchors.rightMargin: 8
+        anchors.bottomMargin: 10
+        height: open ? barColumn.implicitHeight + 16 : 0
+        color: Theme.surfacePopup
+        border.color: Theme.border
+        border.width: 1
+        radius: Theme.radius
+        z: 12
+
+        Column {
+            id: barColumn
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: parent.top
+            anchors.leftMargin: 10
+            anchors.rightMargin: 10
+            anchors.topMargin: 8
+            spacing: 6
+
+            Row {
+                width: parent.width
+                spacing: 14
+
+                Text {
+                    objectName: "editReviewTitle"
+                    text: reviewBar.hunk.label !== undefined ? reviewBar.hunk.label : ""
+                    color: Theme.text
+                    font.family: Theme.uiFont
+                    font.pixelSize: 11
+                }
+
+                Text {
+                    objectName: "editReviewToggle"
+                    text: reviewBar.model && reviewBar.model.showBefore
+                          ? qsTr("стало") : qsTr("было")
+                    color: toggleMouse.containsMouse ? Theme.accent : Theme.textTertiary
+                    font.family: Theme.uiFont
+                    font.pixelSize: 10
+
+                    MouseArea {
+                        id: toggleMouse
+                        anchors.fill: parent
+                        anchors.margins: -4
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            if (reviewBar.model)
+                                reviewBar.model.toggleBefore()
+                        }
+                    }
+                }
+
+                Text {
+                    objectName: "editReviewAccept"
+                    text: qsTr("оставить")
+                    color: acceptMouse.containsMouse ? Theme.accent : Theme.textTertiary
+                    font.family: Theme.uiFont
+                    font.pixelSize: 10
+
+                    MouseArea {
+                        id: acceptMouse
+                        anchors.fill: parent
+                        anchors.margins: -4
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: root.reviewAccept()
+                    }
+                }
+
+                Text {
+                    objectName: "editReviewRevert"
+                    text: qsTr("вернуть как было")
+                    color: revertMouse.containsMouse ? Theme.accent : Theme.textTertiary
+                    font.family: Theme.uiFont
+                    font.pixelSize: 10
+
+                    MouseArea {
+                        id: revertMouse
+                        anchors.fill: parent
+                        anchors.margins: -4
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: root.reviewRevert()
+                    }
+                }
+
+                Text {
+                    objectName: "editReviewStep"
+                    text: qsTr("F7 / Shift+F7")
+                    color: Theme.textTertiary
+                    font.family: Theme.uiFont
+                    font.pixelSize: 10
+                }
+
+                Text {
+                    objectName: "editReviewClose"
+                    text: qsTr("закрыть")
+                    color: closeMouse.containsMouse ? Theme.accent : Theme.textTertiary
+                    font.family: Theme.uiFont
+                    font.pixelSize: 10
+
+                    MouseArea {
+                        id: closeMouse
+                        anchors.fill: parent
+                        anchors.margins: -4
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            if (reviewBar.model)
+                                reviewBar.model.close()
+                            root.syncReviewMarks()
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                width: parent.width
+                height: Math.min(reviewText.implicitHeight + 12, 140)
+                color: Theme.codeBlockBackground
+                radius: Theme.radiusSmall
+                clip: true
+
+                Text {
+                    id: reviewText
+                    objectName: "editReviewText"
+                    x: 6
+                    y: 6
+                    width: parent.width - 12
+                    text: reviewBar.shownText
+                    color: Theme.text
+                    font.family: Theme.monoFont
+                    font.pixelSize: Theme.fontSize - 1
+                    wrapMode: Text.Wrap
+                }
+            }
+        }
     }
 
     // Подсказка наведения: сервер отдаёт текст с разметкой Markdown, но
@@ -2088,6 +2446,26 @@ CodeEditorItem {
                 }
             }
         }
+    }
+
+    // Ghost-text — серая подсказка продолжения сразу после каретки. Текст не
+    // в документе: он не попадает ни в undo, ни в поиск, ни к серверу, пока
+    // Tab его не вставит. Координаты — как у подсказок в коде: rectangle
+    // каретки минус прокрутка Flickable.
+    Text {
+        id: ghostLabel
+        objectName: "editorGhostText"
+        visible: root.ghostSuggestion.length > 0
+        x: view.cursorRectangle.x - fl.contentX
+           + (view.cursorRectangle.width > 0 ? view.cursorRectangle.width : 1)
+        y: view.cursorRectangle.y - fl.contentY
+        text: root.ghostSuggestion
+        color: Qt.rgba(Theme.text.r, Theme.text.g, Theme.text.b, 0.4)
+        font.family: Theme.monoFont
+        font.pixelSize: view.font.pixelSize
+        textFormat: Text.PlainText
+        wrapMode: Text.NoWrap
+        z: 4
     }
 
     // Подсказки в коде (inlayHint): плашка сразу после позиции. Координаты

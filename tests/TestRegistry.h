@@ -76,6 +76,16 @@ int runTestCommandRegistry(int argc, char **argv);
 int runTestFilePalette(int argc, char **argv);
 int runTestRecentFiles(int argc, char **argv);
 int runTestDiskDiff(int argc, char **argv);
+// Правка агента в самом редакторе: участки, приёмка по кускам, «было/стало».
+int runTestEditReview(int argc, char **argv);
+// Буфер правок из поиска и «Проблем»: участки, разбор заголовков и запись.
+int runTestMultiBuffer(int argc, char **argv);
+// «История файла» (Local History): версии по времени, дифф и восстановление.
+int runTestLocalHistory(int argc, char **argv);
+// Ghost-text: предсказание продолжения строки моделью — пауза, отмена, SSE.
+int runTestGhostText(int argc, char **argv);
+// Правила подтверждений агента: виды совпадения и хранение «всегда» в ai.ini.
+int runTestApprovalRules(int argc, char **argv);
 int runTestRevealInTree(int argc, char **argv);
 int runTestCopyPath(int argc, char **argv);
 int runTestOutputLinks(int argc, char **argv);

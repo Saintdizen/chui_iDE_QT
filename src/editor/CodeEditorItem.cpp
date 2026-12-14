@@ -263,6 +263,9 @@ void CodeEditorItem::setDocument(CodeDocument *document)
     m_bracketFirst = -1;
     m_bracketSecond = -1;
     m_extraCursors.clear();
+    // Участки правки агента — тоже прежнего документа: в новом файле эти
+    // номера строк значат другое.
+    m_diffMarks.clear();
     // И прежнее место каретки тоже: в новом файле по этому смещению — другой
     // текст, и Alt+клик поставил бы туда каретку наугад.
     m_previousCaret = -1;
@@ -869,6 +872,87 @@ void CodeEditorItem::clearHighlights()
         markBlocksDirty(document, from, to);
     }
     m_highlightRanges.clear();
+}
+
+// ── Дифф правки в самом редакторе ────────────────────────────────────
+// Фон ставится не символам, а блоку (QTextBlockFormat::background): тогда
+// строка подсвечена целиком, даже если она короткая или пустая, а формат
+// переезжает на тот же блок при правках выше — пересчитывать диапазоны после
+// каждой буквы не нужно.
+void CodeEditorItem::setDiffMarks(const QVariantList &marks)
+{
+    QVector<DiffMark> wanted;
+    for (const QVariant &value : marks) {
+        const QVariantMap map = value.toMap();
+        const int first = map.value(QStringLiteral("firstLine")).toInt();
+        int last = map.value(QStringLiteral("lastLine")).toInt();
+        if (last < first)
+            last = first;
+        if (first <= 0)
+            continue;
+        // Сравнение по строке, а не по индексу-роль: QML присылает его словом.
+        const QString kind = map.value(QStringLiteral("kind")).toString();
+        wanted.append({first, last, kind == QLatin1String("removed")});
+    }
+    QTextDocument *document = m_document ? m_document->textDocument() : nullptr;
+    if (document) {
+        // Снять фон по прежним диапазонам: список мог не только сузиться, но
+        // и сменить участки (кусок откатили — строки сдвинулись).
+        for (const DiffMark &mark : m_diffMarks) {
+            for (int line = mark.firstLine; line <= mark.lastLine; ++line) {
+                QTextBlock block = document->findBlockByNumber(line - 1);
+                if (!block.isValid())
+                    continue;
+                QTextCursor cursor(block);
+                QTextBlockFormat format;
+                format.setBackground(QBrush(Qt::NoBrush));
+                cursor.mergeBlockFormat(format);
+                document->markContentsDirty(block.position(), block.length());
+            }
+        }
+    }
+    m_diffMarks = wanted;
+    paintDiffMarks();
+}
+
+void CodeEditorItem::clearDiffMarks()
+{
+    if (m_diffMarks.isEmpty()) {
+        paintDiffMarks();
+        return;
+    }
+    setDiffMarks(QVariantList());
+}
+
+int CodeEditorItem::diffMarkCount() const
+{
+    return int(m_diffMarks.size());
+}
+
+void CodeEditorItem::paintDiffMarks()
+{
+    QTextDocument *document = m_document ? m_document->textDocument() : nullptr;
+    if (!document || m_diffMarks.isEmpty())
+        return;
+    // Тона те же, что у полос файла в дереве (Theme.added/deleted), но сильно
+    // погашенные: фон не спорит с буквами, а помечает строку.
+    const QColor added(48, 209, 88, 40);
+    const QColor removed(255, 66, 69, 40);
+    for (const DiffMark &mark : m_diffMarks) {
+        const QColor color = mark.removed ? removed : added;
+        for (int line = mark.firstLine; line <= mark.lastLine; ++line) {
+            QTextBlock block = document->findBlockByNumber(line - 1);
+            if (!block.isValid())
+                continue;
+            QTextCursor cursor(block);
+            QTextBlockFormat format;
+            format.setBackground(color);
+            cursor.mergeBlockFormat(format);
+            // mergeBlockFormat не сигналит изменения — без этого фон не
+            // появится до следующей правки текста.
+            document->markContentsDirty(block.position(), block.length());
+        }
+    }
 }
 
 QVariantMap CodeEditorItem::bracketPairAt(int position) const
@@ -2007,6 +2091,9 @@ void CodeEditorItem::applyDocument()
     m_bracketFirst = -1;
     m_bracketSecond = -1;
     m_extraCursors.clear();
+    // Документ пересоздан: прежние участки правки к нему не относятся, а
+    // перерисовать их по номерам строк должна модель обзора правки.
+    m_diffMarks.clear();
     // Шрифт задаём ПОСЛЕ привязки: setTextDocument не переносит font() из
     // TextEdit в документ модели, а документ по умолчанию приходит с
     // "Sans Serif". Без этого редактор рисует системным шрифтом.

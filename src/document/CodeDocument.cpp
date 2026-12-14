@@ -485,6 +485,16 @@ void CodeDocument::setContents(const QString &contents)
     emit contentsChanged();
 }
 
+void CodeDocument::markClean()
+{
+    // Флаг Qt — первым: он владелец истории undo, и его modificationChanged
+    // сам приведёт наш setModified в согласие. Текст не трогаем: каретка и
+    // история остаются на месте.
+    if (m_textDocument)
+        m_textDocument->setModified(false);
+    setModified(false);
+}
+
 void CodeDocument::retargetPath(const QString &path)
 {
     // Ни чтения, ни записи: файл переименовали, содержимое то же. filePathChanged

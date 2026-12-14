@@ -7,9 +7,13 @@
 #include <QVariant>
 #include <QVector>
 
+#include "ai/GhostTextClient.h"
 #include "app/DiskDiffModel.h"
+#include "app/EditReviewModel.h"
 #include "app/FilePaletteModel.h"
 #include "app/FileSymbolsModel.h"
+#include "app/LocalHistoryModel.h"
+#include "app/MultiBufferModel.h"
 #include "app/RecentFilesModel.h"
 #include "app/FindHistory.h"
 #include "app/SessionSnapshot.h"
@@ -54,6 +58,20 @@ class ApplicationController : public QObject
     // «Вкладка против диска»: строки readonly-диффа и признак «есть что
     // возвращать». Сравнение живёт в DiskDiffModel — тесту видно без окна.
     Q_PROPERTY(DiskDiffModel *diskDiff READ diskDiff CONSTANT)
+    // Правка агента в самом редакторе: участки против снимка FileHistory,
+    // приёмка по кускам и «было/стало». Модель — EditReviewModel.
+    Q_PROPERTY(EditReviewModel *editReview READ editReview CONSTANT)
+    // Результаты поиска и «Проблем» одним правимым буфером (Zed): участки
+    // файлов рядом, правка на месте, Ctrl+S раскладывает по файлам. Модель —
+    // MultiBufferModel.
+    Q_PROPERTY(MultiBufferModel *multiBuffer READ multiBuffer CONSTANT)
+    // «История файла» (Local History): версии активного файла по времени и
+    // дифф выбранной версии с диском. Снимки — тот же FileHistory, что у
+    // отката правок агента (один механизм на оба дела).
+    Q_PROPERTY(LocalHistoryModel *history READ localHistory CONSTANT)
+    // Ghost-text: предсказание продолжения строки моделью. Клиент держит
+    // отдельный поток сети (не шаг чата), а редактор — показ и Tab/Esc.
+    Q_PROPERTY(GhostTextClient *ghostText READ ghostText CONSTANT)
     Q_PROPERTY(DiagnosticsModel *diagnostics READ diagnostics CONSTANT)
     // Те же проблемы деревом: заголовки папки и файла, фильтр и шаг F8 по
     // видимым строкам. Панель «Проблемы» показывает эту модель.
@@ -109,6 +127,10 @@ public:
     FilePaletteModel *filePalette() const { return m_filePalette; }
     RecentFilesModel *recent() const { return m_recent; }
     DiskDiffModel *diskDiff() const { return m_diskDiff; }
+    EditReviewModel *editReview() const { return m_editReview; }
+    MultiBufferModel *multiBuffer() const { return m_multiBuffer; }
+    LocalHistoryModel *localHistory() const { return m_history; }
+    GhostTextClient *ghostText() const { return m_ghostText; }
     DiagnosticsModel *diagnostics() const { return m_diagnostics; }
     DiagnosticsGroupsModel *diagnosticGroups() const { return m_diagnosticGroups; }
     FileSymbolsModel *fileSymbols() const { return m_fileSymbols; }
@@ -164,9 +186,25 @@ public:
     // Сравнить активную вкладку с файлом на диске: строки и числа — в
     // diskDiff(). Нет активной вкладки — модель так и говорит.
     Q_INVOKABLE void compareWithDisk();
+    // Собрать правимый буфер из результатов поиска по проекту / из панели
+    // «Проблемы». Вкладка одна: повторный вызов пересобирает её содержимое.
+    Q_INVOKABLE void openSearchMultiBuffer();
+    Q_INVOKABLE void openDiagnosticsMultiBuffer();
     // «Вернуть как на диске»: перечитать файл в вкладку (undo и каретка при
     // этом сбрасываются — это цена возврата). true — возврат выполнен.
     Q_INVOKABLE bool revertToDisk();
+    // Правка агента легла на диск: открыть обзор правки прямо в редакторе, если
+    // файл открыт вкладкой (относительный путь и id снимка FileHistory — те же,
+    // что помнит карточка ленты). Вкладка, которую правили, становится активной.
+    void openAgentReview(const QString &relativePath, const QString &snapshot);
+    // «История файла» (Local History): версии активной вкладки по времени
+    // (снимки FileHistory) и восстановление выбранной версии на диск. Нет
+    // вкладки или файла — модель говорит это словами.
+    Q_INVOKABLE void openHistory();
+    // Восстановить выбранную версию. Пустая строка — возвращено, иначе
+    // причина отказа (она же в статусе). Несохранённые правки вкладки не
+    // затираются: сначала их надо сохранить или перечитать файл с диска.
+    Q_INVOKABLE QString restoreHistoryVersion();
     // Статусбар: каким будет файл после записи. Буфер всегда с \n и без BOM,
     // поэтому переключается только запись — но вкладка становится изменённой
     // (Ctrl+S перепишет файл в новом виде). false — менять нечего: нет вкладки,
@@ -279,6 +317,12 @@ public:
     // умолчанию. Возвращает действующий размер: QML по нему решает, упёрлись
     // ли в границу (тогда писать в файл незачем).
     Q_INVOKABLE int zoomEditorFont(int delta);
+    // Ghost-text (editor.ghostText): подсказка продолжения строки от модели.
+    // Текст и место активного файла уходят GhostTextClient, а тот сам держит
+    // паузу набора и обрывает прошлый запрос — ход чата при этом не занят.
+    Q_INVOKABLE void requestGhostText(int position);
+    // Оборвать запрос и снять подсказку (набор, уход каретки, Esc).
+    Q_INVOKABLE void cancelGhostText();
 
     // Вопросы к языковому серверу про место в активном документе.
     // position — смещение в QTextDocument (то же, что cursorPosition в TextEdit);
@@ -488,6 +532,10 @@ private:
     // Запись документа на диск — общий хвост save() и «сохранить после
     // форматирования»: наблюдение за файлом после QSaveFile и одно сообщение.
     bool writeDocument(CodeDocument *document);
+    // Снимок «как было» перед записью документа (Local History): то, что лежит
+    // на диске сейчас, уходит в тот же стек FileHistory, что у правок агента.
+    // Снимок — страховка, а не условие записи: его отказ запись не отменяет.
+    void recordLocalHistory(CodeDocument *document);
     // Карта файла для палитры (`@символ`): своя сразу, ответ сервера — когда
     // придёт. Оба источника отдают один и тот же вид строки
     // ({name, container, kindName, line}), поэтому палитра их не различает.
@@ -509,6 +557,8 @@ private:
     // файлом, языковой сервер и сигнал модели. Одна на открытие файла и на
     // восстановление снимка: две копии разъехались бы в том, что забыли.
     int adoptDocument(CodeDocument *doc);
+    // Показать вкладку буфера правок, заведя её при первом показе.
+    void activateMultiBuffer();
     // Снимок текущих вкладок — то, что уйдёт в session.json.
     SessionSnapshot::Session currentSession() const;
 
@@ -534,6 +584,14 @@ private:
     RecentFilesModel *m_recent = nullptr;
     // «Вкладка против диска»: одно сравнение на всё приложение — окно одно.
     DiskDiffModel *m_diskDiff = nullptr;
+    // Обзор правки агента в редакторе: одна правка за раз, одна вкладка.
+    EditReviewModel *m_editReview = nullptr;
+    // Буфер правок из поиска и «Проблем»: одна вкладка без файла.
+    MultiBufferModel *m_multiBuffer = nullptr;
+    // «История файла»: одно окно на всё приложение, версии — из FileHistory.
+    LocalHistoryModel *m_history = nullptr;
+    // Ghost-text: свой QNetworkAccessManager, своя пауза и своя отмена.
+    GhostTextClient *m_ghostText = nullptr;
     // Файл, карту которого спросили у сервера: ответ по другому пути — чужой
     // (тем же сигналом пользуется агент). Путь один на палитру и островок:
     // спрашивают они про один и тот же активный файл.

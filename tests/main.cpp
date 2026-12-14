@@ -100,6 +100,11 @@ int main(int argc, char **argv)
     failed += test_support::runTestFilePalette(argc, argv);
     failed += test_support::runTestRecentFiles(argc, argv);
     failed += test_support::runTestDiskDiff(argc, argv);
+    failed += test_support::runTestEditReview(argc, argv);
+    failed += test_support::runTestMultiBuffer(argc, argv);
+    failed += test_support::runTestLocalHistory(argc, argv);
+    failed += test_support::runTestGhostText(argc, argv);
+    failed += test_support::runTestApprovalRules(argc, argv);
     failed += test_support::runTestRevealInTree(argc, argv);
     failed += test_support::runTestCopyPath(argc, argv);
     failed += test_support::runTestOutputLinks(argc, argv);

@@ -74,6 +74,15 @@ add_executable(chui_tests
     # «Вкладка против диска»: состояния (нет файла, одно и то же, отличия) и
     # строки диффа — сравнение и чтение диска без окна и без контроллера.
     ${CMAKE_SOURCE_DIR}/src/app/DiskDiffModel.cpp
+    # Правка агента в самом редакторе: участки против снимка, приёмка по
+    # кускам и «было/стало» — без окна, на настоящем CodeDocument.
+    ${CMAKE_SOURCE_DIR}/src/app/EditReviewModel.cpp
+    # Буфер правок из поиска и «Проблем»: участки, разбор по заголовкам,
+    # запись по файлам — без окна, на настоящих файлах и CodeDocument.
+    ${CMAKE_SOURCE_DIR}/src/app/MultiBufferModel.cpp
+    # «История файла» (Local History): версии по времени на снимках FileHistory
+    # — список, дифф и восстановление без окна.
+    ${CMAKE_SOURCE_DIR}/src/app/LocalHistoryModel.cpp
     # Построчный дифф (patience) — чистая функция над двумя текстами.
     ${CMAKE_SOURCE_DIR}/src/document/LineDiff.cpp
     # Контроллер чата целиком: ask_user (карточка вопроса, ответ, таймаут)
@@ -98,6 +107,12 @@ add_executable(chui_tests
     # команды и границы групп tool_call/tool_result — без сети и без модели.
     ${CMAKE_SOURCE_DIR}/src/ai/ContextBudget.cpp
     ${CMAKE_SOURCE_DIR}/src/ai/AiBalance.cpp
+    # Ghost-text: тело запроса, чистка ответа, пауза, отмена и поток SSE —
+    # на подменённом транспорте, без сети.
+    ${CMAKE_SOURCE_DIR}/src/ai/GhostTextClient.cpp
+    # Правила подтверждений агента: виды совпадения и хранение «всегда» в ai.ini
+    # — без окна и без сети.
+    ${CMAKE_SOURCE_DIR}/src/ai/ApprovalRules.cpp
     ${CMAKE_SOURCE_DIR}/src/ai/ModelCaps.cpp
     ${CMAKE_SOURCE_DIR}/src/ai/FileTools.cpp
     # Снимки прежней версии файла перед правкой (кнопка «вернуть как было»):
@@ -318,6 +333,12 @@ set(CHUI_TEST_QML_FILES
     # Окно «Вкладка и диск»: строки списка, подпись состояния и кнопка возврата —
     # проверяются с настоящей DiskDiffModel, как у палитры с её моделью.
     ${CMAKE_SOURCE_DIR}/qml/sheets/DiskDiffSheet.qml
+    # Окно «История файла» (Local History): список версий, дифф выбранной и
+    # кнопка восстановления — с настоящей LocalHistoryModel.
+    ${CMAKE_SOURCE_DIR}/qml/sheets/FileHistorySheet.qml
+    # Окно «Правила подтверждений»: список одобренного, кнопка «снять» и
+    # форма добавления — на заглушке контроллера с теми же свойствами.
+    ${CMAKE_SOURCE_DIR}/qml/sheets/ApprovalsSheet.qml
     # Панель проекта: раскрытие файла в дереве (TestRevealInTree) меряется по
     # строкам настоящего TreeView и настоящей FileTreeModel — иначе видно
     # только глазами, раскрылись ли родители.
