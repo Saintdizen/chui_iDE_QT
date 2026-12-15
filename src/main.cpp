@@ -727,6 +727,8 @@ int main(int argc, char *argv[])
     //   session      — снимок сессии (hot exit): свой файл, изменённая вкладка с
     //                  CRLF и BOM и чистая вкладка с диска — печатает числа
     //                  восстановления (вкладки, изменённость, каретка).
+    //   status       — статусбар: счётчики диагностики и ход агента в одном ряду
+    //                  (счётчики уступают место иконкам стадий, не наезжают).
     // CHUI_DEBUG_UI_NAMES="a,b" — свой список имён вместо сценарного.
     const QString debugUi = qEnvironmentVariable("CHUI_DEBUG_UI");
     if (!debugUi.isEmpty()) {
@@ -1087,6 +1089,37 @@ int main(int argc, char *argv[])
                         {QStringLiteral("promptHeader"), QStringLiteral("promptQuestion"),
                          QStringLiteral("promptOptionsFlow"), QStringLiteral("promptAnswer"),
                          QStringLiteral("promptSubmit"), QStringLiteral("promptSkip")});
+            };
+
+            // Статусбар: счётчики диагностики и ход агента в одном ряду. Якорь
+            // у ⓘ один, поэтому счётчики обязаны уступать место ходу: раньше
+            // цифры «0 ⚠ 898» ложились поверх значков стадий.
+            auto runStatus = [&]() {
+                const QString file =
+                    QDir(controller.projectPath()).absoluteFilePath(QStringLiteral("src/main.cpp"));
+                controller.diagnostics()->setFileDiagnostics(
+                    file, {QVariantMap{{QStringLiteral("line"), 10},
+                                       {QStringLiteral("character"), 0},
+                                       {QStringLiteral("severity"), 1},
+                                       {QStringLiteral("message"), QStringLiteral("смоук: ошибка")},
+                                       {QStringLiteral("source"), QStringLiteral("clangd")}},
+                           QVariantMap{
+                               {QStringLiteral("line"), 12},
+                               {QStringLiteral("character"), 4},
+                               {QStringLiteral("severity"), 2},
+                               {QStringLiteral("message"), QStringLiteral("смоук: предупреждение")},
+                               {QStringLiteral("source"), QStringLiteral("clangd")}}});
+                QTest::qWait(200);
+                // Ход агента без сети: стадия «инструмент» и висящая карточка
+                // вопроса — ровно то состояние, в котором статусбар занят.
+                qputenv("CHUI_DEBUG_AI_FEED", "prompt");
+                chat->debugSeedFeed();
+                qunsetenv("CHUI_DEBUG_AI_FEED");
+                inspect("UI-STATUS",
+                        {QStringLiteral("statusDiagnostics"), QStringLiteral("statusPhase"),
+                         QStringLiteral("statusTurn"), QStringLiteral("statusInfo")});
+                chat->clear();
+                controller.diagnostics()->clearAll();
             };
 
             // Профили провайдеров (TASKS.md, P2.6): ключ, база и модель вместе.
@@ -1913,6 +1946,8 @@ int main(int argc, char *argv[])
                 runChatAttach();
             if (debugUi == QLatin1String("chat") || debugUi == QLatin1String("chat-approval"))
                 runChatApproval();
+            if (debugUi == QLatin1String("status"))
+                runStatus();
             if (debugUi == QLatin1String("ai-profile"))
                 runAiProfile();
             qInfo("UI вердикт сценария «%s»: дефектов %d", qUtf8Printable(debugUi), defects);

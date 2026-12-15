@@ -375,19 +375,31 @@ void TestTabStrip::shortcutsReachController()
 // Статусбар — единственное место, где видно имя файла: окно без системного
 // заголовка. Контроллеру хватает двух свойств, а документ — настоящий
 // CodeDocument: пометка изменения и вид записи берутся из его флагов.
+// Счётчики диагностики для статусбара: те же два свойства, что читает QML.
+class StubDiagnostics : public QObject
+{
+    Q_OBJECT
+    Q_PROPERTY(int errorCount READ errorCount CONSTANT)
+    Q_PROPERTY(int warningCount READ warningCount CONSTANT)
+
+public:
+    int errorCount() const { return 0; }
+    int warningCount() const { return 898; }
+};
+
 class StubStatusController : public QObject
 {
     Q_OBJECT
     Q_PROPERTY(QObject *activeDocument READ activeDocument NOTIFY activeDocumentChanged)
-    // Проблем в тесте нет: счётчики справа не показываются, и отличие от
-    // nullptr здесь не нужно.
+    // nullptr — проблем нет и счётчики не показываются; заданные счётчики
+    // нужны проверке того, что они уступают место ходу агента.
     Q_PROPERTY(QObject *diagnostics READ diagnostics CONSTANT)
 
 public:
     explicit StubStatusController(QObject *parent = nullptr) : QObject(parent) {}
 
     QObject *activeDocument() const { return m_document; }
-    QObject *diagnostics() const { return nullptr; }
+    QObject *diagnostics() const { return m_diagnostics; }
 
     void setActiveDocument(QObject *document)
     {
@@ -395,11 +407,14 @@ public:
         emit activeDocumentChanged();
     }
 
+    void setDiagnostics(QObject *diagnostics) { m_diagnostics = diagnostics; }
+
 signals:
     void activeDocumentChanged();
 
 private:
     QObject *m_document = nullptr;
+    QObject *m_diagnostics = nullptr;
 };
 
 class TestStatusBar : public QObject
@@ -408,6 +423,7 @@ class TestStatusBar : public QObject
 
 private slots:
     void showsFileAndWriteForm();
+    void diagnosticsSitLeftOfTurnRow();
 };
 
 void TestStatusBar::showsFileAndWriteForm()
@@ -470,6 +486,75 @@ void TestStatusBar::showsFileAndWriteForm()
     controller.setActiveDocument(nullptr);
     QVERIFY(!labels().contains(QStringLiteral("a.cpp •")));
     QVERIFY(!labels().contains(QStringLiteral("CRLF")));
+}
+
+// Правая сторона статусбара — одна цепочка: ⓘ ← строка хода ← иконки стадий ←
+// счётчики диагностики. Проверяется то, что видно глазом только во время хода:
+// раньше счётчики и строка хода висели на одном якоре, и цифры «0 ⚠ 898»
+// ложились поверх значков стадий.
+void TestStatusBar::diagnosticsSitLeftOfTurnRow()
+{
+    QQmlEngine engine;
+    QQmlComponent component(&engine);
+    component.setData(QByteArrayLiteral("import QtQuick\n"
+                                        "import ChuiIde\n"
+                                        "Window {\n"
+                                        "    width: 900; height: 60\n"
+                                        "    visible: true\n"
+                                        "    StatusBar { id: bar; width: 900; height: 24; y: 20 }\n"
+                                        "    property alias barAlias: bar\n"
+                                        "}\n"),
+                      QUrl());
+    std::unique_ptr<QObject> windowObject(component.create());
+    QVERIFY2(windowObject, qUtf8Printable(component.errorString()));
+
+    QObject *bar = windowObject->property("barAlias").value<QObject *>();
+    QVERIFY(bar);
+
+    StubDiagnostics diagnostics;
+    StubStatusController controller;
+    controller.setDiagnostics(&diagnostics);
+    bar->setProperty("controller", QVariant::fromValue(static_cast<QObject *>(&controller)));
+
+    // Ход агента без сети: стадия «инструмент» и висящая карточка вопроса —
+    // ровно то состояние, в котором статусбар занят и рисует оба ряда.
+    auto *chat = engine.singletonInstance<ChatController *>(QStringLiteral("ChuiIde"),
+                                                            QStringLiteral("ChatController"));
+    QVERIFY(chat);
+    qputenv("CHUI_DEBUG_AI_FEED", "prompt");
+    chat->debugSeedFeed();
+    qunsetenv("CHUI_DEBUG_AI_FEED");
+    QTest::qWait(120);
+
+    auto item = [bar](const char *name) {
+        return bar->findChild<QObject *>(QString::fromLatin1(name));
+    };
+    QObject *counters = item("statusDiagnostics");
+    QObject *phase = item("statusPhase");
+    QObject *turn = item("statusTurn");
+    QObject *info = item("statusInfo");
+    QVERIFY2(counters && phase && turn && info, "в статусбаре нет размеченных элементов");
+    QVERIFY2(counters->property("visible").toBool(), "счётчики диагностики не показаны");
+
+    auto left = [](QObject *o) { return o->property("x").toReal(); };
+    auto right = [](QObject *o) {
+        return o->property("x").toReal() + o->property("width").toReal();
+    };
+    // Счётчики левее иконок стадий, иконки — левее строки хода, строка — левее ⓘ.
+    // Допуск — полпикселя округления раскладки.
+    QVERIFY2(right(counters) <= left(phase) + 0.5,
+             qPrintable(QStringLiteral("счётчики %1..%2 наехали на иконки стадий с %3")
+                            .arg(left(counters))
+                            .arg(right(counters))
+                            .arg(left(phase))));
+    QVERIFY2(right(phase) <= left(turn) + 0.5,
+             qPrintable(QStringLiteral("иконки стадий %1..%2 наехали на строку хода с %3")
+                            .arg(left(phase))
+                            .arg(right(phase))
+                            .arg(left(turn))));
+    QVERIFY(right(turn) <= left(info) + 0.5);
+
+    chat->clear();
 }
 
 // Копирование пути и имени: строки считает PathText (без окна и без буфера),

@@ -60,12 +60,19 @@ Rectangle {
         }
     }
 
+    // Правая сторона — одна цепочка справа налево: ⓘ ← строка хода ← иконки
+    // стадий ← счётчики диагностики. Раньше счётчики и строка хода висели на
+    // одном якоре (infoButton.left) и наложение было неизбежным: во время хода
+    // цифры «0 ⚠ 898» ложились поверх значков стадий. Каждый следующий элемент
+    // теперь привязан к левому краю предыдущего и только когда тот видим.
+
     // Стадия хода иконками: думает → инструмент → ответ. Текущая — акцентом,
     // пройденные — обычным текстом, будущие тусклые: ряд читается как ход,
     // а не как три тега. Слов в нём нет: подпись дублировала бы строку
     // рядом и отнимала место у имени инструмента.
     RowLayout {
         id: rowPhase
+        objectName: "statusPhase"
         anchors.right: bar.turnVisible ? rowTurn.left : infoButton.left
         anchors.rightMargin: 10
         anchors.verticalCenter: parent.verticalCenter
@@ -90,6 +97,7 @@ Rectangle {
     // здесь нет — он есть в ленте, а сюда влезает только суть.
     RowLayout {
         id: rowTurn
+        objectName: "statusTurn"
         anchors.right: infoButton.left
         anchors.rightMargin: 12
         anchors.verticalCenter: parent.verticalCenter
@@ -143,7 +151,9 @@ Rectangle {
     // иначе ошибка сервера потеряется в закрытой панели.
     Text {
         id: diagnosticsText
-        anchors.right: infoButton.left
+        objectName: "statusDiagnostics"
+        // Левее иконок стадий, пока ход виден: место у ⓘ занято им.
+        anchors.right: bar.turnVisible ? rowPhase.left : infoButton.left
         anchors.rightMargin: 12
         anchors.verticalCenter: parent.verticalCenter
         readonly property var diagnostics: bar.controller ? bar.controller.diagnostics : null
@@ -260,6 +270,7 @@ Rectangle {
     // счётчики диагностики.
     Rectangle {
         id: infoButton
+        objectName: "statusInfo"
         anchors.right: parent.right
         anchors.rightMargin: 12
         anchors.verticalCenter: parent.verticalCenter
