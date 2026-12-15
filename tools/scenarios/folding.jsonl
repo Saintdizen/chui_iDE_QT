@@ -1,0 +1,120 @@
+# Живой взгляд на сворачивание по отступу и направляющие линий (TASKS.md, волна 1).
+# Запуск:
+#   ./run.sh --drive tools/scenarios/folding.jsonl
+#
+# Файл — tools/scenarios/fixtures/FoldingSample.txt: шапка в пять строк, дальше
+# struct с двумя методами; номера строк здесь и там одни и те же. Расширение
+# .txt нарочно: для .cpp поднимается clangd, а файла нет в compile_commands.json —
+# его диагностика к сворачиванию отношения не имеет и только меняла бы кадр.
+#
+# Что видно только глазом и проверяется здесь:
+#   * направляющие отступов — их рисует Canvas цветом Theme.indentGuide
+#     (#2f2f34) на тёмном фоне редактора (#1e1e1e): в дереве свойств их нет;
+#   * Ctrl+Shift+[ у каретки сворачивает область (строки 9 и 10 уходят с
+#     экрана — это читает OCR кадра, в дереве текст цел), второе нажатие
+#     разворачивает, и кадр до и после совпадает;
+#   * у свёрнутой строки направляющей нет — линий на холсте меньше;
+#   * Ctrl+Alt+[ сворачивает области верхнего уровня разом, Ctrl+Alt+] —
+#     разворачивает всё: текст, каретка и прокрутка на месте.
+
+# Окно загрузилось: файл открыт палитрой (Ctrl+P) — как у человека.
+{"cmd":"waitFor","name":"statusInfo","visible":true,"timeout":20000}
+{"cmd":"open","hook":"openFilePaletteWith","args":["FoldingSample"]}
+{"cmd":"wait","ms":700}
+{"cmd":"key","key":"Enter"}
+{"cmd":"waitFor","name":"codeEditor","visible":true,"timeout":8000}
+
+# Ничего не свёрнуто, холст направляющих виден.
+{"cmd":"expect","name":"codeEditor","prop":"foldedLineCount","value":0}
+{"cmd":"expect","name":"editorIndentGuides","visible":true}
+
+# Направляющие на тёмном фоне: на кадре холста фон редактора #1e1e1e и линии
+# #2f2f34 (Theme.indentGuide) — ровно этим цветом, допуск 0: полутон по краю
+# линии уже не он. Числа — с этого же кадра: в файле тринадцать строк с
+# отступом, у каждой свой шаг (1–4).
+{"cmd":"shot","path":"/tmp/chui-drive-folding-guides.png","name":"editorIndentGuides"}
+{"cmd":"pixels","path":"/tmp/chui-drive-folding-guides.png","color":"#1e1e1e","tolerance":0,"min":300000}
+{"cmd":"pixels","path":"/tmp/chui-drive-folding-guides.png","color":"#2f2f34","tolerance":0,"min":400}
+
+# Каретка — на строке 8 (`if (value > 0) {`): глубже по отступу у неё две
+# строки (9 и 10). Прокрутка — в начале файла.
+{"cmd":"open","hook":"gotoPlace","args":[8,1]}
+{"cmd":"wait","ms":200}
+{"cmd":"expect","name":"codeEditor","prop":"cursorLine","value":8}
+{"cmd":"expect","name":"codeEditor","prop":"topLine","value":1}
+
+# Кадр до сворачивания: с ним же сравним кадр после разворота.
+{"cmd":"shot","path":"/tmp/chui-drive-folding-before.png"}
+
+# Ctrl+Shift+[ — свернуть область у каретки: спрятано 2 строки.
+{"cmd":"key","key":"Ctrl+Shift+["}
+{"cmd":"wait","ms":300}
+{"cmd":"expect","name":"codeEditor","prop":"foldedLineCount","value":2}
+
+# Спрятанного не видно глазом: OCR кадра редактора читает «int second» строкой
+# ниже, а «int doubled» не находит вовсе.
+{"cmd":"expect","name":"codeEditor","ocr":"int second"}
+{"cmd":"expect","name":"codeEditor","ocr":"int doubled","absent":true}
+
+# У свёрнутой строки направляющей нет: линий на холсте стало меньше, чем до
+# сворачивания (было 504).
+{"cmd":"shot","path":"/tmp/chui-drive-folding-guides-folded.png","name":"editorIndentGuides"}
+{"cmd":"pixels","path":"/tmp/chui-drive-folding-guides-folded.png","color":"#2f2f34","tolerance":0,"min":350,"max":470}
+
+# Второе нажатие там же разворачивает: текст встал на место.
+{"cmd":"key","key":"Ctrl+Shift+["}
+{"cmd":"wait","ms":300}
+{"cmd":"expect","name":"codeEditor","prop":"foldedLineCount","value":0}
+{"cmd":"expect","name":"codeEditor","ocr":"int doubled"}
+{"cmd":"expect","name":"codeEditor","prop":"cursorLine","value":8}
+{"cmd":"expect","name":"codeEditor","prop":"topLine","value":1}
+
+# ...и без следов: кадр окна до и после совпадает (мигает только курсор
+# ввода — 16 px, отсюда допуск 40, как у эталонов).
+{"cmd":"shot","path":"/tmp/chui-drive-folding-after.png"}
+{"cmd":"diff","before":"/tmp/chui-drive-folding-before.png","after":"/tmp/chui-drive-folding-after.png","allow":40}
+
+# Направляющие вернулись к прежнему числу линий (было 504).
+{"cmd":"shot","path":"/tmp/chui-drive-folding-guides-back.png","name":"editorIndentGuides"}
+{"cmd":"pixels","path":"/tmp/chui-drive-folding-guides-back.png","color":"#2f2f34","tolerance":0,"min":400}
+
+# Все области разом: Ctrl+Alt+[ сворачивает область верхнего уровня (struct,
+# строки 7–21 — 15 штук), Ctrl+Alt+] разворачивает всё.
+{"cmd":"open","hook":"gotoPlace","args":[1,1]}
+{"cmd":"wait","ms":200}
+{"cmd":"key","key":"Ctrl+Alt+["}
+{"cmd":"wait","ms":300}
+{"cmd":"expect","name":"codeEditor","prop":"foldedLineCount","value":15}
+{"cmd":"expect","name":"codeEditor","ocr":"int second","absent":true}
+{"cmd":"key","key":"Ctrl+Alt+]"}
+{"cmd":"wait","ms":300}
+{"cmd":"expect","name":"codeEditor","prop":"foldedLineCount","value":0}
+{"cmd":"expect","name":"codeEditor","ocr":"int second"}
+{"cmd":"expect","name":"codeEditor","prop":"cursorLine","value":1}
+{"cmd":"expect","name":"codeEditor","prop":"topLine","value":1}
+
+# Направляющие на прокрутке: холст прибит к экрану (x/y = contentX/contentY),
+# поэтому рисовать он обязан со сдвигом на прокрутку. Без сдвига после
+# прокрутки на кадре не оставалось ни одной линии — файл ниже экрана как будто
+# без направляющих (найдено живым взглядом).
+#
+# Файл — tools/scenarios/fixtures/ScrollSample.txt: 65 строк с отступом.
+{"cmd":"open","hook":"openFilePaletteWith","args":["ScrollSample"]}
+{"cmd":"wait","ms":700}
+{"cmd":"key","key":"Enter"}
+{"cmd":"waitFor","name":"codeEditor","visible":true,"timeout":8000}
+{"cmd":"shot","path":"/tmp/chui-drive-folding-long-top.png","name":"editorIndentGuides"}
+{"cmd":"pixels","path":"/tmp/chui-drive-folding-long-top.png","color":"#2f2f34","tolerance":0,"min":700}
+
+# Клик в редактор (TextEdit забирает фокус) и Ctrl+End — конец файла. OCR кадра
+# подтверждает, что доехали до последней строки, а не остались наверху:
+# та же проверка вверху прошла бы и без сдвига.
+{"cmd":"click","name":"codeEditor"}
+{"cmd":"key","key":"Ctrl+End"}
+{"cmd":"wait","ms":600}
+{"cmd":"expect","name":"codeEditor","ocr":"последняя строка длинного файла"}
+{"cmd":"shot","path":"/tmp/chui-drive-folding-long-bottom.png","name":"editorIndentGuides"}
+{"cmd":"pixels","path":"/tmp/chui-drive-folding-long-bottom.png","color":"#2f2f34","tolerance":0,"min":700}
+
+# Кадр окна для ревизии вида.
+{"cmd":"shot","path":"/tmp/chui-drive-folding.png"}

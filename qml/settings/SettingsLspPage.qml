@@ -97,6 +97,10 @@ Item {
 
         ListView {
             id: list
+            // Имя — драйверу окна: карточка JS/TS с подсказкой initHint —
+            // четвёртая в списке, и до неё надо докрутить (синтетическое
+            // колесо в offscreen ListView не листает).
+            objectName: "lspServerList"
             Layout.fillWidth: true
             Layout.fillHeight: true
             Layout.preferredHeight: 0
@@ -204,6 +208,9 @@ Item {
                     // —— initializationOptions ——
                     AppTextField {
                         id: initField
+                        // Имя — с языком: в списке десять серверов, и у четырёх
+                        // JS/TS одна и та же подсказка initHint.
+                        objectName: "lspInitField_" + String(card.modelData.language)
                         Layout.fillWidth: true
                         font.family: Theme.monoFont
                         // Рамка желтеет, как только JSON перестал разбираться:
@@ -213,8 +220,8 @@ Item {
                             color: Theme.surface
                             border.width: 1
                             border.color: initField.activeFocus ? Theme.accent
-                                          : page.jsonValid(initField.text) ? Theme.border
-                                                                           : Theme.warning
+                                                                : page.jsonValid(initField.text) ? Theme.border
+                                                                                                 : Theme.warning
                         }
                         placeholderText: "initializationOptions — JSON (необязательно)"
                         text: card.modelData.initializationOptions
@@ -231,6 +238,7 @@ Item {
                         visible: !!card.modelData.initHint
 
                         Label {
+                            objectName: "lspInitHint_" + String(card.modelData.language)
                             Layout.fillWidth: true
                             text: "известная строка для этого сервера: "
                                   + card.modelData.initHint
@@ -241,6 +249,7 @@ Item {
                         }
 
                         AppButton {
+                            objectName: "lspInitInsert_" + String(card.modelData.language)
                             text: "Вставить"
                             implicitHeight: 22
                             onClicked: page.update(card.index, "initializationOptions",

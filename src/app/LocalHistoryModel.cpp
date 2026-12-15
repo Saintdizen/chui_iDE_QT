@@ -71,6 +71,48 @@ QString sizeLabel(qint64 bytes)
     return QStringLiteral("%1 КБ").arg(double(bytes) / 1024.0, 0, 'f', 1);
 }
 
+// «12» или «12–14» — тем же видом, что у заголовка участка LineDiff.
+QString rangeText(int from, int to)
+{
+    return from == to ? QString::number(from) : QStringLiteral("%1–%2").arg(from).arg(to);
+}
+
+// Заголовок участка говорит словами этого окна: у LineDiff он про вкладку
+// («@@ во вкладке 3»), а здесь сравниваются выбранная версия и диск — вкладка
+// тут ни при чём, и «во вкладке» читалось бы как «то, что сейчас в редакторе».
+// Номер — по диску (как и у LineDiff — по второй стороне): это тот файл,
+// который лежит сейчас. Нет на диске этих строк (они только в версии) — так и
+// сказано, а не «строки удалены».
+void relabelHunks(QVector<LineDiff::Row> *rows)
+{
+    for (int i = 0; i < rows->size(); ++i) {
+        if (rows->at(i).kind != LineDiff::Kind::Hunk)
+            continue;
+        int oldFrom = 0;
+        int oldTo = 0;
+        int newFrom = 0;
+        int newTo = 0;
+        int j = i + 1;
+        for (; j < rows->size() && rows->at(j).kind != LineDiff::Kind::Hunk; ++j) {
+            const LineDiff::Row &line = rows->at(j);
+            if (line.oldLine > 0) {
+                if (oldFrom == 0)
+                    oldFrom = line.oldLine;
+                oldTo = line.oldLine;
+            }
+            if (line.newLine > 0) {
+                if (newFrom == 0)
+                    newFrom = line.newLine;
+                newTo = line.newLine;
+            }
+        }
+        (*rows)[i].text =
+            newFrom > 0 ? LocalHistoryModel::tr("@@ на диске %1").arg(rangeText(newFrom, newTo))
+                        : LocalHistoryModel::tr("@@ в версии %1 (на диске этих строк нет)")
+                              .arg(rangeText(oldFrom, oldTo));
+    }
+}
+
 } // namespace
 
 LocalHistoryModel::LocalHistoryModel(QObject *parent) : QAbstractListModel(parent)
@@ -278,8 +320,7 @@ void LocalHistoryModel::applyDiff()
     const FileHistory::Entry &entry = m_entries.at(m_selected);
     bool absent = false;
     QString error;
-    const QString raw =
-        FileHistory::preview(m_root, m_relative, entry.id, &absent, &error);
+    const QString raw = FileHistory::preview(m_root, m_relative, entry.id, &absent, &error);
     if (!error.isEmpty()) {
         // Слой израсходовали откатом агента между открытием окна и выбором.
         setResult(State::NoHistory, LineDiff::Result{}, error);
@@ -294,6 +335,7 @@ void LocalHistoryModel::applyDiff()
         return;
     }
     LineDiff::Result result = LineDiff::compare(version, m_diskText);
+    relabelHunks(&result.rows);
     // Отличия видно по строкам и числам — подпись только говорит, что с чем
     // сравнивается: «−» — выбранная версия, «+» — то, что на диске сейчас.
     setResult(State::Differs, result,

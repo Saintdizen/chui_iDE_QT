@@ -1,0 +1,132 @@
+# Живой взгляд на дифф правки в самом редакторе (TASKS.md, волна 1).
+# Запуск:
+#   CHUI_DRIVE_ROOT=/tmp/chui-drive-review/project \
+#       ./run.sh --drive tools/scenarios/edit-review.jsonl
+#
+# Корень проекта — своя папка, а не репозиторий: правка агента (edit_file)
+# пишет на диск по-настоящему. Файл создаёт шаг prepare.
+#
+# Что видно только глазом и проверяется здесь:
+#   * обзор правки открывается сам после правки агента (три участка: замена,
+#     чистое удаление, замена) — в ленте правка есть и так, а обзор в файле
+#     виден, только пока вкладка открыта;
+#   * фон участков в редакторе: зелёный — добавлено или изменено, красный —
+#     место удаления (рисует холст под текстом цветами Theme.reviewAdded /
+#     reviewRemoved: фон QTextBlockFormat QQuickTextEdit не рисует вовсе);
+#   * плашка у нижнего края: «участок N из M · строки …», «было/стало»,
+#     «оставить», «вернуть как было», «F7 / Shift+F7», «закрыть»;
+#   * F7 / Shift+F7 водят по участкам, каретка едет к участку;
+#   * «вернуть как было» правит буфер, а не только плашку;
+#   * метки едут за строкой, когда текст правят выше;
+#   * «оставить» гасит подсветку участка, после последнего плашка уходит.
+
+# Пустая папка проекта и файл, который будет править агент.
+{"cmd":"prepare","dirs":["/tmp/chui-drive-review/project"],"files":{"/tmp/chui-drive-review/project/sample.txt":"int main()\n{\n    int value = 10;\n    int limit = 20;\n    if (value < limit) {\n        print(value);\n    }\n    int total = value + limit;\n    print(total);\n    return 0;\n}\n"}}
+
+# Окно загрузилось: файл открыт палитрой (Ctrl+P) — вкладка, для которой обзор
+# и открывается.
+{"cmd":"waitFor","name":"statusInfo","visible":true,"timeout":20000}
+{"cmd":"open","hook":"openFilePaletteWith","args":["sample"]}
+{"cmd":"wait","ms":700}
+{"cmd":"key","key":"Enter"}
+{"cmd":"waitFor","name":"codeEditor","visible":true,"timeout":8000}
+
+# Агент правит файл тем же путём, что у человека: вопрос через композер и
+# вызов edit_file с подменённым ответом модели (сеть смоуку не нужна).
+# Правки: строка 3 — замена, строка 6 — чистое удаление, строка 9 — замена.
+{"cmd":"chat","text":"поправь файл","fake":"tool","tool":"edit_file","mode":"agent","access":"full","arguments":{"path":"sample.txt","edits":[{"find":"int value = 10;","replace":"int value = 42;"},{"find":"        print(value);\n","replace":""},{"find":"print(total);","replace":"print(\"total: %d\", total);"}]}}
+{"cmd":"wait","ms":1200}
+
+# Плашка обзора открылась сама (без F7): вкладка перечитала файл с диска, и
+# участки пересчитались от того же снимка FileHistory.
+{"cmd":"expect","name":"editReviewBar","visible":true}
+{"cmd":"expect","name":"editReviewTitle","prop":"text","value":"участок 1 из 3 · строки 3–3"}
+{"cmd":"expect","name":"editReviewText","prop":"text","value":"    int value = 42;"}
+{"cmd":"expect","name":"editReviewToggle","prop":"text","value":"было"}
+{"cmd":"find","text":"оставить","min":1}
+{"cmd":"find","text":"вернуть как было","min":1}
+{"cmd":"find","text":"закрыть","min":1}
+{"cmd":"find","text":"F7 / Shift+F7","min":1}
+
+# Кнопки плашки — в одну строку и не наезжают друг на друга.
+{"cmd":"overlaps","names":["editReviewTitle","editReviewToggle","editReviewAccept","editReviewRevert","editReviewStep","editReviewClose"],"max":0}
+
+# Фон участков на кадре редактора: зелёный (замена) и красный (место
+# удаления), оба — на тёмном фоне #1e1e1e. Цвет — Theme.reviewAdded /
+# reviewRemoved (альфа 40/255 поверх фона): #213a27 и #412324, допуск 2 — на
+# округление смешения; строк с заменой две, с удалением одна.
+{"cmd":"shot","path":"/tmp/chui-drive-edit-review.png","name":"codeEditor"}
+{"cmd":"pixels","path":"/tmp/chui-drive-edit-review.png","color":"#1e1e1e","tolerance":0,"min":300000}
+{"cmd":"pixels","path":"/tmp/chui-drive-edit-review.png","color":"#213a27","tolerance":2,"min":15000}
+{"cmd":"pixels","path":"/tmp/chui-drive-edit-review.png","color":"#412324","tolerance":2,"min":8000}
+
+# «Было/стало»: переключатель показывает старый текст участка, не трогая
+# документ; второе нажатие возвращает «стало».
+{"cmd":"click","name":"editReviewToggle"}
+{"cmd":"wait","ms":300}
+{"cmd":"expect","name":"editReviewToggle","prop":"text","value":"стало"}
+{"cmd":"expect","name":"editReviewText","prop":"text","value":"    int value = 10;"}
+{"cmd":"click","name":"editReviewToggle"}
+{"cmd":"wait","ms":300}
+{"cmd":"expect","name":"editReviewToggle","prop":"text","value":"было"}
+{"cmd":"expect","name":"editReviewText","prop":"text","value":"    int value = 42;"}
+
+# F7 — следующий участок: удаление строки 6 (в новом тексте это строка 6,
+# куда строки не легли) и каретка к нему. У чистого удаления новых строк нет —
+# плашка говорит это словами.
+{"cmd":"key","key":"F7"}
+{"cmd":"wait","ms":400}
+{"cmd":"expect","name":"editReviewTitle","prop":"text","value":"участок 2 из 3 · строки 6–6"}
+{"cmd":"expect","name":"editReviewText","prop":"text","value":"(правка убрала эти строки)"}
+{"cmd":"expect","name":"codeEditor","prop":"cursorLine","value":6}
+{"cmd":"key","key":"Shift+F7"}
+{"cmd":"wait","ms":400}
+{"cmd":"expect","name":"editReviewTitle","prop":"text","value":"участок 1 из 3 · строки 3–3"}
+{"cmd":"expect","name":"codeEditor","prop":"cursorLine","value":3}
+
+# «Вернуть как было» по первому участку правит буфер: в редакторе снова
+# «int value = 10;» (спрашивается с кадра — в дереве тот же текст помнит и
+# лента), участок уходит из обзора: было три — стало два.
+{"cmd":"click","name":"editReviewRevert"}
+{"cmd":"wait","ms":600}
+{"cmd":"expect","name":"editReviewTitle","prop":"text","value":"участок 1 из 2 · строки 6–6"}
+{"cmd":"expect","name":"codeEditor","ocr":"int value = 10"}
+{"cmd":"expect","name":"codeEditor","ocr":"int value = 42","absent":true}
+
+# Метки едут за строкой: строку вставили выше правки (Enter в начале файла) —
+# участки сдвинулись на строку вниз, а новая строка стала своим участком.
+{"cmd":"open","hook":"gotoPlace","args":[1,1]}
+{"cmd":"wait","ms":200}
+{"cmd":"key","key":"Enter"}
+{"cmd":"wait","ms":800}
+{"cmd":"expect","name":"editReviewTitle","prop":"text","value":"участок 1 из 3 · строки 1–1"}
+{"cmd":"key","key":"F7"}
+{"cmd":"wait","ms":400}
+{"cmd":"expect","name":"editReviewTitle","prop":"text","value":"участок 2 из 3 · строки 7–7"}
+{"cmd":"key","key":"F7"}
+{"cmd":"wait","ms":400}
+{"cmd":"expect","name":"editReviewTitle","prop":"text","value":"участок 3 из 3 · строки 9–9"}
+
+# «Оставить» по третьему участку гасит его подсветку: зелёного на кадре
+# остаётся одна строка вместо двух, красное (удаление) на месте.
+{"cmd":"click","name":"editReviewAccept"}
+{"cmd":"wait","ms":600}
+{"cmd":"expect","name":"editReviewTitle","prop":"text","value":"участок 1 из 3 · строки 1–1"}
+{"cmd":"shot","path":"/tmp/chui-drive-edit-review-accepted.png","name":"codeEditor"}
+{"cmd":"pixels","path":"/tmp/chui-drive-edit-review-accepted.png","color":"#213a27","tolerance":2,"min":8000,"max":16000}
+{"cmd":"pixels","path":"/tmp/chui-drive-edit-review-accepted.png","color":"#412324","tolerance":2,"min":8000}
+
+# Оставшиеся два участка — «оставить» на каждом: после последнего решать
+# нечего, плашка уходит сама, и подсветка гаснет вместе с ней.
+{"cmd":"click","name":"editReviewAccept"}
+{"cmd":"wait","ms":600}
+{"cmd":"expect","name":"editReviewTitle","prop":"text","value":"участок 2 из 3 · строки 7–7"}
+{"cmd":"click","name":"editReviewAccept"}
+{"cmd":"wait","ms":600}
+{"cmd":"expect","name":"editReviewBar","visible":false}
+{"cmd":"shot","path":"/tmp/chui-drive-edit-review-done.png","name":"codeEditor"}
+{"cmd":"pixels","path":"/tmp/chui-drive-edit-review-done.png","color":"#213a27","tolerance":2,"max":100}
+{"cmd":"pixels","path":"/tmp/chui-drive-edit-review-done.png","color":"#412324","tolerance":2,"max":100}
+
+# Кадр окна для ревизии вида.
+{"cmd":"shot","path":"/tmp/chui-drive-edit-review-window.png"}

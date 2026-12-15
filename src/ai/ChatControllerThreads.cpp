@@ -151,33 +151,37 @@ bool ChatController::removeThread(const QString &id)
 }
 
 // Переименование: заголовок — это первый вопрос, а разговор ищут по смыслу.
-// Открытый разговор живёт в памяти (и в его файле), закрытый — только в файле:
-// второй путь — «прочитать шапку, поменять одну строку, записать обратно».
+// Имя лежит в шапке файла, поэтому меняется одна строка шапки — и у открытого
+// разговора тоже. saveThread() здесь не годится: он пишет и проект текущим
+// корнем, а переименование — не продолжение разговора, чужой разговор от него
+// переезжать в открытый проект не должен; к тому же пустую ленту он не пишет
+// вовсе, и имя открытого разговора без вопросов просто терялось.
 bool ChatController::renameThread(const QString &id, const QString &title)
 {
     const QString clean = cappedThreadTitle(title);
     if (id.isEmpty() || clean.isEmpty())
         return false;
-    if (id == m_threadId) {
-        if (m_threadTitle == clean)
-            return true;
-        m_threadTitle = clean;
-        // Пустая лента на диск не пишется — это не ошибка имени (см. saveThread).
-        saveThread();
-        emit threadsChanged();
+    const bool open = id == m_threadId;
+    if (open && m_threadTitle == clean)
         return true;
-    }
     QString error;
     QJsonObject root = ChatThreads::read(id, &error);
-    if (root.isEmpty())
-        return false;
-    QJsonObject meta = root.value(QStringLiteral("meta")).toObject();
-    meta.insert(QStringLiteral("title"), clean);
-    root.insert(QStringLiteral("meta"), meta);
-    if (!ChatThreads::write(id, root, &error)) {
-        qInfo("[ERROR] THREAD rename %s: %s", qUtf8Printable(id), qUtf8Printable(error));
-        return false;
+    if (root.isEmpty()) {
+        // У открытого разговора файла может ещё не быть (новый): имя уйдёт
+        // первой же отложенной записью — она берёт его из памяти.
+        if (!open)
+            return false;
+    } else {
+        QJsonObject meta = root.value(QStringLiteral("meta")).toObject();
+        meta.insert(QStringLiteral("title"), clean);
+        root.insert(QStringLiteral("meta"), meta);
+        if (!ChatThreads::write(id, root, &error)) {
+            qInfo("[ERROR] THREAD rename %s: %s", qUtf8Printable(id), qUtf8Printable(error));
+            return false;
+        }
     }
+    if (open)
+        m_threadTitle = clean;
     emit threadsChanged();
     return true;
 }
@@ -214,7 +218,10 @@ QVariantList ChatController::threadRows(const QString &needle, bool allProjects)
         // оказался бы пустым, а разговоры — целыми.
         const QString project = meta.value(QStringLiteral("project")).toString();
         const bool foreign = !project.isEmpty() && project != m_projectRoot;
-        if (foreign && !allProjects)
+        // Открытый разговор виден при любом отборе: за ним и приходят в список
+        // (переименовать, посмотреть итог токенов), а отбор «этот проект» его
+        // же и прятал — в шапке окна «открыт: …», а в списке пусто.
+        if (foreign && !allProjects && id != m_threadId)
             continue;
         const QString title = meta.value(QStringLiteral("title")).toString();
         QVariantMap row{

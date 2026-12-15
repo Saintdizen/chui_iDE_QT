@@ -148,6 +148,11 @@ void EditReviewModel::openFor(CodeDocument *document, const QString &relativePat
         // меняет участки: пересчитываем по паузе.
         connect(m_document, &CodeDocument::contentsEdited, this,
                 [this] { scheduleRebuild(); });
+        // Правку агента вкладка узнаёт не правкой буфера, а перечитыванием с
+        // диска (contentsReloaded): файл уже нов, а текста в документе ещё
+        // старый. Без этой связи обзор, открытый до перечитывания, так и
+        // остался бы пустым, а плашка — невидимой.
+        connect(m_document, &CodeDocument::contentsReloaded, this, [this] { scheduleRebuild(); });
     }
     rebuild();
     emit showBeforeChanged();

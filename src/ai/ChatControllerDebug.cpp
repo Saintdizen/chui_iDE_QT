@@ -7,6 +7,12 @@
 
 #include "ai/ChatControllerPrivate.h"
 
+#include <QBuffer>
+#include <QJsonDocument>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QNetworkRequest>
+
 using namespace chui::ai::chatdetail;
 
 #if defined(CHUI_DEBUG_HOOKS)
@@ -39,20 +45,23 @@ bool ChatController::debugFirePromptTimeout(bool stale)
 
 // Все виды записей ленты разом: нужны, чтобы проверить вёрстку скриншотом
 // (CHUI_DEBUG_AI_FEED=1 CHUI_DEBUG_SHOT=/tmp/feed.png), не тратя токены.
-void ChatController::debugSeedFeed()
+void ChatController::debugSeedFeed(const QString &modeArg)
 {
+    // Режим ленты — параметром (драйвер окна) или из окружения (смоук).
+    const QString mode = modeArg.isEmpty() ? qEnvironmentVariable("CHUI_DEBUG_AI_FEED")
+                                           : modeArg;
     appendMessage(QStringLiteral("user"),
                   QStringLiteral("Лента чата прыгает при скролле — почему и как поправить "
                                  "автоскролл в ListView?"));
 
     // "short" — только вопрос и ответ: так на снимке видно пузырь пользователя
     // (иначе лента прокручена вниз и он уходит за верхний край).
-    if (qEnvironmentVariable("CHUI_DEBUG_AI_FEED") == QLatin1String("short"))
+    if (mode == QLatin1String("short"))
         return;
 
     // "prompt" — открытая карточка вопроса: проверка вёрстки поля ответа,
     // нумерации вариантов и автофокуса без живой модели.
-    if (qEnvironmentVariable("CHUI_DEBUG_AI_FEED") == QLatin1String("prompt")) {
+    if (mode == QLatin1String("prompt")) {
         m_promptRow = appendPrompt(
             QStringLiteral("Переписать `appendMessage` на общий буфер или оставить как есть?"),
             {QStringLiteral("Переписать"), QStringLiteral("Оставить"),
@@ -163,6 +172,98 @@ QString ChatController::debugDumpFeed() const
                .arg(lastTool)
                .arg(int(lastAssistant < 0 || lastTool < 0 || lastAssistant > lastTool));
     return out;
+}
+
+// Разговор из файла: пишем готовую ленту в историю и открываем её. Тот же
+// путь у смоук-сценариев CHUI_DEBUG_UI (подтверждение вызова, вложения).
+bool ChatController::debugSeedThread(const QString &id, const QJsonObject &meta,
+                                     const QJsonArray &feed)
+{
+    QString error;
+    if (!ChatThreads::write(id, QJsonObject{{QStringLiteral("meta"), meta},
+                                            {QStringLiteral("messages"), feed}},
+                            &error)) {
+        qWarning("debugSeedThread %s не записался: %s", qUtf8Printable(id), qUtf8Printable(error));
+        return false;
+    }
+    return openThread(id);
+}
+
+namespace {
+
+// Ответ-заготовка: то же, что отдал бы сервер, но без сети. Заранее
+// собранное тело (JSON или SSE) — так же, как у подмены в тестах.
+class ScriptedReply : public QNetworkReply
+{
+public:
+    explicit ScriptedReply(const QByteArray &body, QObject *parent = nullptr)
+        : QNetworkReply(parent)
+    {
+        m_body.setData(body);
+        m_body.open(QIODevice::ReadOnly);
+        setAttribute(QNetworkRequest::HttpStatusCodeAttribute, 200);
+        setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+        open(QIODevice::ReadOnly);
+        // finished — отложенно: контроллер успевает подключиться к сигналу.
+        QMetaObject::invokeMethod(
+            this,
+            [this] {
+                setFinished(true);
+                emit finished();
+            },
+            Qt::QueuedConnection);
+    }
+
+    void abort() override {}
+    qint64 bytesAvailable() const override
+    {
+        return m_body.bytesAvailable() + QNetworkReply::bytesAvailable();
+    }
+
+protected:
+    qint64 readData(char *data, qint64 maxSize) override { return m_body.read(data, maxSize); }
+
+private:
+    QBuffer m_body;
+};
+
+// Сеть драйвера: ответы по очереди, шаг за шагом. Кончились заготовки —
+// пустой объект: финального шага, которого не заказывали, не будет.
+class ScriptedNetwork : public QNetworkAccessManager
+{
+public:
+    QStringList replies;
+
+protected:
+    QNetworkReply *createRequest(Operation operation, const QNetworkRequest &request,
+                                 QIODevice *outgoingData = nullptr) override
+    {
+        Q_UNUSED(operation);
+        Q_UNUSED(request);
+        if (outgoingData)
+            outgoingData->readAll(); // запрос не нужен, но буфер вычитываем
+        const QString body = replies.isEmpty() ? QStringLiteral("{}") : replies.takeFirst();
+        return new ScriptedReply(body.toUtf8(), this);
+    }
+};
+
+} // namespace
+
+void ChatController::debugScriptReplies(const QStringList &bodies)
+{
+    // Прошлая подмена (если была) — долой: две сети одновременно не нужны.
+    if (QObject *old = findChild<QObject *>(QStringLiteral("driverScriptedNetwork"),
+                                            Qt::FindDirectChildrenOnly))
+        old->deleteLater();
+    if (bodies.isEmpty()) {
+        setTransport(nullptr);
+        return;
+    }
+    auto *network = new ScriptedNetwork; // без родителя до setParent: класс в анонимном
+    network->setObjectName(QStringLiteral("driverScriptedNetwork"));
+    network->setParent(this);
+    network->replies = bodies;
+    setTransport(network);
 }
 
 #endif // CHUI_DEBUG_HOOKS

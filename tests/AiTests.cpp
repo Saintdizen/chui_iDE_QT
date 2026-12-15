@@ -777,6 +777,18 @@ void TestWebTools::checkUrlAllowsOnlyPublicHttp()
     // Хвостовая точка — тот же хост: «localhost.» остаётся loopback.
     QVERIFY(WebTools::isLocalHost(QStringLiteral("LOCALHOST.")));
     QVERIFY(!WebTools::isLocalHost(QStringLiteral("example.com")));
+
+    // «Та же машина» — уже, чем «локальный или приватный»: для заметки о ключе
+    // по открытому http своя сеть — тоже чужая машина (192.168.*, 10.*, *.local).
+    for (const QString &same : {QStringLiteral("localhost"), QStringLiteral("LOCALHOST."),
+                                QStringLiteral("sub.localhost"), QStringLiteral("127.0.0.1"),
+                                QStringLiteral("[::1]"), QStringLiteral("0.0.0.0")}) {
+        QVERIFY2(WebTools::isLoopbackHost(same), qPrintable(same));
+    }
+    for (const QString &other : {QStringLiteral("192.168.1.50"), QStringLiteral("10.1.2.3"),
+                                 QStringLiteral("box.local"), QStringLiteral("api.example.com")}) {
+        QVERIFY2(!WebTools::isLoopbackHost(other), qPrintable(other));
+    }
 }
 
 void TestWebTools::htmlToTextKeepsTextAndDropsMarkup()

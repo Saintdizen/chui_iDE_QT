@@ -1,0 +1,65 @@
+// Длинный файл для сценария направляющих: строк с отступом много, и часть
+// из них ниже экрана — иначе прокрутку направляющих проверять не на чем.
+void outer() {
+    if (case1) {
+        call(1);
+    }
+    if (case2) {
+        call(2);
+    }
+    if (case3) {
+        call(3);
+    }
+    if (case4) {
+        call(4);
+    }
+    if (case5) {
+        call(5);
+    }
+    if (case6) {
+        call(6);
+    }
+    if (case7) {
+        call(7);
+    }
+    if (case8) {
+        call(8);
+    }
+    if (case9) {
+        call(9);
+    }
+    if (case10) {
+        call(10);
+    }
+    if (case11) {
+        call(11);
+    }
+    if (case12) {
+        call(12);
+    }
+    if (case13) {
+        call(13);
+    }
+    if (case14) {
+        call(14);
+    }
+    if (case15) {
+        call(15);
+    }
+    if (case16) {
+        call(16);
+    }
+    if (case17) {
+        call(17);
+    }
+    if (case18) {
+        call(18);
+    }
+    if (case19) {
+        call(19);
+    }
+    if (case20) {
+        call(20);
+    }
+}
+// последняя строка длинного файла

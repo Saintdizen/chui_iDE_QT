@@ -1,0 +1,19 @@
+# «Глаза» драйвера: подсказка при наведении — попап вне дерева элементов,
+# `find`/`expect` её текста не видят (обход идёт по contentItem окна, а попап
+# висит в overlay). Читает только OCR — условие `ocr` у expect/waitFor.
+#   ./run.sh --drive-x11 :99 tools/scenarios/hover-ocr.jsonl
+# Только x11: в offscreen подсказка Qt не всплывает вовсе (наведение есть —
+# `hover` и entered у MouseArea работают, — а ToolTip не показывается).
+{"cmd":"waitFor","name":"pillAccess","visible":true,"timeout":20000}
+
+# Наведение без кнопки: подсказка пилюли доступа появляется через 600 мс
+# (ToolTip.delay), поэтому ждём её OCR'ом, а не «wait 800».
+{"cmd":"hover","name":"pillAccess"}
+{"cmd":"waitFor","ocr":"файлы не правятся","timeout":6000}
+
+# Снимок элемента и текст с него: подпись пилюли режима — 11 px, и OCR
+# читает её в кропе, без соседей по строке.
+{"cmd":"expect","name":"pillMode","ocr":"Вопрос"}
+
+# Окно целиком: тот же кадр, что у smoke, — видно, где легла подсказка.
+{"cmd":"shot","path":"/tmp/chui-drive-hover-ocr.png"}

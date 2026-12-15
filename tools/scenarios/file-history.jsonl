@@ -1,0 +1,131 @@
+# Живой взгляд на окно «История файла» (Local History, TASKS.md, волна 1).
+# Запуск:
+#   CHUI_DRIVE_ROOT=/tmp/chui-drive-history/project \
+#       ./run.sh --drive tools/scenarios/file-history.jsonl
+#
+# Корень проекта — своя папка, а не репозиторий: сохранения и восстановление
+# пишут на диск по-настоящему. Снимки лежат в своём CHUI_HISTORY_DIR прогона
+# (его создаёт drive-run.py), поэтому история у сценария с чистого листа.
+#
+# Что видно только глазом и проверяется здесь:
+#   * окно открывается пунктом «Файл → История файла…» (хук — тот же вход):
+#     путь файла, подпись «чем снимки бывают» и две половины — версии слева,
+#     дифф справа;
+#   * список версий: «сегодня 14:05», происхождение («сохранение» / «правка
+#     агента») и размер, выбранная версия подсвечена;
+#   * дифф выбранной версии против диска: «−» — выбранная версия (красным),
+#     «+» — файл на диске сейчас (зелёным), участок один и он же в шапке;
+#   * щелчок по строке версии выбирает её и пересчитывает дифф;
+#   * «Восстановить версию» возвращает файл на диск, а прежнее состояние
+#     уходит в историю — окно не закрывается, сверху новая версия;
+#   * выбранная версия совпала с диском — дифф пуст, кнопка погашена, а
+#     список версий на месте.
+
+# Файл, который будет и правиться из редактора, и правиться агентом.
+{"cmd":"prepare","dirs":["/tmp/chui-drive-history/project"],"files":{"/tmp/chui-drive-history/project/note.txt":"alpha one\nbeta two\ngamma three\n"}}
+
+# Окно загрузилось: файл открыт палитрой (Ctrl+P) — активная вкладка, для
+# которой история и открывается.
+{"cmd":"waitFor","name":"statusInfo","visible":true,"timeout":20000}
+{"cmd":"open","hook":"openFilePaletteWith","args":["note"]}
+{"cmd":"wait","ms":700}
+{"cmd":"key","key":"Enter"}
+{"cmd":"waitFor","name":"codeEditor","visible":true,"timeout":8000}
+
+# Сохранение 1: строка 2 — «правка beta two». Снимок «как было» перед
+# сохранением — исходный файл (первая версия, происхождение «сохранение»).
+{"cmd":"open","hook":"gotoPlace","args":[2,1]}
+{"cmd":"wait","ms":200}
+{"cmd":"type","text":"правка "}
+{"cmd":"wait","ms":300}
+{"cmd":"key","key":"Ctrl+S"}
+{"cmd":"wait","ms":700}
+
+# Сохранение 2: строка 3 — «ещё gamma three». В историю уходит то, что было на
+# диске после первого сохранения (вторая версия).
+{"cmd":"open","hook":"gotoPlace","args":[3,1]}
+{"cmd":"wait","ms":200}
+{"cmd":"type","text":"ещё "}
+{"cmd":"wait","ms":300}
+{"cmd":"key","key":"Ctrl+S"}
+{"cmd":"wait","ms":700}
+{"cmd":"file","path":"/tmp/chui-drive-history/project/note.txt","contains":"ещё gamma three"}
+
+# Правка агента: «gamma three» → «gamma 3». Тот же стек файла, но происхождение
+# другое — «правка агента» (третья версия).
+{"cmd":"chat","text":"поправь число","fake":"tool","tool":"edit_file","mode":"agent","access":"full","arguments":{"path":"note.txt","edits":[{"find":"gamma three","replace":"gamma 3"}]}}
+{"cmd":"wait","ms":1200}
+{"cmd":"file","path":"/tmp/chui-drive-history/project/note.txt","contains":"ещё gamma 3"}
+
+# Окно истории файла — тем же путём, что пункт меню «Файл → История файла…».
+{"cmd":"open","hook":"openFileHistory"}
+{"cmd":"wait","ms":600}
+{"cmd":"find","text":"История файла","min":1}
+{"cmd":"expect","name":"historyPath","prop":"text","value":"note.txt"}
+{"cmd":"find","text":"Снимки делает агент","min":1}
+
+# Три версии: правка агента сверху и два сохранения. Время — словами
+# («сегодня …»), происхождение — подписью, размер — «Б».
+{"cmd":"expect","name":"historyVersionList","prop":"count","value":3}
+{"cmd":"find","text":"сегодня","min":3}
+{"cmd":"find","text":"правка агента","min":1}
+{"cmd":"find","text":"сохранение","min":3}
+
+# По умолчанию выбрана верхняя версия (самая свежая). Она — то, что было на
+# диске до правки агента: в диффе «−» её строка «ещё gamma three», «+» строка
+# диска «ещё gamma 3». Участок один, +1 −1.
+{"cmd":"expect","name":"historyDiffCounts","prop":"text","value":"+1 −1 · участков 1"}
+{"cmd":"expect","name":"historyDiffNote","prop":"text","value":"«−» — выбранная версия, «+» — файл на диске сейчас"}
+{"cmd":"find","text":"ещё gamma three","min":1}
+{"cmd":"find","text":"ещё gamma 3","min":1}
+{"cmd":"expect","name":"historyRestore","prop":"enabled","value":true}
+
+# Выбор версии щелчком по строке списка: третья строка — исходный файл. Дифф
+# пересчитывается сразу: две замены (− beta two / + правка beta two и
+# − gamma three / + ещё gamma 3), участок один — строки рядом.
+{"cmd":"click","name":"historyVersionRow","index":2}
+{"cmd":"wait","ms":400}
+{"cmd":"expect","name":"historyDiffCounts","prop":"text","value":"+2 −2 · участков 1"}
+{"cmd":"find","text":"beta two","min":1}
+{"cmd":"find","text":"правка beta two","min":1}
+{"cmd":"find","text":"gamma three","min":1}
+{"cmd":"find","text":"ещё gamma 3","min":1}
+
+# Заголовок участка — словами этого окна: «на диске», а не «во вкладке»
+# (вкладка тут ни при чём: сравниваются выбранная версия и диск).
+{"cmd":"find","text":"@@ на диске 1–4","min":1}
+{"cmd":"find","text":"во вкладке","max":0}
+
+# Кадр окна: дифф, цвета строк и подсветка выбранной версии видны только тут.
+{"cmd":"shot","path":"/tmp/chui-drive-file-history.png"}
+
+# Цвета диффа на кадре: «−» — красным (Theme.red с альфой 0.13 поверх фона
+# панели — #392122), «+» — зелёным (#1e3324), а выбранная строка версии
+# подсвечена (Theme.control — #3a3a3d). Две замены читаются и без OCR.
+{"cmd":"pixels","path":"/tmp/chui-drive-file-history.png","color":"#392122","tolerance":2,"min":15000}
+{"cmd":"pixels","path":"/tmp/chui-drive-file-history.png","color":"#1e3324","tolerance":2,"min":15000}
+{"cmd":"pixels","path":"/tmp/chui-drive-file-history.png","color":"#3a3a3d","tolerance":2,"min":12000}
+
+# Наездов и вылезающего текста в окне нет.
+{"cmd":"overlaps","names":["historyPath","historyDiffCounts","historyDiffNote","historyRestore"],"max":0}
+
+# «Восстановить версию» — как человек кнопкой. Файл на диске становится
+# прежним, прежнее состояние уходит в историю (четвёртая версия), окно не
+# закрывается, а выбранная версия теперь совпадает с диском: дифф пуст и
+# говорит это словами, кнопка погашена, список версий на месте.
+{"cmd":"click","name":"historyRestore"}
+{"cmd":"wait","ms":900}
+{"cmd":"file","path":"/tmp/chui-drive-history/project/note.txt","contains":"beta two"}
+{"cmd":"file","path":"/tmp/chui-drive-history/project/note.txt","contains":"gamma 3","absent":true}
+{"cmd":"expect","name":"fileHistorySheet","prop":"visible","value":true}
+{"cmd":"expect","name":"historyVersionList","prop":"count","value":4}
+{"cmd":"find","text":"совпадает с файлом на диске","min":1}
+{"cmd":"expect","name":"historyRestore","prop":"enabled","value":false}
+{"cmd":"expect","name":"historyDiffCounts","prop":"visible","value":false}
+{"cmd":"shot","path":"/tmp/chui-drive-file-history-same.png"}
+
+# Пустой дифф — действительно пустой: ни одной цветной строки на кадре,
+# а выбранная (совпавшая с диском) версия всё равно подсвечена.
+{"cmd":"pixels","path":"/tmp/chui-drive-file-history-same.png","color":"#392122","tolerance":2,"max":0}
+{"cmd":"pixels","path":"/tmp/chui-drive-file-history-same.png","color":"#1e3324","tolerance":2,"max":0}
+{"cmd":"pixels","path":"/tmp/chui-drive-file-history-same.png","color":"#3a3a3d","tolerance":2,"min":12000}

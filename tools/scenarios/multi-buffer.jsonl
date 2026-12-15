@@ -1,0 +1,93 @@
+# Живой взгляд на мультибуфер (TASKS.md, волна 1).
+# Запуск:
+#   CHUI_DRIVE_ROOT=/tmp/chui-drive-multibuf/project \
+#       ./run.sh --drive tools/scenarios/multi-buffer.jsonl
+#
+# Корень проекта — своя папка, а не репозиторий: Ctrl+S в буфере пишет правки
+# в настоящие файлы. Файлы создаёт шаг prepare.
+#
+# Что видно только глазом и проверяется здесь:
+#   * «В буфер…» в панели поиска по проекту — вкладка «Поиск: …» в полосе
+#     вкладок и куски файлов с заголовками «── путь:строка ──» в редакторе;
+#   * правка на месте и Ctrl+S: строки раскладываются по файлам, соседние
+#     строки и второй файл не тронуты;
+#   * вкладка буфера не попадает в снимок сессии (а вкладка файла — попадает);
+#   * «✎» в шапке «Проблем» — буфер из диагностик, с заголовком участка;
+#   * буфер один на всё окно: вторая сборка переписывает ту же вкладку.
+
+# Два файла с общим словом «needle» и файл с ошибкой для «Проблем».
+{"cmd":"prepare","dirs":["/tmp/chui-drive-multibuf/project"],"files":{"/tmp/chui-drive-multibuf/project/alpha.txt":"alpha one\nneedle here\nalpha two\n","/tmp/chui-drive-multibuf/project/beta.txt":"beta one\nneedle here too\nbeta two\n","/tmp/chui-drive-multibuf/project/broken.cpp":"int main() {\n    int value = ;\n    return value;\n}\n"}}
+
+# Окно загрузилось, поиск по проекту открыт с готовым запросом.
+{"cmd":"waitFor","name":"statusInfo","visible":true,"timeout":20000}
+{"cmd":"open","hook":"openProjectSearchWith","args":["needle"]}
+{"cmd":"waitFor","name":"projectSearch","visible":true,"timeout":5000}
+{"cmd":"wait","ms":1500}
+
+# Найдены обе строки — кнопка «В буфер…» активна и нажимается как у человека.
+{"cmd":"find","text":"needle here","min":2}
+{"cmd":"click","name":"searchToBuffer"}
+{"cmd":"wait","ms":900}
+
+# Вкладка «Поиск: needle» в полосе вкладок и в тексте буфера (два совпадения:
+# подпись вкладки и первая строка буфера), куски обоих файлов — с заголовками.
+{"cmd":"find","text":"Поиск: needle","min":2}
+{"cmd":"find","text":"── alpha.txt:1 ──","min":1}
+{"cmd":"find","text":"── beta.txt:1 ──","min":1}
+{"cmd":"expect","name":"codeEditor","ocr":"Буфер правок"}
+{"cmd":"shot","path":"/tmp/chui-drive-multi-buffer.png","name":"codeEditor"}
+
+# Правка на месте: строка 4 буфера — «needle here» из alpha.txt. Каретка в
+# начало строки, набор и Ctrl+S — строки раскладываются по файлам.
+{"cmd":"open","hook":"gotoPlace","args":[4,1]}
+{"cmd":"wait","ms":200}
+{"cmd":"expect","name":"codeEditor","prop":"cursorLine","value":4}
+{"cmd":"type","text":"правка "}
+{"cmd":"wait","ms":300}
+{"cmd":"find","text":"правка needle here","min":1}
+{"cmd":"key","key":"Ctrl+S"}
+{"cmd":"wait","ms":900}
+
+# На диске: alpha.txt правился (и соседняя строка цела), beta.txt — нет.
+{"cmd":"file","path":"/tmp/chui-drive-multibuf/project/alpha.txt","contains":"правка needle here"}
+{"cmd":"file","path":"/tmp/chui-drive-multibuf/project/alpha.txt","contains":"alpha two"}
+{"cmd":"file","path":"/tmp/chui-drive-multibuf/project/beta.txt","contains":"правка","absent":true}
+
+# Вкладка буфера — взгляд на результаты, а не файл: в снимок сессии она не
+# попадает (хук пишет тот же снимок, что таймер и выход). Ни имени вкладки,
+# ни путей её кусков в снимке нет.
+{"cmd":"open","hook":"saveSessionNow"}
+{"cmd":"wait","ms":300}
+{"cmd":"file","contains":"\"entries\""}
+{"cmd":"file","contains":"Поиск: needle","absent":true}
+{"cmd":"file","contains":"alpha.txt","absent":true}
+
+# «Проблемы»: файл с ошибкой открыт вкладкой, clangd ругается — в статусбаре
+# счётчик, в шапке панели — «✎» (Править в буфере).
+{"cmd":"open","hook":"openFilePaletteWith","args":["broken"]}
+{"cmd":"wait","ms":700}
+{"cmd":"key","key":"Enter"}
+{"cmd":"waitFor","name":"codeEditor","visible":true,"timeout":8000}
+{"cmd":"wait","ms":4500}
+{"cmd":"find","text":"int value = ;","min":1}
+{"cmd":"open","hook":"toggleProblems"}
+{"cmd":"wait","ms":800}
+{"cmd":"click","name":"problemsToBuffer"}
+{"cmd":"wait","ms":1200}
+
+# Буфер из диагностик: заголовок участка — строка, с которой начинается
+# ошибка. Буфер один на всё окно — вкладка та же, «Поиска: needle» в ней уже нет.
+{"cmd":"find","text":"Буфер правок: Проблемы:","min":1}
+{"cmd":"find","text":"── broken.cpp:1 ──","min":1}
+{"cmd":"find","text":"Поиск: needle","max":0}
+{"cmd":"shot","path":"/tmp/chui-drive-multi-buffer-problems.png","name":"codeEditor"}
+
+# Снимок сессии теперь знает вкладку файла (broken.cpp), а буфера в нём нет.
+{"cmd":"open","hook":"saveSessionNow"}
+{"cmd":"wait","ms":300}
+{"cmd":"file","contains":"broken.cpp"}
+{"cmd":"file","contains":"Буфер правок","absent":true}
+{"cmd":"file","contains":"Поиск: needle","absent":true}
+
+# Кадр окна для ревизии вида.
+{"cmd":"shot","path":"/tmp/chui-drive-multi-buffer-window.png"}

@@ -1,0 +1,138 @@
+# Живой взгляд на окно «Разговоры»: отбор по проекту и переименование
+# (TASKS.md, волна 1).
+# Запуск:
+#   CHUI_DRIVE_ROOT=/tmp/chui-drive-threads/project \
+#       ./run.sh --drive tools/scenarios/chat-threads.jsonl
+#
+# Что видно только глазом и проверяется здесь:
+#   * кнопка отбора говорит, что видно сейчас: «этот проект» / «все проекты»;
+#   * подпись «проект: …» у чужой строки — жёлтая, у своей в списке «все
+#     проекты» — обычная серая;
+#   * три кнопки строки (Имя / Открыть / Удалить) видны и не наезжают, а
+#     длинный заголовок обрезан многоточием (сколько ему осталось — видно по
+#     тексту: 587 px в 246 px), строка не раздувается по горизонтали;
+#   * окно переименования: поле открывается с прежним именем (выделено, набор
+#     его заменяет), Enter применяет, а имя меняется и у открытого разговора,
+#     и у закрытого — прямо в списке, без перезапуска;
+#   * открытый разговор виден в списке при любом отборе, даже когда он чужой:
+#     раньше строка того, что открыто, пропадала ровно там, где её ищут
+#     (в шапке «открыт: …», а в списке пусто).
+#
+# Порядок строк — по времени изменения файла, свежий сверху, и времена тут
+# разные не случайно: две записи подряд попадают в одну секунду, а внутри
+# секунды порядок у QDir::Time не определён. Поэтому между записями — паузы.
+{"cmd":"prepare","dirs":["/tmp/chui-drive-threads/project","/tmp/chui-drive-threads/other"]}
+{"cmd":"waitFor","name":"chatInput","visible":true,"timeout":20000}
+# Чужой разговор — пустой лентой: у него свой проект, и он не переезжает в
+# текущий, пока в нём не продолжат разговор (пустой на диск не пишется).
+{"cmd":"seed","what":"thread","id":"foreign-thread","meta":{"title":"Очень длинный заголовок чужого разговора, который не должен растягивать узкую строку списка","updated":"2026-01-02T10:00:00Z","tokens":0,"project":"/tmp/chui-drive-threads/other"},"feed":[]}
+{"cmd":"wait","ms":1200}
+# Свой разговор — в открытом проекте; он же и открытый (последний заведённый).
+{"cmd":"seed","what":"thread","id":"own-thread","meta":{"title":"Свой разговор про сборку","updated":"2026-01-01T10:00:00Z","tokens":1200,"project":"/tmp/chui-drive-threads/project"},"feed":[{"kind":"user","text":"как собрать проект"}]}
+{"cmd":"wait","ms":400}
+{"cmd":"open","hook":"openThreadsSheet"}
+{"cmd":"wait","ms":400}
+
+# ── Отбор «этот проект» (как окно открывается) ───────────────────────────
+{"cmd":"expect","name":"threadsSheet","visible":true}
+{"cmd":"expect","name":"threadsScope","prop":"text","value":"этот проект"}
+{"cmd":"find","text":"открыт: Свой разговор про сборку · проект project","visible":true,"min":1}
+# Свой разговор на месте, чужого нет, подписей проекта нет вовсе.
+{"cmd":"expect","name":"threadTitleLabel","index":0,"prop":"text","value":"Свой разговор про сборку"}
+{"cmd":"find","text":"Очень длинный заголовок чужого","visible":true,"max":0}
+{"cmd":"find","text":"проект:","visible":true,"max":0}
+# Жёлтого (Theme.warning) в списке нет ни пикселя: подписи чужого не видно.
+{"cmd":"shot","name":"threadsSheet","path":"/tmp/chui-drive-threads-own.png"}
+{"cmd":"pixels","path":"/tmp/chui-drive-threads-own.png","color":"#d29922","tolerance":40,"max":0}
+
+# ── «Все проекты»: чужая строка появляется, подпись проекта — жёлтая ──────
+{"cmd":"click","name":"threadsScope"}
+{"cmd":"wait","ms":400}
+{"cmd":"expect","name":"threadsScope","prop":"text","value":"все проекты"}
+{"cmd":"expect","name":"threadTitleLabel","index":0,"prop":"text","value":"Свой разговор про сборку"}
+{"cmd":"expect","name":"threadTitleLabel","index":1,"prop":"text","value":"Очень длинный заголовок чужого разговора, который не должен растягивать узкую строку списка"}
+{"cmd":"find","text":"проект: other","visible":true,"min":1}
+{"cmd":"find","text":"проект: project","visible":true,"min":1}
+# Длинный заголовок обрезан намеренно (ElideRight), а не раздувает строку.
+{"cmd":"expect","name":"threadTitleLabel","index":1,"prop":"elide","value":"ElideRight"}
+{"cmd":"expect","name":"threadTitleLabel","index":1,"prop":"truncated","value":true}
+{"cmd":"fits","names":["threadTitleLabel","threadProjectLabel","threadTokensLabel","threadUpdatedLabel","threadRename","threadOpen","threadRemove"],"max":0}
+# Три кнопки строки — на экране, у каждой строки; наездов и дефектов нет.
+{"cmd":"find","text":"Имя","visible":true,"min":2}
+{"cmd":"find","text":"Открыть","visible":true,"min":2}
+{"cmd":"find","text":"Удалить","visible":true,"min":2}
+{"cmd":"inspect","names":["threadsSheet","threadsList","threadTitleLabel","threadProjectLabel","threadUpdatedLabel","threadRename","threadOpen","threadRemove","threadsScope","threadNew","threadsFindField"],"max":0}
+{"cmd":"shot","name":"threadsSheet","path":"/tmp/chui-drive-threads-all.png"}
+# Жёлтая подпись — только у чужой строки: у своей «проект: project» серая.
+{"cmd":"pixels","path":"/tmp/chui-drive-threads-all.png","color":"#d29922","tolerance":40,"min":30}
+
+# ── Открыть чужой разговор из списка ──────────────────────────────────────
+{"cmd":"click","name":"threadOpen","index":1}
+{"cmd":"wait","ms":400}
+{"cmd":"find","text":"открыт: Очень длинный заголовок чужого разговора","visible":true,"min":1}
+# Он чужой (проект в шапке — соседний), но он открыт.
+{"cmd":"find","text":"· проект other","visible":true,"min":1}
+{"cmd":"wait","ms":1200}
+
+# ── Обратно «этот проект»: открытый чужой остаётся в списке ───────────────
+{"cmd":"click","name":"threadsScope"}
+{"cmd":"wait","ms":400}
+{"cmd":"expect","name":"threadsScope","prop":"text","value":"этот проект"}
+# Открытый разговор виден, хотя он чужой; подпись проекта у него жёлтая.
+{"cmd":"find","text":"Очень длинный заголовок чужого","visible":true,"min":1}
+{"cmd":"find","text":"проект: other","visible":true,"min":1}
+# А у своего разговора подписи нет: отбор «этот проект» её не показывает.
+{"cmd":"find","text":"Свой разговор про сборку","visible":true,"min":1}
+{"cmd":"find","text":"проект: project","visible":true,"max":0}
+{"cmd":"inspect","names":["threadsSheet","threadTitleLabel","threadProjectLabel","threadRename","threadOpen","threadRemove"],"max":0}
+{"cmd":"shot","name":"threadsSheet","path":"/tmp/chui-drive-threads-current-foreign.png"}
+{"cmd":"pixels","path":"/tmp/chui-drive-threads-current-foreign.png","color":"#d29922","tolerance":40,"min":30}
+
+# ── Переименовать открытый разговор: имя, выделено, Enter применяет ───────
+{"cmd":"click","name":"threadRename","index":1}
+{"cmd":"wait","ms":400}
+{"cmd":"expect","name":"threadRenameDialog","visible":true}
+{"cmd":"find","text":"Переименовать","visible":true,"min":1}
+{"cmd":"expect","name":"threadRenameField","prop":"text","value":"Очень длинный заголовок чужого разговора, который не должен растягивать узкую строку списка"}
+# Прежнее имя выделено — набор его заменяет, а не дописывает.
+{"cmd":"type","text":"Разговор из другого проекта"}
+{"cmd":"expect","name":"threadRenameField","prop":"text","value":"Разговор из другого проекта"}
+{"cmd":"shot","path":"/tmp/chui-drive-threads-rename-dialog.png"}
+{"cmd":"key","key":"Enter"}
+{"cmd":"wait","ms":400}
+{"cmd":"expect","name":"threadRenameDialog","visible":false}
+# Новое имя — и в списке (файл перечитан), и в шапке окна («открыт: …»).
+{"cmd":"find","text":"Разговор из другого проекта","visible":true,"min":1}
+{"cmd":"find","text":"Очень длинный заголовок чужого","visible":true,"max":0}
+{"cmd":"find","text":"открыт: Разговор из другого проекта","visible":true,"min":1}
+{"cmd":"wait","ms":1200}
+
+# ── Переименовать закрытый разговор: кнопкой окна ─────────────────────────
+{"cmd":"click","name":"threadRename","index":1}
+{"cmd":"wait","ms":400}
+{"cmd":"expect","name":"threadRenameDialog","visible":true}
+{"cmd":"expect","name":"threadRenameField","prop":"text","value":"Свой разговор про сборку"}
+{"cmd":"type","text":"Сборка и тесты"}
+{"cmd":"expect","name":"threadRenameField","prop":"text","value":"Сборка и тесты"}
+# Кнопка окна переименования — верхняя из двух видимых «принять»: нижняя
+# принадлежит самому списку («Закрыть»).
+{"cmd":"expect","name":"dialogAccept","index":0,"prop":"text","value":"Переименовать"}
+{"cmd":"click","name":"dialogAccept","index":0}
+{"cmd":"wait","ms":400}
+{"cmd":"expect","name":"threadRenameDialog","visible":false}
+{"cmd":"find","text":"Сборка и тесты","visible":true,"min":1}
+{"cmd":"find","text":"Свой разговор про сборку","visible":true,"max":0}
+# Закрытый разговор переименован в файле, а не только в окне: список его
+# перечитывает с диска.
+{"cmd":"inspect","names":["threadsSheet","threadTitleLabel","threadProjectLabel","threadRename","threadOpen","threadRemove"],"max":0}
+
+# ── Узкое окно (860 px): те же строки, те же кнопки, без дефектов ─────────
+{"cmd":"set","name":"@root","prop":"width","value":860}
+{"cmd":"wait","ms":400}
+{"cmd":"inspect","names":["threadsSheet","threadsList","threadTitleLabel","threadProjectLabel","threadUpdatedLabel","threadRename","threadOpen","threadRemove","threadsScope","threadNew","threadsFindField"],"max":0}
+{"cmd":"shot","path":"/tmp/chui-drive-threads-narrow.png"}
+
+# ── Закрыть список ────────────────────────────────────────────────────────
+{"cmd":"click","name":"dialogAccept"}
+{"cmd":"wait","ms":400}
+{"cmd":"expect","name":"threadsSheet","visible":false}

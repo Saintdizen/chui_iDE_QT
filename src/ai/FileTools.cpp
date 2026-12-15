@@ -1645,6 +1645,14 @@ Result applyServerEdits(const Context &context, const QVariantList &files)
                         .arg(totalEdits)
                         .arg(written.size())
                         .arg(written.join(QStringLiteral(", ")));
+    // Один файл — тот же отпечаток, что у edit_file: по нему откат правки
+    // сверяется с диском, а форматирование переписывает файл ещё раз уже
+    // после правки агента (ChatController::finishFormat) и без него откат
+    // всегда отказывал бы «файл изменён после правки».
+    if (result.stamps.size() == 1) {
+        result.stampPath = result.stamps.constBegin().key();
+        result.stamp = result.stamps.constBegin().value();
+    }
     return result;
 }
 

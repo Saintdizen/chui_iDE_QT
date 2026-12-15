@@ -1,0 +1,47 @@
+# Бросок файла из ЧУЖОГО окна: то, чего offscreen не умеет вовсе — настоящий
+# XDND между двумя процессами через XTEST-мышь. Всё после доставки (цель по
+# строке, копия, «Вернуть») проверяется смоуком CHUI_DEBUG_UI=tree-drag; здесь —
+# сама доставка: файл из другого окна попадает в проект.
+#
+# Чужое окно — qml6 с tools/scenarios/drag-source.qml (отдельный процесс, своё
+# окно с заголовком chuiDragSource), тянет файл обычным QDrag.
+#
+# Корень проекта — пустая папка, а не репозиторий: бросок копирует файл в
+# проект (папку под курсором или корень). Запуск:
+#   CHUI_DRIVE_ROOT=/tmp/chui-drive-drag/project \
+#       ./run.sh --drive-x11 :99 tools/scenarios/drag-outside.jsonl
+# Без CHUI_DRIVE_ROOT файл лёг бы в корень репозитория.
+
+# Пустая папка и файл, который будут тянуть, — до начала действий.
+{"cmd":"prepare","dirs":["/tmp/chui-drive-drag/project"],"files":{"/tmp/chui-drive-drag/source.txt":"строка из чужого окна\n"}}
+
+{"cmd":"waitFor","name":"treeDropArea","visible":true,"timeout":20000}
+
+# Второе окно: тот же X-дисплей, отдельный процесс.
+{"cmd":"spawn","name":"dragSource","argv":["qml6","tools/scenarios/drag-source.qml","--","/tmp/chui-drive-drag/source.txt"]}
+
+# Тянем из чужого окна в дерево проекта: точка старта — в окне помощника,
+# цель — центр элемента приложения (прямоугольник отдаёт само окно, dump).
+# Шагов много и с паузой: XDND обменивается сообщениями на каждом движении.
+{"cmd":"xdotool","action":"drag","fromWindow":"chuiDragSource","from":[90,55],"to":{"name":"treeDropArea"},"steps":30,"pause":0.05}
+
+# Приём сработал: файл скопирован в проект (строка в дереве) и открыт вкладкой.
+{"cmd":"waitFor","name":"treeView","prop":"rows","value":1,"timeout":10000}
+{"cmd":"find","text":"source.txt","min":2}
+{"cmd":"find","text":"строка из чужого окна","min":1}
+
+# Подсказка панели говорит, что было: «Скопировано в проект: 1».
+{"cmd":"find","text":"Скопировано в проект","min":1}
+
+{"cmd":"shot","path":"/tmp/chui-drive-drag.png"}
+{"cmd":"kill","name":"dragSource"}
+
+# Текст из чужого окна (без единого url) дерево не принимает: приёмник
+# отказывает ещё на entered (`acceptsDrop`), поэтому бросок не меняет ничего —
+# ни строки в дереве, ни вкладки.
+{"cmd":"wait","ms":300}
+{"cmd":"spawn","name":"textSource","argv":["qml6","tools/scenarios/drag-source.qml","--","text:просто текст"]}
+{"cmd":"xdotool","action":"drag","fromWindow":"chuiDragSource","from":[90,55],"to":{"name":"treeDropArea"},"steps":20,"pause":0.05}
+{"cmd":"wait","ms":400}
+{"cmd":"expect","name":"treeView","prop":"rows","value":1}
+{"cmd":"kill","name":"textSource"}

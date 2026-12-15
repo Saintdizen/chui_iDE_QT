@@ -282,6 +282,7 @@ Island {
             }
 
             HeaderButton {
+                objectName: "problemsToBuffer"
                 glyph: "✎"
                 tip: qsTr("Править в буфере (Ctrl+S запишет в файлы)")
                 onClicked: panel.multiBufferRequested()

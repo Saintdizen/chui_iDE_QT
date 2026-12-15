@@ -462,7 +462,7 @@ void ChatController::setProfile(const QString &name)
     // размышлений (та же логика, что у ручного выбора).
     if (!reasoning())
         m_settings.prevModel = m_settings.model;
-    normalizeEffortForModel();
+    const bool effortReset = normalizeEffortForModel();
     m_settings.save();
 
     // Другой сервер — другие модели, окна и модальности: старые ответы /models
@@ -484,7 +484,15 @@ void ChatController::setProfile(const QString &name)
     // а не отчёту о связи. В настройках «Проверить» сходит отдельно и скажет
     // словами.
     refreshModelCaps();
-    setSettingsNote(QStringLiteral("профиль «%1»: %2").arg(profile->name, profile->summary()));
+    // Смена сервера — тоже смена настроек: сброшенный уровень и открытый http
+    // должны быть сказаны, как и в applySettings. Иначе быстрый профиль
+    // молча гасил «Высокую», а ключ уходил по проводу без слова.
+    QString note = QStringLiteral("профиль «%1»: %2").arg(profile->name, profile->summary());
+    if (effortReset)
+        note += QLatin1Char('\n') + effortResetNote();
+    if (const QString insecure = plainHttpNote(m_settings); !insecure.isEmpty())
+        note += QLatin1Char('\n') + insecure;
+    setSettingsNote(note);
 }
 
 // «Сохранить профиль»: текущие ключ, база и модель под именем. Перезапись по

@@ -242,6 +242,9 @@ private slots:
     // Заметка про открытый http: молчим на https и на локальном сервере,
     // предупреждаем только про http к удалённой базе.
     void httpNoteOnlyOnPlainHttp();
+    // Переключение профиля — тоже смена сервера: сброшенный уровень
+    // размышлений и ключ по открытому http сказаны словами, а не молча.
+    void profileSwitchSpeaksNotes();
     // В файле разговора лежит вся переписка: права только у владельца.
     void threadsAreOwnerOnly();
     void promptCountdownTicks();
@@ -285,6 +288,11 @@ private slots:
     // Стек снимков в ленте: «вернуть как было» на карточке повторяется — две
     // правки одного файла откатываются на шаг глубже по одному нажатию.
     void toolUndoStepsBackTwice();
+    // Список разговоров идёт от свежего к старому: последний разговор — первым.
+    void threadsListNewestFirst();
+    // Переименование — не продолжение разговора: чужой открытый разговор
+    // от него в текущий проект не переезжает, а имя ложится в файл даже без ленты.
+    void renameOpenForeignThreadKeepsProject();
     // Параллельные read-only вызовы шага: карточки и ответы инструментов — в
     // порядке вызовов, а шаг всё равно один.
     void parallelReadCallsKeepOrder();
@@ -653,6 +661,57 @@ void TestChatController::httpNoteOnlyOnPlainHttp()
     f.chat->applySettings(QString(), QStringLiteral("http://api.example.com"),
                           QStringLiteral("test-model"), 0, -1);
     QVERIFY(!f.chat->settingsNote().contains(QStringLiteral("открытому http")));
+
+    // Своя сеть (192.168.*, 10.*, *.local) — тоже другая машина: ключ и вопросы
+    // идут по проводу открытым текстом, и заметка говорит именно про эту сеть.
+    // Раньше здесь стоял isLocalHost, и вся домашняя сеть молчала.
+    f.chat->applySettings(QStringLiteral("test-key"), QStringLiteral("http://192.168.1.50:8000/v1"),
+                          QStringLiteral("test-model"), 0, -1);
+    QVERIFY2(f.chat->settingsNote().contains(QStringLiteral("по открытому http")),
+             qPrintable(f.chat->settingsNote()));
+    QVERIFY(f.chat->settingsNote().contains(QStringLiteral("192.168.1.50")));
+    f.chat->applySettings(QStringLiteral("test-key"), QStringLiteral("http://10.0.0.7"),
+                          QStringLiteral("test-model"), 0, -1);
+    QVERIFY2(f.chat->settingsNote().contains(QStringLiteral("по открытому http")),
+             qPrintable(f.chat->settingsNote()));
+    // «Та же машина» по имени — по-прежнему тишина.
+    f.chat->applySettings(QStringLiteral("test-key"), QStringLiteral("http://localhost:8080"),
+                          QStringLiteral("test-model"), 0, -1);
+    QVERIFY(!f.chat->settingsNote().contains(QStringLiteral("открытому http")));
+}
+
+// Переключение профиля — тоже смена сервера: быстрый профиль гасит «Высокую»,
+// а профиль по открытому http шлёт ключ открытым текстом. Сказать об этом
+// словами — то же, что при сохранении настроек (applySettings).
+void TestChatController::profileSwitchSpeaksNotes()
+{
+    ChatFixture f;
+    f.chat->applySettings(QStringLiteral("lan-key"), QStringLiteral("http://192.168.1.50:8000/v1"),
+                          QStringLiteral("deepseek-flash"), 0, -1);
+    f.chat->saveProfile(QStringLiteral("LAN"));
+    f.chat->applySettings(QStringLiteral("test-key"), QStringLiteral("https://api.deepseek.com"),
+                          QStringLiteral("deepseek-v4-pro"), 0, -1);
+    f.chat->saveProfile(QStringLiteral("DeepSeek"));
+    QVERIFY(f.chat->reasoning());
+    f.chat->setEffort(QStringLiteral("high"));
+    QCOMPARE(f.chat->effort(), QStringLiteral("high"));
+
+    f.chat->setProfile(QStringLiteral("LAN"));
+    QCOMPARE(f.chat->modelName(), QStringLiteral("deepseek-flash"));
+    QCOMPARE(f.chat->effort(), QStringLiteral("auto"));
+    QVERIFY2(f.chat->settingsNote().startsWith(QStringLiteral("профиль «LAN»: 192.168.1.50")),
+             qPrintable(f.chat->settingsNote()));
+    QVERIFY2(f.chat->settingsNote().contains(QStringLiteral("уровень размышлений сброшен")),
+             qPrintable(f.chat->settingsNote()));
+    QVERIFY2(f.chat->settingsNote().contains(QStringLiteral("по открытому http")),
+             qPrintable(f.chat->settingsNote()));
+
+    // Обратно — https и думающая модель: лишних строк в заметке нет.
+    f.chat->setProfile(QStringLiteral("DeepSeek"));
+    QVERIFY2(!f.chat->settingsNote().contains(QStringLiteral("по открытому http")),
+             qPrintable(f.chat->settingsNote()));
+    QVERIFY2(!f.chat->settingsNote().contains(QStringLiteral("уровень размышлений сброшен")),
+             qPrintable(f.chat->settingsNote()));
 }
 
 // Файл разговора — это вся переписка: вопросы, ответы и вывод команд. По umask
@@ -2014,6 +2073,88 @@ void TestChatController::toolUndoStepsBackTwice()
     QCOMPARE(readFileText(path), QStringLiteral("one\n"));
 }
 
+// Переименование — не продолжение разговора: чужой открытый разговор от него
+// в текущий проект не переезжает (иначе он молча терялся бы в списке своего
+// проекта), а имя ложится в файл даже у разговора без ленты: saveThread()
+// пустой разговор на диск не пишет вовсе, и имя терялось.
+void TestChatController::renameOpenForeignThreadKeepsProject()
+{
+    QTemporaryDir history;
+    QTemporaryDir other;
+    QVERIFY(history.isValid());
+    QVERIFY(other.isValid());
+    const QByteArray savedDir = qgetenv("CHUI_HISTORY_DIR");
+    qputenv("CHUI_HISTORY_DIR", QFile::encodeName(history.path()));
+
+    ChatFixture f;
+    const QString foreignId = QStringLiteral("foreign-thread");
+    const QString otherRoot = QDir(other.path()).absolutePath();
+    QVERIFY(ChatThreads::write(
+        foreignId,
+        QJsonObject{{QStringLiteral("meta"),
+                     QJsonObject{{QStringLiteral("title"), QStringLiteral("чужой")},
+                                 {QStringLiteral("updated"),
+                                  QDateTime::currentDateTimeUtc().toString(Qt::ISODate)},
+                                 {QStringLiteral("project"), otherRoot}}},
+                    {QStringLiteral("messages"), QJsonArray{}}},
+        nullptr));
+    QVERIFY(f.chat->openThread(foreignId));
+    QVERIFY(f.chat->renameThread(foreignId, QStringLiteral("названный")));
+    QCOMPARE(f.chat->threadTitle(), QStringLiteral("названный"));
+
+    // В файле — новое имя и прежний проект: переименование — не переезд.
+    const QJsonObject meta = ChatThreads::read(foreignId).value(QStringLiteral("meta")).toObject();
+    QCOMPARE(meta.value(QStringLiteral("title")).toString(), QStringLiteral("названный"));
+    QCOMPARE(meta.value(QStringLiteral("project")).toString(), otherRoot);
+
+    // И в списке «этот проект» открытый разговор виден — уже с новым именем.
+    bool seen = false;
+    for (const QVariant &value : f.chat->threads()) {
+        const QVariantMap row = value.toMap();
+        if (row.value(QStringLiteral("id")).toString() != foreignId)
+            continue;
+        seen = true;
+        QCOMPARE(row.value(QStringLiteral("title")).toString(), QStringLiteral("названный"));
+        QVERIFY(row.value(QStringLiteral("foreign")).toBool());
+    }
+    QVERIFY(seen);
+
+    if (savedDir.isEmpty())
+        qunsetenv("CHUI_HISTORY_DIR");
+    else
+        qputenv("CHUI_HISTORY_DIR", savedDir);
+}
+
+// Порядок списка разговоров: последний — первым. Без своих времён проверка
+// была бы слепой: две записи подряд попадают в один тик часов. В окне
+// «Разговоры» свежий разговор из-за этого оказывался внизу списка.
+void TestChatController::threadsListNewestFirst()
+{
+    QTemporaryDir history;
+    QVERIFY(history.isValid());
+    const QByteArray savedDir = qgetenv("CHUI_HISTORY_DIR");
+    qputenv("CHUI_HISTORY_DIR", QFile::encodeName(history.path()));
+
+    const QString older = QStringLiteral("older-thread");
+    const QString newer = QStringLiteral("newer-thread");
+    QVERIFY(ChatThreads::write(older, QJsonObject{{QStringLiteral("messages"), QJsonArray{}}},
+                               nullptr));
+    QVERIFY(ChatThreads::write(newer, QJsonObject{{QStringLiteral("messages"), QJsonArray{}}},
+                               nullptr));
+    const QDateTime hourAgo = QDateTime::currentDateTimeUtc().addSecs(-3600);
+    QFile olderFile(ChatThreads::path(older));
+    QVERIFY(olderFile.open(QIODevice::ReadOnly));
+    QVERIFY(olderFile.setFileTime(hourAgo, QFileDevice::FileModificationTime));
+    olderFile.close();
+
+    QCOMPARE(ChatThreads::ids(), QStringList({newer, older}));
+
+    if (savedDir.isEmpty())
+        qunsetenv("CHUI_HISTORY_DIR");
+    else
+        qputenv("CHUI_HISTORY_DIR", savedDir);
+}
+
 // Пачка read-only вызовов одного шага считается одновременно, но в ленту и в
 // рабочий диалог попадает в порядке вызовов: ответы инструментов обязаны идти
 // в том же порядке, в каком объявлены tool_calls, иначе сервер отверг бы шаг.
@@ -2799,6 +2940,40 @@ void TestChatController::threadsFilteredByProject()
     // включены все проекты.
     QCOMPARE(f.chat->searchThreads(QStringLiteral("в своём проекте")).size(), 0);
     QCOMPARE(f.chat->searchThreads(QStringLiteral("в своём проекте"), true).size(), 1);
+
+    // Открытый разговор виден при любом отборе. Корень вернулся к проекту
+    // фикстуры — otherId теперь чужой, но он же и открытый: список «этот
+    // проект» обязан его показать, иначе в шапке окна «открыт: …», а строки
+    // этого разговора в списке нет (переименовать его из списка нечем).
+    const QString closedForeign = QStringLiteral("closed-foreign");
+    QVERIFY(ChatThreads::write(
+        closedForeign,
+        QJsonObject{{QStringLiteral("meta"),
+                     QJsonObject{{QStringLiteral("title"), QStringLiteral("закрытый чужой")},
+                                 {QStringLiteral("updated"),
+                                  QDateTime::currentDateTimeUtc().toString(Qt::ISODate)},
+                                 {QStringLiteral("project"), QDir(other.path()).absolutePath()}}},
+                    {QStringLiteral("messages"), QJsonArray{}}},
+        nullptr));
+    f.chat->setProjectRoot(QDir(f.project.path()).absolutePath());
+    const QVariantList withCurrent = f.chat->threads();
+    QCOMPARE(withCurrent.size(), 3); // свой, открытый чужой и файл без поля
+    bool currentForeignSeen = false;
+    for (const QVariant &value : withCurrent) {
+        const QVariantMap row = value.toMap();
+        if (row.value(QStringLiteral("id")).toString() != otherId)
+            continue;
+        currentForeignSeen = true;
+        QVERIFY(row.value(QStringLiteral("current")).toBool());
+        QVERIFY(row.value(QStringLiteral("foreign")).toBool());
+        QCOMPARE(row.value(QStringLiteral("project")).toString(),
+                 QFileInfo(other.path()).fileName());
+    }
+    QVERIFY(currentForeignSeen);
+    // Закрытый чужой по-прежнему спрятан, пока не включены все проекты.
+    QCOMPARE(f.chat->threads(true).size(), 4);
+    QVERIFY(ChatThreads::remove(closedForeign));
+    f.chat->setProjectRoot(QDir(other.path()).absolutePath());
 
     // Продолжение в другом проекте переписывает шапку: разговор переезжает в
     // текущий проект, а не остаётся в старом списке.

@@ -205,15 +205,36 @@ QString checkUrl(const QString &url, QString *normalized)
     return QString();
 }
 
-bool isLocalHost(const QString &host)
+// Хост без скобок IPv6 и хвостовых точек — тот же адрес, а «localhost.» и
+// «[::1]» пишут по-разному.
+static QString plainHostName(const QString &host)
 {
     QString name = host.toLower();
-    // QUrl::host() отдаёт IPv6 без скобок, но вызов может прийти и со скобками.
     if (name.startsWith(QLatin1Char('[')) && name.endsWith(QLatin1Char(']')))
         name = name.mid(1, name.size() - 2);
-    // Хвостовая точка — тот же адрес, и «localhost.» тоже loopback.
     while (name.endsWith(QLatin1Char('.')))
         name.chop(1);
+    return name;
+}
+
+bool isLoopbackHost(const QString &host)
+{
+    const QString name = plainHostName(host);
+    if (name.isEmpty())
+        return false;
+    if (name == QLatin1String("localhost") || name.endsWith(QLatin1String(".localhost")))
+        return true;
+    QHostAddress address;
+    if (!address.setAddress(name))
+        return false;
+    // 0.0.0.0 и :: — «любой интерфейс»: как цель соединения это та же машина.
+    return address.isLoopback() || address == QHostAddress(QHostAddress::AnyIPv4) ||
+           address == QHostAddress(QHostAddress::AnyIPv6);
+}
+
+bool isLocalHost(const QString &host)
+{
+    const QString name = plainHostName(host);
     if (name == QLatin1String("localhost") || name.endsWith(QLatin1String(".localhost")) ||
         name.endsWith(QLatin1String(".local")) || name.endsWith(QLatin1String(".internal")) ||
         name.endsWith(QLatin1String(".home.arpa"))) {

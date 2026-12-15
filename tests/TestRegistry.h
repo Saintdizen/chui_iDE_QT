@@ -90,5 +90,8 @@ int runTestRevealInTree(int argc, char **argv);
 int runTestCopyPath(int argc, char **argv);
 int runTestOutputLinks(int argc, char **argv);
 int runTestKeyboardLayout(int argc, char **argv);
+// Драйвер окна: действия пользователя и осмотр вида — JSON-команды над
+// настоящим offscreen-окном (и один заход через локальный сокет).
+int runTestWindowDriver(int argc, char **argv);
 int runTestTerminalPty(int argc, char **argv);
 } // namespace test_support

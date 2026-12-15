@@ -608,6 +608,7 @@ class TestToolCallCard : public QObject
 private slots:
     void headerShowsNameSummaryDurationAndTarget();
     void failureIsMarkedAndLongSummaryKeepsItsWidth();
+    void summaryKeepsWholeLineNextToUndoLinks();
     void diffToggleAndActionsGoBySignals();
 };
 
@@ -836,6 +837,54 @@ void TestToolCallCard::failureIsMarkedAndLongSummaryKeepsItsWidth()
     QVERIFY(toggled.isValid());
     card.click(card.child("toolCardStatus"));
     QCOMPARE(toggled.count(), 1);
+}
+
+// Сводка не делит рядок со ссылками: при «дифф»/«вернуть как было» ей
+// оставалось 39 px в ленте 304 px, и подпись «s.txt · возвращено как было ·
+// есть ещё шаг назад» читалась как «s.txt-…» (видно сценарием
+// undo-step-back). Своя строка — во всю ширину карточки.
+void TestToolCallCard::summaryKeepsWholeLineNextToUndoLinks()
+{
+    PartHarness card;
+    QVERIFY(card.open(
+        "ToolCallCard",
+        {{QStringLiteral("name"), QStringLiteral("edit_file")},
+         {QStringLiteral("summary"),
+          QStringLiteral("s.txt · возвращено как было · есть ещё шаг назад")},
+         {QStringLiteral("msText"), QStringLiteral("13 мс")},
+         {QStringLiteral("undo"), QStringLiteral("s.txt")},
+         {QStringLiteral("targets"),
+          QVariantList{QVariantMap{{QStringLiteral("path"), QStringLiteral("s.txt")},
+                                   {QStringLiteral("line"), 1},
+                                   {QStringLiteral("label"), QStringLiteral("s.txt:1")}}}}},
+        304));
+
+    QQuickItem *summary = qobject_cast<QQuickItem *>(card.child("toolCardSummary"));
+    QVERIFY(summary);
+    // Сводка получила всю карточку (за вычетом полей), а не остаток рядка.
+    QVERIFY2(summary->width() >= card.item->width() - 32,
+             qPrintable(QStringLiteral("сводка шириной %1 px в карточке %2")
+                            .arg(summary->width())
+                            .arg(card.item->width())));
+    // И лежит ниже шапки: рядок ссылок — отдельной строкой выше.
+    QQuickItem *header = qobject_cast<QQuickItem *>(card.child("toolCardHeader"));
+    QVERIFY(header);
+    QVERIFY(summary->y() > header->y());
+    QCOMPARE(card.text("toolCardSummary"),
+             QStringLiteral("s.txt · возвращено как было · есть ещё шаг назад"));
+
+    // Ссылки в шапке при этом живы: клик уходит сигналом, а не в хитбокс
+    // раскрытия (он лежит поверх карточки).
+    QSignalSpy toggled(card.object.get(), SIGNAL(toggled()));
+    QSignalSpy reverted(card.object.get(), SIGNAL(reverted()));
+    QSignalSpy diffToggled(card.object.get(), SIGNAL(diffToggled()));
+    QVERIFY(toggled.isValid() && reverted.isValid() && diffToggled.isValid());
+    card.click(card.child("toolUndo"));
+    QCOMPARE(reverted.count(), 1);
+    QCOMPARE(toggled.count(), 0);
+    card.click(card.child("toolDiffToggle"));
+    QCOMPARE(diffToggled.count(), 1);
+    QCOMPARE(toggled.count(), 0);
 }
 
 // Дифф правки: строки, кнопки «оставить» и «вернуть как было», а также

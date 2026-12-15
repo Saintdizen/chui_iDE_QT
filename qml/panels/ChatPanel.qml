@@ -561,6 +561,10 @@ Island {
         // снимет хвост ленты и заменит текст вопроса, а не добавит новый.
         if (panel.editRow >= 0)
             payload.rewindRow = panel.editRow;
+        // Прошлую подсказку снимаем ДО отправки: первый шаг хода считается
+        // тут же, внутри sendRequest, и может сказать своё («бюджет ответа
+        // урезан по окну модели») — раньше эта строка его же и стирала.
+        composerNotice = "";
         ChatController.sendRequest(payload);
         panel.editRow = -1;
 
@@ -569,7 +573,6 @@ Island {
         mentions = [];
         pinnedSelection = null;
         suggestOpen = false;
-        composerNotice = "";
         imagePreview.close();
         // Композер клавиатуру не держит: гасим фокус поля, а Main.qml отдаёт
         // его редактору — дальше работают горячие клавиши, без лишнего клика.
@@ -945,6 +948,11 @@ Island {
                     id: searchField
                     objectName: "chatSearchField"
                     Layout.fillWidth: true
+                    // Минимум — чтобы поле не сжалось до щепки, когда в полоске
+                    // появился счётчик («не найдено», 56 px): без него строка
+                    // отбирала у поля всё, и набранный запрос был не виден
+                    // (поле 10 px в полоске 326 px).
+                    Layout.minimumWidth: 120
                     placeholderText: qsTr("что искать в переписке")
                     // Enter и стрелки — переход к следующему совпадению:
                     // список открыт только по запросу, и листать его мышью
@@ -964,10 +972,16 @@ Island {
                     font.pixelSize: 10
                 }
 
+                // Стрелки и крестик — по значку: у AppButton ширина по
+                // умолчанию 76 px (под слово), и три такие кнопки съедали
+                // полоску целиком (228 px из 326) вместе со счётчиком.
                 AppButton {
                     objectName: "chatSearchPrev"
                     text: "↑"
+                    implicitWidth: 22
                     implicitHeight: 22
+                    leftPadding: 0
+                    rightPadding: 0
                     enabled: panel.searchHits.length > 0
                     onClicked: panel.stepSearch(-1)
                 }
@@ -975,7 +989,10 @@ Island {
                 AppButton {
                     objectName: "chatSearchNext"
                     text: "↓"
+                    implicitWidth: 22
                     implicitHeight: 22
+                    leftPadding: 0
+                    rightPadding: 0
                     enabled: panel.searchHits.length > 0
                     onClicked: panel.stepSearch(1)
                 }
@@ -983,7 +1000,10 @@ Island {
                 AppButton {
                     objectName: "chatSearchClose"
                     text: "×"
+                    implicitWidth: 22
                     implicitHeight: 22
+                    leftPadding: 0
+                    rightPadding: 0
                     onClicked: panel.closeSearch()
                 }
             }
@@ -1517,6 +1537,10 @@ Island {
                                     delegate: FeedAttachmentChip {
                                         required property var modelData
 
+                                        // Имя для драйвера окна: по нему сценарий проверяет
+                                        // чипы вложения (размер 40 px у картинки, без наездов).
+                                        objectName: "questionAttachmentChip"
+
                                         label: modelData.name || ""
                                         previewUrl: modelData.image ? modelData.previewUrl : ""
                                         onPreviewed: {
@@ -1712,6 +1736,7 @@ Island {
                     visible: ChatController.resumeAvailable
 
                     Label {
+                        objectName: "chatResumeHint"
                         Layout.fillWidth: true
                         text: ChatController.resumeHint
                         color: Theme.warning
@@ -1880,11 +1905,16 @@ Island {
 
                 // Разовая подсказка композера и предупреждение о настройках.
                 // Отдельной строкой: полосу с пилюлями и отправкой не сдвигает.
+                // Переносится, а не обрезается: заметка о настройках бывает в две
+                // строки («сохранено в …» и «ключ и вопросы идут по открытому http»),
+                // и с ElideRight вторая строка обрывалась на середине — совета
+                // «нужен https» было не видно никогда.
                 Label {
+                    objectName: "composerHint"
                     Layout.fillWidth: true
                     visible: text.length > 0
                     text: panel.composerHint
-                    elide: Text.ElideRight
+                    wrapMode: Text.Wrap
                     color: panel.composerHintWarning ? Theme.warning : Theme.textTertiary
                     font.family: Theme.uiFont
                     font.pixelSize: 11

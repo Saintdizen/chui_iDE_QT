@@ -100,9 +100,23 @@ CodeEditorItem {
     }
 
     // Открыть меню у мыши: правый клик в offscreen не сделать — отсюда же
-    // зовёт отладочный хук.
-    function openContextMenu() {
-        editMenu.popup()
+    // зовёт отладочный хук. atX/atY — точка щелчка в координатах редактора;
+    // без них (хук, клавиатура) — у каретки: popup() без точки открывал меню
+    // в левом верхнем углу окна (10, 10), где бы ни был курсор.
+    function openContextMenu(atX, atY) {
+        let x = atX
+        let y = atY
+        if (x === undefined || y === undefined) {
+            x = view.cursorRectangle.x - fl.contentX
+            y = view.cursorRectangle.y - fl.contentY + view.cursorRectangle.height
+        }
+        // Меню не вылезает за окно: у самого края оно раскрывалось бы
+        // за границей и часть пунктов было бы не нажать.
+        const w = Math.max(editMenu.implicitWidth, editMenu.width)
+        const h = Math.max(editMenu.implicitHeight, editMenu.height)
+        const px = Math.round(Math.max(4, Math.min(x, root.width - w - 4)))
+        const py = Math.round(Math.max(4, Math.min(y, root.height - h - 4)))
+        editMenu.popup(root, px, py)
     }
 
     // ── Правка агента в самом редакторе (F7) ─────────────────────────────
@@ -1462,14 +1476,16 @@ CodeEditorItem {
         ScrollBar.vertical: AppScrollBar { }
         ScrollBar.horizontal: AppScrollBar { }
 
-        // Направляющие отступов — слой под текстом, а не часть его отрисовки:
-        // строки рисует Qt внутри TextEdit, своего холста у него нет. Холст живёт
-        // в координатах содержимого, но прибит к экрану (x/y = contentX/contentY),
-        // и рисует только видимые строки: проход по всему файлу — это просадка
-        // на прокрутке большого файла. Строку-голову ищет редактор
-        // (indentStepsAt), а высоту каждой строки знает TextEdit, поэтому
-        // направляющая кончается там, где кончается сама строка (у свёрнутой
-        // она нулевая — направляющей нет).
+        // Слой под текстом: направляющие отступов и фон участков правки
+        // агента. Строки рисует Qt внутри TextEdit, своего холста у него нет, а
+        // фон QTextBlockFormat QQuickTextEdit не рисует вовсе (проверено кадром),
+        // поэтому и то и другое льёт этот холст. Он живёт в координатах
+        // содержимого, но прибит к экрану (x/y = contentX/contentY) — значит
+        // нарисованное сдвинуто на прокрутку, и рисует только видимые строки:
+        // проход по всему файлу — это просадка на прокрутке большого файла.
+        // Строку-голову ищет редактор (indentStepsAt), а высоту каждой строки
+        // знает TextEdit, поэтому направляющая кончается там, где кончается
+        // сама строка (у свёрнутой она нулевая — ни фона, ни направляющей).
         Canvas {
             id: indentGuides
             objectName: "editorIndentGuides"
@@ -1485,40 +1501,56 @@ CodeEditorItem {
                 // Строка на верхнем краю экрана: у Flickable это его contentY.
                 const top = Math.max(0, fl.contentY)
                 const bottom = top + height
+                const shiftX = fl.contentX
+                const shiftY = fl.contentY
                 const first = Math.max(1, root.lineAt(view.positionAt(2, top + 1)))
                 const step = root.indentPixels
+                // Участки правки агента: [{firstLine, lastLine, removed}].
+                const marks = root.diffMarks
                 ctx.strokeStyle = Theme.indentGuide
                 ctx.lineWidth = 1
                 for (let line = first; line <= root.lineCount; ++line) {
                     const rect = view.positionToRectangle(root.positionAtLine(line))
                     if (rect.y > bottom)
                         break
-                    // Нулевая высота — спрятанная строка: направляющей нет.
+                    // Нулевая высота — спрятанная строка: ни фона, ни направляющей.
                     if (rect.height <= 0)
                         continue
+                    // Фон участка — на всю видимую ширину строки, как фон блока
+                    // в чужих редакторах: цвет тот же, что у полос файла в
+                    // дереве, только погашенный (Theme.reviewAdded/reviewRemoved).
+                    for (let m = 0; m < marks.length; ++m) {
+                        if (line < marks[m].firstLine || line > marks[m].lastLine)
+                            continue
+                        ctx.fillStyle = marks[m].removed ? Theme.reviewRemoved
+                                                         : Theme.reviewAdded
+                        ctx.fillRect(0, rect.y - shiftY, width, rect.height)
+                        break
+                    }
                     const steps = root.indentStepsAt(line)
                     for (let level = 0; level < steps; ++level) {
                         // +0.5 — чтобы линия в один пиксель легла на пиксель, а
                         // не размазалась на два.
-                        const x = Math.round(rect.x + level * step) + 0.5
+                        const x = Math.round(rect.x + level * step - shiftX) + 0.5
                         ctx.beginPath()
-                        ctx.moveTo(x, rect.y)
-                        ctx.lineTo(x, rect.y + rect.height)
+                        ctx.moveTo(x, rect.y - shiftY)
+                        ctx.lineTo(x, rect.y - shiftY + rect.height)
                         ctx.stroke()
                     }
                 }
             }
         }
 
-        // Перерисовка направляющих на то, что меняет раскладку: правка текста
+        // Перерисовка слоя на то, что меняет раскладку или метки: правка текста
         // (lineCount и contentHeight идут от CodeDocument), сворачивание,
-        // смена шага отступа и шрифта.
+        // смена шага отступа и шрифта, участки правки агента.
         Connections {
             target: root
             function onLineCountChanged() { indentGuides.requestPaint() }
             function onContentHeightChanged() { indentGuides.requestPaint() }
             function onIndentChanged() { indentGuides.requestPaint() }
             function onFoldsChanged() { indentGuides.requestPaint() }
+            function onDiffMarksChanged() { indentGuides.requestPaint() }
         }
 
         TextEdit {
@@ -1636,9 +1668,13 @@ CodeEditorItem {
             // свой, в стиле окна — как AppTextContextMenu у полей.
             TapHandler {
                 acceptedButtons: Qt.RightButton
-                onSingleTapped: {
+                onSingleTapped: (eventPoint) => {
                     view.forceActiveFocus();
-                    root.openContextMenu();
+                    // Точка щелчка — в координатах вида, а меню — ребёнок
+                    // корня редактора: переводим, чтобы меню встало у мыши.
+                    const at = view.mapToItem(root, eventPoint.position.x,
+                                              eventPoint.position.y);
+                    root.openContextMenu(at.x, at.y);
                 }
             }
 
@@ -2680,6 +2716,7 @@ CodeEditorItem {
 
         TextField {
             id: findField
+            objectName: "editorFindField"
             anchors.left: parent.left
             anchors.leftMargin: 8
             anchors.verticalCenter: parent.verticalCenter

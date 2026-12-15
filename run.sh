@@ -6,6 +6,9 @@
 #   ./run.sh --build-only         # только собрать
 #   ./run.sh --clean              # удалить build/ и выйти
 #   ./run.sh --test               # собрать chui_tests и прогнать ctest (окно не открывается)
+#   ./run.sh --drive <сценарий>   # драйвер окна: chui_smoke с --driver, клиент tools/drive-client.py
+#   ./run.sh --drive-x11 [:дисплей] <сценарий>  # то же с настоящим X (свой Xvfb): раскладка ОС и xdotool
+#   ./run.sh --drive-display <сценарий>  # то же, что --drive-x11 с дисплеем по умолчанию (:99)
 #   ./run.sh --asan               # сборка и запуск под AddressSanitizer/UBSan (build-asan, Debug)
 #   ./run.sh --asan --test        # то же для тестов: санитайзеры ловят утечки и UB
 #   ./run.sh --no-tree-sitter     # скелет без AST: -DCHUI_WITH_TREE_SITTER=OFF
@@ -39,6 +42,7 @@ normalize_ts() {
 [[ -n "${TREE_SITTER:-}" ]] && ts_want="$(normalize_ts "$TREE_SITTER")"
 
 clean_only=0 rebuild=0 build_only=0 test_only=0 asan=0 app_args=()
+drive_scenario="" drive_mode=offscreen drive_display=":99"
 while (($#)); do
     case "$1" in
         --clean)          clean_only=1 ;;
@@ -48,6 +52,33 @@ while (($#)); do
         --asan)           asan=1 ;;
         --tree-sitter)    ts_want=ON ;;
         --no-tree-sitter) ts_want=OFF ;;
+        --drive)
+                          if (($# < 2)); then
+                              echo "run.sh: --drive <сценарий>" >&2; exit 2
+                          fi
+                          drive_scenario="$2" drive_mode=offscreen
+                          shift ;;
+        --drive-display)
+                          if (($# < 2)); then
+                              echo "run.sh: --drive-display <сценарий>" >&2; exit 2
+                          fi
+                          drive_scenario="$2" drive_mode=x11 drive_display=":99"
+                          shift ;;
+        --drive-x11)
+                          # --drive-x11 [:дисплей] <сценарий>: двоеточие первым — это дисплей.
+                          if (($# < 2)); then
+                              echo "run.sh: --drive-x11 [:дисплей] <сценарий>" >&2; exit 2
+                          fi
+                          drive_mode=x11 drive_display=":99"
+                          shift
+                          if [[ "$1" == :* ]]; then
+                              drive_display="$1"
+                              shift
+                              if (($# < 1)); then
+                                  echo "run.sh: --drive-x11 $drive_display <сценарий>" >&2; exit 2
+                              fi
+                          fi
+                          drive_scenario="$1" ;;
         --)               shift; app_args=("$@"); break ;;
         *)                app_args+=("$1") ;;
     esac
@@ -143,6 +174,35 @@ if (( test_only )); then
     echo "==> ctest $BUILD_DIR"
     ctest --test-dir "$BUILD_DIR" --output-on-failure
     exit $?
+fi
+
+# Драйвер окна: сценарий «как человек» без человека. Окно — chui_smoke с
+# --driver <сокет>, команды — tools/drive-client.py (JSON-строки в сокет).
+# Сама проводка — tools/drive-run.py: тем же кодом сценарий гоняет и ctest.
+if [[ -n "$drive_scenario" ]]; then
+    if [[ ! -f "$drive_scenario" ]]; then
+        echo "run.sh: сценарий не найден: $drive_scenario" >&2
+        exit 2
+    fi
+    echo "==> build chui_smoke ($BUILD_DIR)"
+    cmake --build "$BUILD_DIR" --target chui_smoke
+
+    # BUILD_DIR может быть абсолютным — склеивать с pwd нельзя.
+    log_path="$BUILD_DIR/drive.log"
+    [[ "$log_path" == /* ]] || log_path="$(pwd)/$log_path"
+    # CHUI_DRIVE_ROOT — свой корень проекта у сценария (пустая папка для броска
+    # файла из чужого окна: бросать в репозиторий нельзя).
+    drive_root="$(pwd)"
+    [[ -n "${CHUI_DRIVE_ROOT:-}" ]] && drive_root="$CHUI_DRIVE_ROOT"
+    drive_args=(--app "$BUILD_DIR/chui_smoke" --root "$drive_root" --scenario "$drive_scenario"
+                --mode "$drive_mode" --log "$log_path")
+    [[ "$drive_mode" == x11 ]] && drive_args+=(--display "$drive_display")
+    # Эталон кадра — как у ctest: CHUI_DRIVE_BASELINE=smoke сверяет,
+    # CHUI_DRIVE_BASELINE_UPDATE=smoke кладёт нынешний кадр на место эталона.
+    [[ -n "${CHUI_DRIVE_BASELINE:-}" ]] && drive_args+=(--compare "$CHUI_DRIVE_BASELINE")
+    [[ -n "${CHUI_DRIVE_BASELINE_UPDATE:-}" ]] &&
+        drive_args+=(--update-baseline "$CHUI_DRIVE_BASELINE_UPDATE")
+    exec python3 tools/drive-run.py "${drive_args[@]}"
 fi
 
 echo "==> build"

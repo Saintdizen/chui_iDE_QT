@@ -63,13 +63,18 @@ Dialog {
             anchors.bottomMargin: 12
             spacing: 8
 
+            // Имена для драйвера окна: у самих окон имена свои
+            // (turnWritesSheet, approvalsSheet), а кнопки у всех одни и те же
+            // по роли — без имён их не нажать в сценарии.
             AppButton {
+                objectName: "dialogCancel"
                 text: dialog.cancelText
                 visible: dialog.showCancel
                 onClicked: dialog.reject()
             }
 
             AppButton {
+                objectName: "dialogAccept"
                 text: dialog.acceptText
                 primary: !dialog.danger
                 danger: dialog.danger

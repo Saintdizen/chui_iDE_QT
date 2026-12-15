@@ -138,15 +138,22 @@ public:
     Q_INVOKABLE void clearHighlights();
 
     // ── Дифф правки в самом редакторе (F7) ────────────────────────────────
-    // Строки, которые правка агента тронула, помечаются фоном блока целиком:
+    // Строки, которые правка агента тронула, помечаются фоном целиком:
     // «added» — зелёным, «removed» — красным (место, откуда строки ушли),
     // «changed» — тем же зелёным. Список {firstLine, lastLine, kind} — строки
-    // с единицы, как у lineAt; подсветка живёт на QTextBlockFormat, поэтому
-    // переезжает вместе со строкой при правках выше. Пустой список — снять.
+    // с единицы, как у lineAt. Пустой список — снять.
+    //
+    // Фон рисует слой под текстом (CodeEditorView — тот же холст, что у
+    // направляющих отступов): QQuickTextEdit фон QTextBlockFormat не рисует
+    // вовсе — проверено кадром: формат в блоке есть, а пикселей цвета на
+    // снимке нет. Здесь — само состояние: список и сигнал к перерисовке.
+    Q_PROPERTY(QVariantList diffMarks READ diffMarks NOTIFY diffMarksChanged)
     Q_INVOKABLE void setDiffMarks(const QVariantList &marks);
     Q_INVOKABLE void clearDiffMarks();
     // Сколько участков правки подсвечено сейчас (0 — обзора нет).
     Q_INVOKABLE int diffMarkCount() const;
+    // Тот же список картой: [{firstLine, lastLine, removed}] — по нему рисует QML.
+    QVariantList diffMarks() const;
 
     // Парная скобка у каретки: {found, at, match} — позиции самих скобок.
     // Считается по тексту в пределах файла, без дерева разбора: вложенность
@@ -285,6 +292,8 @@ signals:
     // Свернулось или развернулось что-то: QML перерисовывает строки и
     // направляющие, а высота текста едет за contentHeightChanged.
     void foldsChanged();
+    // Сменились участки правки агента: слой под текстом перерисовывает фон.
+    void diffMarksChanged();
 
 private:
     // Привязать документ модели к мосту TextEdit. Зовётся на смену документа и
@@ -343,18 +352,19 @@ private:
     QVector<HighlightRange> m_occurrenceRanges;
 
     // Участки правки агента для подсветки в редакторе. Строки — с единицы;
-    // список хранится, чтобы перерисовать фон после смены текста (правка
-    // формата блока не переживает пересоздание документа) и снять его ровно
-    // там, где он был наложен.
+    // список — единственное состояние меток, его читает слой отрисовки в QML.
     struct DiffMark
     {
         int firstLine = 0;
         int lastLine = 0;
         bool removed = false;
+        bool operator==(const DiffMark &other) const
+        {
+            return firstLine == other.firstLine && lastLine == other.lastLine &&
+                   removed == other.removed;
+        }
     };
     QVector<DiffMark> m_diffMarks;
-    // Наложить фон участков на документ (по m_diffMarks).
-    void paintDiffMarks();
     // Наложено ли уже чужое (поиска или пары скобок) на этот диапазон: второй
     // фон не кладём, иначе снятие одного стёрло бы другое.
     bool coveredByOtherHighlight(int start, int end) const;

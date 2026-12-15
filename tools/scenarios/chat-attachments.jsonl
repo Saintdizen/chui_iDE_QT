@@ -1,0 +1,62 @@
+# Живой взгляд на вложения в пузыре вопроса и на полоску «продолжить ход».
+# Запуск:
+#   ./run.sh --drive tools/scenarios/chat-attachments.jsonl
+#
+# Проверяется то, что видно глазом:
+#   * чипы вложений в строке `user` (`questionAttachments`): миниатюра 40 px
+#     у картинки и имя файла в чипе с эллипсисом посередине, без наездов друг
+#     на друга и на текст вопроса;
+#   * полоска незавершённого хода в композере (`chatResumeBanner`): подпись
+#     «ход не доведён: шагов сделано 2» и две кнопки — «Продолжить ход» /
+#     «Не надо» — не отжимают поле ввода и не наезжают на него;
+#   * «Не надо» снимает полоску: отказ убирает кнопку, лента остаётся.
+
+# Окно загрузилось: поле композера на месте.
+{"cmd":"waitFor","name":"chatInput","visible":true,"timeout":20000}
+
+# Разговор из файла: вопрос с двумя вложениями (длинное имя файла и картинка)
+# и оборванный ход — в шаге сделано два ответа ассистента.
+{"cmd":"seed","what":"thread","id":"driver-attachments","title":"Вложения","tokens":1234,"meta":{"title":"Вложения","updated":"2026-01-01T00:00:00Z","tokens":1234,"project":"","historyStart":0,"summary":"","turn":{"row":0,"steps":[{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"README.md\"}"}}]},{"role":"tool","content":"ok"},{"role":"assistant","content":""}]}},"feed":[{"kind":"user","text":"объясни этот файл и картинку","attachments":[{"path":"README.md","name":"README.md","type":"file"},{"path":"src/ai/ChatControllerTurn.cpp","name":"ChatControllerTurn.cpp","type":"file"},{"path":"qml/assets/file-cpp.svg","name":"file-cpp.svg","type":"image"}]},{"kind":"assistant","text":"Это README проекта: сборка, запуск и драйвер окна."}]}
+{"cmd":"wait","ms":300}
+
+# Вопрос в ленте и ряд вложений под ним.
+{"cmd":"find","text":"объясни этот файл и картинку","min":1}
+{"cmd":"expect","name":"questionAttachments","visible":true}
+
+# Два файловых чипа названы, картинка — миниатюрой без подписи.
+{"cmd":"find","text":"README.md","min":1}
+{"cmd":"find","text":"ChatControllerTurn.cpp","min":1}
+{"cmd":"find","text":"file-cpp.svg","min":1}
+{"cmd":"find","text":"file-cpp.svg","visible":true,"max":1}
+{"cmd":"fits","names":["questionAttachments"],"max":0}
+
+# Первый чип — картинка 40×40 (миниатюра), второй и третий — по 20 px высотой;
+# ряд не наезжает на текст вопроса и на соседние чипы.
+{"cmd":"inspect","names":["questionAttachments","questionAttachmentChip"],"max":0}
+{"cmd":"shot","path":"/tmp/chui-drive-attachments.png"}
+
+# Полоска незавершённого хода: подпись с числом шагов и обе кнопки на месте.
+{"cmd":"expect","name":"chatResumeBanner","visible":true}
+{"cmd":"expect","name":"chatResumeHint","prop":"text","value":"ход не доведён: шагов сделано 2"}
+{"cmd":"find","text":"Продолжить ход","visible":true,"min":1}
+{"cmd":"find","text":"Не надо","visible":true,"min":1}
+
+# Кнопки полоски не наезжают на поле ввода и друг на друга; у полоски и поля
+# нет дефектов вёрстки (подпись обрезается намеренно — ElideRight).
+{"cmd":"expect","name":"chatResumeHint","prop":"elide","value":"ElideRight"}
+{"cmd":"overlaps","names":["chatResumeBanner","chatInput"],"max":0}
+{"cmd":"overlaps","names":["chatResumeTurn","chatDropResume"],"max":0}
+{"cmd":"inspect","names":["chatResumeBanner","chatResumeHint","chatResumeTurn","chatDropResume","chatInput"],"max":0}
+{"cmd":"shot","path":"/tmp/chui-drive-resume.png"}
+
+# Узкое окно (860 px): полоска и поле ввода по-прежнему не наезжают.
+{"cmd":"set","name":"@root","prop":"width","value":860}
+{"cmd":"wait","ms":300}
+{"cmd":"overlaps","names":["chatResumeBanner","chatInput"],"max":0}
+{"cmd":"inspect","names":["chatResumeBanner","chatResumeHint","chatResumeTurn","chatDropResume"],"max":0}
+
+# «Не надо» убирает полоску: лента остаётся, поле ввода на месте.
+{"cmd":"click","name":"chatDropResume"}
+{"cmd":"waitFor","name":"chatResumeBanner","visible":false,"timeout":5000}
+{"cmd":"find","text":"объясни этот файл и картинку","visible":true,"min":1}
+{"cmd":"expect","name":"chatInput","visible":true}

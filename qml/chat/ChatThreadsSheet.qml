@@ -36,8 +36,10 @@ AppDialog {
     // Запрос поиска: пусто — просто список, иначе только совпавшие разговоры.
     property string query: ""
     // Отбор по проекту: false — разговоры открытого проекта (и те, где проект
-    // не записан: файл старше поля), true — все подряд. Разговор, продолженный
-    // в другом проекте, при записи переезжает в него: шапка пишет текущий корень.
+    // не записан: файл старше поля), true — все подряд. Открытый разговор
+    // виден всегда, даже чужой: иначе строка того, что открыто, пропадала бы
+    // ровно там, где её ищут. Разговор, продолженный в другом проекте, при
+    // записи переезжает в него: шапка пишет текущий корень.
     property bool allProjects: false
 
     function refresh() {
@@ -87,10 +89,20 @@ AppDialog {
     }
 
     // Хук «глаз без дисплея» (CHUI_DEBUG_UI): та же дорожка, что у кнопки строки.
+    // Прежнее имя подставляется в поле: «Переименовать» — это поправить имя, а
+    // не набрать его с нуля (пустое поле не говорит, что переименовываем).
     function startRename(id) {
         if (!id)
             return;
         renameDialog.targetId = id;
+        let title = "";
+        for (let i = 0; i < rows.length; ++i) {
+            if (rows[i].id === id) {
+                title = rows[i].title;
+                break;
+            }
+        }
+        renameDialog.targetTitle = title;
         renameDialog.open();
     }
 
@@ -331,12 +343,15 @@ AppDialog {
         id: renameDialog
         objectName: "threadRenameDialog"
         property string targetId: ""
+        // Прежнее имя строки: поле открывается им, а не пустым.
+        property string targetTitle: ""
         title: qsTr("Переименовать разговор")
         width: 340
         acceptText: qsTr("Переименовать")
         acceptEnabled: threadRenameField.text.trim().length > 0
 
         onOpened: {
+            threadRenameField.text = renameDialog.targetTitle
             threadRenameField.forceActiveFocus()
             threadRenameField.selectAll()
         }

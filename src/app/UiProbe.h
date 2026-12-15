@@ -1,7 +1,10 @@
 #pragma once
 
+#include <QRectF>
+#include <QString>
 #include <QStringList>
 
+class QQuickItem;
 class QQuickWindow;
 
 // «Глаза» вместо человека у окна: обход сцены без дисплея и без снимка в PNG.
@@ -16,6 +19,23 @@ class QQuickWindow;
 // Печать — строками qInfo/qWarning с меткой сценария: вердикт читается из
 // лога, а не с картинки (`UI дефект: ...`, `UI итог: элементов N, дефектов M`).
 namespace UiProbe {
+
+// Элемент по objectName: тот же обход дерева элементов, что у inspect (делегаты
+// ListView живут в дереве, хотя их QObject-родитель — не окно), и тот же
+// запасной путь через contentItem попапа (objectName стоит на QQuickPopup вне
+// дерева элементов). nullptr — такого имени в сцене нет. Один поиск на
+// проверку вида и на действия драйвера окна: клик и expect бьют в одно место.
+QQuickItem *itemByName(QQuickWindow *window, const QString &name);
+
+// Прямоугольник элемента в координатах сцены: x/y элемента — не то же, что
+// сцена, если у него есть трансформации (Popup, делегаты с масштабом),
+// поэтому только mapRectToScene.
+QRectF sceneRect(const QQuickItem *item);
+
+// Обрезан ли текст элемента (свойство elide — не ElideNone). Сравнивать с нулём
+// нельзя: в Qt 6.12 порядок значений перечисления поменялся, ElideNone стал 3,
+// — значение берётся по имени из QMetaEnum свойства.
+bool textElided(const QQuickItem *item);
 
 // Проверить элементы с указанными objectName (пустой список — все элементы
 // сцены, у которых objectName не пуст). Возвращает число дефектов: 0 — вёрстка

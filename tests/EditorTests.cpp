@@ -77,6 +77,9 @@ private slots:
     // Ghost-text: ответ модели показывается у каретки, Tab вставляет его одной
     // правкой, Esc и уход каретки снимают; ответ на прежнее место не виден.
     void ghostTextAcceptAndCancel();
+    // Метки правки агента: список строк для слоя отрисовки и сигнал к
+    // перерисовке — только на настоящее изменение.
+    void diffMarksState();
 };
 
 // Выделение → диапазон для форматирования: чистая арифметика по документу.
@@ -1745,6 +1748,74 @@ void TestCodeEditor::foldingUnfoldsAtCaret()
     QCOMPARE(editor.foldedLineCount(), 0);
     QCOMPARE(editor.contentHeight(), fullHeight);
     QVERIFY(!editor.isFoldedAt(inside));
+}
+
+// Метки правки агента в редакторе: номера строк и вид метки, которые C++
+// отдаёт слою отрисовки в QML. Сам фон рисует слой под текстом (холст
+// направляющих): фон QTextBlockFormat QQuickTextEdit не рисует вовсе —
+// проверено кадром, формат в блоке есть, а пикселей цвета на снимке нет.
+void TestCodeEditor::diffMarksState()
+{
+    CodeDocument document;
+    document.setFileContent(QStringLiteral("/tmp/chui-review.cpp"),
+                            QStringLiteral("one\ntwo\nthree\n"));
+    CodeEditorItem editor;
+    editor.setDocument(&document);
+    QSignalSpy marks(&editor, &CodeEditorItem::diffMarksChanged);
+    QCOMPARE(editor.diffMarkCount(), 0);
+    QVERIFY(editor.diffMarks().isEmpty());
+
+    const QVariantList two{QVariantMap{{QStringLiteral("firstLine"), 2},
+                                       {QStringLiteral("lastLine"), 2},
+                                       {QStringLiteral("kind"), QStringLiteral("added")}},
+                           QVariantMap{{QStringLiteral("firstLine"), 3},
+                                       {QStringLiteral("lastLine"), 3},
+                                       {QStringLiteral("kind"), QStringLiteral("removed")}}};
+    editor.setDiffMarks(two);
+    QCOMPARE(editor.diffMarkCount(), 2);
+    QCOMPARE(marks.count(), 1);
+    const QVariantList list = editor.diffMarks();
+    QCOMPARE(int(list.size()), 2);
+    const QVariantMap first = list.at(0).toMap();
+    QCOMPARE(first.value(QStringLiteral("firstLine")).toInt(), 2);
+    QCOMPARE(first.value(QStringLiteral("lastLine")).toInt(), 2);
+    QVERIFY(!first.value(QStringLiteral("removed")).toBool());
+    const QVariantMap second = list.at(1).toMap();
+    QCOMPARE(second.value(QStringLiteral("firstLine")).toInt(), 3);
+    QVERIFY(second.value(QStringLiteral("removed")).toBool());
+
+    // Тот же список ещё раз — перерисовывать нечего, сигнала нет.
+    editor.setDiffMarks(two);
+    QCOMPARE(marks.count(), 1);
+
+    // Строка 0 — не строка; перевёрнутый диапазон зажимается в одну строку.
+    editor.setDiffMarks(
+        QVariantList{QVariantMap{{QStringLiteral("firstLine"), 0},
+                                 {QStringLiteral("lastLine"), 0},
+                                 {QStringLiteral("kind"), QStringLiteral("added")}},
+                     QVariantMap{{QStringLiteral("firstLine"), 3},
+                                 {QStringLiteral("lastLine"), 1},
+                                 {QStringLiteral("kind"), QStringLiteral("changed")}}});
+    QCOMPARE(editor.diffMarkCount(), 1);
+    QCOMPARE(marks.count(), 2);
+    QCOMPARE(editor.diffMarks().at(0).toMap().value(QStringLiteral("firstLine")).toInt(), 3);
+    QCOMPARE(editor.diffMarks().at(0).toMap().value(QStringLiteral("lastLine")).toInt(), 3);
+
+    editor.clearDiffMarks();
+    QCOMPARE(editor.diffMarkCount(), 0);
+    QCOMPARE(marks.count(), 3);
+    // Второй раз снимать нечего — сигнала нет.
+    editor.clearDiffMarks();
+    QCOMPARE(marks.count(), 3);
+
+    // Метки прежнего документа к новому не относятся: смена документа их снимает.
+    editor.setDiffMarks(two);
+    QCOMPARE(marks.count(), 4);
+    CodeDocument other;
+    other.setFileContent(QStringLiteral("/tmp/chui-review-other.cpp"), QStringLiteral("one\n"));
+    editor.setDocument(&other);
+    QCOMPARE(editor.diffMarkCount(), 0);
+    QCOMPARE(marks.count(), 5);
 }
 
 // Ghost-text: серая подсказка у каретки. Проверяется проводка QML: запрос

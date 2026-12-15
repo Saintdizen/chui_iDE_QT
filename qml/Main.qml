@@ -649,6 +649,14 @@ ApplicationWindow {
         editorPane.gotoPlace(line, column)
     }
 
+    // Хук сценария: снимок сессии пишется по таймеру раз в 20 с и на выходе —
+    // сценарию ждать таймер незачем, а проверить, что в снимок не попало, надо.
+    // Тот же saveSession, что у обоих путей.
+    function saveSessionNow() {
+        if (root.ctrl)
+            root.ctrl.saveSession()
+    }
+
     // «Показать в дереве» (Alt+F1, «Файл» → «Показать в дереве»): путь берёт
     // активная вкладка, раскрытие и прокрутку делает панель проекта — она же
     // говорит причину, если файл вне корня. Дерево скрыто панелью поиска —
@@ -813,6 +821,13 @@ ApplicationWindow {
     function saveActive() {
         if (!root.ctrl || !root.ctrl.activeDocument)
             return false
+        // Буфер правок — вкладка без файла, но пишется он не в «Без имени»:
+        // контроллер раскладывает его строки по настоящим файлам. Диалог
+        // «Сохранить как…» здесь был бы не про то (найдено живым взглядом:
+        // Ctrl+S в буфере открывал диалог вместо записи по файлам).
+        const buffer = root.ctrl.multiBuffer
+        if (buffer && buffer.document && buffer.document === root.ctrl.activeDocument)
+            return root.ctrl.save()
         if (root.ctrl.activeDocument.filePath === "")
             return saveDialog.open()
         return root.ctrl.save()

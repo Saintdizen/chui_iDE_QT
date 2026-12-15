@@ -1,6 +1,7 @@
 #include "app/UiProbe.h"
 
 #include <QList>
+#include <QMetaProperty>
 #include <QQuickItem>
 #include <QQuickWindow>
 #include <QRectF>
@@ -10,14 +11,6 @@
 #include <QtGlobal>
 
 namespace {
-
-// Прямоугольник в координатах сцены: x/y элемента — не то же, что сцена, если
-// у него есть трансформации (Popup, делегаты с масштабом), поэтому только
-// mapRectToScene.
-QRectF sceneRectOf(const QQuickItem *item)
-{
-    return item->mapRectToScene(QRectF(QPointF(0, 0), QSizeF(item->width(), item->height())));
-}
 
 // Допуск в полтора пикселя: округление раскладки (целые пиксели против дробных
 // долей шрифта) не должно выглядеть дефектом.
@@ -110,6 +103,41 @@ bool scrollsInside(const QQuickItem *item, const QQuickItem *frame)
 
 } // namespace
 
+bool UiProbe::textElided(const QQuickItem *item)
+{
+    if (!item)
+        return false;
+    const QMetaObject *meta = item->metaObject();
+    const int index = meta->indexOfProperty("elide");
+    if (index < 0)
+        return false;
+    const QMetaProperty property = meta->property(index);
+    const int value = property.read(item).toInt();
+    // ElideNone ищется по имени: в Qt 6.12 порядок значений перечисления
+    // поменялся (ElideNone стал 3), а сравнение с нулём ловило бы обратное.
+    const int none = property.isEnumType() ? property.enumerator().keyToValue("ElideNone") : -1;
+    return value != (none >= 0 ? none : 0);
+}
+
+QRectF UiProbe::sceneRect(const QQuickItem *item)
+{
+    if (!item)
+        return QRectF();
+    return item->mapRectToScene(QRectF(QPointF(0, 0), QSizeF(item->width(), item->height())));
+}
+
+QQuickItem *UiProbe::itemByName(QQuickWindow *window, const QString &name)
+{
+    if (!window || name.isEmpty() || !window->contentItem())
+        return nullptr;
+    QList<QQuickItem *> found;
+    QSet<QString> foundNames;
+    collectItems(window->contentItem(), QSet<QString>{name}, false, &found, &foundNames);
+    if (!found.isEmpty())
+        return found.constFirst();
+    return popupContent(window, name);
+}
+
 int UiProbe::inspect(QQuickWindow *window, const QStringList &names, const char *tag)
 {
     const QString mark = QString::fromLatin1(tag && *tag ? tag : "UI");
@@ -167,25 +195,29 @@ int UiProbe::inspect(QQuickWindow *window, const QStringList &names, const char 
     }
 
     for (QQuickItem *item : found) {
-        const QRectF rect = sceneRectOf(item);
+        const QRectF rect = UiProbe::sceneRect(item);
         const bool visible = item->isVisible();
         const bool empty = item->width() < 1.0 || item->height() < 1.0;
         const QVariant text = item->property("text");
-        const int elide = item->property("elide").isValid() ? item->property("elide").toInt() : 0;
         const int wrap =
             item->property("wrapMode").isValid() ? item->property("wrapMode").toInt() : 0;
         // Текст не влезает в отведённую ширину. Обрезка (elide) и перенос —
         // намеренное поведение, это не дефект вёрстки.
         const bool overflowText = text.isValid() && item->implicitWidth() > item->width() + 1.0;
-        const bool elided = overflowText && elide != 0;
+        const bool elided = overflowText && UiProbe::textElided(item);
         const QVariant count = item->property("count");
         const QVariant contentWidth = item->property("contentWidth");
+        // Поле ввода длинный текст прокручивает по горизонтали само (курсор,
+        // выделение) — так задумано. Иначе любая длинная ссылка или JSON
+        // в initializationOptions считались бы дефектом вёрстки.
+        const bool inputField = item->inherits("QQuickTextInput") ||
+                                item->inherits("QQuickTextField") ||
+                                item->inherits("QQuickTextArea");
 
         qInfo("%s %-22s %gx%g @%g,%g видим=%d%s текст=%s", qUtf8Printable(mark),
               qUtf8Printable(itemName(item)), item->width(), item->height(), rect.x(), rect.y(),
-              int(visible), count.isValid() ? qUtf8Printable(QStringLiteral(" строк=%1")
-                                                                 .arg(count.toInt()))
-                                            : "",
+              int(visible),
+              count.isValid() ? qUtf8Printable(QStringLiteral(" строк=%1").arg(count.toInt())) : "",
               qUtf8Printable(text.isValid() ? clipped(text.toString()) : QStringLiteral("-")));
 
         // Делегаты за пределами вьюпорта Qt скрывает сам — это не вёрстка.
@@ -201,34 +233,34 @@ int UiProbe::inspect(QQuickWindow *window, const QStringList &names, const char 
         // а не вылезшая вёрстка; горизонталь ловится по contentWidth.
         if (!inScroll && !insideWithSlack(rect, windowRect))
             report(item, QStringLiteral("вылез за окно: rect %1,%2 %3x%4 при окне %5x%6")
-                              .arg(rect.x())
-                              .arg(rect.y())
-                              .arg(rect.width())
-                              .arg(rect.height())
-                              .arg(windowRect.width())
-                              .arg(windowRect.height()));
+                             .arg(rect.x())
+                             .arg(rect.y())
+                             .arg(rect.width())
+                             .arg(rect.height())
+                             .arg(windowRect.width())
+                             .arg(windowRect.height()));
         if (const QQuickItem *frame = namedFrame(item, sceneRoot); frame && !inScroll) {
-            if (!insideWithSlack(rect, sceneRectOf(frame)))
+            if (!insideWithSlack(rect, UiProbe::sceneRect(frame)))
                 report(item, QStringLiteral("вылез за %1: rect %2,%3 %4x%5 при %6x%7")
-                                  .arg(itemName(frame))
-                                  .arg(rect.x())
-                                  .arg(rect.y())
-                                  .arg(rect.width())
-                                  .arg(rect.height())
-                                  .arg(frame->width())
-                                  .arg(frame->height()));
+                                 .arg(itemName(frame))
+                                 .arg(rect.x())
+                                 .arg(rect.y())
+                                 .arg(rect.width())
+                                 .arg(rect.height())
+                                 .arg(frame->width())
+                                 .arg(frame->height()));
         }
-        if (overflowText && !elided && wrap == 0)
+        if (overflowText && !elided && wrap == 0 && !inputField)
             report(item,
                    QStringLiteral("текст не влезает: нужно %1 px при %2 px, без elide и переноса")
                        .arg(item->implicitWidth())
                        .arg(item->width()));
         // Список/лента: контент шире вьюпорта — значит строка раздулась и её
         // придётся листать по горизонтали (для колонки файлов это дефект).
-        if (contentWidth.isValid() && contentWidth.toReal() > item->width() + 1.0)
+        if (contentWidth.isValid() && contentWidth.toReal() > item->width() + 1.0 && !inputField)
             report(item, QStringLiteral("контент шире вьюпорта: %1 при %2")
-                              .arg(contentWidth.toReal())
-                              .arg(item->width()));
+                             .arg(contentWidth.toReal())
+                             .arg(item->width()));
 
         // Сколько строк реально создано в списке: count модели и дети
         // contentItem расходятся, пока делегаты не родились. Печатается, чтобы
@@ -260,7 +292,7 @@ int UiProbe::inspect(QQuickWindow *window, const QStringList &names, const char 
                 continue;
             if (isAncestorOf(a, b) || isAncestorOf(b, a))
                 continue;
-            const QRectF overlap = sceneRectOf(a).intersected(sceneRectOf(b));
+            const QRectF overlap = UiProbe::sceneRect(a).intersected(UiProbe::sceneRect(b));
             if (overlap.width() > 1.0 && overlap.height() > 1.0) {
                 ++defects;
                 qWarning("%s дефект: %s наехал на %s (%gx%g)", qUtf8Printable(mark),

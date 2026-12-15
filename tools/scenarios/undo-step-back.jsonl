@@ -1,0 +1,75 @@
+# Живой взгляд на «шаг назад» в стеке снимков (TASKS.md, волна 1).
+# Запуск:
+#   CHUI_DRIVE_ROOT=/tmp/chui-drive-undo/project \
+#       ./run.sh --drive tools/scenarios/undo-step-back.jsonl
+#
+# Что видно только глазом и проверяется здесь:
+#   * две правки одного файла за один ход — две карточки, и верхняя
+#     откатывает на шаг назад дважды;
+#   * после первого отката подпись карточки говорит «возвращено как было ·
+#     есть ещё шаг назад» — снимок не израсходован до конца;
+#   * в «Правках хода» тот же файл стоит дважды (правки одного файла
+#     откатываются по одной, сверху стека), а дифф выбранной строки считан
+#     против диска;
+#   * после второго отката шага назад больше нет, и подпись это говорит.
+
+# Файл на одну строку: никакого сервера и форматирования, только снимок.
+{"cmd": "prepare", "dirs": ["/tmp/chui-drive-undo/project"], "files": {"/tmp/chui-drive-undo/project/s.txt": "one\n"}}
+
+# Окно загрузилось, модель настроена (подмене ответа нужен только ключ).
+{"cmd": "waitFor", "name": "statusInfo", "visible": true, "timeout": 20000}
+{"cmd": "seed", "what": "profile", "name": "Подмена", "key": "driver-key", "base": "http://127.0.0.1:9", "model": "driver-model"}
+
+# Первый (пустой) вопрос — чтобы режим агента и полный доступ встали так же,
+# как их ставит человек в композере: подменённый ответ, без правок.
+{"cmd": "chat", "text": "просто ответь", "fake": "text", "answer": "ок", "mode": "agent", "access": "full"}
+{"cmd": "wait", "ms": 800}
+
+# Один ход — две правки одного файла. Ответы модели подменены целиком:
+# первый просит первую правку, второй — вторую, третий — «готово».
+{"cmd": "seed", "what": "replies", "bodies": ["{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"edit_file\",\"arguments\":\"{\\\"path\\\": \\\"s.txt\\\", \\\"edits\\\": [{\\\"find\\\": \\\"one\\\", \\\"replace\\\": \\\"two\\\"}]}\"}}]}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":10}}", "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"edit_file\",\"arguments\":\"{\\\"path\\\": \\\"s.txt\\\", \\\"edits\\\": [{\\\"find\\\": \\\"two\\\", \\\"replace\\\": \\\"three\\\"}]}\"}}]}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":10}}", "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"готово\"}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":10}}"]}
+{"cmd": "chat", "text": "поправь дважды"}
+{"cmd": "wait", "ms": 2500}
+
+# Файл правился дважды — на диске третье слово.
+{"cmd": "file", "path": "/tmp/chui-drive-undo/project/s.txt", "contains": "three"}
+{"cmd": "find", "text": "edit_file", "visible": true, "min": 2}
+
+# Верхняя карточка (вторая правка) откатывает на шаг назад: файл — «two»,
+# и подпись говорит, что под снимком есть ещё один.
+{"cmd": "click", "name": "toolUndo", "index": 1}
+{"cmd": "wait", "ms": 900}
+{"cmd": "file", "path": "/tmp/chui-drive-undo/project/s.txt", "contains": "two"}
+{"cmd": "file", "path": "/tmp/chui-drive-undo/project/s.txt", "contains": "three", "absent": true}
+{"cmd": "find", "text": "возвращено как было · есть ещё шаг назад", "visible": true, "min": 1}
+{"cmd": "shot", "path": "/tmp/chui-drive-undo-step1.png"}
+
+# «Правки хода»: тот же файл стоит дважды — правки одного файла откатываются
+# по одной, сверху стека.
+{"cmd": "open", "hook": "openTurnWritesSheet"}
+{"cmd": "wait", "ms": 500}
+{"cmd": "expect", "name": "turnWritesSheet", "prop": "visible", "value": true}
+{"cmd": "find", "text": "файлов затронуто: 2", "visible": true, "min": 1}
+{"cmd": "find", "text": "правка s.txt", "visible": true, "min": 1}
+{"cmd": "find", "text": "s.txt", "visible": true, "min": 2}
+{"cmd": "shot", "path": "/tmp/chui-drive-undo-writes.png"}
+{"cmd": "click", "name": "dialogAccept"}
+{"cmd": "wait", "ms": 400}
+{"cmd": "expect", "name": "turnWritesSheet", "prop": "visible", "value": false}
+
+# Второй шаг назад по той же карточке: под снимком больше ничего нет.
+{"cmd": "click", "name": "toolUndo", "index": 1}
+{"cmd": "wait", "ms": 900}
+{"cmd": "file", "path": "/tmp/chui-drive-undo/project/s.txt", "contains": "one"}
+{"cmd": "file", "path": "/tmp/chui-drive-undo/project/s.txt", "contains": "two", "absent": true}
+{"cmd": "find", "text": "s.txt · возвращено как было", "visible": true, "min": 1}
+{"cmd": "find", "text": "есть ещё шаг назад", "visible": true, "max": 0}
+{"cmd": "find", "text": "вернуть как было", "visible": true, "min": 1}
+{"cmd": "shot", "path": "/tmp/chui-drive-undo-step2.png"}
+
+# «Вернуть как было» у израсходованной карточки больше нет — осталась одна
+# (у первой правки свой снимок).
+{"cmd": "open", "hook": "openTurnWritesSheet"}
+{"cmd": "wait", "ms": 500}
+{"cmd": "find", "text": "файлов затронуто: 1", "visible": true, "min": 1}
+{"cmd": "shot", "path": "/tmp/chui-drive-undo-writes2.png"}

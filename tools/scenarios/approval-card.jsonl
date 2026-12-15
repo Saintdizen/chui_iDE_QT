@@ -1,0 +1,58 @@
+# Живой взгляд на карточку подтверждения вызова — без человека и без сети.
+# Запуск:
+#   ./run.sh --drive tools/scenarios/approval-card.jsonl
+#
+# Проверяется то, что иначе видно только глазом:
+#   * шапка «подтверждение вызова · ждёт ответа» (не «вопрос агента»);
+#   * четыре кнопки в Flow — «Разрешить», «В этой сессии», «Всегда»,
+#     «Отклонить» — и они не наезжают на поле своего ответа и на «Ответить»;
+#   * жёлтый ключ пилюли доступа в композере (значок рисует Canvas, поэтому
+#     проверяется свойство пилюли, а не дерево: iconKind/iconColor);
+#   * длинная команда в шапке не растягивает карточку: карточка и её текст
+#     остаются в пределах окна, текст переносится, а не обрезается.
+
+# Окно загрузилось: поле композера на месте.
+{"cmd":"waitFor","name":"chatInput","visible":true,"timeout":20000}
+
+# Вопрос с подменённым ответом модели: доступ «по одному вызову», вызов
+# run_command с длинной командой — ей и лежать в шапке карточки.
+{"cmd":"chat","text":"собери и прогони тесты","fake":"approval","command":"cmake --build build --target chui_tests -j$(nproc) && ctest --test-dir build --output-on-failure --timeout 600"}
+
+# Карточка подтверждения: шапка говорит, что это подтверждение вызова и что
+# ответа ждут, а не «вопрос агента».
+{"cmd":"waitFor","name":"promptHeader","visible":true,"timeout":8000}
+{"cmd":"expect","name":"promptHeader","prop":"text","contains":true,"value":"подтверждение вызова"}
+{"cmd":"expect","name":"promptHeader","prop":"text","contains":true,"value":"ждёт ответа"}
+
+# Вопрос карточки — та самая длинная команда словами (переносится, а не
+# обрезается: у текста wrapMode, поэтому в fits она не беда).
+{"cmd":"find","text":"cmake --build build --target chui_tests","min":1}
+{"cmd":"expect","name":"promptQuestion","prop":"wrapMode","value":"WrapAtWordBoundaryOrAnywhere"}
+
+# Четыре кнопки в Flow: номер — подсказка к Alt+1…4, текст — как у человека.
+{"cmd":"find","text":"1. Разрешить","min":1}
+{"cmd":"find","text":"2. В этой сессии","min":1}
+{"cmd":"find","text":"3. Всегда","min":1}
+{"cmd":"find","text":"4. Отклонить","min":1}
+
+# Кнопки живут в одном Flow и не наезжают ни на поле своего ответа, ни на
+# «Ответить»/«Пропустить»: наезд — ошибка шага (max 0).
+{"cmd":"expect","name":"promptOptionsFlow","visible":true}
+{"cmd":"overlaps","names":["promptOptionsFlow","promptInputRow","promptSubmit","promptSkip"],"max":0}
+
+# Жёлтый ключ пилюли доступа: доступ «Спрашивать по одному вызову» ставит сам
+# fake=approval, ключ и его цвет — из options пилюли (Theme.modified →
+# Theme.yellow, #ffd600).
+{"cmd":"expect","name":"pillAccess","prop":"currentKey","value":"confirm"}
+{"cmd":"expect","name":"pillAccess","prop":"iconKind","value":"key"}
+{"cmd":"expect","name":"pillAccess","prop":"iconColor","value":"#ffd600"}
+
+# Длинная команда не растянула карточку: у самой карточки и пилюли доступа
+# дефектов вёрстки нет (текст, который не влез и при этом не обёрнут и не
+# обрезан, — дефект; наезд двух видимых элементов — тоже). Весь кадр здесь
+# не инспектируется: в нём есть чужие дефекты (напр. Repeater
+# promptOptions нулевого размера), к карточке не относящиеся.
+{"cmd":"inspect","names":["promptHeader","promptQuestion","promptOptionsFlow","promptInputRow","promptSubmit","promptSkip","pillAccess"],"max":0}
+
+# Кадр для ревизии вида: OCR и дифф — tools/screenshot-ocr.py и -diff.py.
+{"cmd":"shot","path":"/tmp/chui-drive-approval-card.png"}

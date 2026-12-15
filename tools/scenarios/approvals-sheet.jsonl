@@ -1,0 +1,62 @@
+# Живой взгляд на окно «Правила подтверждений» (ApprovalsSheet) — без человека.
+# Запуск:
+#   ./run.sh --drive tools/scenarios/approvals-sheet.jsonl
+#
+# Проверяется то, что видно глазом:
+#   * пустой список говорит словами «правил нет — каждый вызов спрашивает»;
+#   * бейджи областей («сессия» / «всегда») у своих правил;
+#   * длинная подпись правила обрезается с эллипсисом, а не лезет под «снять»;
+#   * три выпадающих списка и поле значения стоят в одной строке и не наезжают
+#     на «Добавить» — и в широком окне, и в узком (700 px);
+#   * дефектов вёрстки у окна нет (inspect с max).
+
+# Окно загрузилось: поле композера на месте.
+{"cmd":"waitFor","name":"chatInput","visible":true,"timeout":20000}
+
+# Окно правил: сначала пустое — так и говорит подпись.
+{"cmd":"open","hook":"openApprovalsSheet"}
+{"cmd":"wait","ms":400}
+{"cmd":"find","text":"Правила подтверждений","min":1}
+{"cmd":"expect","name":"approvalRulesEmpty","visible":true}
+{"cmd":"find","text":"правил нет","min":1}
+{"cmd":"overlaps","names":["approvalRulesEmpty","approvalToolBox","approvalKindBox","approvalScopeBox","approvalValueField","approvalAdd"],"max":0}
+
+# Форма добавления: три списка и поле значения в одной строке, «Добавить» —
+# справа, без наездов.
+{"cmd":"overlaps","names":["approvalToolBox","approvalKindBox","approvalScopeBox","approvalValueField","approvalAdd"],"max":0}
+
+# Два правила: короткое в этой сессии и длинное «всегда» — длинная подпись и
+# есть проверка эллипсиса.
+{"cmd":"seed","what":"approval","scope":"session","tool":"run_command","kind":"prefix","value":"ctest"}
+{"cmd":"seed","what":"approval","scope":"always","tool":"run_command","kind":"regex","value":"^(ctest|cmake --build build --target chui_tests -j8|git status --short) .*$"}
+{"cmd":"wait","ms":300}
+
+# Список больше не пуст: подпись «правил нет» ушла, у правил — свои бейджи.
+{"cmd":"expect","name":"approvalRulesEmpty","visible":false}
+{"cmd":"expect","name":"approvalRuleScope","prop":"text","value":"сессия"}
+{"cmd":"find","text":"всегда","min":1}
+
+# Длинная подпись обрезается намеренно (ElideRight) и не наезжает ни на бейдж,
+# ни на «снять»; текст шире своей ширины при этом не считается бедой.
+{"cmd":"expect","name":"approvalRuleLabel","prop":"elide","value":"ElideRight"}
+{"cmd":"overlaps","names":["approvalRuleScope","approvalRuleLabel","approvalRuleRemove"],"max":0}
+{"cmd":"fits","names":["approvalRuleScope","approvalRuleLabel","approvalRuleRemove"],"max":0}
+
+# Кадр широкого окна — до сужения.
+{"cmd":"shot","path":"/tmp/chui-drive-approvals-wide.png"}
+
+# Узкое окно (860 px — вдвое уже обычного, но диалог 820 ещё целиком в нём):
+# три списка, поле значения и «Добавить» всё равно в одной строке, не
+# наезжают друг на друга и подсказка поля не обрезана — иначе шаг падает.
+{"cmd":"set","name":"@root","prop":"width","value":860}
+{"cmd":"wait","ms":300}
+
+{"cmd":"overlaps","names":["approvalToolBox","approvalKindBox","approvalScopeBox","approvalValueField","approvalAdd"],"max":0}
+{"cmd":"overlaps","names":["approvalRuleScope","approvalRuleLabel","approvalRuleRemove"],"max":0}
+
+# Кадр узкого окна — для OCR и диффа.
+{"cmd":"shot","path":"/tmp/chui-drive-approvals.png"}
+
+# Дефектов вёрстки у самого окна нет (заголовок, список, форма, кнопки).
+{"cmd":"inspect","names":["approvalRuleList","approvalRuleScope","approvalRuleLabel","approvalRuleRemove","approvalToolBox","approvalKindBox","approvalScopeBox","approvalValueField","approvalAdd"],"max":0}
+

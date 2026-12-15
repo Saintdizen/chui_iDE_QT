@@ -1,0 +1,123 @@
+# Живой взгляд на заметки о настройках (TASKS.md, волна 1).
+# Запуск:
+#   CHUI_DRIVE_ROOT=/tmp/chui-drive-notes/project \
+#       ./run.sh --drive tools/scenarios/settings-notes.jsonl
+#
+# Что видно только глазом и проверяется здесь:
+#   * заметка о настройках — разовая подсказка под полем ввода композера и
+#     строка рядом с «Проверить» в разделе AI. Обе читаются целиком: подсказка
+#     переносится по словам, а не обрезается по краю;
+#   * «сохранено в …» остаётся первой строкой, а заметка про открытый http к
+#     удалённой базе (plainHttpNote) приходит второй — и не пропадает при
+#     повторном открытии раздела AI;
+#   * своя сеть (192.168.*) — тоже другая машина: ключ и вопросы идут по
+#     проводу открытым текстом, и заметка говорит именно про эту сеть;
+#   * «бюджет ответа урезан по окну модели: N вместо 8192 ток.» — после хода
+#     на «Высокой» с моделью, у которой окно 4К (llama-reason), — и в
+#     композере, и в разделе AI;
+#   * «уровень размышлений сброшен» — при сохранении быстрой модели: снова
+#     первой строкой, а про http — второй.
+#
+# Раздел AI длиннее окна: заметка живёт в самом низу, рядом с «Проверить».
+# Скроллим его перетаскиванием (мышью, как человек): синтетическое колесо
+# драйвера в offscreen крутит Flickable на один щелчок и встаёт, а настоящий X
+# (xdotool) — крутит (проверено).
+
+{"cmd":"prepare","dirs":["/tmp/chui-drive-notes/project"]}
+{"cmd":"waitFor","name":"chatInput","visible":true,"timeout":20000}
+
+# ── Ключ, своя сеть по открытому http, думающая модель с окном 4К ──────────
+{"cmd":"open","hook":"openAiSettings"}
+{"cmd":"wait","ms":600}
+{"cmd":"click","name":"aiKeyField"}
+{"cmd":"type","text":"sk-test-key"}
+{"cmd":"click","name":"aiBaseField"}
+{"cmd":"key","key":"Ctrl+A"}
+{"cmd":"type","text":"http://192.168.1.50:8000/v1"}
+{"cmd":"click","name":"aiModelBox"}
+{"cmd":"key","key":"Ctrl+A"}
+{"cmd":"type","text":"llama-reason"}
+{"cmd":"wait","ms":200}
+{"cmd":"expect","name":"aiBaseField","prop":"text","value":"http://192.168.1.50:8000/v1"}
+{"cmd":"expect","name":"aiModelBox","prop":"editText","value":"llama-reason"}
+{"cmd":"click","name":"dialogAccept"}
+{"cmd":"wait","ms":800}
+
+# Композер: подсказка под полем ввода — обе строки, и хвост «нужен https» тоже
+# читается (раньше вторая строка обрывалась по краю поля).
+{"cmd":"expect","name":"composerHint","prop":"text","contains":true,"value":"сохранено в"}
+{"cmd":"expect","name":"composerHint","prop":"text","contains":true,"value":"по открытому http"}
+{"cmd":"expect","name":"composerHint","prop":"text","contains":true,"value":"192.168.1.50"}
+{"cmd":"expect","name":"composerHint","ocr":"нужен https"}
+{"cmd":"inspect","names":["composerHint","chatInput","pillMode","pillAccess","pillModel","pillEffort"],"max":0}
+{"cmd":"shot","path":"/tmp/chui-drive-notes-composer-http.png"}
+
+# Раздел AI: та же заметка на месте (раньше reload() её стирал, и в разделе AI
+# её не было видно никогда).
+{"cmd":"open","hook":"openAiSettings"}
+{"cmd":"wait","ms":600}
+{"cmd":"expect","name":"aiSettingsNote","prop":"text","contains":true,"value":"сохранено в"}
+{"cmd":"expect","name":"aiSettingsNote","prop":"text","contains":true,"value":"по открытому http"}
+{"cmd":"drag","from":[760,500],"to":[760,150],"steps":12}
+{"cmd":"wait","ms":600}
+{"cmd":"expect","name":"aiSettingsNote","ocr":"по открытому http"}
+{"cmd":"expect","name":"aiSettingsNote","ocr":"нужен https"}
+{"cmd":"shot","path":"/tmp/chui-drive-notes-settings-http.png"}
+{"cmd":"key","key":"Escape"}
+{"cmd":"wait","ms":400}
+
+# ── «Высокая» на модели с окном 4К: бюджет урезан окном ────────────────────
+{"cmd":"click","name":"pillEffort"}
+{"cmd":"wait","ms":400}
+{"cmd":"click","name":"pillOption_high"}
+{"cmd":"wait","ms":400}
+{"cmd":"expect","name":"pillEffort","prop":"valueText","value":"Высокая"}
+# Мышку — с пилюль: после выбора в меню она остаётся над пилюлей доступа,
+# и её подсказка («Полный доступ») всплывает поверх композера — в кадр
+# подсказки она бы и попала. Щелчок по пустому месту редактора её снимает.
+{"cmd":"click","x":300,"y":400}
+{"cmd":"wait","ms":200}
+{"cmd":"chat","text":"привет","fake":"text"}
+{"cmd":"wait","ms":1200}
+{"cmd":"expect","name":"composerHint","prop":"text","contains":true,"value":"бюджет ответа урезан по окну модели"}
+{"cmd":"shot","path":"/tmp/chui-drive-notes-composer-budget.png"}
+{"cmd":"expect","name":"composerHint","ocr":"вместо 8192 ток"}
+
+# В разделе AI та же заметка: цифры видны и там.
+{"cmd":"open","hook":"openAiSettings"}
+{"cmd":"wait","ms":600}
+{"cmd":"drag","from":[760,500],"to":[760,150],"steps":12}
+{"cmd":"wait","ms":600}
+{"cmd":"expect","name":"aiSettingsNote","ocr":"бюджет ответа урезан по окну модели"}
+{"cmd":"shot","path":"/tmp/chui-drive-notes-settings-budget.png"}
+
+# ── Быстрая модель при «Высокой»: уровень сброшен, и это сказано ───────────
+# Обратно к полям: раздел прокручен вниз, а модель — наверху.
+{"cmd":"drag","from":[760,150],"to":[760,600],"steps":12}
+{"cmd":"wait","ms":300}
+{"cmd":"drag","from":[760,150],"to":[760,600],"steps":12}
+{"cmd":"wait","ms":300}
+{"cmd":"drag","from":[760,150],"to":[760,600],"steps":12}
+{"cmd":"wait","ms":600}
+{"cmd":"expect","name":"aiSettingsFlick","prop":"contentY","max":0}
+{"cmd":"click","name":"aiModelBox"}
+{"cmd":"key","key":"Ctrl+A"}
+{"cmd":"type","text":"llama-fast"}
+{"cmd":"wait","ms":200}
+{"cmd":"expect","name":"aiModelBox","prop":"editText","value":"llama-fast"}
+{"cmd":"click","name":"dialogAccept"}
+{"cmd":"wait","ms":800}
+{"cmd":"expect","name":"composerHint","prop":"text","contains":true,"value":"уровень размышлений сброшен"}
+{"cmd":"expect","name":"composerHint","prop":"text","contains":true,"value":"по открытому http"}
+{"cmd":"expect","name":"composerHint","ocr":"нужен https"}
+{"cmd":"inspect","names":["composerHint","chatInput","pillMode","pillAccess","pillModel","pillEffort"],"max":0}
+{"cmd":"shot","path":"/tmp/chui-drive-notes-composer-reset.png"}
+
+# И в разделе AI: сброс уровня первой строкой, открытый http — второй.
+{"cmd":"open","hook":"openAiSettings"}
+{"cmd":"wait","ms":600}
+{"cmd":"drag","from":[760,500],"to":[760,150],"steps":12}
+{"cmd":"wait","ms":600}
+{"cmd":"expect","name":"aiSettingsNote","ocr":"уровень размышлений сброшен"}
+{"cmd":"expect","name":"aiSettingsNote","ocr":"нужен https"}
+{"cmd":"shot","path":"/tmp/chui-drive-notes-settings-reset.png"}

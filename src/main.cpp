@@ -30,6 +30,9 @@
 #include "app/SessionSnapshot.h"
 #include "app/SystemIcons.h"
 #include "app/UiProbe.h"
+#if defined(CHUI_SMOKE)
+#include "app/WindowDriver.h"
+#endif
 
 #include <cstdio>
 #include <cstdlib>
@@ -90,7 +93,24 @@ int main(int argc, char *argv[])
 
     ApplicationController controller;
 
-    const QFileInfo startInfo((argc > 1) ? QString::fromLocal8Bit(argv[1]) : QDir::currentPath());
+    // --driver <путь> — локальный сокет драйвера окна (app/WindowDriver,
+    // tools/drive-client.py). Остальные аргументы — как раньше: первый
+    // необязательный — путь проекта или файла. Флаг понимает только смоук:
+    // в продукте отладочных входов нет.
+    QString driverPath;
+    QString startPath;
+    for (int i = 1; i < argc; ++i) {
+        const QString arg = QString::fromLocal8Bit(argv[i]);
+        if (arg == QLatin1String("--driver")) {
+            if (i + 1 < argc)
+                driverPath = QString::fromLocal8Bit(argv[++i]);
+            else
+                qWarning("--driver: нужен путь сокета");
+        } else if (startPath.isEmpty() && !arg.startsWith(QLatin1String("--"))) {
+            startPath = arg;
+        }
+    }
+    const QFileInfo startInfo(startPath.isEmpty() ? QDir::currentPath() : startPath);
     const QString projectPath =
         startInfo.isFile() ? startInfo.absolutePath() : startInfo.absoluteFilePath();
     controller.setProjectPath(projectPath);
@@ -100,6 +120,37 @@ int main(int argc, char *argv[])
     // этот кусок не входит вовсе — ни строк, ни веток, ни хуков QML. Смоук —
     // отдельный таргет chui_smoke (см. CMakeLists.txt).
 #if defined(CHUI_SMOKE)
+    // Драйвер окна (--driver): его команды seed/chat пишут разговоры и могут
+    // заводить ключ/базу — в боевую историю и боевой ai.ini им нельзя. Туда же
+    // остальное состояние окна: снимок сессии, раскрытие дерева, настройки.
+    // Найдено живьём: сценарий, открывший файл (layout-ru), оставлял вкладку в
+    // боевом session.json, и следующий прогон (smoke) снимал кадр уже с ней —
+    // эталон расходился на 8.9% пикселей. Ставится до engine.load: пути
+    // читаются при создании моделей.
+    if (!driverPath.isEmpty()) {
+        static const struct
+        {
+            const char *env;
+            const char *file;
+        } kDriverState[] = {
+            {"CHUI_HISTORY_DIR", "driver-history"},
+            {"CHUI_AI_INI", "ai.ini"},
+            {"CHUI_LSP_INI", "lsp.ini"},
+            {"CHUI_PYTHON_INI", "python.ini"},
+            {"CHUI_EDITOR_INI", "editor.ini"},
+            {"CHUI_TERMINAL_INI", "terminal.ini"},
+            {"CHUI_FIND_JSON", "find.json"},
+            {"CHUI_SESSION_JSON", "driver-session.json"},
+            {"CHUI_TREE_JSON", "driver-tree.json"},
+        };
+        for (const auto &state : kDriverState) {
+            if (qEnvironmentVariableIsSet(state.env))
+                continue;
+            qputenv(state.env, QFile::encodeName(QStringLiteral("/tmp/chui_ide_debug/")
+                                                 + QLatin1String(state.file)));
+        }
+    }
+
     // Смоук настроек: чтобы тестовые ключ/база не перетёрли боевой
     // ~/.config/Saintdizen/chui_iDE/ai.ini, пишем в отдельный файл.
     // Ставим до engine.load: ChatController читает путь при создании.
@@ -2274,6 +2325,32 @@ int main(int argc, char *argv[])
     }
 
 #endif // CHUI_SMOKE
+
+#if defined(CHUI_SMOKE)
+    // Драйвер окна: --driver <путь> поднимает локальный сокет, через который
+    // окно потыкать и осмотреть может клиент, а не человек. Ставится после
+    // загрузки окна: раньше командовать нечем.
+    if (!driverPath.isEmpty()) {
+        if (auto *root = engine.rootObjects().value(0)) {
+            if (auto *window = qobject_cast<QQuickWindow *>(root)) {
+                auto *driver = new WindowDriver(window, &app);
+                if (!driver->listen(driverPath)) {
+                    qWarning("DRIVER сокет %s не открылся: %s", qUtf8Printable(driverPath),
+                             qUtf8Printable(driver->errorString()));
+                } else {
+                    qInfo("DRIVER сокет=%s", qUtf8Printable(driverPath));
+                    // Ответ на quit уже в сокете: даём ему уйти до выхода.
+                    QObject::connect(driver, &WindowDriver::quitRequested, &app, [&app]() {
+                        QTimer::singleShot(120, &app, &QCoreApplication::quit);
+                    });
+                }
+            }
+        }
+    }
+#else
+    if (!driverPath.isEmpty())
+        qWarning("--driver: только у chui_smoke");
+#endif
 
     return app.exec();
 }

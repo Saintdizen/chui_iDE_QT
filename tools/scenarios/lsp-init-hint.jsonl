@@ -1,0 +1,77 @@
+# Живой взгляд на подсказку initHint в настройках языковых серверов
+# (TASKS.md, волна 1).
+# Запуск:
+#   CHUI_DRIVE_ROOT=/tmp/chui-drive-lsp/project \
+#       ./run.sh --drive tools/scenarios/lsp-init-hint.jsonl
+#
+# Что видно только глазом и проверяется здесь:
+#   * у серверов, которым без initializationOptions не включить нужное
+#     (typescript-language-server — подсказки в коде), под полем стоит строка
+#     «известная строка для этого сервера: {…}» и кнопка «Вставить»;
+#   * длинный JSON в подписи обрезан по середине (ElideMiddle): видно и начало,
+#     и хвост, а кнопка не наезжает на подпись;
+#   * «Вставить» кладёт JSON в поле initializationOptions этой же карточки
+#     (соседние карточки не тронуты), JSON разбирается — «Сохранить» активна,
+#     предупреждения «не разбирается как JSON» нет;
+#   * после «Сохранить» строка уходит в lsp.ini, а при следующем открытии
+#     раздела поле показывает её же (круг через файл, а не состояние окна);
+#   * у серверов без подсказки (python) строки нет вовсе.
+#
+# Карточка JS/TS — четвёртая в списке и в окно не влезает: список
+# прокручивается установкой contentY (синтетическое колесо драйвера в
+# offscreen ListView не листает, а настоящее — листает).
+
+{"cmd":"prepare","dirs":["/tmp/chui-drive-lsp/project"]}
+{"cmd":"waitFor","name":"chatInput","visible":true,"timeout":20000}
+{"cmd":"open","hook":"openLspSettings"}
+{"cmd":"wait","ms":800}
+
+# ── Карточка без подсказки: у Python строки initHint нет вовсе ──────────────
+{"cmd":"expect","name":"lspInitHint_python","visible":false}
+{"cmd":"expect","name":"lspInitInsert_python","visible":false}
+{"cmd":"expect","name":"lspInitField_python","prop":"text","value":""}
+
+# ── Карточка JavaScript: подсказка и «Вставить» ────────────────────────────
+{"cmd":"set","name":"lspServerList","prop":"contentY","value":600}
+{"cmd":"wait","ms":400}
+{"cmd":"expect","name":"lspInitHint_javascript","visible":true}
+{"cmd":"expect","name":"lspInitInsert_javascript","visible":true}
+{"cmd":"expect","name":"lspInitHint_javascript","prop":"elide","value":"ElideMiddle"}
+# Подпись длиннее своей ширины и обрезана намеренно (эллипсис по середине).
+{"cmd":"expect","name":"lspInitHint_javascript","prop":"truncated","value":true}
+{"cmd":"find","text":"известная строка для этого сервера","visible":true,"min":1}
+{"cmd":"overlaps","names":["lspInitHint_javascript","lspInitInsert_javascript"],"max":0}
+{"cmd":"fits","names":["lspInitHint_javascript"],"max":0}
+{"cmd":"expect","name":"lspInitField_javascript","prop":"text","value":""}
+{"cmd":"shot","path":"/tmp/chui-drive-lsp-hint.png"}
+{"cmd":"expect","name":"lspInitHint_javascript","ocr":"известная строка"}
+{"cmd":"expect","name":"lspInitInsert_javascript","ocr":"Вставить"}
+
+# ── «Вставить»: JSON уходит в поле этой карточки ───────────────────────────
+{"cmd":"click","name":"lspInitInsert_javascript"}
+{"cmd":"wait","ms":400}
+{"cmd":"expect","name":"lspInitField_javascript","prop":"text","contains":true,"value":"\"includeInlayParameterNameHints\":\"all\""}
+{"cmd":"expect","name":"lspInitField_javascript","prop":"text","contains":true,"value":"\"includeInlayVariableTypeHints\":true"}
+# Соседние карточки не тронуты: вставка — в ту, чью кнопку нажали.
+{"cmd":"expect","name":"lspInitField_javascriptreact","prop":"text","value":""}
+# JSON разбирается: «Сохранить» активна, предупреждения под списком нет.
+{"cmd":"expect","name":"dialogAccept","prop":"enabled","value":true}
+{"cmd":"find","text":"не разбирается как JSON","visible":true,"max":0}
+{"cmd":"inspect","names":["lspInitHint_javascript","lspInitInsert_javascript","lspInitField_javascript","lspServerList","dialogAccept"],"max":0}
+{"cmd":"shot","path":"/tmp/chui-drive-lsp-inserted.png"}
+
+# ── «Сохранить»: строка уходит в lsp.ini ───────────────────────────────────
+{"cmd":"click","name":"dialogAccept"}
+{"cmd":"wait","ms":800}
+{"cmd":"file","which":"lsp","contains":"includeInlayParameterNameHints"}
+
+# ── Раздел открыли заново: поле показывает то же, что записали ─────────────
+{"cmd":"open","hook":"openLspSettings"}
+{"cmd":"wait","ms":800}
+{"cmd":"set","name":"lspServerList","prop":"contentY","value":600}
+{"cmd":"wait","ms":400}
+{"cmd":"expect","name":"lspInitField_javascript","prop":"text","contains":true,"value":"\"includeInlayParameterNameHints\":\"all\""}
+{"cmd":"expect","name":"lspInitField_javascriptreact","prop":"text","value":""}
+{"cmd":"expect","name":"lspInitHint_javascript","visible":true}
+{"cmd":"expect","name":"dialogAccept","prop":"enabled","value":true}
+{"cmd":"shot","path":"/tmp/chui-drive-lsp-reopened.png"}

@@ -1,0 +1,71 @@
+# Драйвер окна под настоящим X: раскладка ОС и живая клавиатура/мышь.
+# Запуск (нужны Xvfb, xdotool, setxkbmap):
+#   ./run.sh --drive-x11 :99 tools/scenarios/layout-ru.jsonl
+#
+# Чего здесь нельзя сделать в offscreen: раскладку переключает ОС (setxkbmap),
+# а клавиши и мышь до окна доносит X (XTEST). Шаги xdotool и layout выполняет
+# клиент tools/drive-client.py на своей стороне, остальное — драйвер в окне.
+# Окно — 1280×800 в Xvfb, поэтому координаты ручки SplitView здесь числа.
+
+# Окно загрузилось.
+{"cmd":"waitFor","name":"statusInfo","visible":true,"timeout":20000}
+
+# Раскладка ОС — как в обычной сессии, латиница.
+{"cmd":"layout","set":"us"}
+
+# Файл в редактор: палитра файлов (Ctrl+P), хук открывает её с готовым запросом.
+{"cmd":"open","hook":"openFilePaletteWith","args":["KeyboardLayout"]}
+{"cmd":"wait","ms":500}
+{"cmd":"key","key":"Enter"}
+{"cmd":"waitFor","name":"codeEditor","visible":true,"timeout":8000}
+{"cmd":"expect","name":"codeEditor","prop":"findPanelOpened","value":false}
+
+# Русская раскладка в X — как у человека, переключившего её перед нажатием.
+{"cmd":"layout","set":"ru"}
+{"cmd":"layout"}
+
+# Физическая клавиша F под русской раскладкой (Cyrillic_a) с Ctrl: фильтр
+# обязан перевести её в Ctrl+F — панель поиска в файле открывается.
+{"cmd":"xdotool","action":"key","keys":"ctrl+Cyrillic_a"}
+{"cmd":"waitFor","name":"codeEditor","prop":"findPanelOpened","value":true,"timeout":5000}
+{"cmd":"xdotool","action":"key","keys":"Escape"}
+{"cmd":"waitFor","name":"codeEditor","prop":"findPanelOpened","value":false,"timeout":5000}
+
+# Та же клавиша голым keysym: 0x6c1 — это и есть X11-keysym Cyrillic_a.
+{"cmd":"xdotool","action":"key","keys":"ctrl+0x6c1"}
+{"cmd":"waitFor","name":"codeEditor","prop":"findPanelOpened","value":true,"timeout":5000}
+{"cmd":"xdotool","action":"key","keys":"Escape"}
+{"cmd":"waitFor","name":"codeEditor","prop":"findPanelOpened","value":false,"timeout":5000}
+
+# Настоящая мышь: тянем ручку SplitView на 60 px вправо. Островок «Проводник»
+# — SplitView.preferredWidth 260 из Main.qml, ручка — сразу за ним (271).
+{"cmd":"xdotool","action":"drag","from":[271,500],"to":[331,500],"steps":6}
+{"cmd":"wait","ms":300}
+{"cmd":"expect","name":"projectPanel","prop":"width","value":318}
+
+# Настоящий набор: кириллица в поле композера через XTEST, при русской раскладке.
+{"cmd":"click","name":"chatInput"}
+{"cmd":"xdotool","action":"type","text":"раскладка"}
+{"cmd":"wait","ms":300}
+{"cmd":"expect","name":"chatInput","prop":"text","contains":true,"value":"раскладка"}
+
+# Латиница после возврата раскладки — тоже живой клавиатурой.
+{"cmd":"layout","set":"us"}
+{"cmd":"xdotool","action":"key","keys":"End"}
+{"cmd":"xdotool","action":"type","text":" ok"}
+{"cmd":"wait","ms":300}
+{"cmd":"expect","name":"chatInput","prop":"text","contains":true,"value":"раскладка ok"}
+
+# Ctrl+Alt+ф (та же физическая A, что и Ctrl+а) — это AltGr, а не ярлык:
+# фильтр обязан оставить сочетание как есть. Наблюдаемо: если бы оно всё же
+# стало Ctrl+A (выделить всё), следующий символ затёр бы поле целиком.
+{"cmd":"layout","set":"ru"}
+{"cmd":"xdotool","action":"key","keys":"ctrl+alt+Cyrillic_f"}
+{"cmd":"xdotool","action":"type","text":"!"}
+{"cmd":"wait","ms":300}
+{"cmd":"expect","name":"chatInput","prop":"text","contains":true,"value":"раскладка ok"}
+{"cmd":"layout","set":"us"}
+
+# Курсор в поле ввода мигает: кадр ловит его через раз (16 пикселей в полоске
+# 1×16) — допуск эталона в пикселях едет рядом с самим кадром (tools/drive-run.py).
+{"cmd":"shot","path":"/tmp/chui-drive-layout-ru.png","allow":40}

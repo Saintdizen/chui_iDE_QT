@@ -649,6 +649,12 @@ if(TARGET Qt6::Test)
     set(QT_QML_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/smoke)
     chui_app_target(chui_smoke EXCLUDE_FROM_ALL)
     unset(QT_QML_OUTPUT_DIRECTORY)
+    # Драйвер окна — только у смоука и у тестов: сокет, повелевающий окном,
+    # в продукте был бы отладочным входом и дырой сразу.
+    target_sources(chui_smoke PRIVATE
+        src/app/WindowDriver.h
+        src/app/WindowDriver.cpp
+    )
     # CHUI_SMOKE — сценарии в src/main.cpp, CHUI_DEBUG_HOOKS — отладочные входы
     # моделей (ChatController::debug*, пропуск боевой сессии в смоуке): их зовут
     # и смоук, и тесты, а продукт собирается без них.

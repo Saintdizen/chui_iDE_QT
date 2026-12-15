@@ -109,6 +109,7 @@ int main(int argc, char **argv)
     failed += test_support::runTestCopyPath(argc, argv);
     failed += test_support::runTestOutputLinks(argc, argv);
     failed += test_support::runTestKeyboardLayout(argc, argv);
+    failed += test_support::runTestWindowDriver(argc, argv);
 #if defined(Q_OS_UNIX)
     failed += test_support::runTestTerminalPty(argc, argv);
 #endif

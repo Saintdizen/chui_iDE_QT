@@ -128,7 +128,11 @@ inline QString plainHttpNote(const AiSettings &settings)
     // путь и молчала про опасный.
     if (url.scheme().compare(QLatin1String("http"), Qt::CaseInsensitive) != 0)
         return QString();
-    if (url.host().isEmpty() || WebTools::isLocalHost(url.host()))
+    // Та же машина (localhost/127.0.0.1/::1) — обычное дело, молчим. Своя сеть
+    // (192.168.*, 10.*, *.local) — уже другая машина: ключ и вопросы идут по
+    // проводу открытым текстом, и заметка говорит именно об этом («в этой сети
+    // их видно»). Раньше здесь стоял isLocalHost, и вся домашняя сеть молчала.
+    if (url.host().isEmpty() || WebTools::isLoopbackHost(url.host()))
         return QString();
     return QStringLiteral("ключ и вопросы идут по открытому http на %1 — в этой сети их видно. "
                           "Для удалённой базы нужен https.")

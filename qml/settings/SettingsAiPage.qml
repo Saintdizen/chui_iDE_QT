@@ -105,19 +105,26 @@ Item {
         draftNotifyTouched = false;
         draftAuthHeader = ChatController.authHeader;
         draftAuthPrefix = ChatController.authPrefix;
-        ChatController.setSettingsNote("");
+        // Заметка не стирается: её и читают в этом разделе — «сохранено в …»,
+        // «уровень размышлений сброшен», «ключ и вопросы идут по открытому http»,
+        // «бюджет ответа урезан по окну модели». Раньше reload() её обнулял, и
+        // в разделе AI она не показывалась никогда — только разовой подсказкой
+        // в композере.
 
-        // Список моделей ещё не знаем — спрашиваем /models, чтобы не показывать
-        // выдуманные id. Без ключа/базы спрашивать нечего.
+        // Список моделей ещё не знаем — спрашиваем /models тихо, чтобы не
+        // показывать выдуманные id. Громкий testConnection здесь затирал бы
+        // заметку словами «проверяю …» и «нет связи: …»: для этого есть кнопка
+        // «Проверить» рядом.
         if (ChatController.availableModels.length === 0
                 && draftBase.length > 0 && draftKey.length > 0)
-            ChatController.testConnection();
+            ChatController.refreshModelCaps();
     }
 
     // Черновик после переключения профиля: ключ, база и модель уходят в поля
     // сразу, а заметка контроллера («профиль «X»: хост · модель») остаётся —
     // она и есть подтверждение, что переключение случилось. reload() здесь не
-    // годится: он стирает заметку и повторно дёргает /models.
+    // годится: он перечитал бы и остальные поля (лимиты, тумблеры), которых
+    // переключение не трогает.
     function syncDrafts() {
         draftKey = ChatController.apiKey;
         draftBase = ChatController.baseUrl;
@@ -150,6 +157,7 @@ Item {
     // Раздел длиннее окна: поля прокручиваются, как в листе, только с полосой.
     Flickable {
         id: flick
+        objectName: "aiSettingsFlick"
         anchors.fill: parent
         clip: true
         contentWidth: width
@@ -229,6 +237,7 @@ Item {
                             font.pixelSize: 12
                         }
                         Label {
+                            objectName: "aiProfileHint"
                             Layout.fillWidth: true
                             text: String(profileRow.modelData.hint)
                             color: Theme.textTertiary
@@ -292,6 +301,7 @@ Item {
 
                 AppTextField {
                     id: keyField
+                    objectName: "aiKeyField"
                     Layout.fillWidth: true
                     placeholderText: page.deepSeek ? "sk-… (platform.deepseek.com)" : "ключ провайдера"
                     text: page.draftKey
@@ -352,6 +362,7 @@ Item {
             }
 
             AppTextField {
+                objectName: "aiBaseField"
                 Layout.fillWidth: true
                 placeholderText: "https://api.deepseek.com"
                 text: page.draftBase
@@ -377,6 +388,7 @@ Item {
 
             ComboBox {
                 id: modelBox
+                objectName: "aiModelBox"
                 Layout.fillWidth: true
                 editable: true
                 // Сначала — что реально ответил {base}/models (после «Проверить»),
@@ -1080,6 +1092,7 @@ Item {
                 }
 
                 Label {
+                    objectName: "aiSettingsNote"
                     Layout.fillWidth: true
                     text: ChatController.settingsNote
                     color: ChatController.settingsNote.indexOf("есть") === 0

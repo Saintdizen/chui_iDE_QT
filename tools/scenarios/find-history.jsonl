@@ -1,0 +1,132 @@
+# Живой взгляд на историю замены (TASKS.md, волна 1).
+# Запуск:
+#   CHUI_DRIVE_ROOT=/tmp/chui-drive-find/project \
+#       ./run.sh --drive tools/scenarios/find-history.jsonl
+#
+# Что видно только глазом и проверяется здесь:
+#   * поле «Заменить на…» в панели поиска файла (Ctrl+F) открывается с прошлой
+#     заменой, а не пустым;
+#   * Up/Down в нём листают список (Up — старее, Down — свежее), а набор своего
+#     сбрасывает листание: следующее Up снова даёт свежую замену, а не
+#     продолжает с места, где листали;
+#   * то же поле в панели поиска по проекту: та же история и то же листание —
+#     список один на окно (find.json), а не состояние конкретной панели;
+#   * список лежит в find.json: запись видна в файле прогона (`file which`),
+#     поэтому переживает перезапуск окна (чтение файла — TestFindHistory).
+#
+# Корень проекта — своя папка, а не репозиторий: замены пишут в файлы
+# по-настоящему, Ctrl+S сохраняет их на диск.
+
+{"cmd":"prepare","dirs":["/tmp/chui-drive-find/project"],"files":{"/tmp/chui-drive-find/project/note.txt":"needle one\nneedle two\nneedle three\nneedle four\n","/tmp/chui-drive-find/project/other.txt":"needle alpha\n"}}
+
+# Файл открыт палитрой (Ctrl+P) — как у человека.
+{"cmd":"waitFor","name":"statusInfo","visible":true,"timeout":20000}
+{"cmd":"open","hook":"openFilePaletteWith","args":["note"]}
+{"cmd":"wait","ms":700}
+{"cmd":"key","key":"Enter"}
+{"cmd":"waitFor","name":"codeEditor","visible":true,"timeout":8000}
+
+# ── Ctrl+F: панель поиска файла, пустая история — поле замены пустое ────────
+{"cmd":"click","name":"codeEditor"}
+{"cmd":"key","key":"Ctrl+F"}
+{"cmd":"wait","ms":400}
+{"cmd":"expect","name":"editorFindField","visible":true}
+{"cmd":"expect","name":"editorReplaceField","prop":"text","value":""}
+{"cmd":"type","text":"needle"}
+{"cmd":"wait","ms":400}
+{"cmd":"expect","name":"editorFindField","prop":"text","value":"needle"}
+# Enter в поле запроса — первое вхождение выделено, «Заменить» активна.
+{"cmd":"key","key":"Enter"}
+{"cmd":"wait","ms":300}
+
+# Первая замена: needle → alpha. Enter в поле замены заменяет текущее
+# вхождение и запоминает замену (набор до Enter — ещё не «заменил»).
+{"cmd":"click","name":"editorReplaceField"}
+{"cmd":"type","text":"alpha"}
+{"cmd":"wait","ms":200}
+{"cmd":"expect","name":"editorReplaceField","prop":"text","value":"alpha"}
+{"cmd":"key","key":"Enter"}
+{"cmd":"wait","ms":400}
+{"cmd":"find","text":"alpha two","min":1}
+{"cmd":"shot","path":"/tmp/chui-drive-find-editor-replaced.png"}
+
+# Вторая замена — другого слова: история замены из двух строк, свежая сверху.
+{"cmd":"click","name":"editorReplaceField"}
+{"cmd":"key","key":"Ctrl+A"}
+{"cmd":"type","text":"beta"}
+{"cmd":"wait","ms":200}
+{"cmd":"key","key":"Enter"}
+{"cmd":"wait","ms":400}
+{"cmd":"find","text":"beta three","min":1}
+{"cmd":"key","key":"Ctrl+S"}
+{"cmd":"wait","ms":600}
+{"cmd":"file","path":"/tmp/chui-drive-find/project/note.txt","contains":"alpha two"}
+{"cmd":"file","path":"/tmp/chui-drive-find/project/note.txt","contains":"beta three"}
+
+# ── Панель закрыли и открыли заново: та же замена на месте ─────────────────
+{"cmd":"key","key":"Escape"}
+{"cmd":"wait","ms":300}
+{"cmd":"key","key":"Ctrl+F"}
+{"cmd":"wait","ms":400}
+{"cmd":"expect","name":"editorFindField","prop":"text","value":"needle"}
+{"cmd":"expect","name":"editorReplaceField","prop":"text","value":"beta"}
+{"cmd":"shot","path":"/tmp/chui-drive-find-editor-reopened.png"}
+
+# ── Up/Down в поле замены: Up — старее, Down — свежее ─────────────────────
+{"cmd":"click","name":"editorReplaceField"}
+{"cmd":"key","key":"Up"}
+{"cmd":"wait","ms":150}
+{"cmd":"expect","name":"editorReplaceField","prop":"text","value":"beta"}
+{"cmd":"key","key":"Up"}
+{"cmd":"wait","ms":150}
+{"cmd":"expect","name":"editorReplaceField","prop":"text","value":"alpha"}
+{"cmd":"key","key":"Down"}
+{"cmd":"wait","ms":150}
+{"cmd":"expect","name":"editorReplaceField","prop":"text","value":"beta"}
+
+# Набор своего сбрасывает листание: набрали «gamma» — и следующее Up снова
+# даёт свежую замену («beta»), а не уходит за конец списка.
+{"cmd":"key","key":"Up"}
+{"cmd":"wait","ms":150}
+{"cmd":"expect","name":"editorReplaceField","prop":"text","value":"alpha"}
+{"cmd":"key","key":"Ctrl+A"}
+{"cmd":"type","text":"gamma"}
+{"cmd":"wait","ms":150}
+{"cmd":"key","key":"Up"}
+{"cmd":"wait","ms":150}
+{"cmd":"expect","name":"editorReplaceField","prop":"text","value":"beta"}
+{"cmd":"key","key":"Escape"}
+{"cmd":"wait","ms":300}
+
+# ── Панель поиска по проекту: тот же список и то же листание ───────────────
+{"cmd":"open","hook":"openProjectSearchWith","args":["needle"]}
+{"cmd":"wait","ms":1200}
+{"cmd":"expect","name":"projectReplaceField","prop":"text","value":"beta"}
+# Поле не сжалось до щепки: в узкой панели проводника (258 px) строка замены
+# раньше выдавливала его в ноль — набрать замену было негде.
+{"cmd":"expect","name":"projectReplaceField","prop":"width","min":140}
+{"cmd":"overlaps","names":["projectReplaceField","searchToBuffer"],"max":0}
+{"cmd":"inspect","names":["projectSearch","projectReplaceField","searchToBuffer"],"max":0}
+{"cmd":"shot","path":"/tmp/chui-drive-find-project-replace.png"}
+{"cmd":"click","name":"projectReplaceField"}
+{"cmd":"key","key":"Up"}
+{"cmd":"wait","ms":150}
+{"cmd":"key","key":"Up"}
+{"cmd":"wait","ms":150}
+{"cmd":"expect","name":"projectReplaceField","prop":"text","value":"alpha"}
+{"cmd":"key","key":"Down"}
+{"cmd":"wait","ms":150}
+{"cmd":"expect","name":"projectReplaceField","prop":"text","value":"beta"}
+# Набор своего — листание с начала: Up снова даёт свежую замену.
+{"cmd":"key","key":"Ctrl+A"}
+{"cmd":"type","text":"delta"}
+{"cmd":"wait","ms":150}
+{"cmd":"key","key":"Up"}
+{"cmd":"wait","ms":150}
+{"cmd":"expect","name":"projectReplaceField","prop":"text","value":"beta"}
+
+# ── Список лежит в find.json, а не в состоянии окна ─────────────────────────
+{"cmd":"file","which":"find","contains":"\"entries\""}
+{"cmd":"file","which":"find","contains":"needle"}
+{"cmd":"file","which":"find","contains":"beta"}
+{"cmd":"file","which":"find","contains":"alpha"}

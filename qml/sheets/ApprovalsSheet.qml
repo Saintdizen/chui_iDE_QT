@@ -22,7 +22,12 @@ AppDialog {
     title: qsTr("Правила подтверждений")
     acceptText: qsTr("Закрыть")
     showCancel: false
-    implicitWidth: 780
+    // Ширина считается от формы добавления: три списка и поле значения
+    // должны оставлять полю его подсказку целиком (самая длинная — «команда,
+    // путь или адрес целиком», ≈204 px при 12 px шрифта). При 780 поле
+    // получало 202 px и подсказка обрезалась на две буквы — а placeholderText
+    // в Qt обрезается без эллипсиса.
+    implicitWidth: 820
     implicitHeight: 560
 
     // Контроллер чата (синглтон QML) свойством — как у остальных окон, чтобы
@@ -263,7 +268,7 @@ AppDialog {
             ChoiceBox {
                 id: toolBox
                 objectName: "approvalToolBox"
-                Layout.preferredWidth: 150
+                Layout.preferredWidth: 140
                 options: sheet.chat ? sheet.chat.approvalToolNames.map(function (name) {
                     return { key: name, title: name }
                 }) : []
@@ -273,7 +278,7 @@ AppDialog {
             ChoiceBox {
                 id: kindBox
                 objectName: "approvalKindBox"
-                Layout.preferredWidth: 140
+                Layout.preferredWidth: 130
                 options: sheet.chat ? sheet.chat.approvalKinds : []
                 onActivated: sheet.kindKey = String(kindBox.currentValue)
             }
@@ -281,7 +286,7 @@ AppDialog {
             ChoiceBox {
                 id: scopeBox
                 objectName: "approvalScopeBox"
-                Layout.preferredWidth: 110
+                Layout.preferredWidth: 100
                 options: [
                     { key: "session", title: qsTr("в этой сессии") },
                     { key: "always", title: qsTr("всегда") }

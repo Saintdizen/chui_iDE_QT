@@ -95,6 +95,7 @@ AppDialog {
 
                     delegate: Rectangle {
                         id: versionRow
+                        objectName: "historyVersionRow"
                         required property var modelData
                         required property int index
 
@@ -225,6 +226,7 @@ AppDialog {
 
                         delegate: Rectangle {
                             id: diffRow
+                            objectName: "historyDiffRow"
                             required property string kind
                             required property string text
                             required property int oldLine

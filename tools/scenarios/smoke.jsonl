@@ -1,0 +1,32 @@
+# Драйвер окна: сценарий «как человек» — дождаться окна, кликнуть, набрать,
+# проверить и осмотреть кадр. Запуск:
+#   ./run.sh --drive tools/scenarios/smoke.jsonl
+# Каждая строка — JSON-команда (пустые строки и # пропускаются), ответ —
+# {ok, value, error}; первая же ошибка останавливает сценарий.
+
+# Окно загрузилось: кнопка «Информация о сессии» в статусбаре есть и видна.
+{"cmd":"waitFor","name":"statusInfo","visible":true,"timeout":20000}
+
+# Клик по ней открывает лист: в сцене появляется его заголовок.
+{"cmd":"click","name":"statusInfo"}
+{"cmd":"wait","ms":400}
+{"cmd":"find","text":"Информация о сессии","min":1}
+# Escape закрывает лист (closePolicy диалога): иначе его модальное затемнение
+# перехватит клик по полю ввода. Ждём именно закрытия, а не «300 мс»: под
+# настоящим X лист закрывается анимацией, и клик в середине её съедает
+# затемнение (в offscreen анимация успевала, в x11 — нет, и набор уходил в никуда).
+{"cmd":"key","key":"Escape"}
+{"cmd":"waitFor","name":"SessionInfoSheet","visible":false,"timeout":5000}
+
+# Клик по полю ввода композера и набор кириллицей — как с клавиатуры.
+{"cmd":"click","name":"chatInput"}
+{"cmd":"type","text":"проверка драйвера"}
+{"cmd":"expect","name":"chatInput","prop":"text","value":"проверка драйвера"}
+
+# Ctrl+Shift+F — панель поиска по проекту: свойство корня окна и сама панель.
+{"cmd":"key","key":"Ctrl+Shift+F"}
+{"cmd":"waitFor","name":"projectSearch","visible":true,"timeout":5000}
+{"cmd":"expect","name":"@root","prop":"projectSearchVisible","value":true}
+
+# Кадр окна для ревизии вида: OCR и дифф — tools/screenshot-ocr.py и -diff.py.
+{"cmd":"shot","path":"/tmp/chui-drive-smoke.png"}

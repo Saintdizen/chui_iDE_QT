@@ -137,6 +137,9 @@ Rectangle {
                 delegate: Rectangle {
                     id: item
                     required property var modelData
+                    // Имя пункта меню для драйвера окна: по ключу варианта,
+                    // а не по порядку — «выбрать «Высокую» в пилюле уровня».
+                    objectName: "pillOption_" + String(modelData.key)
 
                     width: menu.width - 8
                     height: 24

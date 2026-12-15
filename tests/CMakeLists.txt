@@ -20,12 +20,17 @@ add_executable(chui_tests
     EditorTests.cpp
     AppTests.cpp
     UiTests.cpp
+    DriverTests.cpp
     WebTests.cpp
     TestCommon.h
     TestSupport.h
     LspFixtures.h
     TestRegistry.h
     ${CMAKE_SOURCE_DIR}/src/app/ClipboardHelper.cpp
+    # Драйвер окна и его глаза (UiProbe): JSON-команды действий и осмотра
+    # проверяются тестом на настоящем offscreen-окне.
+    ${CMAKE_SOURCE_DIR}/src/app/UiProbe.cpp
+    ${CMAKE_SOURCE_DIR}/src/app/WindowDriver.cpp
     # Права «только владелец»: те же 0600/0700, что у буфера, проверяются и у
     # истории разговоров и снимков правок.
     ${CMAKE_SOURCE_DIR}/src/app/PrivateFiles.cpp
@@ -375,3 +380,30 @@ qt_add_resources(chui_tests chui_icons
 )
 
 add_test(NAME chui_tests COMMAND chui_tests)
+
+# Драйвер окна целиком, отдельным процессом: chui_smoke с --driver, сокет,
+# клиент, сценарий и сверка кадра с эталоном. chui_tests проверяет WindowDriver
+# в своём процессе, а здесь — проводку (tools/drive-run.py — тем же кодом, что
+# ./run.sh --drive): сломанный сокет, клиент или сценарий иначе не поймать.
+# Режим offscreen: X-дисплей для ctest не нужен (раскладка ОС и xdotool —
+# ./run.sh --drive-x11, вручную).
+find_program(CHUI_PYTHON3 NAMES python3)
+if(TARGET chui_smoke AND CHUI_PYTHON3)
+    add_test(NAME chui_drive_smoke
+        COMMAND ${CHUI_PYTHON3} ${CMAKE_SOURCE_DIR}/tools/drive-run.py
+                --app $<TARGET_FILE:chui_smoke>
+                --root ${CMAKE_SOURCE_DIR}
+                --scenario ${CMAKE_SOURCE_DIR}/tools/scenarios/smoke.jsonl
+                --mode offscreen
+                --log ${CMAKE_BINARY_DIR}/drive-ctest.log
+                --compare smoke)
+    set_tests_properties(chui_drive_smoke PROPERTIES TIMEOUT 240)
+    endif()
+
+    # «Глаза» и клиент драйвера без окна и без X: разбор сценария, эталоны по
+    # режимам (offscreen/Xvfb), аргументы xdotool, ошибки без дисплея.
+    if(CHUI_PYTHON3)
+    add_test(NAME chui_drive_tools
+        COMMAND ${CHUI_PYTHON3} ${CMAKE_SOURCE_DIR}/tests/tools/test-drive-tools.py)
+    set_tests_properties(chui_drive_tools PROPERTIES TIMEOUT 60)
+    endif()

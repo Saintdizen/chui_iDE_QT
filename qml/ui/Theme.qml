@@ -60,6 +60,11 @@ QtObject {
     // Строка, на которой стоит отладчик.
     readonly property color debugLine: "#183248"
     readonly property color highlight: "#3d3a17"
+    // Фон участков правки агента в редакторе (EditReviewModel): тона added /
+    // deleted, сильно погашенные (альфа 40/255) — фон не спорит с буквами,
+    // а помечает строку. Значения — те же, что были в C++.
+    readonly property color reviewAdded: Qt.rgba(48 / 255, 209 / 255, 88 / 255, 40 / 255)
+    readonly property color reviewRemoved: Qt.rgba(255 / 255, 66 / 255, 69 / 255, 40 / 255)
 
     // ── состояния ─────────────────────────────────
     readonly property color modified: yellow // git: изменён

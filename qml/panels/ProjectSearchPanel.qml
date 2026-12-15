@@ -470,7 +470,11 @@ Rectangle {
 
         // Строка замены: нужна только когда есть что искать — пустое поле
         // на каждом поиске только отвлекало бы.
-        RowLayout {
+        //
+        // В две строки: панель поиска по проекту узкая (258 px в проводнике), и
+        // в одну строку поле «Заменить на…» сжималось до нуля — набрать замену
+        // было негде, а кнопки уезжали за правый край.
+        ColumnLayout {
             Layout.fillWidth: true
             Layout.leftMargin: 6
             Layout.rightMargin: 6
@@ -478,166 +482,181 @@ Rectangle {
             spacing: 4
             visible: panel.searchModel && panel.searchModel.query.trim().length > 0
 
-            TextField {
-                id: replaceField
+            RowLayout {
                 Layout.fillWidth: true
-                Layout.alignment: Qt.AlignVCenter
-                Layout.preferredHeight: 24
-                placeholderText: qsTr("Заменить на…")
-                placeholderTextColor: Theme.placeholderText
-                color: Theme.text
-                font.pixelSize: 12
-                selectByMouse: true
-                leftPadding: 8
-                rightPadding: 8
-                topPadding: 0
-                bottomPadding: 0
-                verticalAlignment: TextInput.AlignVCenter
-                text: panel.replaceText
-                onTextChanged: {
-                    panel.replaceText = text
-                    // Набрали своё — листание начинается заново.
-                    if (panel.replaceHistoryIndex >= 0
-                            && panel.replaceHistory[panel.replaceHistoryIndex] !== text)
-                        panel.replaceHistoryIndex = -1
-                }
-
-                // Контекстное меню — своё, в стиле окна.
-                ContextMenu.menu: AppTextContextMenu { editor: replaceField }
-
-                // Up/Down — тот же лист истории, что в поле поиска файла.
-                Keys.onPressed: (event) => {
-                    if (event.key !== Qt.Key_Up && event.key !== Qt.Key_Down)
-                        return
-                    if (panel.cycleReplaceHistory(event.key === Qt.Key_Up ? 1 : -1))
-                        event.accepted = true
-                }
-
-                background: Rectangle {
-                    radius: Theme.radius
-                    color: Theme.surface
-                    border.width: 1
-                    border.color: replaceField.activeFocus ? Theme.accent : Theme.border
-                }
-            }
-
-            // Два тумблера в стиле пилюль: регистр и целое слово. Значение
-            // применяется к плану, а не к уже показанному результату поиска:
-            // искать по проекту регистр не учитывает всегда.
-            ToolButton {
-                id: caseButton
-                implicitWidth: 24
-                implicitHeight: 24
-                Layout.alignment: Qt.AlignVCenter
-                checkable: true
-                checked: panel.replaceCaseSensitive
-                onToggled: panel.replaceCaseSensitive = checked
-                ToolTip.text: qsTr("Учитывать регистр")
-                ToolTip.visible: hovered
-                contentItem: Text {
-                    text: "Aa"
-                    font.pixelSize: 11
-                    font.bold: caseButton.checked
-                    color: caseButton.checked ? Theme.textHover : Theme.textDim
-                    horizontalAlignment: Text.AlignHCenter
-                    verticalAlignment: Text.AlignVCenter
-                }
-                background: Rectangle {
-                    radius: Theme.radius
-                    color: caseButton.checked ? Theme.control
-                         : (caseButton.hovered ? Theme.hover : "transparent")
-                    border.width: 1
-                    border.color: caseButton.checked ? Theme.accent : Theme.border
-                }
-            }
-
-            ToolButton {
-                id: wordButton
-                implicitWidth: 24
-                implicitHeight: 24
-                Layout.alignment: Qt.AlignVCenter
-                checkable: true
-                checked: panel.replaceWholeWord
-                onToggled: panel.replaceWholeWord = checked
-                ToolTip.text: qsTr("Только целые слова")
-                ToolTip.visible: hovered
-                contentItem: Text {
-                    text: "W"
-                    font.pixelSize: 11
-                    font.bold: wordButton.checked
-                    color: wordButton.checked ? Theme.textHover : Theme.textDim
-                    horizontalAlignment: Text.AlignHCenter
-                    verticalAlignment: Text.AlignVCenter
-                }
-                background: Rectangle {
-                    radius: Theme.radius
-                    color: wordButton.checked ? Theme.control
-                         : (wordButton.hovered ? Theme.hover : "transparent")
-                    border.width: 1
-                    border.color: wordButton.checked ? Theme.accent : Theme.border
-                }
-            }
-
-            // «Только в этом файле»: пачка правок в один файл — самый частый
-            // случай после «поправить здесь». Без открытого файла тумблер
-            // неактивен: сужать не до чего.
-            CheckBox {
-                id: onlyFileBox
-                implicitHeight: 24
-                padding: 0
                 spacing: 4
-                text: qsTr("в файле")
-                font.pixelSize: 10
-                checked: panel.replaceOnlyThisFile
-                enabled: panel.activeFilePath().length > 0
-                onToggled: panel.replaceOnlyThisFile = checked
-                ToolTip.text: qsTr("Заменить только в открытом файле")
-                ToolTip.visible: hovered
-            }
 
-            // Буфер правок: все совпадения кусками файлов в одной вкладке,
-            // правка на месте, Ctrl+S раскладывает по файлам. Не замена
-            // «Заменить…» разом, а правка по месту — каждая строка перед
-            // глазами и с контекстом.
-            AppButton {
-                text: qsTr("В буфер…")
-                implicitHeight: 24
-                enabled: !!panel.controller && panel.searchModel
-                         && panel.searchModel.count > 0
-                ToolTip.text: qsTr("Открыть совпадения правимым буфером (Ctrl+S запишет в файлы)")
-                ToolTip.visible: hovered
-                onClicked: {
-                    if (panel.controller)
-                        panel.controller.openSearchMultiBuffer()
+                TextField {
+                    id: replaceField
+                    objectName: "projectReplaceField"
+                    Layout.fillWidth: true
+                    Layout.alignment: Qt.AlignVCenter
+                    Layout.preferredHeight: 24
+                    placeholderText: qsTr("Заменить на…")
+                    placeholderTextColor: Theme.placeholderText
+                    color: Theme.text
+                    font.pixelSize: 12
+                    selectByMouse: true
+                    leftPadding: 8
+                    rightPadding: 8
+                    topPadding: 0
+                    bottomPadding: 0
+                    verticalAlignment: TextInput.AlignVCenter
+                    text: panel.replaceText
+                    onTextChanged: {
+                        panel.replaceText = text
+                        // Набрали своё — листание начинается заново.
+                        if (panel.replaceHistoryIndex >= 0
+                                && panel.replaceHistory[panel.replaceHistoryIndex] !== text)
+                            panel.replaceHistoryIndex = -1
+                    }
+
+                    // Контекстное меню — своё, в стиле окна.
+                    ContextMenu.menu: AppTextContextMenu { editor: replaceField }
+
+                    // Up/Down — тот же лист истории, что в поле поиска файла.
+                    Keys.onPressed: (event) => {
+                        if (event.key !== Qt.Key_Up && event.key !== Qt.Key_Down)
+                            return
+                        if (panel.cycleReplaceHistory(event.key === Qt.Key_Up ? 1 : -1))
+                            event.accepted = true
+                    }
+
+                    background: Rectangle {
+                        radius: Theme.radius
+                        color: Theme.surface
+                        border.width: 1
+                        border.color: replaceField.activeFocus ? Theme.accent : Theme.border
+                    }
+                }
+
+                // Два тумблера в стиле пилюль: регистр и целое слово. Значение
+                // применяется к плану, а не к уже показанному результату поиска:
+                // искать по проекту регистр не учитывает всегда.
+                ToolButton {
+                    id: caseButton
+                    implicitWidth: 24
+                    implicitHeight: 24
+                    Layout.alignment: Qt.AlignVCenter
+                    checkable: true
+                    checked: panel.replaceCaseSensitive
+                    onToggled: panel.replaceCaseSensitive = checked
+                    ToolTip.text: qsTr("Учитывать регистр")
+                    ToolTip.visible: hovered
+                    contentItem: Text {
+                        text: "Aa"
+                        font.pixelSize: 11
+                        font.bold: caseButton.checked
+                        color: caseButton.checked ? Theme.textHover : Theme.textDim
+                        horizontalAlignment: Text.AlignHCenter
+                        verticalAlignment: Text.AlignVCenter
+                    }
+                    background: Rectangle {
+                        radius: Theme.radius
+                        color: caseButton.checked ? Theme.control
+                                                  : (caseButton.hovered ? Theme.hover : "transparent")
+                        border.width: 1
+                        border.color: caseButton.checked ? Theme.accent : Theme.border
+                    }
+                }
+
+                ToolButton {
+                    id: wordButton
+                    implicitWidth: 24
+                    implicitHeight: 24
+                    Layout.alignment: Qt.AlignVCenter
+                    checkable: true
+                    checked: panel.replaceWholeWord
+                    onToggled: panel.replaceWholeWord = checked
+                    ToolTip.text: qsTr("Только целые слова")
+                    ToolTip.visible: hovered
+                    contentItem: Text {
+                        text: "W"
+                        font.pixelSize: 11
+                        font.bold: wordButton.checked
+                        color: wordButton.checked ? Theme.textHover : Theme.textDim
+                        horizontalAlignment: Text.AlignHCenter
+                        verticalAlignment: Text.AlignVCenter
+                    }
+                    background: Rectangle {
+                        radius: Theme.radius
+                        color: wordButton.checked ? Theme.control
+                                                  : (wordButton.hovered ? Theme.hover : "transparent")
+                        border.width: 1
+                        border.color: wordButton.checked ? Theme.accent : Theme.border
+                    }
                 }
             }
 
-            AppButton {
-                text: qsTr("Заменить…")
-                implicitHeight: 24
-                enabled: !!panel.controller && panel.searchModel
-                         && panel.searchModel.count > 0
-                onClicked: panel.openReplacePreview()
-            }
+            // Действия — вторым рядом и с переносом (Flow): в узкой панели
+            // («В буфер…», «Заменить…», «Отменить» вместе) они не влезают в одну
+            // строку и раньше выдавливались за правый край.
+            Flow {
+                Layout.fillWidth: true
+                spacing: 4
 
-            // Откат последней замены: журнал «до» живёт в памяти сеанса
-            // (ApplicationController), поэтому кнопка есть только пока есть что
-            // откатывать. Ctrl+Z в редакторе здесь не помог бы: пачка пишется
-            // в файлы, минуя историю вкладок.
-            AppButton {
-                id: undoReplaceButton
-                text: qsTr("Отменить")
-                implicitHeight: 24
-                visible: !!panel.controller && panel.controller.canUndoReplace
-                ToolTip.text: qsTr("Вернуть файлы к тексту до последней замены")
-                ToolTip.visible: hovered
-                onClicked: {
-                    if (!panel.controller)
-                        return
-                    const result = panel.controller.undoReplace()
-                    panel.replaceNote = result.summary || ""
-                    panel.previewRows = []
-                    panel.previewSkipped = []
+                // «Только в этом файле»: пачка правок в один файл — самый частый
+                // случай после «поправить здесь». Без открытого файла тумблер
+                // неактивен: сужать не до чего.
+                CheckBox {
+                    id: onlyFileBox
+                    implicitHeight: 24
+                    padding: 0
+                    spacing: 4
+                    text: qsTr("в файле")
+                    font.pixelSize: 10
+                    checked: panel.replaceOnlyThisFile
+                    enabled: panel.activeFilePath().length > 0
+                    onToggled: panel.replaceOnlyThisFile = checked
+                    ToolTip.text: qsTr("Заменить только в открытом файле")
+                    ToolTip.visible: hovered
+                }
+
+                // Буфер правок: все совпадения кусками файлов в одной вкладке,
+                // правка на месте, Ctrl+S раскладывает по файлам. Не замена
+                // «Заменить…» разом, а правка по месту — каждая строка перед
+                // глазами и с контекстом.
+                AppButton {
+                    objectName: "searchToBuffer"
+                    text: qsTr("В буфер…")
+                    implicitHeight: 24
+                    enabled: !!panel.controller && panel.searchModel
+                             && panel.searchModel.count > 0
+                    ToolTip.text: qsTr("Открыть совпадения правимым буфером (Ctrl+S запишет в файлы)")
+                    ToolTip.visible: hovered
+                    onClicked: {
+                        if (panel.controller)
+                            panel.controller.openSearchMultiBuffer()
+                    }
+                }
+
+                AppButton {
+                    text: qsTr("Заменить…")
+                    implicitHeight: 24
+                    enabled: !!panel.controller && panel.searchModel
+                             && panel.searchModel.count > 0
+                    onClicked: panel.openReplacePreview()
+                }
+
+                // Откат последней замены: журнал «до» живёт в памяти сеанса
+                // (ApplicationController), поэтому кнопка есть только пока есть что
+                // откатывать. Ctrl+Z в редакторе здесь не помог бы: пачка пишется
+                // в файлы, минуя историю вкладок.
+                AppButton {
+                    id: undoReplaceButton
+                    text: qsTr("Отменить")
+                    implicitHeight: 24
+                    visible: !!panel.controller && panel.controller.canUndoReplace
+                    ToolTip.text: qsTr("Вернуть файлы к тексту до последней замены")
+                    ToolTip.visible: hovered
+                    onClicked: {
+                        if (!panel.controller)
+                            return
+                        const result = panel.controller.undoReplace()
+                        panel.replaceNote = result.summary || ""
+                        panel.previewRows = []
+                        panel.previewSkipped = []
+                    }
                 }
             }
         }

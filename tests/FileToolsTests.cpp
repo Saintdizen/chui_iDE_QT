@@ -1769,6 +1769,12 @@ void TestFileTools::serverEditsApplyFromEnd()
     // должна упираться в устаревший sha1.
     QVERIFY(result.stamps.contains(QStringLiteral("a.cpp")));
     QVERIFY(result.output.contains(QStringLiteral("a.cpp")));
+    // И он же — одним полем, как у edit_file: форматирование пишет файл ещё
+    // раз уже после правки агента, и без этого откат отказывал бы «файл
+    // изменён после правки» (ChatController::finishFormat).
+    QCOMPARE(result.stampPath, QStringLiteral("a.cpp"));
+    QCOMPARE(result.stamp, result.stamps.value(QStringLiteral("a.cpp")));
+    QVERIFY(!result.stamp.isEmpty());
 }
 
 // BOM и CRLF — свойство файла, а не правки: сервер про них не знает и

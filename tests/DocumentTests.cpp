@@ -974,6 +974,7 @@ private slots:
     void revertPureDeletionPutsLinesBack();
     void revertAllReturnsWholeBuffer();
     void beforeAfterSpeaksBothSides();
+    void reloadFromDiskRebuildsHunks();
     void closingClearsEverything();
 };
 
@@ -1126,6 +1127,32 @@ void TestEditReview::beforeAfterSpeaksBothSides()
     QCOMPARE(model.current().value(QStringLiteral("oldText")).toString(), QStringLiteral("four"));
     QVERIFY(model.prev());
     QCOMPARE(model.currentIndex(), 0);
+}
+
+// Правка агента ложится на диск мимо буфера: вкладка узнаёт о ней не правкой
+// (contentsEdited), а перечитыванием с диска (contentsReloaded). Обзор,
+// открытый до этого перечитывания, обязан пересчитаться — иначе плашка не
+// появится вовсе (найдено живым взглядом: драйвер правит файл через
+// edit_file, вкладка перечитывает его следом, а участков нет).
+void TestEditReview::reloadFromDiskRebuildsHunks()
+{
+    ReviewFixture fixture;
+    QVERIFY(makeFixture(fixture, QByteArrayLiteral("one\ntwo\nthree\n")));
+
+    // Файл уже нов, а в документе ещё старое: обзору пока нечего показать.
+    EditReviewModel model;
+    model.openFor(&fixture.document, QStringLiteral("a.cpp"), QStringLiteral("one\ntwo\nthree\n"));
+    QVERIFY(!model.active());
+
+    // Вкладка перечитала файл: тот же текст, что записал агент.
+    QVERIFY(!writeFile(fixture.dir, QStringLiteral("a.cpp"), QByteArrayLiteral("one\nTWO\nthree\n"))
+                 .isEmpty());
+    QVERIFY(fixture.document.reloadIfChanged(nullptr));
+    // Пересчёт — по паузе после правки буфера (250 мс).
+    QTRY_VERIFY_WITH_TIMEOUT(model.active(), 2000);
+    QCOMPARE(model.hunkCount(), 1);
+    QCOMPARE(model.current().value(QStringLiteral("oldText")).toString(), QStringLiteral("two"));
+    QCOMPARE(model.current().value(QStringLiteral("newText")).toString(), QStringLiteral("TWO"));
 }
 
 void TestEditReview::closingClearsEverything()
@@ -1564,13 +1591,20 @@ void TestLocalHistory::modelDiffsVersionAgainstDisk()
     QCOMPARE(model.removed(), 0);
     QCOMPARE(model.hunks(), 1);
     bool sawAdded = false;
+    QString hunkText;
     for (int row = 0; row < model.count(); ++row) {
         const QVariantMap info = model.rowAt(row);
         if (info.value(QStringLiteral("kind")).toString() == QLatin1String("added") &&
             info.value(QStringLiteral("text")).toString() == QLatin1String("three"))
             sawAdded = true;
+        if (info.value(QStringLiteral("kind")).toString() == QLatin1String("hunk"))
+            hunkText = info.value(QStringLiteral("text")).toString();
     }
     QVERIFY(sawAdded);
+    // Заголовок участка — словами этого окна: «на диске», а не «во вкладке»:
+    // сравниваются выбранная версия и диск, а вкладка тут ни при чём. Номер —
+    // по диску (три строки и пустая строка после последнего перевода строки).
+    QCOMPARE(hunkText, QStringLiteral("@@ на диске 1–4"));
 
     // Происхождение и время слоя — в строке списка версий, а не в разметке окна.
     const QVariantMap version = model.versions().at(0).toMap();

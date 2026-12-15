@@ -493,8 +493,10 @@ public:
     // проигнорировано, иначе запоздавший таймаут закрыл бы чужой вопрос.
     Q_INVOKABLE bool debugFirePromptTimeout(bool stale);
     // Отладочная лента (CHUI_DEBUG_AI_FEED=1): все виды записей без сети —
-    // для пиксельных проверок вёрстки вместе с CHUI_DEBUG_SHOT.
-    Q_INVOKABLE void debugSeedFeed();
+    // для пиксельных проверок вёрстки вместе с CHUI_DEBUG_SHOT. mode — то же
+    // самое без окружения (all|short|prompt): его задаёт драйвер окна
+    // ({"cmd":"seed","what":"feed","mode":"prompt"}); пусто — окружение.
+    Q_INVOKABLE void debugSeedFeed(const QString &mode = QString());
     // Порядок ленты текстом: kind, pending, имя инструмента и начало текста.
     // Нужен, чтобы проверять машинно то, что глазами видно только по скроллу:
     // финальный ответ обязан идти ПОСЛЕ карточек инструментов своего хода.
@@ -504,6 +506,17 @@ public:
     // видно только на живом web_fetch. Возвращает строку ленты.
     Q_INVOKABLE int debugToolResult(const QString &name, const QString &output, int elapsedMs,
                                     bool ok);
+    // Разговор из файла (драйвер окна, {"cmd":"seed","what":"thread"}):
+    // пишет готовую ленту в историю и открывает её — так карточка
+    // подтверждения, вложения и оборванный ход видны без живой модели.
+    Q_INVOKABLE bool debugSeedThread(const QString &id, const QJsonObject &meta,
+                                     const QJsonArray &feed);
+    // Подмена транспорта заготовками: каждая строка — тело ответа
+    // /chat/completions (JSON или SSE), по одной на шаг хода. Нужна драйверу
+    // ({"cmd":"chat","fake":…}): карточка подтверждения требует настоящего
+    // вызова инструмента от модели, а сети у смоука нет. Пустой список —
+    // вернуть настоящую сеть.
+    Q_INVOKABLE void debugScriptReplies(const QStringList &bodies);
 #endif // CHUI_DEBUG_HOOKS
 
     Q_INVOKABLE void clear();

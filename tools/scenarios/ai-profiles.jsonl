@@ -1,0 +1,68 @@
+# Живой взгляд на профили провайдеров в разделе AI — без человека и без сети.
+# Запуск:
+#   ./run.sh --drive tools/scenarios/ai-profiles.jsonl
+#
+# Проверяется то, что видно глазом:
+#   * переключатель-пилюля профиля при длинном имени (не наезжает на подпись
+#     «куда ведёт» и не раздувает строку);
+#   * подпись текущего профиля и подсказка «куда ведёт» в списке — с
+#     эллипсисом на длинной базе и модели (обрезано намеренно, ElideRight);
+#   * список профилей с «Переключить» и «Удалить»: кнопки на месте, строка
+#     не наезжает сама на себя;
+#   * скрытая строка «свои настройки» места не занимает и в списке не видна
+#     (её надпись встречается один раз — в самой пилюле);
+#   * поле имени профиля и «Сохранить профиль» без дефектов вёрстки.
+
+# Окно загрузилось: поле композера на месте.
+{"cmd":"waitFor","name":"chatInput","visible":true,"timeout":20000}
+
+# Два профиля: длинное имя и длинная база с моделью — на них и виден эллипсис.
+{"cmd":"seed","what":"profile","name":"Рабочий сервер в локальной сети (llama.cpp)","key":"sk-test-1","base":"https://llama-server.example.internal:8080/v1/proxy/very-long-prefix/v1","model":"some-very-long-model-name-that-does-not-fit-here"}
+{"cmd":"seed","what":"profile","name":"DeepSeek","key":"sk-test-2","base":"https://api.deepseek.com","model":"deepseek-flash"}
+
+# Раздел AI в настройках — тем же путём, что пункт меню.
+{"cmd":"open","hook":"openAiSettings"}
+{"cmd":"wait","ms":400}
+{"cmd":"find","text":"Профиль провайдера","min":1}
+
+# Пилюля профиля: после сохранения выбран только что сохранённый профиль.
+{"cmd":"expect","name":"aiProfilePill","visible":true}
+{"cmd":"expect","name":"aiProfilePill","prop":"valueText","value":"DeepSeek"}
+# Скрытая строка списка «свои настройки» в дереве есть (модель её отдала), но
+# на экране её нет — и в пилюле тоже (там имя профиля): среди видимых — ноль.
+{"cmd":"find","text":"свои настройки","visible":true,"max":0}
+{"cmd":"find","text":"свои настройки","min":1}
+
+# Подпись текущего профиля и подсказка в списке обрезаются намеренно
+# (ElideRight), а не лезут под пилюлю и под кнопки.
+{"cmd":"expect","name":"aiProfileSummary","prop":"elide","value":"ElideRight"}
+{"cmd":"expect","name":"aiProfileHint","prop":"elide","value":"ElideRight"}
+{"cmd":"fits","names":["aiProfileSummary","aiProfileHint"],"max":0}
+
+# Два профиля в списке: у каждого «Переключить» и «Удалить».
+{"cmd":"find","text":"Переключить","min":2}
+{"cmd":"find","text":"Удалить","min":2}
+{"cmd":"find","text":"Рабочий сервер в локальной сети","min":1}
+
+# Строки не наезжают: пилюля на подпись, подсказка на кнопки.
+{"cmd":"overlaps","names":["aiProfileSummary","aiProfilePill"],"max":0}
+{"cmd":"overlaps","names":["aiProfileHint","aiProfileApply","aiProfileRemove"],"max":0}
+
+# Переключение на длинный профиль — кнопкой «Переключить», как человек.
+{"cmd":"click","name":"aiProfileApply"}
+{"cmd":"wait","ms":200}
+{"cmd":"expect","name":"aiProfilePill","prop":"currentKey","value":"Рабочий сервер в локальной сети (llama.cpp)"}
+{"cmd":"expect","name":"aiProfileSummary","prop":"text","contains":true,"value":"llama-server.example.internal"}
+
+# Длинное имя в пилюле и в подписи не ломает вёрстку: наездов нет, дефектов нет.
+{"cmd":"overlaps","names":["aiProfileSummary","aiProfilePill"],"max":0}
+{"cmd":"inspect","names":["aiProfilePill","aiProfileSummary","aiProfileHint","aiProfileApply","aiProfileRemove","aiProfileName","aiProfileSave"],"max":0}
+{"cmd":"shot","path":"/tmp/chui-drive-ai-profiles.png"}
+
+# Узкое окно (860 px): то же самое — пилюля, подпись и кнопки не наезжают.
+{"cmd":"set","name":"@root","prop":"width","value":860}
+{"cmd":"wait","ms":300}
+{"cmd":"overlaps","names":["aiProfileSummary","aiProfilePill"],"max":0}
+{"cmd":"overlaps","names":["aiProfileHint","aiProfileApply","aiProfileRemove"],"max":0}
+{"cmd":"inspect","names":["aiProfilePill","aiProfileSummary","aiProfileHint","aiProfileApply","aiProfileRemove"],"max":0}
+{"cmd":"shot","path":"/tmp/chui-drive-ai-profiles-narrow.png"}

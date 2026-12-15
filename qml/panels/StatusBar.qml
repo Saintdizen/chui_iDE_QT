@@ -135,6 +135,9 @@ Rectangle {
 
         Text {
             id: turnText
+            // Имя для «глаз» (драйвер окна): строку хода спрашивают целиком —
+            // «read_file +2 · параллельно», «ждёт подтверждения · run_command».
+            objectName: "statusTurnText"
             Layout.alignment: Qt.AlignVCenter
             Layout.maximumWidth: 340
             Layout.preferredWidth: Math.min(implicitWidth, 340)
