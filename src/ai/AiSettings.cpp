@@ -73,6 +73,14 @@ AiSettings AiSettings::load()
     // по умолчанию сигнал никто бы и не нашёл в настройках.
     if (ini.contains(QStringLiteral("notify")))
         settings.notify = ini.value(QStringLiteral("notify")).toBool();
+    // Свой заголовок авторизации. Ключей этих в старых файлах нет: пустое имя —
+    // Authorization, префикс — «Bearer ». Префикс читается только когда ключ есть
+    // в файле: пустая строка — это «без префикса», а не «не задано».
+    settings.authHeader = ini.value(QStringLiteral("authHeader")).toString().trimmed();
+    if (ini.contains(QStringLiteral("authPrefix")))
+        settings.authPrefix = ini.value(QStringLiteral("authPrefix")).toString();
+    // Выключенные инструменты: пустой ключ — включены все.
+    settings.disabledTools = ini.value(QStringLiteral("disabledTools")).toStringList();
     // Пресеты хода — массив внутри той же группы: QSettings сам пишет индексы,
     // а строка «mode|access|model|…» разбиралась бы вручную и ломалась бы на
     // имени модели с чертой.
@@ -107,6 +115,9 @@ AiSettings AiSettings::load()
         item.baseUrl = normalizeBaseUrl(ini.value(QStringLiteral("baseUrl")).toString());
         item.apiKey = ini.value(QStringLiteral("apiKey")).toString();
         item.model = ini.value(QStringLiteral("model")).toString().trimmed();
+        item.authHeader = ini.value(QStringLiteral("authHeader")).toString().trimmed();
+        if (ini.contains(QStringLiteral("authPrefix")))
+            item.authPrefix = ini.value(QStringLiteral("authPrefix")).toString();
         settings.profiles.append(item);
     }
     ini.endArray();
@@ -124,7 +135,8 @@ AiSettings AiSettings::load()
     if (const Profile *item = settings.profileByName(activeProfile)) {
         settings.profile = item->name;
         if (item->baseUrl != settings.baseUrl || item->apiKey != settings.apiKey ||
-            item->model != settings.model)
+            item->model != settings.model || item->authHeader != settings.authHeader ||
+            item->authPrefix != settings.authPrefix)
             settings.profile.clear();
     }
     return settings;
@@ -163,6 +175,12 @@ void AiSettings::save() const
     ini.setValue(QStringLiteral("visionManual"), visionManual);
     ini.setValue(QStringLiteral("prevModel"), prevModel);
     ini.setValue(QStringLiteral("notify"), notify);
+    ini.setValue(QStringLiteral("authHeader"), authHeader);
+    ini.setValue(QStringLiteral("authPrefix"), authPrefix);
+    if (disabledTools.isEmpty())
+        ini.remove(QStringLiteral("disabledTools"));
+    else
+        ini.setValue(QStringLiteral("disabledTools"), disabledTools);
     ini.remove(QStringLiteral("presets"));
     if (!presets.isEmpty()) {
         ini.beginWriteArray(QStringLiteral("presets"), int(presets.size()));
@@ -189,6 +207,8 @@ void AiSettings::save() const
             ini.setValue(QStringLiteral("baseUrl"), normalizeBaseUrl(profiles.at(i).baseUrl));
             ini.setValue(QStringLiteral("apiKey"), profiles.at(i).apiKey);
             ini.setValue(QStringLiteral("model"), profiles.at(i).model);
+            ini.setValue(QStringLiteral("authHeader"), profiles.at(i).authHeader);
+            ini.setValue(QStringLiteral("authPrefix"), profiles.at(i).authPrefix);
         }
         ini.endArray();
     }
@@ -223,10 +243,15 @@ AiSettings AiSettings::fromEnvironment()
     settings.effort = normalizeEffort(qEnvironmentVariable("CHUI_AI_EFFORT"));
     settings.density = normalizeDensity(qEnvironmentVariable("CHUI_AI_DENSITY"));
 
+    // Свой заголовок из окружения: та же по смыслу подстановка, что и у ключа.
+    settings.authHeader = qEnvironmentVariable("CHUI_AI_AUTH_HEADER").trimmed();
+    if (qEnvironmentVariableIsSet("CHUI_AI_AUTH_PREFIX"))
+        settings.authPrefix = qEnvironmentVariable("CHUI_AI_AUTH_PREFIX");
+
     const QString vision = qEnvironmentVariable("CHUI_AI_VISION").trimmed().toLower();
     if (!vision.isEmpty()) {
-        settings.vision = vision == QLatin1String("1") || vision == QLatin1String("true")
-                          || vision == QLatin1String("yes") || vision == QLatin1String("on");
+        settings.vision = vision == QLatin1String("1") || vision == QLatin1String("true") ||
+                          vision == QLatin1String("yes") || vision == QLatin1String("on");
         // Окружение — явное указание человека: сервер его не перекрывает.
         settings.visionManual = true;
     }
@@ -257,8 +282,8 @@ bool AiSettings::isReasoningModel(const QString &name)
         return true;
     if (lower.contains(QLatin1String("-r1")))
         return true;
-    return lower.endsWith(QLatin1String("-pro")) || lower.endsWith(QLatin1String("/pro"))
-        || lower == QLatin1String("pro");
+    return lower.endsWith(QLatin1String("-pro")) || lower.endsWith(QLatin1String("/pro")) ||
+           lower == QLatin1String("pro");
 }
 
 // Ответ /models главнее имени: сервер может сказать про модель явно
@@ -348,8 +373,7 @@ QString AiSettings::normalizeAccess(const QString &value)
 QString AiSettings::normalizeEffort(const QString &value)
 {
     const QString v = value.trimmed().toLower();
-    if (v == QStringLiteral("low") || v == QStringLiteral("medium")
-            || v == QStringLiteral("high"))
+    if (v == QStringLiteral("low") || v == QStringLiteral("medium") || v == QStringLiteral("high"))
         return v;
     return QStringLiteral("auto");
 }
@@ -439,6 +463,20 @@ const AiSettings::Preset *AiSettings::presetByName(const QString &name) const
             return &item;
     }
     return nullptr;
+}
+
+// Заголовок авторизации: имя и значение. Одна точка на все запросы: имя по
+// умолчанию — Authorization, значение — префикс плюс ключ. Профили и окружение
+// меняют то и другое одним местом, без отдельной развилки на каждый запрос.
+QByteArray AiSettings::authHeaderName() const
+{
+    const QString name = authHeader.trimmed();
+    return (name.isEmpty() ? QStringLiteral("Authorization") : name).toUtf8();
+}
+
+QByteArray AiSettings::authHeaderValue() const
+{
+    return (authPrefix + apiKey).toUtf8();
 }
 
 // Адрес базы без хвостовой косой черты и пробелов: «https://api.deepseek.com/»

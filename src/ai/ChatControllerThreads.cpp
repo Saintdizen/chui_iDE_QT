@@ -448,6 +448,8 @@ bool ChatController::loadThreadJson(const QJsonObject &root)
     QVector<int> longRows;
     beginResetModel();
     m_messages.clear();
+    // Строки прежнего стопа к новому разговору не относятся.
+    m_stopRows.clear();
     for (const QJsonValue &value : feed) {
         const QJsonObject entry = value.toObject();
         if (entry.isEmpty())
@@ -521,6 +523,9 @@ bool ChatController::loadThreadJson(const QJsonObject &root)
 
 void ChatController::cancel()
 {
+    // Точка стопа — только для живого хода: повторное «стоп» в покое не должно
+    // записывать вчерашние правки в новую отметку.
+    const bool stopping = m_busy || m_promptRow >= 0;
     // Пауза перед повтором — часть хода: «стоп» снимает и её, а не только
     // висящий запрос (см. scheduleRetry).
     m_retryTimer->stop();
@@ -591,4 +596,18 @@ void ChatController::cancel()
     }
     // Ход отменён: писать в эту строку больше некому.
     m_answerRow = -1;
+
+    // Точка стопа (TASKS.md, волна 3): правки этого хода запоминаются сейчас,
+    // а не выводятся потом из ленты: следующий вопрос сдвинет turnStart(), и
+    // откатить эти правки было бы нечем. Список — только при живом ходе.
+    if (stopping) {
+        m_stopRows.clear();
+        for (int row = turnStart(); row < m_messages.size(); ++row) {
+            const Message &message = m_messages.at(row);
+            if (!message.toolUndo.isEmpty() && !message.toolUndoSnapshot.isEmpty())
+                m_stopRows.append(row);
+        }
+        if (!m_stopRows.isEmpty())
+            emit stopMarkChanged();
+    }
 }

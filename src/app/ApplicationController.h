@@ -263,6 +263,11 @@ public:
     // Автосохранение (editor.ini): пишет все изменённые вкладки с путём.
     // Возвращает число записанных файлов — 0 значит «нечего было писать».
     Q_INVOKABLE int autosaveModified();
+    // Автосохранение по событию (editor.autosaveMode): event — «afterDelay»
+    // (таймер), «focusChange» (фокус ушёл с редактора), «windowChange» (уход
+    // из окна). Решает EditorSettings::autosaveOn — QML режимы не сравнивает.
+    // Возвращает число записанных файлов.
+    Q_INVOKABLE int autosaveEvent(const QString &event);
     Q_INVOKABLE bool saveAs(const QUrl &url);
     Q_INVOKABLE void quitApplication();
 

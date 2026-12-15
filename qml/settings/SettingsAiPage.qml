@@ -30,6 +30,10 @@ Item {
     // черновик уходит в ChatController (а тот — в ai.ini) по «Сохранить».
     property bool draftNotify: true
     property bool draftNotifyTouched: false
+    // Свой заголовок авторизации: шлюзы просят своё вместо «Authorization:
+    // Bearer». Тоже черновик: уходит в ChatController по «Сохранить».
+    property string draftAuthHeader: ""
+    property string draftAuthPrefix: "Bearer "
 
     // Список моделей меняется: живой /models отдаёт deepseek-flash и
     // deepseek-v4-pro — эти два запасных, настоящие
@@ -99,6 +103,8 @@ Item {
         draftVisionTouched = false;
         draftNotify = ChatController.notify;
         draftNotifyTouched = false;
+        draftAuthHeader = ChatController.authHeader;
+        draftAuthPrefix = ChatController.authPrefix;
         ChatController.setSettingsNote("");
 
         // Список моделей ещё не знаем — спрашиваем /models, чтобы не показывать
@@ -118,6 +124,8 @@ Item {
         draftModel = ChatController.modelName;
         draftVision = ChatController.vision;
         draftVisionTouched = false;
+        draftAuthHeader = ChatController.authHeader;
+        draftAuthPrefix = ChatController.authPrefix;
     }
 
     function commit() {
@@ -131,6 +139,12 @@ Item {
         // Уведомления не переписываем, если тумблер не трогали.
         if (draftNotifyTouched)
             ChatController.notify = draftNotify;
+        // Заголовок авторизации сохраняется сразу (это не секрет), но только
+        // когда его меняли: иначе «Сохранить» трогало бы имя профиля впустую.
+        if (draftAuthHeader !== ChatController.authHeader)
+            ChatController.authHeader = draftAuthHeader;
+        if (draftAuthPrefix !== ChatController.authPrefix)
+            ChatController.authPrefix = draftAuthPrefix;
     }
 
     // Раздел длиннее окна: поля прокручиваются, как в листе, только с полосой.
@@ -290,6 +304,44 @@ Item {
                     text: checked ? "скрыть" : "показать"
                     checkable: true
                 }
+            }
+
+            // —— Заголовок авторизации ——
+            // Шлюзы и корпоративные прокси просят свой заголовок вместо
+            // «Authorization: Bearer» (TASKS.md, волна 3).
+            Label {
+                text: "Заголовок авторизации"
+                color: Theme.textTertiary
+                font.pixelSize: 11
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                AppTextField {
+                    objectName: "aiAuthHeader"
+                    Layout.preferredWidth: 150
+                    placeholderText: "Authorization"
+                    text: page.draftAuthHeader
+                    onTextEdited: page.draftAuthHeader = text
+                }
+
+                AppTextField {
+                    objectName: "aiAuthPrefix"
+                    Layout.fillWidth: true
+                    placeholderText: "Bearer "
+                    text: page.draftAuthPrefix
+                    onTextEdited: page.draftAuthPrefix = text
+                }
+            }
+
+            Label {
+                Layout.fillWidth: true
+                text: "Пустое имя — Authorization; пустой префикс — ключ без префикса."
+                color: Theme.textTertiary
+                font.pixelSize: 10
+                wrapMode: Text.Wrap
             }
 
             // —— База ——
@@ -585,6 +637,46 @@ Item {
                         page.draftNotifyTouched = true;
                     }
                 }
+            }
+
+            // —— Инструменты агента ——
+            // Галочка на инструмент (TASKS.md, волна 3): снятая убирает имя из
+            // схемы запроса — модель его не видит вовсе. Сохраняется сразу, как
+            // и тумблер уведомлений: черновик тут ни к чему.
+            Label {
+                text: "Инструменты агента"
+                color: Theme.textTertiary
+                font.pixelSize: 11
+            }
+
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: 2
+
+                Repeater {
+                    model: ChatController.toolOptions
+
+                    delegate: CheckBox {
+                        id: toolBox
+                        required property var modelData
+                        required property int index
+
+                        objectName: "aiToolToggle"
+                        text: String(toolBox.modelData.key)
+                        checked: Boolean(toolBox.modelData.enabled)
+                        onToggled: ChatController.setToolEnabled(
+                                       String(toolBox.modelData.key), checked)
+                    }
+                }
+            }
+
+            Label {
+                Layout.fillWidth: true
+                text: "Выключенный инструмент уходит из схемы запроса: модель его не видит, "
+                      + "а вызов, если всё же назовёт его, получает отказ."
+                color: Theme.textTertiary
+                font.pixelSize: 10
+                wrapMode: Text.Wrap
             }
 
             // —— Предел ответа и температура ——

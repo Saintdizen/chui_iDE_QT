@@ -254,6 +254,9 @@ public:
     // объект (финального шага в тесте нет).
     QVector<FakeReplySpec> replies;
     QVector<QByteArray> requests;
+    // Заголовки запросов по порядку: по ним видно, каким именем и с каким
+    // префиксом ушёл ключ (свой заголовок авторизации у шлюза).
+    QVector<QNetworkRequest> headers;
     // Адреса запросов по порядку: по ним видно, куда именно пошёл web_fetch и
     // какой хоп выбрал редирект (запрос чата при этом нулевой).
     QVector<QUrl> urls;
@@ -265,6 +268,7 @@ protected:
         Q_UNUSED(operation);
         urls.append(request.url());
         requests.append(outgoingData ? outgoingData->readAll() : QByteArray());
+        headers.append(request);
         const FakeReplySpec spec = replies.isEmpty() ? FakeReplySpec() : replies.takeFirst();
         return new FakeReply(spec, this);
     }

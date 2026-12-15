@@ -21,7 +21,10 @@ namespace ToolSchema {
 // /review, /plan): из схемы уходят инструменты, которые в этом роде не нужны.
 // Пустая строка или чужая команда — вся схема: угадывать род задачи по тексту
 // запроса дороже, чем сэкономленные на подмножестве токены.
-QJsonArray definitions(const QString &access, const QString &scope = QString());
+// disabled — инструменты, выключенные человеком в настройках AI: имя не
+// объявляется модели вовсе, как и у ненужных роду задачи.
+QJsonArray definitions(const QString &access, const QString &scope = QString(),
+                       const QStringList &disabled = QStringList());
 
 // Инструменты, которые доступ «Спрашивать» запрещает целиком и которые в
 // режиме «Подтверждать» сначала спрашивают человека. Один список на схему и
@@ -32,6 +35,7 @@ QStringList approvalTools();
 // Блок правил работы с инструментами для system. Пустая строка — правил нет
 // (в режиме без инструментов). Род задачи режет и правила: в /explain нет
 // ни edit_file, ни run_command, и правило про них стоило бы токенов зря.
-QString rules(const QString &access, const QString &scope = QString());
+QString rules(const QString &access, const QString &scope = QString(),
+              const QStringList &disabled = QStringList());
 
 } // namespace ToolSchema

@@ -26,16 +26,24 @@ Item {
                              fontSize: 13,
                              wrapLines: false,
                              indentWidth: 4,
-                             autoClosingBrackets: true,
+                             autoClosingBrackets: "languageDefined",
+                             autoClosingDelete: true,
+                             autoSurround: true,
                              trimTrailingWhitespace: false,
                              insertFinalNewline: false,
                              formatOnSave: false,
                              autosaveSeconds: 0,
-                             ghostText: false
+                             autosaveMode: "off",
+                             ghostText: false,
+                             autoOpenDroppedFile: true
                          })
 
     // Периоды автосохранения: 0 — выключено. Секунды — те же, что в editor.ini.
     readonly property var autosaveChoices: [0, 15, 30, 60, 120, 300]
+    // Режимы автозакрытия пар — те же имена, что в editor.ini.
+    readonly property var autocloseModes: ["off", "beforeWhitespace", "languageDefined"]
+    // Режимы автосохранения — те же имена, что в editor.ini (files.autoSave).
+    readonly property var autosaveModes: ["off", "afterDelay", "onFocusChange", "onWindowChange"]
 
     // Проверок, мешающих сохранению, у раздела нет: значения зажаты по краям
     // кнопками и списком, ввести сюда что-то неверное нельзя.
@@ -51,16 +59,24 @@ Item {
             fontSize: settings.fontSize || 13,
             wrapLines: settings.wrapLines === true,
             indentWidth: settings.indentWidth || 4,
-            autoClosingBrackets: settings.autoClosingBrackets !== false,
+            autoClosingBrackets: settings.autoClosingBrackets || "languageDefined",
+            autoClosingDelete: settings.autoClosingDelete !== false,
+            autoSurround: settings.autoSurround !== false,
             trimTrailingWhitespace: settings.trimTrailingWhitespace === true,
             insertFinalNewline: settings.insertFinalNewline === true,
             formatOnSave: settings.formatOnSave === true,
             autosaveSeconds: settings.autosaveSeconds || 0,
-            ghostText: settings.ghostText === true
+            autosaveMode: settings.autosaveMode || "off",
+            ghostText: settings.ghostText === true,
+            autoOpenDroppedFile: settings.autoOpenDroppedFile !== false
         }
         indentBox.currentIndex = page.draft.indentWidth - 1
         autosaveBox.currentIndex = Math.max(0,
                                             page.autosaveChoices.indexOf(page.draft.autosaveSeconds))
+        autosaveModeBox.currentIndex = Math.max(0,
+                                                page.autosaveModes.indexOf(page.draft.autosaveMode))
+        autoCloseBox.currentIndex = Math.max(0,
+                                             page.autocloseModes.indexOf(page.draft.autoClosingBrackets))
     }
 
     function update(key, value) {
@@ -83,11 +99,15 @@ Item {
                                                wrapLines: page.draft.wrapLines,
                                                indentWidth: page.draft.indentWidth,
                                                autoClosingBrackets: page.draft.autoClosingBrackets,
+                                               autoClosingDelete: page.draft.autoClosingDelete,
+                                               autoSurround: page.draft.autoSurround,
                                                trimTrailingWhitespace: page.draft.trimTrailingWhitespace,
                                                insertFinalNewline: page.draft.insertFinalNewline,
                                                formatOnSave: page.draft.formatOnSave,
                                                autosaveSeconds: page.draft.autosaveSeconds,
-                                               ghostText: page.draft.ghostText
+                                               autosaveMode: page.draft.autosaveMode,
+                                               ghostText: page.draft.ghostText,
+                                               autoOpenDroppedFile: page.draft.autoOpenDroppedFile
                                            })
     }
 
@@ -138,15 +158,20 @@ Item {
                         fontSize: 13,
                         wrapLines: false,
                         indentWidth: 4,
-                        autoClosingBrackets: true,
+                        autoClosingBrackets: "languageDefined",
+                        autoClosingDelete: true,
+                        autoSurround: true,
                         trimTrailingWhitespace: false,
                         insertFinalNewline: false,
                         formatOnSave: false,
                         autosaveSeconds: 0,
+                        autosaveMode: "off",
                         ghostText: false
                     }
                     indentBox.currentIndex = 3
                     autosaveBox.currentIndex = 0
+                    autosaveModeBox.currentIndex = 0
+                    autoCloseBox.currentIndex = 2
                 }
             }
         }
@@ -263,10 +288,13 @@ Item {
             Layout.fillWidth: true
             spacing: 8
 
-            Switch {
-                id: autoCloseSwitch
-                checked: page.draft.autoClosingBrackets
-                onToggled: page.update("autoClosingBrackets", checked)
+            ComboBox {
+                id: autoCloseBox
+                Layout.preferredWidth: 180
+                model: [qsTr("выключено"), qsTr("перед пробелом"),
+                    qsTr("по языку")]
+                onActivated: (index) => page.update("autoClosingBrackets",
+                                                    page.autocloseModes[index])
             }
 
             Label {
@@ -281,11 +309,51 @@ Item {
         Label {
             Layout.fillWidth: true
             text: qsTr("Набранная «(» сразу ставит «)», а каретка встаёт между ними; "
-                       + "набранная «)» при уже стоящей «)» переступает её. Выключено — "
-                       + "вводится ровно набранный символ.")
+                       + "набранная «)» при уже стоящей «)» переступает её. «По языку» — "
+                       + "в строке и комментарии пары нет: там скобка — текст, а не код. "
+                       + "«Перед пробелом» — пара только в конце строки, перед пробелом или "
+                       + "закрывающей скобкой.")
             color: Theme.textTertiary
             font.pixelSize: 10
             wrapMode: Text.WordWrap
+        }
+
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 8
+
+            Switch {
+                id: autoCloseDeleteSwitch
+                checked: page.draft.autoClosingDelete
+                onToggled: page.update("autoClosingDelete", checked)
+            }
+
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("Backspace между парой убирает обе скобки")
+                color: Theme.textSecondary
+                font.pixelSize: Theme.fontSize
+                wrapMode: Text.WordWrap
+            }
+        }
+
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 8
+
+            Switch {
+                id: autoSurroundSwitch
+                checked: page.draft.autoSurround
+                onToggled: page.update("autoSurround", checked)
+            }
+
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("Оборачивать выделенное в пару")
+                color: Theme.textSecondary
+                font.pixelSize: Theme.fontSize
+                wrapMode: Text.WordWrap
+            }
         }
 
         Rectangle {
@@ -364,6 +432,31 @@ Item {
             spacing: 8
 
             ComboBox {
+                id: autosaveModeBox
+                Layout.preferredWidth: 180
+                model: [qsTr("выключено"), qsTr("по таймеру"),
+                    qsTr("при уходе из редактора"), qsTr("при уходе из окна")]
+                onActivated: (index) => page.update("autosaveMode",
+                                                    page.autosaveModes[index])
+            }
+
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("автосохранение изменённых вкладок")
+                color: Theme.textSecondary
+                font.pixelSize: Theme.fontSize
+                wrapMode: Text.WordWrap
+            }
+        }
+
+        // Период нужен только таймеру: при уходе из редактора или из окна он
+        // ничего не решает — нечего и показывать.
+        RowLayout {
+            Layout.fillWidth: true
+            visible: page.draft.autosaveMode === "afterDelay"
+            spacing: 8
+
+            ComboBox {
                 id: autosaveBox
                 Layout.preferredWidth: 120
                 model: [qsTr("выключено"), qsTr("15 с"), qsTr("30 с"), qsTr("60 с"),
@@ -374,11 +467,21 @@ Item {
 
             Label {
                 Layout.fillWidth: true
-                text: qsTr("автосохранение изменённых вкладок")
+                text: qsTr("период таймера")
                 color: Theme.textSecondary
                 font.pixelSize: Theme.fontSize
                 wrapMode: Text.WordWrap
             }
+        }
+
+        Label {
+            Layout.fillWidth: true
+            text: qsTr("«При уходе из редактора» пишет вкладки, когда фокус ушёл на панель, "
+                       + "чат или другое окно; «при уходе из окна» — когда окно потеряло фокус. "
+                       + "Оба не пишут на диск, пока в редакторе печатают.")
+            color: Theme.textTertiary
+            font.pixelSize: 10
+            wrapMode: Text.WordWrap
         }
 
         Label {
@@ -430,6 +533,49 @@ Item {
                        + "Запрос идёт отдельным потоком сети тем же провайдером, что у чата "
                        + "(ai.ini), и обрывается на наборе. Текст файла вокруг каретки уходит "
                        + "модели — включайте осознанно.")
+            color: Theme.textTertiary
+            font.pixelSize: 10
+            wrapMode: Text.WordWrap
+        }
+
+        Rectangle {
+            Layout.fillWidth: true
+            implicitHeight: 1
+            color: Theme.border
+        }
+
+        Label {
+            Layout.fillWidth: true
+            text: qsTr("Проводник")
+            color: Theme.textDim
+            font.pixelSize: 11
+            font.bold: true
+        }
+
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 8
+
+            Switch {
+                id: autoOpenDroppedSwitch
+                checked: page.draft.autoOpenDroppedFile
+                onToggled: page.update("autoOpenDroppedFile", checked)
+            }
+
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("Открывать файл, брошенный в дерево извне")
+                color: Theme.textSecondary
+                font.pixelSize: Theme.fontSize
+                wrapMode: Text.WordWrap
+            }
+        }
+
+        Label {
+            Layout.fillWidth: true
+            text: qsTr("Файл из системного менеджера копируется в папку под курсором "
+                       + "(explorer.autoOpenDroppedFile): включено — сразу открывается вкладкой, "
+                       + "выключено — только ложится в дерево")
             color: Theme.textTertiary
             font.pixelSize: 10
             wrapMode: Text.WordWrap

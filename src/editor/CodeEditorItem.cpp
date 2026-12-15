@@ -1,6 +1,7 @@
 #include "editor/CodeEditorItem.h"
 
 #include "document/CodeDocument.h"
+#include "editor/CppHighlighter.h"
 #include "editor/WordChars.h"
 
 #include <QFontMetricsF>
@@ -74,11 +75,33 @@ void CodeEditorItem::setIndentWidth(int width)
     emit indentChanged();
 }
 
-void CodeEditorItem::setAutoClosingBrackets(bool enabled)
+QString CodeEditorItem::autoClosingBrackets() const
 {
-    if (enabled == m_autoClosingBrackets)
+    return EditorSettings::autocloseModeName(m_autoClosingBrackets);
+}
+
+void CodeEditorItem::setAutoClosingBrackets(const QString &mode)
+{
+    const EditorSettings::AutocloseMode next = EditorSettings::autocloseModeFromName(mode);
+    if (next == m_autoClosingBrackets)
         return;
-    m_autoClosingBrackets = enabled;
+    m_autoClosingBrackets = next;
+    emit autoClosingBracketsChanged();
+}
+
+void CodeEditorItem::setAutoClosingDelete(bool enabled)
+{
+    if (enabled == m_autoClosingDelete)
+        return;
+    m_autoClosingDelete = enabled;
+    emit autoClosingBracketsChanged();
+}
+
+void CodeEditorItem::setAutoSurround(bool enabled)
+{
+    if (enabled == m_autoSurround)
+        return;
+    m_autoSurround = enabled;
     emit autoClosingBracketsChanged();
 }
 
@@ -517,17 +540,39 @@ void CodeEditorItem::insertNewline()
 
 // ── Автозакрытие скобок и кавычек ────────────────────────────────────────
 // Набранный символ и пара к нему ложатся одной правкой, как Enter: Ctrl+Z
-// снимает пару целиком, а не по символу. Правило простое, без токенизации:
-// пары нет, если сразу за кареткой стоит буква или цифра (иначе «(|foo» стало
-// бы «()|foo»), если там уже та же закрывающая скобка (иначе «())») и у кавычки
-// после слова («don't» не должно становиться «don''t»). Когда появится
-// токенизация, эти три случая заменятся конфигурацией языка.
+// снимает пару целиком, а не по символу. Правило: пары нет, если сразу за
+// кареткой стоит буква или цифра (иначе «(|foo» стало бы «()|foo»), если там
+// уже та же закрывающая скобка (иначе «())») и у кавычки после слова («don't»
+// не должно становиться «don''t»). При languageDefined добавляется токен:
+// в строке и комментарии скобка — текст, и пару там не ставят (цвет под
+// кареткой уже посчитала подсветка, второй разбор не нужен).
+static bool inStringOrComment(const QTextDocument *textDocument, const CppHighlighter *highlighter,
+                              int position)
+{
+    if (!textDocument || !highlighter)
+        return false;
+    const QTextBlock block = textDocument->findBlock(position);
+    if (!block.isValid())
+        return false;
+    const int blockEnd = block.position() + block.length() - 1;
+    int probe = position;
+    if (probe >= blockEnd) {
+        // Точка вставки в конце строки — смотрим последний символ, но кавычка
+        // не в счёт: «\"abc\"|» — это уже код, а не строка.
+        probe = blockEnd - 1;
+        if (probe < block.position() || isQuoteChar(textDocument->characterAt(probe)))
+            return false;
+    }
+    return highlighter->lexemeAt(probe) != CppHighlighter::Lexeme::Code;
+}
+
 bool CodeEditorItem::insertTyped(const QString &text)
 {
     QTextDocument *document = m_document ? m_document->textDocument() : nullptr;
     // Пару ставим только вокруг одиночного символа: вставка из буфера и
     // автозамена идут своим путём (QML), и скобку там не досочинить.
-    if (!document || text.size() != 1 || !m_autoClosingBrackets)
+    if (!document || text.size() != 1 ||
+        m_autoClosingBrackets == EditorSettings::AutocloseMode::Off)
         return false;
 
     const QChar typed = text.at(0);
@@ -556,11 +601,17 @@ bool CodeEditorItem::insertTyped(const QString &text)
     steps.reserve(carets.size());
     bool anyOvertype = false;
     bool anyBlocked = false;
+    // Токен под кареткой нужен только в режиме languageDefined.
+    const CppHighlighter *highlighter =
+        m_autoClosingBrackets == EditorSettings::AutocloseMode::LanguageDefined && m_document
+            ? m_document->highlighter()
+            : nullptr;
     for (const Caret &caret : carets) {
         const int from = qBound(0, qMin(caret.anchor, caret.position), last);
         const int to = qBound(from, qMax(caret.anchor, caret.position), last);
         const QChar next = to < last ? document->characterAt(to) : QChar();
         const QChar prev = from > 0 ? document->characterAt(from - 1) : QChar();
+        const bool inLiteral = inStringOrComment(document, highlighter, to);
 
         Step step;
         step.from = from;
@@ -569,10 +620,11 @@ bool CodeEditorItem::insertTyped(const QString &text)
             // Символ уже стоит — переступаем его, а не удваиваем.
             step.overtypes = true;
             anyOvertype = true;
-        } else if (opens && to > from) {
+        } else if (opens && to > from && m_autoSurround && !inLiteral) {
             // Выделение в пару: набранная «(» оборачивает его целиком. Каретка
             // встаёт за закрывающей: вопрос сохранения рамки — отдельный (у
-            // нативного TextEdit одно выделение, а не два).
+            // нативного TextEdit одно выделение, а не два). Выключается
+            // настройкой autoSurround: тогда выделение заменяется символом.
             QTextCursor selected(document);
             selected.setPosition(from);
             selected.setPosition(to, QTextCursor::KeepAnchor);
@@ -582,7 +634,16 @@ bool CodeEditorItem::insertTyped(const QString &text)
             const bool wordAhead = !next.isNull() && isWordChar(next);
             const bool pairAhead = !next.isNull() && next == partner;
             const bool wordBehind = !prev.isNull() && isWordChar(prev);
-            const bool blocked = wordAhead || pairAhead || (isQuoteChar(typed) && wordBehind);
+            // beforeWhitespace: пара только когда за кареткой пробел, конец
+            // строки или закрывающая скобка (так набраны «foo()» и «(x, y)»).
+            const bool spaceAhead = next.isNull() || next.isSpace() || isClosingBracket(next);
+            const bool modeBlocked =
+                m_autoClosingBrackets == EditorSettings::AutocloseMode::BeforeWhitespace &&
+                !spaceAhead;
+            // Выделение без обёртки (autoSurround = false) — обычная замена
+            // выделенного набранным символом, а не пара вокруг пустоты.
+            const bool blocked = wordAhead || pairAhead || (isQuoteChar(typed) && wordBehind) ||
+                                 inLiteral || modeBlocked || to > from;
             if (blocked) {
                 anyBlocked = true;
             } else {
@@ -1443,6 +1504,51 @@ int CodeEditorItem::indentStepsAt(int line) const
     return indentColumns(block.text(), m_indentWidth) / m_indentWidth;
 }
 
+// Цепочка вложенности по отступам — запасная модель закреплённой строки, когда
+// у файла нет карты объявлений (editor.stickyScroll.defaultModel: outline, потом
+// сворачивание/отступы). Строки выше line с меньшим отступом, от внешней к
+// внутренней; пустые строки и одни скобки в цепочку не идут.
+QVariantList CodeEditorItem::indentChainAt(int line) const
+{
+    QVariantList chain;
+    QTextDocument *document = m_document ? m_document->textDocument() : nullptr;
+    if (!document || line <= 1)
+        return chain;
+    const QTextBlock target = document->findBlockByNumber(line - 1);
+    if (!target.isValid())
+        return chain;
+    int indent = indentColumns(target.text(), m_indentWidth) / m_indentWidth;
+    if (indent <= 0)
+        return chain;
+    // Выше уходим не дальше потолка: файл на сто тысяч строк не должен платить
+    // за каждую прокрутку полным проходом до начала.
+    const int lowestLine = qMax(1, line - 5000);
+    QVector<QVariantMap> reversed;
+    for (QTextBlock block = target.previous();
+         block.isValid() && block.blockNumber() + 1 >= lowestLine; block = block.previous()) {
+        const QString text = block.text();
+        const QString trimmed = text.trimmed();
+        // Скобка и пустая строка — не заголовок: их пропускаем, не сбивая
+        // уровень. Иначе «{» на нулевом отступе обрывал бы цепочку раньше
+        // объявления, которое стоит строкой выше.
+        if (trimmed.isEmpty() || trimmed == QLatin1String("{") || trimmed == QLatin1String("}"))
+            continue;
+        const int steps = indentColumns(text, m_indentWidth) / m_indentWidth;
+        if (steps >= indent)
+            continue;
+        indent = steps;
+        QVariantMap entry;
+        entry.insert(QStringLiteral("line"), block.blockNumber() + 1);
+        entry.insert(QStringLiteral("name"), trimmed);
+        reversed.append(entry);
+        if (indent == 0)
+            break;
+    }
+    for (int i = reversed.size() - 1; i >= 0; --i)
+        chain.append(reversed.at(i));
+    return chain;
+}
+
 void CodeEditorItem::refreshFolds(int position, int length)
 {
     QTextDocument *document = m_document ? m_document->textDocument() : nullptr;
@@ -1774,6 +1880,42 @@ bool CodeEditorItem::deleteBackwardAtCarets()
         // Выделение удаляется целиком, без выделения — символ слева от каретки.
         edit.from = from < to ? from : qMax(0, from - 1);
         edit.to = to;
+        edit.owner = i == 0 ? -1 : i - 1;
+        edits.append(edit);
+    }
+    return applyAtCarets(edits);
+}
+
+// Backspace между набранной парой (editor.autoClosingDelete): у каретки слева
+// открывающая скобка или кавычка, справа — её пара; удаляются обе одной
+// записью undo. false — какая-то из кареток в паре не стоит, тогда работает
+// обычное удаление: у одной скобка снимается, у другой нет — одна запись undo.
+bool CodeEditorItem::deletePairBackwardAtCarets()
+{
+    if (!m_autoClosingDelete)
+        return false;
+    QTextDocument *document = m_document ? m_document->textDocument() : nullptr;
+    if (!document)
+        return false;
+    const int last = qMax(0, document->characterCount() - 1);
+    const QVector<Caret> carets = allCarets();
+    QVector<CaretEdit> edits;
+    for (int i = 0; i < carets.size(); ++i) {
+        const Caret &caret = carets.at(i);
+        // Выделение — обычное удаление: каретка не «между» символами.
+        if (caret.anchor != caret.position)
+            return false;
+        const int pos = qBound(0, caret.position, last);
+        if (pos <= 0 || pos >= last)
+            return false;
+        const QChar open = document->characterAt(pos - 1);
+        const QChar close = document->characterAt(pos);
+        const QChar partner = autoclosePartner(open);
+        if (partner.isNull() || partner != close)
+            return false;
+        CaretEdit edit;
+        edit.from = pos - 1;
+        edit.to = pos + 1;
         edit.owner = i == 0 ? -1 : i - 1;
         edits.append(edit);
     }

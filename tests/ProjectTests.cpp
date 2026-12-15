@@ -790,6 +790,8 @@ private slots:
     void removedBatchComesBackFromTrash();
     void movePathsTransfersAndSignals();
     void copyPathsLeavesSource();
+    void localDropPathsSkipForeignUrls();
+    void externalDropCopiesIntoProject();
     void transferRefusalsKeepEverything();
     void movedBatchComesBackWithUndo();
     void copyLeavesUndoAlone();
@@ -865,6 +867,87 @@ void TestFileTree::copyPathsLeavesSource()
     QVERIFY(copied.open(QIODevice::ReadOnly));
     QCOMPARE(copied.readAll(), QByteArray("hello"));
     QCOMPARE(created.count(), 1);
+}
+
+// Бросок извне: QML DragEvent отдаёт url, а модели нужны локальные пути —
+// только существующие и без повторов. http и пропавший файл — не наш бросок.
+void TestFileTree::localDropPathsSkipForeignUrls()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = dir.path();
+    const QString file = root + QStringLiteral("/dropped.txt");
+    {
+        QFile created(file);
+        QVERIFY(created.open(QIODevice::WriteOnly));
+        created.write("x");
+    }
+
+    FileTreeModel model;
+    model.setRootPath(root);
+    const QVariantList urls = {
+        QUrl::fromLocalFile(file), QUrl::fromLocalFile(root + QStringLiteral("/gone.txt")),
+        QUrl(QStringLiteral("https://example.com/a.txt")), QUrl::fromLocalFile(file)};
+    // Дубль того же url — один путь: второй заход занял бы имя сам себе.
+    QCOMPARE(model.localDropPaths(urls), QStringList{file});
+    // Строка из старого смоука/C++ — тоже url (file:///...).
+    QCOMPARE(model.localDropPaths({QVariant(QUrl::fromLocalFile(file).toString())}),
+             QStringList{file});
+    QVERIFY(model.localDropPaths({QUrl(QStringLiteral("https://example.com/a.txt"))}).isEmpty());
+}
+
+// Файлы из системного менеджера копируются в папку проекта (не переносятся):
+// источник остаётся на месте, копия — в цели, и пути копий — тому, кто их
+// открывает (explorer.autoOpenDroppedFile).
+void TestFileTree::externalDropCopiesIntoProject()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = dir.path();
+    const QString project = root + QStringLiteral("/project");
+    QVERIFY(QDir(project).mkpath(QStringLiteral("lib")));
+    // Файл вне проекта — как будто его притащили из проводника ОС.
+    const QString outside = root + QStringLiteral("/outside.cpp");
+    {
+        QFile created(outside);
+        QVERIFY(created.open(QIODevice::WriteOnly));
+        created.write("int x;\n");
+    }
+
+    FileTreeModel model;
+    model.setRootPath(project);
+    QSignalSpy created(&model, &FileTreeModel::itemCreated);
+
+    const QStringList copied = model.importPaths({outside}, project + QStringLiteral("/lib"));
+    QCOMPARE(copied, QStringList{project + QStringLiteral("/lib/outside.cpp")});
+    QVERIFY(QFileInfo::exists(outside)); // источник цел — это копия, а не перенос
+    QVERIFY(QFileInfo::exists(project + QStringLiteral("/lib/outside.cpp")));
+    // Открытые вкладки и индекс проекта узнают о новом файле тем же сигналом,
+    // что и при копии строк дерева.
+    QCOMPARE(created.count(), 1);
+    QCOMPARE(created.at(0).at(0).toString(), copied.first());
+    // Копия отмены не обещает — как и Ctrl-бросок строк.
+    QCOMPARE(model.undoCount(), 0);
+
+    // Занятое имя — отказ всей пачке: ни копий, ни пустой тишины, причина
+    // словами уходит в operationFailed.
+    QSignalSpy failed(&model, &FileTreeModel::operationFailed);
+    QVERIFY(model.importPaths({outside}, project + QStringLiteral("/lib")).isEmpty());
+    QCOMPARE(failed.count(), 1);
+    QVERIFY(failed.at(0).at(0).toString().contains(QStringLiteral("Уже существует")));
+
+    // Папка извне копируется целиком — как обычная копия.
+    const QString externalDir = root + QStringLiteral("/incoming");
+    QVERIFY(QDir(externalDir).mkpath(QStringLiteral("nested")));
+    {
+        QFile inner(externalDir + QStringLiteral("/nested/a.txt"));
+        QVERIFY(inner.open(QIODevice::WriteOnly));
+        inner.write("a");
+    }
+    QCOMPARE(model.importPaths({externalDir}, project),
+             QStringList{project + QStringLiteral("/incoming")});
+    QVERIFY(QFileInfo::exists(project + QStringLiteral("/incoming/nested/a.txt")));
+    QVERIFY(QFileInfo::exists(externalDir + QStringLiteral("/nested/a.txt")));
 }
 
 // Всё, что мешает переносу, проверяется ДО первой операции: пачка либо

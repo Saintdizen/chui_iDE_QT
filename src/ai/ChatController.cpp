@@ -207,6 +207,31 @@ void ChatController::setVision(bool on)
     emit settingsChanged();
 }
 
+// Свой заголовок авторизации (TASKS.md, волна 3): шлюзы просят своё
+// вместо Authorization: Bearer. Сохраняется сразу, как и ключ, но в отличие
+// от ключа — без черновика: это не секрет, а имя заголовка и префикс.
+// Ручная правка разъезжается с профилем — имя профиля снимается.
+void ChatController::setAuthHeader(const QString &name)
+{
+    const QString trimmed = name.trimmed();
+    if (trimmed == m_settings.authHeader)
+        return;
+    m_settings.authHeader = trimmed;
+    syncProfileName();
+    m_settings.save();
+    emit settingsChanged();
+}
+
+void ChatController::setAuthPrefix(const QString &prefix)
+{
+    if (prefix == m_settings.authPrefix)
+        return;
+    m_settings.authPrefix = prefix;
+    syncProfileName();
+    m_settings.save();
+    emit settingsChanged();
+}
+
 // Уведомления — такая же настройка, как пилюли: сохраняется сразу, чтобы
 // выключатель пережил перезапуск (он же в окне настроек AI).
 void ChatController::setNotify(bool on)
@@ -424,6 +449,10 @@ void ChatController::setProfile(const QString &name)
     m_settings.apiKey = profile->apiKey;
     m_settings.baseUrl = AiSettings::normalizeBaseUrl(profile->baseUrl);
     m_settings.model = profile->model;
+    // Заголовок авторизации — часть того же «куда идти»: у шлюза и у прямого
+    // сервера он разный, и переключение профиля должно менять его вместе с ключом.
+    m_settings.authHeader = profile->authHeader;
+    m_settings.authPrefix = profile->authPrefix;
     m_settings.profile = profile->name;
     // Профиль сменил модель — пресет хода (он тоже про модель) больше не про
     // эти настройки: имя снимаем, значения остаются.
@@ -470,6 +499,8 @@ void ChatController::saveProfile(const QString &name)
     profile.baseUrl = AiSettings::normalizeBaseUrl(m_settings.baseUrl);
     profile.apiKey = m_settings.apiKey;
     profile.model = m_settings.model;
+    profile.authHeader = m_settings.authHeader;
+    profile.authPrefix = m_settings.authPrefix;
 
     bool replaced = false;
     for (AiSettings::Profile &item : m_settings.profiles) {
@@ -520,7 +551,8 @@ void ChatController::syncProfileName()
     if (!active)
         return;
     if (active->baseUrl == AiSettings::normalizeBaseUrl(m_settings.baseUrl) &&
-        active->apiKey == m_settings.apiKey && active->model == m_settings.model)
+        active->apiKey == m_settings.apiKey && active->model == m_settings.model &&
+        active->authHeader == m_settings.authHeader && active->authPrefix == m_settings.authPrefix)
         return;
     m_settings.profile.clear();
 }
@@ -611,7 +643,7 @@ void ChatController::probeModels(bool silent)
     const QString base = m_settings.baseUrl;
     QNetworkRequest request{QUrl(base + QStringLiteral("/models"))};
     if (!m_settings.apiKey.isEmpty())
-        request.setRawHeader("Authorization", "Bearer " + m_settings.apiKey.toUtf8());
+        request.setRawHeader(m_settings.authHeaderName(), m_settings.authHeaderValue());
     request.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("chui_iDE"));
 
     if (!silent)
@@ -761,7 +793,7 @@ void ChatController::refreshBalance()
 
     QNetworkRequest request{QUrl(base + QStringLiteral("/user/balance"))};
     if (!keyless)
-        request.setRawHeader("Authorization", "Bearer " + m_settings.apiKey.toUtf8());
+        request.setRawHeader(m_settings.authHeaderName(), m_settings.authHeaderValue());
     request.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("chui_iDE"));
 
     QNetworkReply *reply = m_network->get(request);
@@ -895,5 +927,6 @@ QJsonArray ChatController::toolsSchema() const
     // Род задачи — команда композера на этот ход (/explain, /review, /plan,
     // /tests): подмножество схемы вместо всех инструментов, потому что цена
     // схемы платится на каждом шаге цикла. Без команды — вся схема.
-    return ToolSchema::definitions(m_settings.access, m_commandHint);
+    // Выключенное человеком уходит из схемы навсегда: галочки — в настройках AI.
+    return ToolSchema::definitions(m_settings.access, m_commandHint, m_settings.disabledTools);
 }

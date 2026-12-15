@@ -438,6 +438,8 @@ private slots:
     void stripClickRestartsCycle();
     void closeDropsDocumentFromHistory();
     void moveRowKeepsActiveDocument();
+    // Сводное число несохранённых вкладок: его видит отметка в проводнике.
+    void modifiedCountFollowsFlags();
 };
 
 namespace {
@@ -561,9 +563,46 @@ void TestDocumentModel::moveRowKeepsActiveDocument()
     QVERIFY(!model.moveRow(0, 3));
 }
 
+void TestDocumentModel::modifiedCountFollowsFlags()
+{
+    TabDocs docs;
+    DocumentModel model;
+    QSignalSpy spy(&model, &DocumentModel::modifiedCountChanged);
+    QCOMPARE(model.modifiedCount(), 0);
 
+    // Вкладка приходит уже правленной — снимок сессии или восстановленный буфер.
+    docs.third.setModified(true);
+    model.append(&docs.first);
+    model.append(&docs.second);
+    model.append(&docs.third);
+    QCOMPARE(model.modifiedCount(), 1);
 
+    docs.first.setModified(true);
+    QCOMPARE(model.modifiedCount(), 2);
 
+    // Сохранили одну — минус одна.
+    docs.third.setModified(false);
+    QCOMPARE(model.modifiedCount(), 1);
+
+    // Сигнал — только на смену числа: лишний пересчёт не дёргает QML.
+    const int before = spy.count();
+    docs.first.setModified(true);
+    model.moveRow(0, 2);
+    QCOMPARE(model.modifiedCount(), 1);
+    QCOMPARE(spy.count(), before);
+
+    // Закрыли несохранённую вкладку (после перестановки она последняя —
+    // закрываем по адресу, а не по старому номеру).
+    QVERIFY(model.documentAt(2) == &docs.first);
+    model.takeDocument(2);
+    QCOMPARE(model.modifiedCount(), 0);
+
+    docs.second.setModified(true);
+    QCOMPARE(model.modifiedCount(), 1);
+    // После закрытия всех вкладок отметка гаснет, а не висит.
+    model.clear();
+    QCOMPARE(model.modifiedCount(), 0);
+}
 
 // Вкладка против диска: построчный дифф (LineDiff) и модель окна
 // (DiskDiffModel). Проверяется то, что иначе видно только глазами: номера

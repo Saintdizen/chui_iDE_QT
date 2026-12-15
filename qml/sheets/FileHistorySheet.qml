@@ -54,6 +54,18 @@ AppDialog {
             elide: Text.ElideMiddle
         }
 
+        // Сказано вслух: снимок делает не всё подряд. Правки из run_command и
+        // из терминала (форматтеры, генераторы, git checkout) в историю не
+        // попадают — их возвращает только сам инструмент.
+        Label {
+            Layout.fillWidth: true
+            text: qsTr("Снимки делает агент (запись файла) и сохранение из редактора. "
+                       + "Правки из run_command и из терминала в историю не попадают.")
+            color: Theme.textTertiary
+            font.pixelSize: 10
+            wrapMode: Text.WordWrap
+        }
+
         RowLayout {
             Layout.fillWidth: true
             Layout.fillHeight: true

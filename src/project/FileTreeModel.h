@@ -136,6 +136,16 @@ public:
     // (transferRefusal), а сбой в середине откатывает уже сделанное.
     Q_INVOKABLE int movePaths(const QStringList &paths, const QString &targetDir);
     Q_INVOKABLE int copyPaths(const QStringList &paths, const QString &targetDir);
+    // Бросок файлов извне (системный менеджер файлов, другой проводник): в
+    // DragEvent приходят url, а модели нужны локальные пути — только
+    // существующие и без повторов. Чужой url (http) отбрасывается молча: это
+    // не файл, и копировать его некуда.
+    Q_INVOKABLE QStringList localDropPaths(const QVariantList &urls) const;
+    // Копия файлов извне в каталог проекта. От copyPaths одно отличие:
+    // возвращает пути копий (панель открывает их, если включено
+    // explorer.autoOpenDroppedFile), а не число строк. Пусто — причина уже
+    // сказана в operationFailed, как у броска строк дерева.
+    Q_INVOKABLE QStringList importPaths(const QStringList &paths, const QString &targetDir);
     // Пусто — бросать можно; иначе причина словами. Тем же правилом живут
     // movePaths/copyPaths: проверка в одном месте, а не в двух.
     Q_INVOKABLE QString transferRefusal(const QStringList &paths, const QString &targetDir) const;

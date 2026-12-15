@@ -976,6 +976,7 @@ private slots:
     void everyToolHasNameArgsAndOneLine();
     void schemaAndRulesFitBudget();
     void scopeDropsUnneededTools();
+    void disabledToolsLeaveSchemaAndRules();
 };
 
 void TestToolSchema::accessGatesWriteTools()
@@ -1176,6 +1177,57 @@ void TestToolSchema::scopeDropsUnneededTools()
              fullNames);
     QCOMPARE(ToolSchema::rules(QStringLiteral("full"), QStringLiteral("/fix")),
              ToolSchema::rules(QStringLiteral("full")));
+}
+
+// Выключенный человеком инструмент уходит из схемы и из правил: модель его не
+// видит, и платить за его описание в каждом шаге цикла незачем. Тот же ответ
+// едет и в палитру настроек (ChatController::toolOptions).
+void TestToolSchema::disabledToolsLeaveSchemaAndRules()
+{
+    const QStringList fullNames = toolNames(ToolSchema::definitions(QStringLiteral("full")));
+    // Пустой список — та же схема байт в байт: обычное состояние ничего не стоит.
+    QCOMPARE(toolNames(ToolSchema::definitions(QStringLiteral("full"), QString(), QStringList())),
+             fullNames);
+
+    // Выключили один — его нет, остальные на месте.
+    const QStringList one{QStringLiteral("run_command")};
+    const QJsonArray withoutRun = ToolSchema::definitions(QStringLiteral("full"), QString(), one);
+    const QStringList withoutRunNames = toolNames(withoutRun);
+    QVERIFY(!withoutRunNames.contains(QStringLiteral("run_command")));
+    QCOMPARE(withoutRunNames.size(), fullNames.size() - 1);
+    for (const QString &name : fullNames) {
+        if (name == QLatin1String("run_command"))
+            continue;
+        QVERIFY2(withoutRunNames.contains(name), qPrintable(name));
+    }
+    // И правила без выключенного короче: абзац про него тоже ушёл.
+    const QString fullRules = ToolSchema::rules(QStringLiteral("full"));
+    const QString lessRules = ToolSchema::rules(QStringLiteral("full"), QString(),
+                                                QStringList{QStringLiteral("edit_file")});
+    QVERIFY(ChatUsage::estimateTokens(lessRules) < ChatUsage::estimateTokens(fullRules));
+
+    // Несколько сразу и чужое имя (опечатка в файле) — без падения: чужое
+    // просто не встречается в схеме и ничего не выключает.
+    const QStringList many{QStringLiteral("web_fetch"), QStringLiteral("browser"),
+                           QStringLiteral("нет такого")};
+    const QStringList manyNames =
+        toolNames(ToolSchema::definitions(QStringLiteral("full"), QString(), many));
+    QVERIFY(!manyNames.contains(QStringLiteral("web_fetch")));
+    QVERIFY(!manyNames.contains(QStringLiteral("browser")));
+    QVERIFY(manyNames.contains(QStringLiteral("read_file")));
+    // И с родом задачи одновременно: /tests режет сеть, а выключенный
+    // человеком — то, что ему не надо вообще.
+    const QStringList bothNames =
+        toolNames(ToolSchema::definitions(QStringLiteral("full"), QStringLiteral("/tests"), one));
+    QVERIFY(!bothNames.contains(QStringLiteral("run_command")));
+    QVERIFY(!bothNames.contains(QStringLiteral("web_fetch")));
+    QVERIFY(bothNames.contains(QStringLiteral("edit_file")));
+
+    // В режиме «Спрашивать» выключенное тоже не возвращается из чтения.
+    const QStringList askNames = toolNames(ToolSchema::definitions(
+        QStringLiteral("ask"), QString(), QStringList{QStringLiteral("read_file")}));
+    QVERIFY(!askNames.contains(QStringLiteral("read_file")));
+    QVERIFY(askNames.contains(QStringLiteral("list_dir")));
 }
 
 // Оценка токенов — без токенизатора, но по его арифметике: считается по

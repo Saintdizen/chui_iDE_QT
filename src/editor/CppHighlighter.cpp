@@ -245,6 +245,40 @@ void CppHighlighter::highlightBlock(const QString &text)
     applyDiagnostics(len, applied);
 }
 
+// Цвета строки и комментария — одни на оба слоя (правила и дерево разбора):
+// astFormat и makeFormat в конструкторе берут одни и те же строки, поэтому
+// сравнение по цвету видит и тот, и другой.
+CppHighlighter::Lexeme CppHighlighter::lexemeAt(int position) const
+{
+    const QTextDocument *doc = document();
+    if (!doc || position < 0)
+        return Lexeme::Code;
+    const QTextBlock block = doc->findBlock(position);
+    if (!block.isValid() || !block.layout())
+        return Lexeme::Code;
+    const int column = position - block.position();
+    const QColor stringColor(QStringLiteral("#ce9178"));
+    const QColor commentColor(QStringLiteral("#6a9955"));
+    // Последний накрывающий формат побеждает — тем же порядком красит и
+    // сама подсветка. Форматы без цвета букв (волна диагностики) пропускаем:
+    // они не меняют, строка это или код.
+    Lexeme found = Lexeme::Code;
+    for (const QTextLayout::FormatRange &range : block.layout()->formats()) {
+        if (column < range.start || column >= range.start + range.length)
+            continue;
+        const QBrush fg = range.format.foreground();
+        if (fg.style() == Qt::NoBrush || !fg.color().isValid())
+            continue;
+        if (fg.color() == commentColor)
+            found = Lexeme::Comment;
+        else if (fg.color() == stringColor)
+            found = Lexeme::String;
+        else
+            found = Lexeme::Code;
+    }
+    return found;
+}
+
 void CppHighlighter::putFormat(int start, int count, const QTextCharFormat &format,
                                QVector<QTextLayout::FormatRange> *applied)
 {

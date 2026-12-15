@@ -5,6 +5,9 @@
 #   ./run.sh --rebuild            # с нуля
 #   ./run.sh --build-only         # только собрать
 #   ./run.sh --clean              # удалить build/ и выйти
+#   ./run.sh --test               # собрать chui_tests и прогнать ctest (окно не открывается)
+#   ./run.sh --asan               # сборка и запуск под AddressSanitizer/UBSan (build-asan, Debug)
+#   ./run.sh --asan --test        # то же для тестов: санитайзеры ловят утечки и UB
 #   ./run.sh --no-tree-sitter     # скелет без AST: -DCHUI_WITH_TREE_SITTER=OFF
 #   ./run.sh --tree-sitter        # вернуть AST (по умолчанию ON)
 #   TREE_SITTER=OFF ./run.sh      # то же переменной окружения; пусто — как в кэше
@@ -14,8 +17,14 @@ set -euo pipefail
 
 cd "$(dirname "$(readlink -f "$0")")"
 
+BUILD_DIR_ASKED="${BUILD_DIR:-}"
+BUILD_TYPE_ASKED="${BUILD_TYPE:-}"
 BUILD_DIR="${BUILD_DIR:-build}"
 BUILD_TYPE="${BUILD_TYPE:-RelWithDebInfo}"
+
+# Флаги санитайзеров — те же, что в build-asan/CMakeCache.txt.
+ASAN_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g"
+ASAN_LD_FLAGS="-fsanitize=address,undefined"
 
 # ON / OFF / пусто. Пусто — не трогать уже собранную конфигурацию.
 ts_want=""
@@ -29,12 +38,14 @@ normalize_ts() {
 }
 [[ -n "${TREE_SITTER:-}" ]] && ts_want="$(normalize_ts "$TREE_SITTER")"
 
-clean_only=0 rebuild=0 build_only=0 app_args=()
+clean_only=0 rebuild=0 build_only=0 test_only=0 asan=0 app_args=()
 while (($#)); do
     case "$1" in
         --clean)          clean_only=1 ;;
         --rebuild)        rebuild=1 ;;
         --build-only)     build_only=1 ;;
+        --test)           test_only=1 ;;
+        --asan)           asan=1 ;;
         --tree-sitter)    ts_want=ON ;;
         --no-tree-sitter) ts_want=OFF ;;
         --)               shift; app_args=("$@"); break ;;
@@ -47,6 +58,14 @@ if (( clean_only )); then
     rm -rf -- "$BUILD_DIR"
     echo "удалено: $BUILD_DIR"
     exit 0
+fi
+
+# --asan: своё дерево и Debug, если пользователь не задал их сам.
+asan_args=()
+if (( asan )); then
+    [[ -n "$BUILD_DIR_ASKED" ]]  || BUILD_DIR=build-asan
+    [[ -n "$BUILD_TYPE_ASKED" ]] || BUILD_TYPE=Debug
+    asan_args=(-DCMAKE_CXX_FLAGS="$ASAN_CXX_FLAGS" -DCMAKE_EXE_LINKER_FLAGS="$ASAN_LD_FLAGS")
 fi
 
 if (( rebuild )); then
@@ -78,6 +97,10 @@ else
     if [[ -n "$ts_want" && "$ts_want" != "$(cache_get CHUI_WITH_TREE_SITTER)" ]]; then
         need_configure=1
     fi
+    if (( asan )); then
+        [[ "$ASAN_CXX_FLAGS" == "$(cache_get CMAKE_CXX_FLAGS)" ]] || need_configure=1
+        [[ "$ASAN_LD_FLAGS" == "$(cache_get CMAKE_EXE_LINKER_FLAGS)" ]] || need_configure=1
+    fi
     for arg in "${fetch_args[@]}"; do
         key="${arg%%=*}"; key="${key#-D}"
         [[ "${arg#*=}" == "$(cache_get "$key")" ]] || need_configure=1
@@ -91,6 +114,7 @@ configure() {  # $1 — CHUI_WITH_TREE_SITTER ("" — оставить как в
     fi
     [[ -n "$ts" ]] && args+=("-DCHUI_WITH_TREE_SITTER=$ts")
     args+=("${fetch_args[@]}")
+    [[ ${#asan_args[@]} -gt 0 ]] && args+=("${asan_args[@]}")
     echo "==> configure ($BUILD_TYPE, $BUILD_DIR${ts:+, tree-sitter=$ts})"
     mkdir -p "$BUILD_DIR"
     cmake "${args[@]}" 2>&1 | tee "$configure_log"
@@ -111,6 +135,14 @@ if (( need_configure )); then
             exit 1
         fi
     fi
+fi
+
+if (( test_only )); then
+    echo "==> build chui_tests ($BUILD_DIR)"
+    cmake --build "$BUILD_DIR" --target chui_tests
+    echo "==> ctest $BUILD_DIR"
+    ctest --test-dir "$BUILD_DIR" --output-on-failure
+    exit $?
 fi
 
 echo "==> build"

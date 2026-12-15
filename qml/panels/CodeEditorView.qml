@@ -1113,9 +1113,11 @@ CodeEditorItem {
     // ── Редактирование ──────────────────────────────────────────────────
     // Шаг отступа идёт из настроек редактора: он же ширина таба (см. ниже).
     indentWidth: Theme.editorIndentWidth
-    // Автозакрытие пар — оттуда же (editor.autoClosingBrackets): по умолчанию
-    // включено, как в VS Code.
+    // Автозакрытие пар — оттуда же (editor.autoClosingBrackets): off,
+    // beforeWhitespace или languageDefined (по умолчанию — как в VS Code).
     autoClosingBrackets: Theme.editorAutoClosingBrackets
+    autoClosingDelete: Theme.editorAutoClosingDelete
+    autoSurround: Theme.editorAutoSurround
 
     // ── Ghost-text: предсказание продолжения строки моделью ──────────────
     // Подсказка приходит от контроллера (GhostTextClient: свой поток сети,
@@ -1357,19 +1359,22 @@ CodeEditorItem {
 
     // Цепочка объявлений над первой видимой строкой. Показывается, только когда
     // шапка самого внутреннего из них уже уехала вверх: иначе строка повторяла
-    // бы текст, который и так на экране.
+    // бы текст, который и так на экране. Модель — как editor.stickyScroll.
+    // defaultModel в VS Code: сперва карта объявлений (outline), а если её нет
+    // (файл без символов, смоук без контроллера) — откат на отступы (та же
+    // вложенность, по которой у нас работает сворачивание).
     readonly property var stickyCrumbs: {
         const map = root.symbolMap()
-        if (!map || !root.document)
-            return []
-        // mapRevision прочитан ради связи: карта сменилась — крошки надо
-        // пересчитать, даже если строк в ней столько же.
-        if (map.mapRevision < 0 || map.path !== root.document.filePath)
-            return []
-        const chain = map.crumbs(root.topLine)
-        if (chain.length === 0 || chain[chain.length - 1].line >= root.topLine)
-            return []
-        return chain
+        if (map && root.document && map.mapRevision >= 0
+                && map.path === root.document.filePath) {
+            const chain = map.crumbs(root.topLine)
+            if (chain.length > 0 && chain[chain.length - 1].line < root.topLine)
+                return chain
+        }
+        // Откат: отступы. Цепочка длиннее одной строки — иначе незачем:
+        // одинаковый текст в строке и на верху экрана ничего не добавляет.
+        const byIndent = root.indentChainAt(root.topLine)
+        return byIndent.length >= 2 ? byIndent : []
     }
 
     // Клик по закреплённой строке — к объявлению, которое она называет.
@@ -1574,6 +1579,11 @@ CodeEditorItem {
                     root.closeCompletion()
                     // Окно ушло — серая подсказка не должна висеть в файле.
                     root.clearGhostText()
+                    // Фокус ушёл с редактора: при editor.autosaveMode =
+                    // onFocusChange именно здесь пишутся изменённые вкладки.
+                    // Решает C++ — при другом режиме вызов ничего не делает.
+                    if (root.controller)
+                        root.controller.autosaveEvent("focusChange")
                 }
             }
 
@@ -1761,6 +1771,13 @@ CodeEditorItem {
                 if (event.key === Qt.Key_F7 && (event.modifiers & Qt.ControlModifier) === 0
                         && root.review && root.review.active) {
                     root.reviewStep((event.modifiers & Qt.ShiftModifier) ? -1 : 1)
+                    event.accepted = true
+                    return
+                }
+                // Backspace между набранной парой убирает обе скобки
+                // (editor.autoClosingDelete). Стоит до мультикурсорного
+                // удаления: оно же сработает и само, если каретка не в паре.
+                if (event.key === Qt.Key_Backspace && root.deletePairBackwardAtCarets()) {
                     event.accepted = true
                     return
                 }
@@ -2261,6 +2278,15 @@ CodeEditorItem {
                     color: revertMouse.containsMouse ? Theme.accent : Theme.textTertiary
                     font.family: Theme.uiFont
                     font.pixelSize: 10
+
+                    // Сказано вслух: снимки делает агент (write_file/edit_file)
+                    // и сохранение из редактора. Правки из run_command и из
+                    // терминала (форматтеры, генераторы, git checkout) в них не
+                    // попадают — вернуть их этой кнопкой нельзя.
+                    ToolTip.visible: revertMouse.containsMouse
+                    ToolTip.delay: 600
+                    ToolTip.text: qsTr("Вернуть файл к снимку до правки агента. "
+                                       + "Правки из run_command и из терминала в снимки не попадают.")
 
                     MouseArea {
                         id: revertMouse

@@ -7,6 +7,10 @@
 #include <QQuickItem>
 #include <QVector>
 
+// Режим автозакрытия пар (EditorSettings::AutocloseMode) — тот же, что в
+// editor.ini: одно место для трех значений и их имен.
+#include "editor/EditorSettings.h"
+
 class QTextDocument;
 
 class CodeDocument;
@@ -38,9 +42,16 @@ class CodeEditorItem : public QQuickItem
     Q_PROPERTY(int indentWidth READ indentWidth WRITE setIndentWidth NOTIFY indentChanged)
     Q_PROPERTY(qreal indentPixels READ indentPixels NOTIFY indentChanged)
     // Автозакрытие скобок и кавычек (editor.autoClosingBrackets): набранная «(»
-    // ставит пару, а каретка встаёт между скобками.
-    Q_PROPERTY(bool autoClosingBrackets READ autoClosingBrackets WRITE setAutoClosingBrackets NOTIFY
+    // ставит пару, а каретка встаёт между скобками. Значение — одно из трёх:
+    // "off", "beforeWhitespace", "languageDefined".
+    Q_PROPERTY(QString autoClosingBrackets READ autoClosingBrackets WRITE setAutoClosingBrackets
+                   NOTIFY autoClosingBracketsChanged)
+    // Backspace между набранной парой удаляет обе скобки (editor.autoClosingDelete).
+    Q_PROPERTY(bool autoClosingDelete READ autoClosingDelete WRITE setAutoClosingDelete NOTIFY
                    autoClosingBracketsChanged)
+    // Выделение оборачивается в пару (editor.autoSurround).
+    Q_PROPERTY(
+        bool autoSurround READ autoSurround WRITE setAutoSurround NOTIFY autoClosingBracketsChanged)
     // Дополнительные каретки: их рисует QML, а правит документ C++.
     Q_PROPERTY(int extraCursorCount READ extraCursorCount NOTIFY caretsChanged)
     Q_PROPERTY(int caretPosition READ caretPosition NOTIFY caretsChanged)
@@ -65,8 +76,12 @@ public:
     void setIndentWidth(int width);
     qreal indentPixels() const;
 
-    bool autoClosingBrackets() const { return m_autoClosingBrackets; }
-    void setAutoClosingBrackets(bool enabled);
+    QString autoClosingBrackets() const;
+    void setAutoClosingBrackets(const QString &mode);
+    bool autoClosingDelete() const { return m_autoClosingDelete; }
+    void setAutoClosingDelete(bool enabled);
+    bool autoSurround() const { return m_autoSurround; }
+    void setAutoSurround(bool enabled);
 
     // Перевод смещения в строку/столбец (с единицы) и обратно. Считает
     // документ: прежний QML-вариант бежал циклом по копии всего текста.
@@ -195,6 +210,10 @@ public:
     // Полных шагов отступа в начале строки — по ним рисуются направляющие
     // линии. Пустая строка — 0, у неё направляющих нет.
     Q_INVOKABLE int indentStepsAt(int line) const;
+    // Цепочка вложенности по отступам для закреплённой строки (запасная модель,
+    // когда у файла нет карты объявлений): [{line, name}] от внешней к
+    // внутренней. Пустые строки и одни скобки в цепочку не идут.
+    Q_INVOKABLE QVariantList indentChainAt(int line) const;
 
     // ── Мультикурсор ───────────────────────────────────────────────────────
     // Каретка, которой владеет TextEdit, остаётся одна (нативный ввод, IME,
@@ -243,6 +262,10 @@ public:
     Q_INVOKABLE bool insertNewlineAtCarets();
     Q_INVOKABLE bool deleteBackwardAtCarets();
     Q_INVOKABLE bool deleteForwardAtCarets();
+    // Backspace между набранной парой (editor.autoClosingDelete): у каретки
+    // слева открывающая скобка/кавычка, справа — её пара; удаляются обе
+    // одной записью undo. false — обычное удаление (каретка не в паре).
+    Q_INVOKABLE bool deletePairBackwardAtCarets();
 
     // Место каретки в LSP-координатах (строка и колонка с нуля) — по нему
     // контроллер спрашивает сервер и сверяет ответ.
@@ -283,7 +306,10 @@ private:
     QTextDocument *m_park = nullptr;
     QFont m_editorFont;
     int m_indentWidth = kDefaultIndentWidth;
-    bool m_autoClosingBrackets = true;
+    EditorSettings::AutocloseMode m_autoClosingBrackets =
+        EditorSettings::AutocloseMode::LanguageDefined;
+    bool m_autoClosingDelete = true;
+    bool m_autoSurround = true;
 
     // Зеркало выделения TextEdit: (каретка, якорь). Нужно перед каждой правкой —
     // кареткой владеет QML, а курсор документа собирается здесь.

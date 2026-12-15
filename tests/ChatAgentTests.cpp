@@ -230,6 +230,15 @@ private slots:
     // Профиль провайдера: ключ, база и модель вместе — «DeepSeek ↔ Ollama»
     // одним пунктом, а ключ в подсказке меню не виден.
     void profileSwitchesProvider();
+    // Свой заголовок авторизации у шлюза: имя и префикс едут в запросе,
+    // хранятся в профиле и переключаются вместе с ним.
+    void authHeaderFromProfile();
+    // Выключенный инструмент: галочка в настройках, имя уходит из схемы,
+    // а вызов (если модель всё же назовёт) получает отказ словами.
+    void disabledToolIsRefused();
+    // Точка стопа: «стоп» посреди хода запоминает правки, сделанные до него,
+    // и откат возвращает файлы именно к ней.
+    void stopMarkRevertsToPointOfStop();
     // Заметка про открытый http: молчим на https и на локальном сервере,
     // предупреждаем только про http к удалённой базе.
     void httpNoteOnlyOnPlainHttp();
@@ -756,6 +765,217 @@ void TestChatController::profileSwitchesProvider()
     QVERIFY(f.chat->profile().isEmpty());
     QCOMPARE(f.chat->profileOptions().size(), 2);
     QVERIFY(!f.chat->removeProfile(QStringLiteral("Ollama")));
+}
+
+// Свой заголовок авторизации (TASKS.md, волна 3): шлюз просит «X-Api-Key»
+// без префикса или «Authorization: Token …». Заголовок — часть профиля:
+// переключение сервера меняет и его, а не только ключ и базу.
+void TestChatController::authHeaderFromProfile()
+{
+    ChatFixture f;
+    // По умолчанию — как раньше: Authorization: Bearer <ключ>.
+    QCOMPARE(f.chat->authHeader(), QString());
+    QCOMPARE(f.chat->authPrefix(), QStringLiteral("Bearer "));
+    f.network.replies = {chatReply(QStringLiteral("готово"))};
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("привет")}});
+    QTRY_VERIFY(!f.chat->busy() && !f.network.headers.isEmpty());
+    QCOMPARE(f.network.headers.last().rawHeader("Authorization"), QByteArray("Bearer test-key"));
+
+    // Шлюз со своим именем и без префикса: ключ уходит голым.
+    f.chat->setAuthHeader(QStringLiteral("X-Api-Key"));
+    f.chat->setAuthPrefix(QString());
+    f.network.replies = {chatReply(QStringLiteral("ещё раз"))};
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("раз")}});
+    QTRY_VERIFY(!f.chat->busy() && f.network.headers.size() >= 2);
+    const QNetworkRequest sent = f.network.headers.last();
+    QCOMPARE(sent.rawHeader("X-Api-Key"), QByteArray("test-key"));
+    QVERIFY(!sent.hasRawHeader("Authorization"));
+
+    // Профиль забирает заголовок с собой: своя правка ключа/базы снимает имя
+    // профиля, переключение — возвращает и ключ, и заголовок.
+    f.chat->saveProfile(QStringLiteral("Gateway"));
+    QCOMPARE(f.chat->profile(), QStringLiteral("Gateway"));
+    f.chat->applySettings(QStringLiteral("other-key"), QStringLiteral("http://127.0.0.1:9"),
+                          QStringLiteral("test-model"), 0, -1);
+    QVERIFY(f.chat->profile().isEmpty());
+    // Ручная правка настроек заголовок не трогает: он его и не меняла.
+    QCOMPARE(f.chat->authHeader(), QStringLiteral("X-Api-Key"));
+    f.chat->setAuthHeader(QString());
+    f.chat->setAuthPrefix(QStringLiteral("Bearer "));
+    f.chat->setProfile(QStringLiteral("Gateway"));
+    QCOMPARE(f.chat->apiKey(), QStringLiteral("test-key"));
+    QCOMPARE(f.chat->authHeader(), QStringLiteral("X-Api-Key"));
+    QCOMPARE(f.chat->authPrefix(), QString());
+
+    // И с диска: новый контроллер видит тот же профиль и тот же заголовок.
+    {
+        ChatController again;
+        QCOMPARE(again.profile(), QStringLiteral("Gateway"));
+        QCOMPARE(again.authHeader(), QStringLiteral("X-Api-Key"));
+        QCOMPARE(again.authPrefix(), QString());
+    }
+
+    // Проверка связи тоже идёт своим заголовком, а не только чат.
+    f.network.replies = {FakeReplySpec()};
+    f.chat->setAuthHeader(QStringLiteral("X-Api-Key"));
+    f.chat->setAuthPrefix(QStringLiteral("Token "));
+    f.chat->testConnection();
+    QTRY_VERIFY(!f.network.headers.isEmpty());
+    QCOMPARE(f.network.headers.last().rawHeader("X-Api-Key"), QByteArray("Token test-key"));
+
+    // Голые правила заголовка — на самой структуре: пустое имя и префикс
+    // значат умолчания, а не пустые строки в запросе.
+    AiSettings defaults;
+    defaults.apiKey = QStringLiteral("k");
+    QCOMPARE(defaults.authHeaderName(), QByteArray("Authorization"));
+    QCOMPARE(defaults.authHeaderValue(), QByteArray("Bearer k"));
+    defaults.authHeader = QStringLiteral("  X-Token  ");
+    defaults.authPrefix.clear();
+    QCOMPARE(defaults.authHeaderName(), QByteArray("X-Token"));
+    QCOMPARE(defaults.authHeaderValue(), QByteArray("k"));
+}
+
+// Включение и выключение инструментов (TASKS.md, волна 3): список в настройках
+// AI строится из самой схемы, снятая галочка убирает имя из запроса, живёт в
+// ai.ini, а вызов выключенного инструмента получает честный отказ.
+void TestChatController::disabledToolIsRefused()
+{
+    ChatFixture f;
+    // Каждый инструмент схемы — строка в списке, все включены по умолчанию.
+    const QVariantList options = f.chat->toolOptions();
+    QCOMPARE(options.size(), toolNames(ToolSchema::definitions(QStringLiteral("full"))).size());
+    for (const QVariant &item : options)
+        QVERIFY(item.toMap().value(QStringLiteral("enabled")).toBool());
+
+    // Сняли галочку у run_command.
+    f.chat->setToolEnabled(QStringLiteral("run_command"), false);
+    bool seen = false;
+    for (const QVariant &item : f.chat->toolOptions()) {
+        const QVariantMap map = item.toMap();
+        if (map.value(QStringLiteral("key")).toString() != QLatin1String("run_command"))
+            continue;
+        seen = true;
+        QCOMPARE(map.value(QStringLiteral("enabled")).toBool(), false);
+    }
+    QVERIFY(seen);
+
+    // Список живёт в ai.ini: новый контроллер видит ту же снятую галочку.
+    {
+        ChatController again;
+        QVERIFY(AiSettings::load().disabledTools.contains(QStringLiteral("run_command")));
+        bool off = false;
+        for (const QVariant &item : again.toolOptions()) {
+            const QVariantMap map = item.toMap();
+            if (map.value(QStringLiteral("key")).toString() == QLatin1String("run_command"))
+                off = !map.value(QStringLiteral("enabled")).toBool();
+        }
+        QVERIFY(off);
+    }
+
+    // Модель всё же назвала выключенный инструмент: отказ словами, шаг идёт
+    // дальше, а не падает на неизвестном вызове.
+    f.network.replies = {
+        chatReply(QString(), {toolCall(QStringLiteral("call_off"), QStringLiteral("run_command"),
+                                       QJsonObject{{QStringLiteral("command"),
+                                                    QStringLiteral("echo привет")}})}),
+        chatReply(QStringLiteral("готово"))};
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("выполни")}});
+    QTRY_VERIFY_WITH_TIMEOUT(!f.chat->busy(), 30000);
+    // В запросе шага run_command не объявлен — модель его не видела.
+    const QJsonArray declared = f.lastRequest().value(QStringLiteral("tools")).toArray();
+    const QStringList declaredNames = toolNames(declared);
+    QVERIFY(!declaredNames.contains(QStringLiteral("run_command")));
+    QVERIFY(declaredNames.contains(QStringLiteral("read_file")));
+    const QJsonObject message =
+        findMessage(f.lastMessages(), QStringLiteral("tool"), QStringLiteral("call_off"));
+    const QString text = message.value(QStringLiteral("content")).toString();
+    QVERIFY2(text.contains(QStringLiteral("выключен человеком")), qPrintable(text));
+    const int row = lastToolRow(*f.chat);
+    QVERIFY(row >= 0);
+    QCOMPARE(f.role(row, ChatController::ToolOkRole).toBool(), false);
+
+    // Включили обратно — запись ушла с диска.
+    f.chat->setToolEnabled(QStringLiteral("run_command"), true);
+    QVERIFY(AiSettings::load().disabledTools.isEmpty());
+}
+
+// Точка стопа (TASKS.md, волна 3): «стоп» посреди хода не отменяет уже
+// сделанного, но запоминает правки, сделанные до него. Откат возвращает
+// файлы именно к этой точке — даже после того, как человек задал новый
+// вопрос (у «вернуть весь ход» старые правки к тому моменту уже не видны).
+void TestChatController::stopMarkRevertsToPointOfStop()
+{
+    QTemporaryDir history;
+    QVERIFY(history.isValid());
+    const QByteArray savedDir = qgetenv("CHUI_HISTORY_DIR");
+    qputenv("CHUI_HISTORY_DIR", QFile::encodeName(history.path()));
+
+    ChatFixture f;
+    const QString path = f.project.filePath(QStringLiteral("t.txt"));
+    QVERIFY(writeFile(f.project, QStringLiteral("t.txt"), QByteArrayLiteral("old\n")) == path);
+
+    // Шаг с правкой, а следующий запрос висит: по нему и приходит «стоп».
+    FakeReplySpec hang;
+    hang.hang = true;
+    f.network.replies = {
+        chatReply(QString(),
+                  {toolCall(QStringLiteral("call_edit"), QStringLiteral("edit_file"),
+                            QJsonObject{{QStringLiteral("path"), QStringLiteral("t.txt")},
+                                        {QStringLiteral("find"), QStringLiteral("old")},
+                                        {QStringLiteral("replace"), QStringLiteral("new")}})}),
+        hang};
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("замени")}});
+    QTRY_VERIFY_WITH_TIMEOUT(readFileText(path) == QStringLiteral("new\n"), 20000);
+    QTRY_VERIFY(f.chat->busy());
+    // До «стоп» отметки нет: ход ещё идёт, и точкой это не считается.
+    QVERIFY(!f.chat->stopMarkAvailable());
+    QCOMPARE(f.chat->stopMarkHint(), QString());
+
+    f.chat->cancel();
+    QTRY_VERIFY(!f.chat->busy());
+    QVERIFY(f.chat->stopMarkAvailable());
+    QVERIFY2(f.chat->stopMarkHint().contains(QStringLiteral("правок в файлах 1")),
+             qPrintable(f.chat->stopMarkHint()));
+
+    // Откат — к точке стопа: файл возвращается к тому, что было до правки.
+    const QString reverted = f.chat->revertToStopMark();
+    QVERIFY2(reverted.contains(QStringLiteral("вернул")), qPrintable(reverted));
+    QCOMPARE(readFileText(path), QStringLiteral("old\n"));
+    QVERIFY(!f.chat->stopMarkAvailable());
+    QVERIFY2(f.chat->revertToStopMark().contains(QStringLiteral("нет")),
+             qPrintable(f.chat->revertToStopMark()));
+
+    // Отметка живёт до нового вопроса: новый вопрос сдвигает начало хода, но
+    // сделанное до стопа откатывается и после него.
+    f.network.replies = {
+        chatReply(QString(),
+                  {toolCall(QStringLiteral("call_edit2"), QStringLiteral("edit_file"),
+                            QJsonObject{{QStringLiteral("path"), QStringLiteral("t.txt")},
+                                        {QStringLiteral("find"), QStringLiteral("old")},
+                                        {QStringLiteral("replace"), QStringLiteral("new")}})}),
+        hang};
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("ещё")}});
+    QTRY_VERIFY_WITH_TIMEOUT(readFileText(path) == QStringLiteral("new\n"), 20000);
+    QTRY_VERIFY(f.chat->busy());
+    f.chat->cancel();
+    QTRY_VERIFY(!f.chat->busy());
+    QVERIFY(f.chat->stopMarkAvailable());
+
+    f.network.replies = {hang};
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("дальше")}});
+    QTRY_VERIFY(f.chat->busy());
+    QVERIFY(!f.chat->stopMarkAvailable());
+    f.chat->cancel();
+    QTRY_VERIFY(!f.chat->busy());
+
+    // «Оставить» снимает отметку и файлы не трогает.
+    QCOMPARE(readFileText(path), QStringLiteral("new\n"));
+    QVERIFY(!f.chat->stopMarkAvailable());
+
+    if (savedDir.isEmpty())
+        qunsetenv("CHUI_HISTORY_DIR");
+    else
+        qputenv("CHUI_HISTORY_DIR", savedDir);
 }
 
 // Остаток времени на карточке: его тикает модель (а не QML-таймер в делегате

@@ -152,6 +152,19 @@ int DocumentModel::rowOfDocument(const CodeDocument *doc) const
     return -1;
 }
 
+void DocumentModel::refreshModifiedCount()
+{
+    int count = 0;
+    for (CodeDocument *doc : std::as_const(m_documents)) {
+        if (doc && doc->isModified())
+            ++count;
+    }
+    if (count == m_modifiedCount)
+        return;
+    m_modifiedCount = count;
+    emit modifiedCountChanged();
+}
+
 int DocumentModel::append(CodeDocument *document)
 {
     if (!document)
@@ -174,6 +187,8 @@ int DocumentModel::append(CodeDocument *document)
         emit dataChanged(idx, idx, {FileNameRole, FilePathRole, TooltipRole});
     });
 
+    // Вкладка приходит уже правленной (снимок сессии, восстановление буфера).
+    refreshModifiedCount();
     emit countChanged();
     return row;
 }
@@ -203,6 +218,7 @@ CodeDocument *DocumentModel::takeDocument(int row)
         emit activeIndexChanged();
     }
 
+    refreshModifiedCount();
     emit countChanged();
     return doc;
 }
@@ -259,6 +275,7 @@ void DocumentModel::clear()
     resetMruCycle();
     endResetModel();
 
+    refreshModifiedCount();
     emit countChanged();
     emit activeIndexChanged();
 }
@@ -271,4 +288,6 @@ void DocumentModel::onDocumentModifiedChanged(bool)
         return;
     const QModelIndex idx = index(row, 0);
     emit dataChanged(idx, idx, {ModifiedRole});
+    // Флаг «есть несохранённое» — единственное, что меняет сводное число.
+    refreshModifiedCount();
 }

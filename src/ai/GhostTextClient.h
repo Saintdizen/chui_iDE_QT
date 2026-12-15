@@ -63,8 +63,12 @@ public:
     int anchor() const { return m_anchor; }
     bool busy() const { return m_reply != nullptr; }
 
-    // Провайдер — тот же, что у чата (ai.ini): адрес базы, ключ и модель.
-    void setProvider(const QString &baseUrl, const QString &apiKey, const QString &model);
+    // Провайдер — тот же, что у чата (ai.ini): адрес базы, ключ, модель и
+    // заголовок авторизации (пустое имя — Authorization). Заголовок нужен
+    // здесь тоже: у шлюза с своим заголовком подсказка иначе получала бы 401.
+    void setProvider(const QString &baseUrl, const QString &apiKey, const QString &model,
+                     const QString &authHeader = QString(),
+                     const QString &authPrefix = QStringLiteral("Bearer "));
 
     // Просьба подсказать продолжение по тексту файла и месту каретки.
     // Запрос уходит не сразу, а через kIdleMs; прошлый (если был) обрывается.
@@ -102,6 +106,8 @@ private:
     QString m_baseUrl;
     QString m_apiKey;
     QString m_model;
+    QString m_authHeader;
+    QString m_authPrefix = QStringLiteral("Bearer ");
 
     // Снимок просьбы: пока идёт пауза и запрос, текст файла мог смениться —
     // ответ всё равно сверяется с местом, а не с текущим текстом.

@@ -9,6 +9,10 @@
 // python.ini (QStandardPaths::AppConfigLocation/editor.ini); CHUI_EDITOR_INI
 // подменяет путь — тесты и портативный запуск не трогают боевой файл.
 //
+// Здесь же — единственная настройка проводника (группа «explorer»): отдельный
+// девятый файл ради одного ключа развёл бы правило «где лежит настройка»,
+// а окно настроек у дерева уже есть — страница редактора.
+//
 // Почему отдельный файл, а не Theme.qml: Theme — константы оформления всего
 // окна (чат, панели, статусбар), и менять их из настроек редактора значило бы
 // менять пол-окна. Здесь только то, что принадлежит редактору.
@@ -23,10 +27,22 @@ struct EditorSettings
     bool wrapLines = false;
     // Ширина шага отступа в пробелах: 1…8, она же ширина таба при рисовании.
     int indentWidth = 4;
-    // Автозакрытие скобок и кавычек: набранная «(» ставит пару, каретка встаёт
-    // между скобками. По умолчанию включено — как в VS Code; false возвращает
-    // прежнее поведение (вводится ровно набранный символ).
-    bool autoClosingBrackets = true;
+    // Автозакрытие скобок и кавычек (editor.autoClosingBrackets): набранная «(»
+    // ставит пару, каретка встаёт между скобками.
+    // Off — пары нет никогда; BeforeWhitespace — только когда за кареткой
+    // пробел, конец строки или закрывающая скобка; LanguageDefined — по
+    // токенам: в строке и комментарии пары нет (там скобка — текст).
+    // Раньше здесь был bool (true/false) — старое значение читается.
+    enum class AutocloseMode { Off, BeforeWhitespace, LanguageDefined };
+    AutocloseMode autoClosingBrackets = AutocloseMode::LanguageDefined;
+    // Backspace между набранной парой удаляет обе скобки, а не одну
+    // (editor.autoClosingDelete).
+    bool autoClosingDelete = true;
+    // Выделение оборачивается в пару при набранной скобке/кавычке
+    // (editor.autoSurround). false — выделение заменяется набранным символом.
+    bool autoSurround = true;
+    static QString autocloseModeName(AutocloseMode mode);
+    static AutocloseMode autocloseModeFromName(const QString &name);
     // Обрезка пробелов и табов в конце строк перед записью файла: false —
     // Ctrl+S пишет текст ровно таким, каким он в буфере (как было до настройки).
     bool trimTrailingWhitespace = false;
@@ -39,12 +55,36 @@ struct EditorSettings
     // как было до настройки. Python выравнивает ruff, а не сервер, — его это
     // не касается.
     bool formatOnSave = false;
-    // Автосохранение изменённых вкладок: 0 — выключено, иначе период в секундах.
+    // Когда писать изменённые вкладки (files.autoSave в VS Code): Off —
+    // никогда, AfterDelay — раз в autosaveSeconds, OnFocusChange — когда фокус
+    // ушёл с редактора, OnWindowChange — когда окно потеряло фокус.
+    // Последние два дешевле таймера: не пишут на диск, пока человек печатает,
+    // и срабатывают ровно тогда, когда он ушёл.
+    enum class AutosaveMode { Off, AfterDelay, OnFocusChange, OnWindowChange };
+    AutosaveMode autosaveMode = AutosaveMode::Off;
+    // Период автосохранения в секундах: 0 — выключено. Действует в режиме
+    // AfterDelay; у остальных режимов не значит ничего (но в файл пишется — в
+    // старом ini без autosaveMode именно он и задавал таймер).
     int autosaveSeconds = 0;
+
+    // Имя режима для ini и QML: "off", "afterDelay", "onFocusChange",
+    // "onWindowChange". Чужое имя — Off, а не падение.
+    static QString autosaveModeName(AutosaveMode mode);
+    static AutosaveMode autosaveModeFromName(const QString &name);
+    // Пора ли писать вкладки по этому событию: "afterDelay" (таймер),
+    // "focusChange" (фокус ушёл с редактора), "windowChange" (уход из окна).
+    // Одно место, где живёт политика: таймер, потеря фокуса и уход из окна
+    // спрашивают его, а не сравнивают строки по месту.
+    bool autosaveOn(const QString &event) const;
     // Ghost-text: предсказание продолжения строки моделью (отдельный поток
     // сети, см. GhostTextClient). По умолчанию выключено: текст файла уходит
     // провайдеру, и включают её осознанно, как и в чужих IDE.
     bool ghostText = false;
+    // Открывать ли файл, брошенный в дерево из системного менеджера
+    // (explorer.autoOpenDroppedFile в VS Code, группа «explorer» в ini): по
+    // умолчанию да — скопированное сразу видно в редакторе; false — файл
+    // только ложится в дерево, открытого не появляется.
+    bool autoOpenDroppedFile = true;
 
     // Границы допустимого — одни на загрузку, сохранение и зум в редакторе:
     // иначе из ini можно было бы получить шрифт в 1 px или отступ в 40.

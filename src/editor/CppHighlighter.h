@@ -74,6 +74,14 @@ public:
     void clearAstTokens();
     bool astActive() const { return m_astActive; }
 
+    // Где стоит позиция документа (смещение от начала QTextDocument): в
+    // строке/комментарии или в коде. Смотрится по уже наложенным форматам
+    // блока (их посчитал highlightBlock — второй покраски нет). Нужно
+    // автозакрытию пар: в строке и комментарии скобка — текст, и пару там не
+    // ставят (editor.autoClosingBrackets = languageDefined).
+    enum class Lexeme { Code, String, Comment };
+    Lexeme lexemeAt(int position) const;
+
 protected:
     void highlightBlock(const QString &text) override;
 

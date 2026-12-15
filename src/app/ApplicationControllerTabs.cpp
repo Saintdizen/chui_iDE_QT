@@ -702,6 +702,15 @@ int ApplicationController::autosaveModified()
     return saved;
 }
 
+int ApplicationController::autosaveEvent(const QString &event)
+{
+    // Политика — в EditorSettings::autosaveOn: одно место и для таймера, и для
+    // потери фокуса редактором, и для ухода из окна.
+    if (!EditorSettings::load().autosaveOn(event))
+        return 0;
+    return autosaveModified();
+}
+
 bool ApplicationController::saveAs(const QUrl &url)
 {
     CodeDocument *doc = m_activeDocument;

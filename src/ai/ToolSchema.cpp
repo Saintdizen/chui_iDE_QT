@@ -23,12 +23,12 @@ QStringList toolsNotForScope(const QString &scope)
     // /explain, /review и /plan не меняют файлы и не запускают команд:
     // запись, правка через сервер и git_diff им не нужны. Сеть остаётся —
     // объяснение часто опирается на документацию по известному адресу.
-    if (scope == QLatin1String("/explain") || scope == QLatin1String("/review")
-        || scope == QLatin1String("/plan"))
-        return {QStringLiteral("edit_file"), QStringLiteral("write_file"),
-                QStringLiteral("delete_file"), QStringLiteral("move_file"),
+    if (scope == QLatin1String("/explain") || scope == QLatin1String("/review") ||
+        scope == QLatin1String("/plan"))
+        return {QStringLiteral("edit_file"),     QStringLiteral("write_file"),
+                QStringLiteral("delete_file"),   QStringLiteral("move_file"),
                 QStringLiteral("rename_symbol"), QStringLiteral("code_action"),
-                QStringLiteral("run_command"), QStringLiteral("test_command"),
+                QStringLiteral("run_command"),   QStringLiteral("test_command"),
                 QStringLiteral("git_diff")};
     // /tests — по коду проекта: сеть (внешняя страница в запросе) не нужна,
     // а запись, команды и правка остаются.
@@ -38,9 +38,23 @@ QStringList toolsNotForScope(const QString &scope)
     return {};
 }
 
-QJsonArray forScope(const QJsonArray &tools, const QString &scope)
+// Всё, чего не должно быть в схеме: ненужное роду задачи и выключенное
+// человеком. Список один, потому что один и тот же ответ едят и схема, и
+// правила — два списка разъехались бы.
+QStringList droppedTools(const QString &scope, const QStringList &disabled)
 {
-    const QStringList dropped = toolsNotForScope(scope);
+    QStringList dropped = toolsNotForScope(scope);
+    for (const QString &name : disabled) {
+        const QString trimmed = name.trimmed();
+        if (!trimmed.isEmpty() && !dropped.contains(trimmed))
+            dropped.append(trimmed);
+    }
+    return dropped;
+}
+
+QJsonArray forScope(const QJsonArray &tools, const QString &scope, const QStringList &disabled)
+{
+    const QStringList dropped = droppedTools(scope, disabled);
     if (dropped.isEmpty())
         return tools;
     QJsonArray filtered;
@@ -74,7 +88,7 @@ QStringList approvalTools()
             QStringLiteral("web_answer"),    QStringLiteral("browser")};
 }
 
-QJsonArray definitions(const QString &access, const QString &scope)
+QJsonArray definitions(const QString &access, const QString &scope, const QStringList &disabled)
 {
     const auto makeTool = [](const QString &name, const QString &description,
                              const QJsonObject &properties, const QJsonArray &required) {
@@ -340,12 +354,13 @@ QJsonArray definitions(const QString &access, const QString &scope)
                 {QStringLiteral("text"), stringProperty(QStringLiteral("что набрать"))}},
             QJsonArray{QStringLiteral("action")}));
     }
-    // Род задачи режет готовый список, а не порядок сборки: доступ решает,
-    // какие инструменты есть вообще, команда — какие нужны в этой задаче.
-    return forScope(tools, scope);
+    // Род задачи и выключенное человеком режут готовый список, а не порядок
+    // сборки: доступ решает, какие инструменты есть вообще, команда — какие
+    // нужны в этой задаче, настройки — какие не нужны вовсе.
+    return forScope(tools, scope, disabled);
 }
 
-QString rules(const QString &access, const QString &scope)
+QString rules(const QString &access, const QString &scope, const QStringList &disabled)
 {
     // Один блок вместо повторения в каждом описании: диапазоны чтения, sha1
     // и выбор между edit_file и write_file — это правила работы, а не свойства
@@ -361,7 +376,7 @@ QString rules(const QString &access, const QString &scope)
     if (access != QLatin1String("ask")) {
         // Род задачи режет и правила: в /explain нет ни записи, ни сетевого
         // блока, и повторять их в system на каждом шаге — платить зря.
-        const QStringList dropped = toolsNotForScope(scope);
+        const QStringList dropped = droppedTools(scope, disabled);
         if (!dropped.contains(QStringLiteral("edit_file"))) {
             // Три адреса правки названы именно здесь, а не в схеме: это правило
             // выбора, а оно одно на все правки файла.

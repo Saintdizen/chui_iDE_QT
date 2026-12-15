@@ -77,12 +77,18 @@ QVariantMap ApplicationController::editorSettings() const
     map.insert(QStringLiteral("fontSize"), settings.fontSize);
     map.insert(QStringLiteral("wrapLines"), settings.wrapLines);
     map.insert(QStringLiteral("indentWidth"), settings.indentWidth);
-    map.insert(QStringLiteral("autoClosingBrackets"), settings.autoClosingBrackets);
+    map.insert(QStringLiteral("autoClosingBrackets"),
+               EditorSettings::autocloseModeName(settings.autoClosingBrackets));
+    map.insert(QStringLiteral("autoClosingDelete"), settings.autoClosingDelete);
+    map.insert(QStringLiteral("autoSurround"), settings.autoSurround);
     map.insert(QStringLiteral("trimTrailingWhitespace"), settings.trimTrailingWhitespace);
     map.insert(QStringLiteral("insertFinalNewline"), settings.insertFinalNewline);
     map.insert(QStringLiteral("formatOnSave"), settings.formatOnSave);
     map.insert(QStringLiteral("autosaveSeconds"), settings.autosaveSeconds);
+    map.insert(QStringLiteral("autosaveMode"),
+               EditorSettings::autosaveModeName(settings.autosaveMode));
     map.insert(QStringLiteral("ghostText"), settings.ghostText);
+    map.insert(QStringLiteral("autoOpenDroppedFile"), settings.autoOpenDroppedFile);
     map.insert(QStringLiteral("path"), EditorSettings::filePath());
     return map;
 }
@@ -99,7 +105,12 @@ bool ApplicationController::saveEditorSettings(const QVariantMap &values)
     if (values.contains(QStringLiteral("indentWidth")))
         settings.indentWidth = values.value(QStringLiteral("indentWidth")).toInt();
     if (values.contains(QStringLiteral("autoClosingBrackets")))
-        settings.autoClosingBrackets = values.value(QStringLiteral("autoClosingBrackets")).toBool();
+        settings.autoClosingBrackets = EditorSettings::autocloseModeFromName(
+            values.value(QStringLiteral("autoClosingBrackets")).toString());
+    if (values.contains(QStringLiteral("autoClosingDelete")))
+        settings.autoClosingDelete = values.value(QStringLiteral("autoClosingDelete")).toBool();
+    if (values.contains(QStringLiteral("autoSurround")))
+        settings.autoSurround = values.value(QStringLiteral("autoSurround")).toBool();
     if (values.contains(QStringLiteral("trimTrailingWhitespace")))
         settings.trimTrailingWhitespace =
             values.value(QStringLiteral("trimTrailingWhitespace")).toBool();
@@ -109,8 +120,13 @@ bool ApplicationController::saveEditorSettings(const QVariantMap &values)
         settings.formatOnSave = values.value(QStringLiteral("formatOnSave")).toBool();
     if (values.contains(QStringLiteral("autosaveSeconds")))
         settings.autosaveSeconds = values.value(QStringLiteral("autosaveSeconds")).toInt();
+    if (values.contains(QStringLiteral("autosaveMode")))
+        settings.autosaveMode = EditorSettings::autosaveModeFromName(
+            values.value(QStringLiteral("autosaveMode")).toString());
     if (values.contains(QStringLiteral("ghostText")))
         settings.ghostText = values.value(QStringLiteral("ghostText")).toBool();
+    if (values.contains(QStringLiteral("autoOpenDroppedFile")))
+        settings.autoOpenDroppedFile = values.value(QStringLiteral("autoOpenDroppedFile")).toBool();
 
     QString error;
     if (!settings.save(&error)) {
@@ -170,7 +186,7 @@ int ApplicationController::zoomEditorFont(int delta)
         m_ghostText->cancel();
         return;
     }
-    m_ghostText->setProvider(ai.baseUrl, ai.apiKey, ai.model);
+    m_ghostText->setProvider(ai.baseUrl, ai.apiKey, ai.model, ai.authHeader, ai.authPrefix);
     // Язык — тот же, что у языковых серверов: второй таблицы расширений не
     // заводим, да и модели он нужен только для подсказки о синтаксисе.
     const QString path = m_activeDocument->filePath();

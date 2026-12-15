@@ -136,6 +136,26 @@ Rectangle {
                 }
             }
 
+            // «Есть несохранённое»: сводное число по открытым вкладкам.
+            // Заголовка у панели нет (его место занял фильтр), поэтому отметка
+            // стоит рядом с полем — на той же строке, где ждут взгляда.
+            Label {
+                id: unsavedMark
+                objectName: "unsavedMark"
+                readonly property int unsaved: panel.controller && panel.controller.documents
+                                               ? panel.controller.documents.modifiedCount : 0
+                visible: unsaved > 0
+                Layout.alignment: Qt.AlignVCenter
+                text: "\u25cf " + unsaved
+                color: Theme.warning
+                font.pixelSize: 11
+                HoverHandler { id: unsavedHover }
+                ToolTip.text: unsavedMark.unsaved === 1
+                              ? qsTr("Есть несохранённое в 1 вкладке")
+                              : qsTr("Есть несохранённое в %1 вкладках").arg(unsavedMark.unsaved)
+                ToolTip.visible: unsavedHover.hovered && unsavedMark.visible
+            }
+
             ToolButton {
                 id: newFolderButton
                 text: "+"
@@ -375,7 +395,14 @@ Rectangle {
                 y: 0
                 width: treeView.width
                 height: treeView.height
-                onEntered: (drag) => { drag.accepted = panel.acceptsDrop(drag) }
+                onEntered: (drag) => {
+                    drag.accepted = panel.acceptsDrop(drag)
+                    // Чужие файлы — всегда копия, а не перенос: оригинал
+                    // остаётся там, откуда его притащили.
+                    if (drag.accepted && drag.hasUrls === true
+                            && !(drag.source && drag.source.chuiPaths === true))
+                        drag.accept(Qt.CopyAction)
+                }
                 onDropped: (drop) => panel.dropAt(drop)
 
                 // Куда ляжет строка — видно до отпускания кнопки.
@@ -761,10 +788,16 @@ Rectangle {
         return paths.join("\n")
     }
 
-    // Принимаем только свои перетаскивания: брошенный из чужого окна текст — не
-    // список путей, и делать вид, что мы его поняли, незачем.
+    // Принимаем своё перетаскивание (у него есть chuiPaths) и файлы из
+    // системного менеджера: у чужих событий источника нет, зато есть список
+    // url — QML DragEvent не отдаёт mimeData, но urls и hasUrls у него есть.
+    // Текст без файлов (строка из чужого окна) — не наш: его не копируют в
+    // проект.
     function acceptsDrop(drag) {
-        return !!drag.source && drag.source.chuiPaths === true
+        if (drag.source && drag.source.chuiPaths === true)
+            return true
+        return drag.hasUrls === true && !!panel.treeModel
+                && panel.treeModel.localDropPaths(drag.urls).length > 0
     }
 
     // Куда ляжет строка: папка — она сама, файл — его каталог, пустое место
@@ -791,9 +824,16 @@ Rectangle {
     // не начинается) и проверяет всё, что идёт после неё — цель, перенос,
     // копию, «Вернуть» и подсказку.
     function dropAt(drop) {
-        const raw = (drop.source && drop.source.dragPaths) ? drop.source.dragPaths : ""
-        return panel.dropPaths(raw.split("\n").filter(p => p.length > 0), drop.y,
-                               drop.action === Qt.CopyAction)
+        // Свои строки — перенос или копия по выбору человека (Ctrl).
+        if (drop.source && drop.source.chuiPaths) {
+            const raw = drop.source.dragPaths ? drop.source.dragPaths : ""
+            return panel.dropPaths(raw.split("\n").filter(p => p.length > 0), drop.y,
+                                   drop.action === Qt.CopyAction)
+        }
+        // Файлы из проводника ОС — всегда копия: переносить чужое из его
+        // папки в проект значило бы забрать оригинал с чужого места.
+        const paths = panel.treeModel ? panel.treeModel.localDropPaths(drop.urls) : []
+        return panel.importPaths(paths, drop.y)
     }
 
     // Пути и координата — всё, что нужно для броска; откуда они взялись (из
@@ -817,6 +857,28 @@ Rectangle {
             treeView.selectionModel.clear()
         return showNote(copy ? qsTr("Скопировано строк: %1").arg(done)
                              : qsTr("Перенесено строк: %1").arg(done))
+    }
+
+    // Бросок файлов извне: копия в папку под курсором — так же, как в VS Code,
+    // где бросок из проводника ОС — это копирование в проект. Открывать ли
+    // скопированное, решает explorer.autoOpenDroppedFile (по умолчанию да).
+    function importPaths(paths, y) {
+        if (!paths || !paths.length)
+            return showNote(qsTr("Перетаскивать нечего: файлов не распознано"))
+        const target = panel.dropTargetAt(y)
+        if (!target.length)
+            return showNote(qsTr("Не понял, куда бросили: корень проекта не известен"))
+        const copied = panel.treeModel.importPaths(paths, target)
+        if (!copied.length)
+            return "" // причина уже сказана моделью (operationFailed → подсказка)
+        // Настройка спрашивается в момент броска: без контроллера (смоук без
+        // окна) — по умолчанию да. Папки activatePath пропускает сам.
+        const settings = panel.controller ? panel.controller.editorSettings() : null
+        if (!settings || settings.autoOpenDroppedFile !== false) {
+            for (const path of copied)
+                panel.treeModel.activatePath(path)
+        }
+        return showNote(qsTr("Скопировано в проект: %1").arg(copied.length))
     }
 
     // ------------------------------------------------------------------

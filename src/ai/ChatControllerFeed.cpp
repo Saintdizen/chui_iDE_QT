@@ -892,3 +892,74 @@ QString ChatController::revertTurnWrites()
     setStatus(text);
     return text;
 }
+
+// Точка стопа (TASKS.md, волна 3). Подсказка — про число файлов, а не строк:
+// человеку важно, что именно вернётся, а не сколько карточек в ленте.
+QString ChatController::stopMarkHint() const
+{
+    QStringList paths;
+    for (int row : m_stopRows) {
+        if (row < 0 || row >= m_messages.size())
+            continue;
+        const QString path = m_messages.at(row).toolUndo;
+        if (!path.isEmpty() && !paths.contains(path))
+            paths.append(path);
+    }
+    if (paths.isEmpty())
+        return QString();
+    return QStringLiteral("ход остановлен: правок в файлах %1 — можно вернуть к точке стопа")
+        .arg(paths.size());
+}
+
+// Откат к точке стопа — тот же обход, что у «вернуть весь ход» (обратный
+// порядок, сверка отпечатка в FileHistory::restore), только по строкам,
+// запомненным в момент «стоп». Новый ход после стопа в этот список не входит:
+// его правки остаются, даже если они в тех же файлах.
+QString ChatController::revertToStopMark()
+{
+    if (m_stopRows.isEmpty()) {
+        const QString text = QStringLiteral("точки стопа нет: ход не останавливали после правок");
+        setStatus(text);
+        return text;
+    }
+
+    const QVector<int> rows = m_stopRows;
+    // Отметка снимается сразу: откат по этой точке второй раз не предлагается,
+    // а неудачные строки перечисляются словами ниже.
+    m_stopRows.clear();
+    emit stopMarkChanged();
+
+    int done = 0;
+    QStringList failed;
+    for (int i = rows.size() - 1; i >= 0; --i) {
+        const int row = rows.at(i);
+        if (row < 0 || row >= m_messages.size())
+            continue;
+        const QString relative = m_messages.at(row).toolUndo;
+        bool reverted = false;
+        revertToolWriteImpl(row, &reverted);
+        if (reverted)
+            ++done;
+        else
+            failed.append(relative);
+    }
+
+    QString text = done > 0 ? QStringLiteral("вернул к точке стопа файлов: %1").arg(done)
+                            : QString();
+    if (!failed.isEmpty()) {
+        if (!text.isEmpty())
+            text += QStringLiteral("; ");
+        text += QStringLiteral("не вышло вернуть: %1").arg(failed.join(QStringLiteral(", ")));
+    }
+    setStatus(text);
+    return text;
+}
+
+void ChatController::dismissStopMark()
+{
+    if (m_stopRows.isEmpty())
+        return;
+    m_stopRows.clear();
+    emit stopMarkChanged();
+    setStatus(QStringLiteral("правки до стопа оставлены как есть"));
+}

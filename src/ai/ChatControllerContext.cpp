@@ -288,7 +288,8 @@ QString ChatController::systemPrompt() const
     // каждого инструмента: схема едет на каждом шаге цикла, и повторять в ней
     // одно и то же семь раз дорого (замер — в тесте TestToolSchema).
     if (toolsEnabled())
-        system += QLatin1Char(' ') + ToolSchema::rules(m_settings.access, m_commandHint);
+        system += QLatin1Char(' ') +
+                  ToolSchema::rules(m_settings.access, m_commandHint, m_settings.disabledTools);
     // Команда композера уточняет задачу на весь ход, не меняя режим.
     if (!m_commandHint.isEmpty())
         system += QLatin1Char(' ') + commandInstruction(m_commandHint);
@@ -648,7 +649,7 @@ void ChatController::requestCompaction(const QString &dump)
     QNetworkRequest request{QUrl(m_settings.baseUrl + QStringLiteral("/chat/completions"))};
     request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
     if (!m_settings.apiKey.isEmpty())
-        request.setRawHeader("Authorization", "Bearer " + m_settings.apiKey.toUtf8());
+        request.setRawHeader(m_settings.authHeaderName(), m_settings.authHeaderValue());
 
     setStatus(QStringLiteral("сжимаю контекст…"));
     QNetworkReply *reply =

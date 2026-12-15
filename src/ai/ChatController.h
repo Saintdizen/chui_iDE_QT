@@ -103,6 +103,10 @@ class ChatController : public QAbstractListModel
     // — для формы добавления в окне «Правила подтверждений».
     Q_PROPERTY(QStringList approvalToolNames READ approvalToolNames CONSTANT)
     Q_PROPERTY(QVariantList approvalKinds READ approvalKinds CONSTANT)
+    // Выключенные человеком инструменты (TASKS.md, волна 3): список для
+    // галочек в настройках AI — [{ key, title, enabled }] на каждый инструмент.
+    // От доступа не зависит: доступ режет схему отдельно, а тут привычка человека.
+    Q_PROPERTY(QVariantList toolOptions READ toolOptions NOTIFY settingsChanged)
 
     // Понимает ли выбранная модель картинки (vision). По имени id не угадать:
     // OpenAI-совместимый сервер без vision отвечает 400 на часть image_url,
@@ -117,6 +121,11 @@ class ChatController : public QAbstractListModel
     // в настройках AI). По умолчанию включён: статусбар видно только в окне,
     // и длинный ход иначе ждут глазами.
     Q_PROPERTY(bool notify READ notify WRITE setNotify NOTIFY settingsChanged)
+    // Свой заголовок авторизации: имя пустое — Authorization, префикс
+    // пустой — ключ без префикса. Шлюзы и прокси просят своё вместо
+    // «Authorization: Bearer»; живёт вместе с ключом в профиле.
+    Q_PROPERTY(QString authHeader READ authHeader WRITE setAuthHeader NOTIFY settingsChanged)
+    Q_PROPERTY(QString authPrefix READ authPrefix WRITE setAuthPrefix NOTIFY settingsChanged)
     // Корень открытого проекта: инструменты агента работают только внутри него.
     // Пустая строка — проекта нет, режим «Агент» отвечает обычным текстом.
     Q_PROPERTY(QString projectRoot READ projectRoot WRITE setProjectRoot NOTIFY projectRootChanged)
@@ -266,6 +275,20 @@ public:
     // Возвращает строку с итогом (она же уходит в статус).
     Q_INVOKABLE QString revertTurnWrites();
 
+    // Точка стопа (TASKS.md, волна 3): ход остановлен после правок — строки
+    // этих правок запоминаются в момент «стоп». Отличается от «вернуть весь
+    // ход» тем, что не выводится из последнего вопроса: после стопа человек
+    // задаёт новый вопрос, и старые правки остались бы без отката.
+    Q_PROPERTY(bool stopMarkAvailable READ stopMarkAvailable NOTIFY stopMarkChanged)
+    Q_PROPERTY(QString stopMarkHint READ stopMarkHint NOTIFY stopMarkChanged)
+    bool stopMarkAvailable() const { return !m_stopRows.isEmpty(); }
+    QString stopMarkHint() const;
+    // Откатить правки, сделанные до стопа (в обратном порядке), и снять
+    // отметку. Возвращает строку с итогом (она же уходит в статус).
+    Q_INVOKABLE QString revertToStopMark();
+    // Оставить как есть: правки до стопа остаются, отметка уходит.
+    Q_INVOKABLE void dismissStopMark();
+
     // Общая часть «вернуть как было» для карточки и для «вернуть весь ход»:
     // ok — файл действительно вернулся (у откатившейся карточки снимок при
     // этом может остаться: под ним есть ещё шаг назад).
@@ -353,6 +376,10 @@ public:
     QVariantList presetOptions() const;
     bool vision() const { return m_settings.vision; }
     bool notify() const { return m_settings.notify; }
+    QString authHeader() const { return m_settings.authHeader; }
+    QString authPrefix() const { return m_settings.authPrefix; }
+    void setAuthHeader(const QString &name);
+    void setAuthPrefix(const QString &prefix);
     bool visionAuto() const { return !m_settings.visionManual && visionKnown(); }
     QString projectRoot() const { return m_projectRoot; }
     void setProjectRoot(const QString &root);
@@ -376,6 +403,11 @@ public:
     // Сохранить текущие ключ, базу и модель под именем (перезапись по имени).
     Q_INVOKABLE void saveProfile(const QString &name);
     Q_INVOKABLE bool removeProfile(const QString &name);
+    // Выключить или включить инструмент насовсем (до обратного включения):
+    // имя уходит из схемы запроса, а его вызов (если модель всё же назовёт)
+    // отвергается словами. Живёт в ai.ini рядом с остальными настройками AI.
+    QVariantList toolOptions() const;
+    Q_INVOKABLE void setToolEnabled(const QString &name, bool on);
     void setVision(bool on);
     // Выключатель уведомлений: живёт в настройках AI вместе с пилюлями.
     void setNotify(bool on);
@@ -545,6 +577,8 @@ signals:
     void turnUsageChanged();
     // Незавершённый ход найден (открыт разговор) или начат заново.
     void resumeChanged();
+    // Точка стопа: появилась в момент «стоп» или снята откатом/новым ходом.
+    void stopMarkChanged();
     // Изменился бюджет контекста: другая модель/окно, новое сообщение, сжатие.
     void contextChanged();
     void balanceChanged();
@@ -1033,6 +1067,8 @@ private:
     // после перезапуска: в памяти этих сообщений уже нет.
     QJsonArray m_resumeSteps;
     int m_resumeRow = -1;
+    // Строки правок, сделанных до «стоп» (см. stopMarkAvailable).
+    QVector<int> m_stopRows;
     // Сводка выпавшей истории. Живёт до конца сеанса: переживает ходы, потому
     // что вопрос следующего хода опирается на то же, на что и предыдущий.
     QString m_contextSummary;

@@ -78,11 +78,18 @@ ApplicationWindow {
         Theme.editorFontSize = settings.fontSize
         Theme.editorWrapLines = settings.wrapLines
         Theme.editorIndentWidth = settings.indentWidth
-        Theme.editorAutoClosingBrackets = settings.autoClosingBrackets === true
+        Theme.editorAutoClosingBrackets = settings.autoClosingBrackets || "languageDefined"
+        Theme.editorAutoClosingDelete = settings.autoClosingDelete !== false
+        Theme.editorAutoSurround = settings.autoSurround !== false
         Theme.editorGhostText = settings.ghostText === true
+        root.autosaveMode = settings.autosaveMode || "off"
         root.autosaveMs = (settings.autosaveSeconds || 0) * 1000
     }
 
+    // Режим автосохранения (editor.autosaveMode): "off", "afterDelay",
+    // "onFocusChange", "onWindowChange". Политику решает C++
+    // (EditorSettings::autosaveOn): здесь только сами события.
+    property string autosaveMode: "off"
     // Период автосохранения в миллисекундах: 0 — выключено. Считает его
     // editor.ini (секунды), а таймер здесь — чтобы контроллер не держал ещё
     // один QTimer ради одной строки настроек.
@@ -90,10 +97,15 @@ ApplicationWindow {
 
     Timer {
         interval: root.autosaveMs
-        running: root.autosaveMs > 0
+        running: root.autosaveMode === "afterDelay" && root.autosaveMs > 0
         repeat: true
-        onTriggered: if (root.ctrl) root.ctrl.autosaveModified()
+        onTriggered: if (root.ctrl) root.ctrl.autosaveEvent("afterDelay")
     }
+
+    // Уход из окна: onWindowChange пишет вкладки в тот момент, когда окно
+    // потеряло фокус, а не по таймеру.
+    onActiveChanged: if (!root.active && root.ctrl)
+                         root.ctrl.autosaveEvent("windowChange")
 
     Component.onCompleted: {
         applyEditorSettings()

@@ -90,6 +90,12 @@ void ChatController::flushQueued()
 
 void ChatController::beginTurn(const QString &prompt, bool appendUser)
 {
+    // Новый вопрос — новые правки: отметка стопа прошлого хода больше не про
+    // этот ход, а turnStart() уже указывал бы на новый вопрос.
+    if (!m_stopRows.isEmpty()) {
+        m_stopRows.clear();
+        emit stopMarkChanged();
+    }
     // Висящий ask_user прошлого хода закрываем: новый вопрос и есть ответ,
     // но старый шаговый цикл уже не продолжится (m_stepMessages ниже
     // обнуляется) — карточка не должна остаться «живой» навсегда.
@@ -443,6 +449,24 @@ void ChatController::runNextCall()
     // «инструмент», даже если сам вызов уже считает чужой поток.
     setTurnPhase(QStringLiteral("tool"));
 
+    // Выключенный человеком инструмент не выполняется, даже если модель его
+    // всё же назвала: схема его уже не объявляет, а здесь — честный отказ
+    // выводом инструмента, чтобы шаг продолжился, а не упал.
+    {
+        const QJsonObject call = m_calls.at(m_callIndex).toObject();
+        const QString name = call.value(QStringLiteral("function"))
+                                 .toObject()
+                                 .value(QStringLiteral("name"))
+                                 .toString();
+        if (m_settings.disabledTools.contains(name)) {
+            ++m_callIndex;
+            completeCallAsync(
+                call, QStringLiteral("инструмент %1 выключен человеком в настройках AI").arg(name),
+                0, false);
+            return;
+        }
+    }
+
     // Подряд идущие read-only вызовы считаются одновременно (TASKS.md, P2.6):
     // два read_file ждать друг друга незачем. Правка после чтения остаётся в
     // очереди — она идёт после ответов чтения, как и раньше.
@@ -623,7 +647,7 @@ void ChatController::postStep()
     QNetworkRequest request{QUrl(m_settings.baseUrl + QStringLiteral("/chat/completions"))};
     request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
     if (!m_settings.apiKey.isEmpty())
-        request.setRawHeader("Authorization", "Bearer " + m_settings.apiKey.toUtf8());
+        request.setRawHeader(m_settings.authHeaderName(), m_settings.authHeaderValue());
 
     // Бюджет мог быть урезан окном модели — говорим об этом один раз за ход:
     // иначе «Высокая» на модели с окном в 4К молча отвечает бюджетом 256.

@@ -719,7 +719,8 @@ int main(int argc, char *argv[])
     //                  (видно по числу строк), а цель броска считается по
     //                  строке под курсором;
     //   tree-drag    — перенос и копия броском во временной папке: цель по
-    //                  строке, файлы на диске, отказ словами и «Вернуть».
+    //                  строке, файлы на диске, отказ словами и «Вернуть»; там же
+    //                  бросок файла извне (url → путь, копия в проект, вкладка).
     //   links        — ссылки «файл:строка» в выводе: точка по раскладке
     //                  текста, разбор traceback, абсолютный путь и каретка на
     //                  строке; корень проекта у терминала — тот же.
@@ -1590,6 +1591,36 @@ int main(int argc, char *argv[])
                 QTest::qWait(150);
                 qInfo("UI-DRAG отказ: возвращено=[%s] подсказка=%s", qUtf8Printable(refused),
                       qUtf8Printable(note()));
+
+                // Файл извне (проводник ОС): url из DragEvent превращается в
+                // путь, копия ложится в папку под курсором, источник остаётся,
+                // а настройка решает, открыть ли копию вкладкой.
+                const QString outside = QStringLiteral("/tmp/chui_ide_debug/drag-outside.txt");
+                write(outside);
+                const QStringList localPaths =
+                    model->localDropPaths({QUrl::fromLocalFile(outside),
+                                           QUrl(QStringLiteral("https://example.com/x.txt"))});
+                QVariantList importList;
+                for (const QString &path : localPaths)
+                    importList.append(path);
+                QVariant imported;
+                if (!QMetaObject::invokeMethod(panel, "importPaths",
+                                               Q_RETURN_ARG(QVariant, imported),
+                                               Q_ARG(QVariant, QVariant(importList)),
+                                               Q_ARG(QVariant, QVariant(yOfRow(0)))))
+                    qWarning("UI importPaths не позвался");
+                QTest::qWait(200);
+                CodeDocument *shown = controller.activeDocument();
+                qInfo("UI-DRAG извне: распознано=%d подсказка=%s в цели=%d источник=%d"
+                      " открыто=%s настройка=%d",
+                      int(localPaths.size()), qUtf8Printable(imported.toString()),
+                      int(QFileInfo::exists(target + QStringLiteral("/drag-outside.txt"))),
+                      int(QFileInfo::exists(outside)),
+                      qUtf8Printable(shown ? shown->filePath() : QString()),
+                      int(controller.editorSettings()
+                              .value(QStringLiteral("autoOpenDroppedFile"))
+                              .toBool()));
+                QFile::remove(outside);
 
                 // Та же строка отмены про удаление и сама кнопка: подпись
                 // меняется на корзину, а клик возвращает файл с диска (корзина

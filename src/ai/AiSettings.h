@@ -4,6 +4,7 @@
 // Лежат в отдельном ini (QStandardPaths::AppConfigLocation/ai.ini), а не в
 // репозитории: ключ доступа — секрет, поэтому файл пишется с правами 0600.
 // Окружение остаётся запасным путём: env важнее файла только если файл пуст.
+#include <QByteArray>
 #include <QHash>
 #include <QList>
 #include <QString>
@@ -38,6 +39,12 @@ struct AiSettings
         QString baseUrl;
         QString apiKey;
         QString model;
+        // Свой заголовок авторизации вместо «Authorization: Bearer» (TASKS.md,
+        // волна 3): шлюзы и корпоративные прокси просят `X-Api-Key` или
+        // `Authorization: Token …`. Пустое имя — Authorization, пустой префикс —
+        // ключ без префикса; умолчания те же, что у основных настроек.
+        QString authHeader;
+        QString authPrefix = QStringLiteral("Bearer ");
         // Хост для подписи: по полному адресу профили не отличить друг от
         // друга, а ключ в подпись не идёт никогда — её видно на скриншоте.
         QString host() const;
@@ -48,6 +55,16 @@ struct AiSettings
     QString apiKey;
     QString baseUrl;
     QString model;
+    // Заголовок авторизации: имя и префикс перед ключом. Пустое имя —
+    // «Authorization», поэтому старые файлы и профили читаются как раньше.
+    // Имя и префикс — часть профиля: переключение профиля меняет и их.
+    QString authHeader;
+    QString authPrefix = QStringLiteral("Bearer ");
+    // Что реально уходит в запрос: имя заголовка и его значение. Одно место
+    // на все запросы (чат, /models, остаток, сжатие, ghost-text), иначе
+    // «свой заголовок» работал бы только в половине из них.
+    QByteArray authHeaderName() const;
+    QByteArray authHeaderValue() const;
     int maxTokens = 0; // 0 — не отправлять, действует дефолт сервиса
     double temperature = -1; // <0 — не отправлять (размышляющая модель параметр игнорирует)
 
@@ -73,6 +90,11 @@ struct AiSettings
     // когда окно не в фокусе). Включено по умолчанию: без этого о длинном ходе
     // в другом окне не узнать вовсе (TASKS.md).
     bool notify = true;
+    // Инструменты, выключенные человеком (TASKS.md, волна 3): имя уходит из
+    // схемы запроса и из списка в настройках, а вызов отвергается словами.
+    // Список, а не галочки на каждый: выключенный инструмент — редкость, и
+    // пустой список — обычное состояние.
+    QStringList disabledTools;
     // Модель, с которой человек включил размышления: «снял размышления» должен
     // вести туда, откуда пришёл, а не в первый не-reasoning id из списка
     // (раньше была именно эта потеря — с qwen2.5-coder:32b на deepseek-flash).

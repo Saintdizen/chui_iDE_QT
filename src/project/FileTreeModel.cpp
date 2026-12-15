@@ -997,6 +997,45 @@ bool FileTreeModel::undoLast()
 
 // --- перенос и копирование --------------------------------------------------
 
+// --- бросок файлов извне ----------------------------------------------------
+
+QStringList FileTreeModel::localDropPaths(const QVariantList &urls) const
+{
+    QStringList paths;
+    for (const QVariant &value : urls) {
+        // Из QML приходит QUrl (DragEvent.urls), из теста или смоука может
+        // прийти строка: file:///... разбирается и без подсказки типа.
+        const QUrl url = value.typeId() == QMetaType::QUrl ? value.toUrl() : QUrl(value.toString());
+        if (!url.isLocalFile())
+            continue;
+        const QString path = QDir::cleanPath(url.toLocalFile());
+        // Пропавший файл и дубль того же url — не путь назначения: первый
+        // уронил бы всю пачку в transferRefusal, второй занял бы имя сам себе.
+        if (path.isEmpty() || !QFileInfo::exists(path) || paths.contains(path))
+            continue;
+        paths.append(path);
+    }
+    return paths;
+}
+
+QStringList FileTreeModel::importPaths(const QStringList &paths, const QString &targetDir)
+{
+    // Копия та же, что у Ctrl-броска строк дерева: правила отказа одни
+    // (занятое имя, «папка внутрь себя», пропавший файл), и причина уходит
+    // в operationFailed. Отличие одно: возвращаем пути копий, а не число.
+    if (copyPaths(paths, targetDir) <= 0)
+        return {};
+
+    const QString target = QDir(targetDir).absolutePath();
+    QStringList copied;
+    for (const QString &path : topLevelPaths(paths)) {
+        const QString to = QDir(target).filePath(QFileInfo(path).fileName());
+        if (QFileInfo::exists(to))
+            copied.append(to);
+    }
+    return copied;
+}
+
 QString FileTreeModel::transferRefusal(const QStringList &paths, const QString &targetDir) const
 {
     if (targetDir.isEmpty() || !QFileInfo(targetDir).isDir())

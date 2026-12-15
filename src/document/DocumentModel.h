@@ -17,6 +17,10 @@ class DocumentModel : public QAbstractListModel
     QML_UNCREATABLE("Created by ApplicationController")
     Q_PROPERTY(int count READ count NOTIFY countChanged)
     Q_PROPERTY(int activeIndex READ activeIndex WRITE setActiveIndex NOTIFY activeIndexChanged)
+    // Сколько открытых вкладок помечены «есть несохранённое». Сводное число для
+    // заголовка проводника: считать по ролям в QML — значит перебирать вкладки
+    // на каждую правку.
+    Q_PROPERTY(int modifiedCount READ modifiedCount NOTIFY modifiedCountChanged)
 
 public:
     enum Roles {
@@ -37,6 +41,7 @@ public:
 
     int count() const { return m_documents.size(); }
     int activeIndex() const { return m_active; }
+    int modifiedCount() const { return m_modifiedCount; }
     void setActiveIndex(int index);
 
     // История активаций (MRU): впереди та вкладка, где работали последней.
@@ -69,18 +74,22 @@ public:
 signals:
     void countChanged();
     void activeIndexChanged();
+    void modifiedCountChanged();
 
 private slots:
     void onDocumentModifiedChanged(bool modified);
 
 private:
     int rowOfDocument(const CodeDocument *doc) const;
+    // Пересчёт m_modifiedCount по вкладкам; сигнал — только при смене числа.
+    void refreshModifiedCount();
     // Приводит историю в согласие с моделью: выкидывает закрытые документы,
     // ставит активный впереди, недостающие добирает в конец (по полосе).
     void normalizeMru();
 
     QVector<CodeDocument *> m_documents;
     int m_active = -1;
+    int m_modifiedCount = 0;
     // История активаций: свежая вкладка впереди.
     QVector<CodeDocument *> m_mru;
     // Снимок истории на время обхода Ctrl+Tab и место в нём.

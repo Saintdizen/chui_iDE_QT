@@ -54,6 +54,11 @@ private slots:
     // Подавление на всех каретках сразу: если хоть у одной пары не получилось,
     // её не ставит никто.
     void autocloseSuppressedAtAllCarets();
+    // Доводка автозакрытия: beforeWhitespace, languageDefined (в строке и
+    // комментарии пары нет), autoClosingDelete и autoSurround.
+    void autocloseModesAndDelete();
+    // Закреплённая строка без карты объявлений: цепочка по отступам.
+    void stickyIndentChain();
     // То же настоящими нажатиями в настоящем редакторе.
     void autocloseWithRealKeys();
     // Ctrl+Shift+F7: вхождения слова под кареткой — целым словом и с учётом
@@ -109,6 +114,8 @@ class TestEditorSettings : public QObject
 private slots:
     void defaultsWithoutFile();
     void roundTripAndBounds();
+    void autosaveModesOnEvents();
+    void autoOpenDroppedFileIsExplorerGroup();
 };
 
 void TestEditorSettings::defaultsWithoutFile()
@@ -132,10 +139,15 @@ void TestEditorSettings::defaultsWithoutFile()
     // должен сам звать сервер, пока этого не попросили.
     QCOMPARE(settings.formatOnSave, false);
     QCOMPARE(settings.autosaveSeconds, 0);
-    // Автозакрытие пар включено по умолчанию — как в VS Code.
-    QCOMPARE(settings.autoClosingBrackets, true);
+    // Автозакрытие пар включено по умолчанию — как в VS Code, и по языку
+    // (в строке и комментарии пары нет).
+    QCOMPARE(settings.autoClosingBrackets, EditorSettings::AutocloseMode::LanguageDefined);
+    QCOMPARE(settings.autoClosingDelete, true);
+    QCOMPARE(settings.autoSurround, true);
     // Ghost-text выключен: текст файла уходит провайдеру, включают осознанно.
     QCOMPARE(settings.ghostText, false);
+    // Брошенный извне файл по умолчанию открывается — как в VS Code.
+    QCOMPARE(settings.autoOpenDroppedFile, true);
     qputenv("CHUI_EDITOR_INI", savedIni);
 }
 
@@ -154,7 +166,9 @@ void TestEditorSettings::roundTripAndBounds()
     settings.insertFinalNewline = true;
     settings.formatOnSave = true;
     settings.autosaveSeconds = 30;
-    settings.autoClosingBrackets = false;
+    settings.autoClosingBrackets = EditorSettings::AutocloseMode::BeforeWhitespace;
+    settings.autoClosingDelete = false;
+    settings.autoSurround = false;
     settings.ghostText = true;
     QString error;
     QVERIFY2(settings.save(&error), qPrintable(error));
@@ -166,7 +180,9 @@ void TestEditorSettings::roundTripAndBounds()
     QCOMPARE(loaded.insertFinalNewline, true);
     QCOMPARE(loaded.formatOnSave, true);
     QCOMPARE(loaded.autosaveSeconds, 30);
-    QCOMPARE(loaded.autoClosingBrackets, false);
+    QCOMPARE(loaded.autoClosingBrackets, EditorSettings::AutocloseMode::BeforeWhitespace);
+    QCOMPARE(loaded.autoClosingDelete, false);
+    QCOMPARE(loaded.autoSurround, false);
     QCOMPARE(loaded.ghostText, true);
 
     // Из файла может прийти что угодно (правили руками) — значения зажимаются:
@@ -195,6 +211,136 @@ void TestEditorSettings::roundTripAndBounds()
     const EditorSettings saved = EditorSettings::load();
     QCOMPARE(saved.fontSize, EditorSettings::kMaxFontSize);
     QCOMPARE(saved.indentWidth, EditorSettings::kMinIndent);
+
+    // Старый ini: autoClosingBrackets лежал булевым значением. true — как было
+    // (пары ставить), false — выключено; чужое имя — тоже off.
+    {
+        QSettings ini(EditorSettings::filePath(), QSettings::IniFormat);
+        ini.beginGroup(QStringLiteral("editor"));
+        ini.setValue(QStringLiteral("autoClosingBrackets"), true);
+        ini.endGroup();
+        ini.sync();
+    }
+    QCOMPARE(EditorSettings::load().autoClosingBrackets,
+             EditorSettings::AutocloseMode::LanguageDefined);
+    {
+        QSettings ini(EditorSettings::filePath(), QSettings::IniFormat);
+        ini.beginGroup(QStringLiteral("editor"));
+        ini.setValue(QStringLiteral("autoClosingBrackets"), false);
+        ini.endGroup();
+        ini.sync();
+    }
+    QCOMPARE(EditorSettings::load().autoClosingBrackets, EditorSettings::AutocloseMode::Off);
+    QCOMPARE(EditorSettings::autocloseModeFromName(QStringLiteral("sometimes")),
+             EditorSettings::AutocloseMode::Off);
+    qputenv("CHUI_EDITOR_INI", savedIni);
+}
+
+// Автосохранение по событиям: режим (files.autoSave) и момент, когда он пишет.
+// Политика — одна на таймер, потерю фокуса редактором и уход из окна.
+void TestEditorSettings::autosaveModesOnEvents()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QByteArray savedIni = qgetenv("CHUI_EDITOR_INI");
+    qputenv("CHUI_EDITOR_INI", QFile::encodeName(dir.path() + "/editor.ini"));
+
+    // По умолчанию — выключено, и ни одно событие ничего не пишет.
+    EditorSettings settings;
+    QCOMPARE(settings.autosaveMode, EditorSettings::AutosaveMode::Off);
+    QCOMPARE(settings.autosaveOn(QStringLiteral("afterDelay")), false);
+    QCOMPARE(settings.autosaveOn(QStringLiteral("focusChange")), false);
+    QCOMPARE(settings.autosaveOn(QStringLiteral("windowChange")), false);
+
+    // Таймер без периода не тикает: afterDelay с нулём секунд — всё равно off.
+    settings.autosaveMode = EditorSettings::AutosaveMode::AfterDelay;
+    settings.autosaveSeconds = 0;
+    QCOMPARE(settings.autosaveOn(QStringLiteral("afterDelay")), false);
+    settings.autosaveSeconds = 30;
+    QCOMPARE(settings.autosaveOn(QStringLiteral("afterDelay")), true);
+    QCOMPARE(settings.autosaveOn(QStringLiteral("focusChange")), false);
+    QCOMPARE(settings.autosaveOn(QStringLiteral("windowChange")), false);
+
+    // Событийные режимы от периода не зависят и чужих событий не ловят.
+    settings.autosaveMode = EditorSettings::AutosaveMode::OnFocusChange;
+    QCOMPARE(settings.autosaveOn(QStringLiteral("focusChange")), true);
+    QCOMPARE(settings.autosaveOn(QStringLiteral("afterDelay")), false);
+    QCOMPARE(settings.autosaveOn(QStringLiteral("windowChange")), false);
+    settings.autosaveMode = EditorSettings::AutosaveMode::OnWindowChange;
+    QCOMPARE(settings.autosaveOn(QStringLiteral("windowChange")), true);
+    QCOMPARE(settings.autosaveOn(QStringLiteral("focusChange")), false);
+
+    // Имена туда и обратно — те же строки, что в editor.ini и QML.
+    const QVector<QString> names = {QStringLiteral("off"), QStringLiteral("afterDelay"),
+                                    QStringLiteral("onFocusChange"),
+                                    QStringLiteral("onWindowChange")};
+    for (const QString &name : names)
+        QCOMPARE(EditorSettings::autosaveModeName(EditorSettings::autosaveModeFromName(name)),
+                 name);
+    // Чужое имя — off, а не падение: файл могли править руками.
+    QCOMPARE(EditorSettings::autosaveModeFromName(QStringLiteral("always")),
+             EditorSettings::AutosaveMode::Off);
+
+    // Круг файла: режим переживает перезапуск вместе с периодом.
+    EditorSettings write;
+    write.autosaveMode = EditorSettings::AutosaveMode::OnWindowChange;
+    write.autosaveSeconds = 60;
+    QVERIFY(write.save());
+    const EditorSettings loaded = EditorSettings::load();
+    QCOMPARE(loaded.autosaveMode, EditorSettings::AutosaveMode::OnWindowChange);
+    QCOMPARE(loaded.autosaveSeconds, 60);
+
+    // Старый ini без autosaveMode: есть период — значит таймер, как и было.
+    {
+        QSettings ini(EditorSettings::filePath(), QSettings::IniFormat);
+        ini.beginGroup(QStringLiteral("editor"));
+        ini.remove(QStringLiteral("autosaveMode"));
+        ini.setValue(QStringLiteral("autosaveSeconds"), 15);
+        ini.endGroup();
+        ini.sync();
+    }
+    const EditorSettings legacy = EditorSettings::load();
+    QCOMPARE(legacy.autosaveMode, EditorSettings::AutosaveMode::AfterDelay);
+    QCOMPARE(legacy.autosaveOn(QStringLiteral("afterDelay")), true);
+    QCOMPARE(legacy.autosaveOn(QStringLiteral("focusChange")), false);
+    qputenv("CHUI_EDITOR_INI", savedIni);
+}
+
+// Проводник: autoOpenDroppedFile лежит в своей группе «explorer» того же
+// editor.ini — ключ так и называется в VS Code, а отдельный файл настроек
+// ради одного булева развёл бы правило «где лежит настройка».
+void TestEditorSettings::autoOpenDroppedFileIsExplorerGroup()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QByteArray savedIni = qgetenv("CHUI_EDITOR_INI");
+    qputenv("CHUI_EDITOR_INI", QFile::encodeName(dir.path() + "/editor.ini"));
+
+    EditorSettings settings;
+    settings.autoOpenDroppedFile = false;
+    QString error;
+    QVERIFY2(settings.save(&error), qPrintable(error));
+    QCOMPARE(EditorSettings::load().autoOpenDroppedFile, false);
+    // Ключ — именно в группе explorer, а группу редактора он не трогает.
+    {
+        QSettings ini(EditorSettings::filePath(), QSettings::IniFormat);
+        ini.beginGroup(QStringLiteral("explorer"));
+        QCOMPARE(ini.value(QStringLiteral("autoOpenDroppedFile")).toBool(), false);
+        ini.endGroup();
+        ini.beginGroup(QStringLiteral("editor"));
+        QVERIFY(!ini.contains(QStringLiteral("autoOpenDroppedFile")));
+        ini.endGroup();
+    }
+
+    // Правка ключа руками — тоже читается; чужое значение — не true.
+    {
+        QSettings ini(EditorSettings::filePath(), QSettings::IniFormat);
+        ini.beginGroup(QStringLiteral("explorer"));
+        ini.setValue(QStringLiteral("autoOpenDroppedFile"), true);
+        ini.endGroup();
+        ini.sync();
+    }
+    QCOMPARE(EditorSettings::load().autoOpenDroppedFile, true);
     qputenv("CHUI_EDITOR_INI", savedIni);
 }
 
@@ -844,12 +990,12 @@ void TestCodeEditor::autoclosePairs()
     QVERIFY(!editor.insertTyped(QStringLiteral("7")));
 
     // Выключенная настройка — не наше дело вовсе: символ идёт как набран.
-    editor.setAutoClosingBrackets(false);
-    QCOMPARE(editor.autoClosingBrackets(), false);
+    editor.setAutoClosingBrackets(QStringLiteral("off"));
+    QCOMPARE(editor.autoClosingBrackets(), QStringLiteral("off"));
     editor.setSelection(10, 10);
     QVERIFY(!editor.insertTyped(QStringLiteral("(")));
-    editor.setAutoClosingBrackets(true);
-    QCOMPARE(editor.autoClosingBrackets(), true);
+    editor.setAutoClosingBrackets(QStringLiteral("languageDefined"));
+    QCOMPARE(editor.autoClosingBrackets(), QStringLiteral("languageDefined"));
 
     // Выделение в пару: набранная «{» оборачивает его целиком.
     CodeDocument wrap;
@@ -887,6 +1033,124 @@ void TestCodeEditor::autoclosePairs()
 // Подавление на всех каретках сразу (VS Code): если хоть у одной пары не
 // получилось, её не ставит никто — иначе у одной каретки «()», у другой «(»,
 // и текст разъезжается при первом же удалении.
+// Доводка автозакрытия пар: beforeWhitespace ставит пару только перед пробелом,
+// концом строки или закрывающей скобкой; languageDefined смотрит токен: в
+// строке и комментарии скобка — текст, и пары там нет. autoClosingDelete
+// убирает пару целиком, autoSurround выключает обёртку выделения.
+void TestCodeEditor::autocloseModesAndDelete()
+{
+    // beforeWhitespace: перед буквой пары нет, перед пробелом и в конце строки — есть.
+    CodeDocument plain;
+    plain.setFileContent(QStringLiteral("/tmp/chui-autoclose-bw.cpp"), QStringLiteral("foo bar\n"));
+    CodeEditorItem editor;
+    editor.setDocument(&plain);
+    editor.setAutoClosingBrackets(QStringLiteral("beforeWhitespace"));
+    editor.setSelection(4, 4); // перед «b» слова bar
+    QVERIFY(!editor.insertTyped(QStringLiteral("(")));
+    editor.setSelection(3, 3); // перед пробелом
+    QVERIFY(editor.insertTyped(QStringLiteral("(")));
+    QCOMPARE(plain.contents(), QStringLiteral("foo() bar\n"));
+    // Пара перед уже стоящей закрывающей скобкой — тоже можно.
+    CodeDocument call;
+    call.setFileContent(QStringLiteral("/tmp/chui-autoclose-bw2.cpp"), QStringLiteral("f(a)\n"));
+    CodeEditorItem callEditor;
+    callEditor.setDocument(&call);
+    callEditor.setAutoClosingBrackets(QStringLiteral("beforeWhitespace"));
+    callEditor.setSelection(2, 2); // перед «a» — нельзя, буква
+    QVERIFY(!callEditor.insertTyped(QStringLiteral("(")));
+    callEditor.setSelection(3, 3); // перед уже стоящей «)» — пара не нужна: «())»
+    QVERIFY(!callEditor.insertTyped(QStringLiteral("(")));
+    callEditor.setSelection(4, 4); // конец строки — можно
+    QVERIFY(callEditor.insertTyped(QStringLiteral("(")));
+    QCOMPARE(call.contents(), QStringLiteral("f(a)()\n"));
+
+    // languageDefined: в строке и в комментарии пара не ставится.
+    CodeDocument literal;
+    literal.setFileContent(QStringLiteral("/tmp/chui-autoclose-str.cpp"),
+                           QStringLiteral("const char *s = \"ab\"; // \nint x = 0;\n"));
+    CodeEditorItem litEditor;
+    litEditor.setDocument(&literal);
+    // Ждём, пока подсветка положит форматы: по ним и решается режим.
+    QTRY_VERIFY(literal.highlighter()->lexemeAt(17) == CppHighlighter::Lexeme::String);
+    litEditor.setSelection(17, 17); // внутри строки «ab»
+    QVERIFY(!litEditor.insertTyped(QStringLiteral("(")));
+    // В конце строки-комментария — тоже нет пары.
+    const int commentEnd = literal.contents().indexOf(QStringLiteral("// ")) + 3;
+    litEditor.setSelection(commentEnd, commentEnd);
+    QVERIFY(!litEditor.insertTyped(QStringLiteral("(")));
+    // А в коде — есть.
+    const int codeAt = literal.contents().indexOf(QStringLiteral("int x")) + 5;
+    litEditor.setSelection(codeAt, codeAt);
+    QVERIFY(litEditor.insertTyped(QStringLiteral("(")));
+    QVERIFY(literal.contents().contains(QStringLiteral("int x() = 0;")));
+
+    // autoClosingDelete: Backspace между набранной парой убирает обе скобки.
+    CodeDocument pair;
+    pair.setFileContent(QStringLiteral("/tmp/chui-autoclose-del.cpp"), QStringLiteral("x = ()\n"));
+    CodeEditorItem pairEditor;
+    pairEditor.setDocument(&pair);
+    pairEditor.setSelection(5, 5); // между «(» и «)»
+    QVERIFY(pairEditor.deletePairBackwardAtCarets());
+    QCOMPARE(pair.contents(), QStringLiteral("x = \n"));
+    QCOMPARE(pairEditor.caretPosition(), 4);
+    // Не в паре — обычное удаление, здесь — отказ.
+    pairEditor.setSelection(4, 4);
+    QVERIFY(!pairEditor.deletePairBackwardAtCarets());
+    // Выключенная настройка — тоже отказ.
+    pairEditor.setSelection(5, 5);
+    pairEditor.setAutoClosingDelete(false);
+    QVERIFY(!pairEditor.deletePairBackwardAtCarets());
+
+    // autoSurround: выключенная обёртка — выделение просто заменяется символом
+    // (insertTyped отдаёт клавишу нативному TextEdit).
+    CodeDocument wrap;
+    wrap.setFileContent(QStringLiteral("/tmp/chui-autoclose-wrap.cpp"), QStringLiteral("abc\n"));
+    CodeEditorItem wrapEditor;
+    wrapEditor.setDocument(&wrap);
+    wrapEditor.setSelection(0, 3);
+    QVERIFY(wrapEditor.insertTyped(QStringLiteral("{")));
+    QCOMPARE(wrap.contents(), QStringLiteral("{abc}\n"));
+    wrap.setFileContent(QStringLiteral("/tmp/chui-autoclose-wrap.cpp"), QStringLiteral("abc\n"));
+    wrapEditor.setSelection(0, 3);
+    wrapEditor.setAutoSurround(false);
+    QVERIFY(!wrapEditor.insertTyped(QStringLiteral("{")));
+    QCOMPARE(wrap.contents(), QStringLiteral("abc\n"));
+}
+
+// Закреплённая строка: когда карты объявлений нет, цепочка строится по
+// отступам — те же вложенные строки, что видны над экраном.
+void TestCodeEditor::stickyIndentChain()
+{
+    CodeDocument document;
+    document.setFileContent(QStringLiteral("/tmp/chui-sticky.cpp"),
+                            QStringLiteral("int main()\n"
+                                           "{\n"
+                                           "    if (x) {\n"
+                                           "        for (i) {\n"
+                                           "            body();\n"
+                                           "        }\n"
+                                           "    }\n"
+                                           "}\n"));
+    CodeEditorItem editor;
+    editor.setDocument(&document);
+
+    // Строка 5 — внутри двух вложенных блоков: цепочка от внешней к внутренней,
+    // без строки-скобки «{» и без пустых.
+    const QVariantList chain = editor.indentChainAt(5);
+    QCOMPARE(chain.size(), 3);
+    QCOMPARE(chain.at(0).toMap().value(QStringLiteral("line")).toInt(), 1);
+    QCOMPARE(chain.at(0).toMap().value(QStringLiteral("name")).toString(),
+             QStringLiteral("int main()"));
+    QCOMPARE(chain.at(1).toMap().value(QStringLiteral("line")).toInt(), 3);
+    QCOMPARE(chain.at(1).toMap().value(QStringLiteral("name")).toString(),
+             QStringLiteral("if (x) {"));
+    QCOMPARE(chain.at(2).toMap().value(QStringLiteral("line")).toInt(), 4);
+
+    // Строка без отступа и первая строка — цепочки нет.
+    QVERIFY(editor.indentChainAt(1).isEmpty());
+    QVERIFY(editor.indentChainAt(2).isEmpty());
+}
+
 void TestCodeEditor::autocloseSuppressedAtAllCarets()
 {
     CodeDocument document;
@@ -973,7 +1237,7 @@ void TestCodeEditor::autocloseWithRealKeys()
     // Ctrl+Z сняло бы её, а не текст.
 
     // Настройка выключена — «(» остаётся одна, как набрана.
-    editor->setProperty("autoClosingBrackets", false);
+    editor->setProperty("autoClosingBrackets", QStringLiteral("off"));
     QVERIFY(QMetaObject::invokeMethod(editor.data(), "putCaret", Q_ARG(QVariant, QVariant(12))));
     QCoreApplication::sendEvent(&window, &openEvent);
     QTRY_COMPARE(document.contents(), QStringLiteral("int a = 1;()(\n"));

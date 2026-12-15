@@ -30,11 +30,14 @@ void GhostTextClient::setTransport(QNetworkAccessManager *manager)
 }
 
 void GhostTextClient::setProvider(const QString &baseUrl, const QString &apiKey,
-                                  const QString &model)
+                                  const QString &model, const QString &authHeader,
+                                  const QString &authPrefix)
 {
     m_baseUrl = baseUrl;
     m_apiKey = apiKey;
     m_model = model;
+    m_authHeader = authHeader.trimmed();
+    m_authPrefix = authPrefix;
 }
 
 // Снять текущий ответ: отключить сигналы и отпустить. Отключение — до abort:
@@ -125,8 +128,11 @@ void GhostTextClient::start()
 
     QNetworkRequest request{QUrl(m_baseUrl + QStringLiteral("/chat/completions"))};
     request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
-    if (!m_apiKey.isEmpty())
-        request.setRawHeader("Authorization", "Bearer " + m_apiKey.toUtf8());
+    if (!m_apiKey.isEmpty()) {
+        const QByteArray name =
+            (m_authHeader.isEmpty() ? QStringLiteral("Authorization") : m_authHeader).toUtf8();
+        request.setRawHeader(name, (m_authPrefix + m_apiKey).toUtf8());
+    }
 
     const QJsonObject body = buildBody(m_model, m_language, m_prefix, m_suffix);
     QNetworkReply *reply =

@@ -150,7 +150,11 @@ QtObject {
     property bool editorWrapLines: false
     property int editorIndentWidth: 4
     // Автозакрытие скобок и кавычек — тоже настройка редактора, а не константа.
-    property bool editorAutoClosingBrackets: true
+    // Три значения: "off", "beforeWhitespace", "languageDefined".
+    property string editorAutoClosingBrackets: "languageDefined"
+    // Backspace между парой убирает обе скобки, выделение оборачивается в пару.
+    property bool editorAutoClosingDelete: true
+    property bool editorAutoSurround: true
     // Ghost-text (editor.ghostText): подсказка продолжения строки от модели.
     // По умолчанию выключено — текст файла уходит провайдеру.
     property bool editorGhostText: false

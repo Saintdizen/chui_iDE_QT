@@ -1736,6 +1736,41 @@ Island {
                     }
                 }
 
+                // Точка стопа (TASKS.md, волна 3): ход остановлен после правок,
+                // и строки этих правок запомнены в момент «стоп». Новый вопрос
+                // ниже по ленте отметку снимает, а откат возвращает всё, что
+                // успел сделать остановленный ход.
+                RowLayout {
+                    objectName: "chatStopBanner"
+                    Layout.fillWidth: true
+                    spacing: 6
+                    visible: ChatController.stopMarkAvailable
+
+                    Label {
+                        Layout.fillWidth: true
+                        text: ChatController.stopMarkHint
+                        color: Theme.warning
+                        font.family: Theme.uiFont
+                        font.pixelSize: 11
+                        elide: Text.ElideRight
+                    }
+
+                    AppButton {
+                        objectName: "chatRevertToStop"
+                        text: qsTr("Вернуть к точке стопа")
+                        implicitHeight: 22
+                        onClicked: ChatController.revertToStopMark()
+                    }
+
+                    AppButton {
+                        objectName: "chatDropStopMark"
+                        text: qsTr("Оставить")
+                        implicitHeight: 22
+                        danger: true
+                        onClicked: ChatController.dismissStopMark()
+                    }
+                }
+
                 // Агент ждёт ответа на ask_user: вопрос живёт в ленте, а не
                 // в композере, поэтому подсказываем, где именно ответить.
                 Label {

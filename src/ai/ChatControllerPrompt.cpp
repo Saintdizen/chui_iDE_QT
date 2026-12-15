@@ -415,6 +415,47 @@ QStringList ChatController::approvalToolNames() const
     return ToolSchema::approvalTools();
 }
 
+// Список инструментов для галочек в настройках AI. Источник — сама схема
+// полного доступа: своего списка имён здесь нет, иначе новый инструмент
+// появлялся бы в схеме, но не в настройках.
+QVariantList ChatController::toolOptions() const
+{
+    QVariantList list;
+    const QJsonArray tools = ToolSchema::definitions(QStringLiteral("full"));
+    for (const QJsonValue &value : tools) {
+        const QString name = value.toObject()
+                                 .value(QStringLiteral("function"))
+                                 .toObject()
+                                 .value(QStringLiteral("name"))
+                                 .toString();
+        if (name.isEmpty())
+            continue;
+        list.append(
+            QVariantMap{{QStringLiteral("key"), name},
+                        {QStringLiteral("title"), name},
+                        {QStringLiteral("enabled"), !m_settings.disabledTools.contains(name)}});
+    }
+    return list;
+}
+
+// Выключенный инструмент уходит из схемы (и из правил), но не из кода:
+// включить обратно — тот же вызов с on = true. Сохраняется сразу.
+void ChatController::setToolEnabled(const QString &name, bool on)
+{
+    const QString trimmed = name.trimmed();
+    if (trimmed.isEmpty())
+        return;
+    const bool enabled = !m_settings.disabledTools.contains(trimmed);
+    if (on == enabled)
+        return;
+    if (on)
+        m_settings.disabledTools.removeAll(trimmed);
+    else
+        m_settings.disabledTools.append(trimmed);
+    m_settings.save();
+    emit settingsChanged();
+}
+
 QVariantList ChatController::approvalKinds() const
 {
     QVariantList list;
