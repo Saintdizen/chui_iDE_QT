@@ -1,0 +1,10 @@
+<!DOCTYPE RCC>
+<RCC version="1.0">
+    <!-- Стиль приложения лежит в ресурсах под путём импорта QML (/qt/qml):
+         QQuickStyle::setStyle("ChuiStyle") ищет его как модуль, а не как файл
+         внутри ChuiIde. Список файлов — здесь, правка только тут. -->
+    <qresource prefix="/qt/qml/ChuiStyle">
+        <file>qmldir</file>
+        <file>ToolTip.qml</file>
+    </qresource>
+</RCC>

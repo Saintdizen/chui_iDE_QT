@@ -785,6 +785,7 @@ class TestFileTree : public QObject
 private slots:
     void listFilesFromIndex();
     void noisyDirsAreHidden();
+    void gitignoreHidesOnlyItsOwnPath();
     void createBaseIsParentOfFile();
     void removedItemComesBackFromTrash();
     void removedBatchComesBackFromTrash();
@@ -2806,6 +2807,57 @@ void TestFileTree::noisyDirsAreHidden()
     QCOMPARE(plan.value(QStringLiteral("ok")).toBool(), false);
     QVERIFY(plan.value(QStringLiteral("reason")).toString().contains(QStringLiteral("служебный")) ||
             plan.value(QStringLiteral("reason")).toString().contains(QStringLiteral("Служебный")));
+}
+
+// Правила .gitignore дерево применяет по пути, а не по одному имени: иначе «*»
+// из logs/.gitignore или «*.json» из data/.gitignore накрывали бы весь проект —
+// проводник показывал половину.
+void TestFileTree::gitignoreHidesOnlyItsOwnPath()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = dir.path();
+    QVERIFY(QDir(root).mkpath(QStringLiteral("src")));
+    QVERIFY(QDir(root).mkpath(QStringLiteral("logs")));
+    QVERIFY(QDir(root).mkpath(QStringLiteral("data")));
+    QVERIFY(QDir(root).mkpath(QStringLiteral("assets")));
+    QVERIFY(QDir(root).mkpath(QStringLiteral("dist")));
+    const auto write = [](const QString &path, const QByteArray &bytes) {
+        QFile file(path);
+        if (!file.open(QIODevice::WriteOnly))
+            return false;
+        file.write(bytes);
+        return true;
+    };
+    QVERIFY(write(root + QStringLiteral("/.gitignore"),
+                  QByteArrayLiteral("*.log\n!keep.log\ndist/\n")));
+    // Такой файл ставят в каталог, содержимое которого не нужно git'у: раньше
+    // его «*» прятал от проводника весь остальной проект.
+    QVERIFY(
+        write(root + QStringLiteral("/logs/.gitignore"), QByteArrayLiteral("*\n!.gitignore\n")));
+    QVERIFY(write(root + QStringLiteral("/data/.gitignore"), QByteArrayLiteral("*.json\n")));
+
+    QVERIFY(write(root + QStringLiteral("/src/main.cpp"), QByteArrayLiteral("int main() {}\n")));
+    QVERIFY(write(root + QStringLiteral("/src/debug.log"), QByteArrayLiteral("шум\n")));
+    QVERIFY(write(root + QStringLiteral("/src/keep.log"), QByteArrayLiteral("нужен\n")));
+    QVERIFY(write(root + QStringLiteral("/data/config.json"), QByteArrayLiteral("{}\n")));
+    QVERIFY(write(root + QStringLiteral("/assets/logo.png"), QByteArrayLiteral("png\n")));
+    QVERIFY(write(root + QStringLiteral("/dist/bundle.js"), QByteArrayLiteral("js\n")));
+
+    FileTreeModel model;
+    model.setRootPath(root);
+
+    // Проект виден целиком: файл из logs/.gitignore не накрывает чужой каталог.
+    QTRY_VERIFY(model.indexForPath(root + QStringLiteral("/src/main.cpp")).isValid());
+    QTRY_VERIFY(model.indexForPath(root + QStringLiteral("/src/keep.log")).isValid());
+    QTRY_VERIFY(model.indexForPath(root + QStringLiteral("/assets/logo.png")).isValid());
+    QTRY_VERIFY(model.indexForPath(root + QStringLiteral("/data")).isValid());
+
+    // Скрыто ровно то, что скрыл бы git на этом самом месте.
+    QVERIFY(!model.indexForPath(root + QStringLiteral("/src/debug.log")).isValid());
+    QVERIFY(!model.indexForPath(root + QStringLiteral("/data/config.json")).isValid());
+    QVERIFY(!model.indexForPath(root + QStringLiteral("/dist")).isValid());
+    QVERIFY(!model.indexForPath(root + QStringLiteral("/dist/bundle.js")).isValid());
 }
 
 // «Новая папка/файл» рядом с выбранным: у файла это его каталог, у папки —

@@ -67,6 +67,9 @@ TerminalItem::TerminalItem(QQuickItem *parent)
     m_font.setFamilies({QStringLiteral("JetBrains Mono"), QStringLiteral("monospace")});
     m_font.setStyleHint(QFont::Monospace);
     m_font.setFixedPitch(true);
+    // Regular в наборе нет: обычный текст рисуется Medium (см. main.cpp, где
+    // тот же вес назначен шрифтом приложения по умолчанию).
+    m_font.setWeight(QFont::Medium);
     m_font.setPixelSize(13);
     applyFont();
 

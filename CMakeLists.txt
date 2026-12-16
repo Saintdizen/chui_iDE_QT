@@ -631,6 +631,10 @@ set(CHUI_QML_FILES
 set(CHUI_QML_RESOURCES
     qml/assets/icons.qrc
     qml/assets/fonts.qrc
+    # Свой стиль Qt Quick Controls (модуль ChuiStyle): пока в нём один тултип —
+    # qml/style/ToolTip.qml. Отдельным qrc, а не файлом в ChuiIde: стиль ищется
+    # по имени модуля (QQuickStyle::setStyle), а не среди типов окна.
+    qml/style/style.qrc
 )
 
 # Продукт: без CHUI_SMOKE, то есть без единой отладочной ветки.

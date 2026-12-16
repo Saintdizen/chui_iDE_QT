@@ -258,11 +258,17 @@ private slots:
     void streamingCallArgumentsJoin();
     // Старые выводы инструментов в рабочем диалоге хода: каждый следующий шаг
     // пересылал их целиком. Теперь свежие два шага остаются как были, а старые
-    // ужимаются до шапки и хвоста.
+    // ужимаются пачкой до шапки и хвоста.
     void oldToolOutputsShrinkInLongTurn();
+    // Ужимание идёт пачкой: пока старых групп меньше kStepShrinkBatch, запрос
+    // дословно продолжает предыдущий — кэш префикса у сервера попадает.
+    void oldToolOutputsShrinkByBatch();
     // Повторное чтение того же диапазона того же файла в одном ходу — шапка
     // «без изменений», а не текст заново: он уже в диалоге шага.
     void repeatedReadInTurnIsShort();
+    // Контекст хода (активный файл, вложения, картинки) едет текстом только
+    // в первых двух запросах хода, дальше — путь, выделение и имена.
+    void contextDropsTextsOnLateSteps();
     // Блок контекста хода режется не только по 20 КБ, но и по окну модели:
     // на окне в 8К вопрос с активным файлом не влезал в окно целиком.
     void activeFileBlockFitsSmallWindow();
@@ -1216,59 +1222,137 @@ void TestChatController::streamingReplyCompletesTurn()
              true);
 }
 
-// Четыре шага с одним и тем же чтением: к четвёртому запросу первая группа
-// ужимается, две последние ещут полный текст. Раньше все три ехали целиком
-// и каждый шаг стоил бы как первый.
+// Шесть шагов с чтением одного файла разными диапазонами: к седьмому запросу
+// пачка старых групп набралась и ужалась, свежие две остались с полным
+// текстом. Раньше все группы ехали целиком и каждый шаг стоил бы как первый.
 void TestChatController::oldToolOutputsShrinkInLongTurn()
 {
     ChatFixture f;
     QStringList lines;
-    for (int i = 1; i <= 70; ++i)
+    for (int i = 1; i <= 150; ++i)
         lines.append(QStringLiteral("int value%1 = %1; // строка файла").arg(i));
     QFile file(f.project.filePath(QStringLiteral("big.cpp")));
     QVERIFY(file.open(QIODevice::WriteOnly));
     file.write(lines.join('\n').toUtf8());
     file.close();
 
-    // Три разных диапазона одного файла: каждый отдаёт свой текст целиком
-    // (иначе второй и третий ответили бы «без изменений» — см.
-    // repeatedReadInTurnIsShort), и к четвёртому шагу видно, что ужимается
-    // именно старый, а не свежие.
+    // Разные диапазоны одного файла: каждый отдаёт свой текст целиком (иначе
+    // второй ответил бы «без изменений» — см. repeatedReadInTurnIsShort), и
+    // видно, что ужимаются старые группы, а свежие — нет.
     const auto rangeArgs = [](int from, int to) {
         return QJsonObject{{QStringLiteral("path"), QStringLiteral("big.cpp")},
                            {QStringLiteral("start_line"), from},
                            {QStringLiteral("end_line"), to}};
     };
-    f.network.replies = {
-        chatReply(QString(), {toolCall(QStringLiteral("call_1"), QStringLiteral("read_file"),
-                                       rangeArgs(1, 20))}),
-        chatReply(QString(), {toolCall(QStringLiteral("call_2"), QStringLiteral("read_file"),
-                                       rangeArgs(21, 40))}),
-        chatReply(QString(), {toolCall(QStringLiteral("call_3"), QStringLiteral("read_file"),
-                                       rangeArgs(41, 60))}),
-        chatReply(QStringLiteral("готово"))};
+    const auto readCall = [&rangeArgs](const QString &id, int from, int to) {
+        return toolCall(id, QStringLiteral("read_file"), rangeArgs(from, to));
+    };
+    f.network.replies = {chatReply(QString(), {readCall(QStringLiteral("call_1"), 1, 25)}),
+                         chatReply(QString(), {readCall(QStringLiteral("call_2"), 26, 50)}),
+                         chatReply(QString(), {readCall(QStringLiteral("call_3"), 51, 75)}),
+                         chatReply(QString(), {readCall(QStringLiteral("call_4"), 76, 100)}),
+                         chatReply(QString(), {readCall(QStringLiteral("call_5"), 101, 125)}),
+                         chatReply(QString(), {readCall(QStringLiteral("call_6"), 126, 150)}),
+                         chatReply(QStringLiteral("готово"))};
 
     f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("прочитай")}});
-    QTRY_COMPARE(f.network.requests.size(), 4);
+    QTRY_COMPARE(f.network.requests.size(), 7);
     QTRY_VERIFY(!f.chat->busy());
 
     const QJsonArray sent = f.lastMessages();
-    const QString first = findMessage(sent, QStringLiteral("tool"), QStringLiteral("call_1"))
-                              .value(QStringLiteral("content"))
-                              .toString();
-    const QString last = findMessage(sent, QStringLiteral("tool"), QStringLiteral("call_3"))
-                             .value(QStringLiteral("content"))
-                             .toString();
-    // Старая группа: шапка и пометка, а не двадцать строк с номерами.
+    const auto toolOutput = [&sent](const QString &id) {
+        return findMessage(sent, QStringLiteral("tool"), id)
+            .value(QStringLiteral("content"))
+            .toString();
+    };
+    const QString first = toolOutput(QStringLiteral("call_1"));
+    const QString fourth = toolOutput(QStringLiteral("call_4"));
+    const QString fifth = toolOutput(QStringLiteral("call_5"));
+    const QString last = toolOutput(QStringLiteral("call_6"));
+    // Старые группы (пачка из четырёх): шапка и пометка, а не строки файла.
     QVERIFY(first.contains(QStringLiteral("вывод шага сокращён")));
     QVERIFY(first.contains(QStringLiteral("big.cpp")));
     QVERIFY(!first.contains(QStringLiteral("15|int value15 = 15;")));
     QVERIFY(first.size() < 1200);
-    // Свежая группа не тронута: по ней модель ещё работает.
-    QVERIFY(last.contains(QStringLiteral("50|int value50 = 50;")));
+    QVERIFY(fourth.contains(QStringLiteral("вывод шага сокращён")));
+    QVERIFY(!fourth.contains(QStringLiteral("90|int value90 = 90;")));
+    // Свежие группы не тронуты: по ним модель ещё работает.
+    QVERIFY(fifth.contains(QStringLiteral("110|int value110 = 110;")));
+    QVERIFY(!fifth.contains(QStringLiteral("вывод шага сокращён")));
+    QVERIFY(last.contains(QStringLiteral("140|int value140 = 140;")));
     QVERIFY(!last.contains(QStringLiteral("вывод шага сокращён")));
     // Сжатие ужимает старый шаг, а не ломает пару tool_calls–вывод.
     QVERIFY(!findMessage(sent, QStringLiteral("tool"), QStringLiteral("call_1")).isEmpty());
+}
+
+// Кэш префикса: проход ужимания переписывает середину префикса, и кэш
+// сервера после него промахивается целиком. Пока пачка kStepShrinkBatch групп
+// не набралась, запрос дословно продолжает предыдущий (растёт только хвост),
+// а ужимание случается один раз, а не на каждом шаге.
+void TestChatController::oldToolOutputsShrinkByBatch()
+{
+    ChatFixture f;
+    QStringList lines;
+    for (int i = 1; i <= 150; ++i)
+        lines.append(QStringLiteral("int value%1 = %1; // строка файла").arg(i));
+    QFile file(f.project.filePath(QStringLiteral("big.cpp")));
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    file.write(lines.join('\n').toUtf8());
+    file.close();
+
+    const auto rangeArgs = [](int from, int to) {
+        return QJsonObject{{QStringLiteral("path"), QStringLiteral("big.cpp")},
+                           {QStringLiteral("start_line"), from},
+                           {QStringLiteral("end_line"), to}};
+    };
+    const auto readCall = [&rangeArgs](const QString &id, int from, int to) {
+        return toolCall(id, QStringLiteral("read_file"), rangeArgs(from, to));
+    };
+    f.network.replies = {chatReply(QString(), {readCall(QStringLiteral("call_1"), 1, 25)}),
+                         chatReply(QString(), {readCall(QStringLiteral("call_2"), 26, 50)}),
+                         chatReply(QString(), {readCall(QStringLiteral("call_3"), 51, 75)}),
+                         chatReply(QString(), {readCall(QStringLiteral("call_4"), 76, 100)}),
+                         chatReply(QString(), {readCall(QStringLiteral("call_5"), 101, 125)}),
+                         chatReply(QString(), {readCall(QStringLiteral("call_6"), 126, 150)}),
+                         chatReply(QStringLiteral("готово"))};
+
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("прочитай")}});
+    QTRY_COMPARE(f.network.requests.size(), 7);
+    QTRY_VERIFY(!f.chat->busy());
+
+    const auto sent = [&f](int index) {
+        return QJsonDocument::fromJson(f.network.requests.at(index))
+            .object()
+            .value(QStringLiteral("messages"))
+            .toArray();
+    };
+    // Запросы 0..5 — шаги, где пачка ещё не набралась: каждый следующий
+    // дословно продолжает предыдущий, значит префикс у сервера тот же.
+    for (int i = 0; i < 5; ++i) {
+        const QJsonArray prev = sent(i);
+        const QJsonArray next = sent(i + 1);
+        QVERIFY2(next.size() > prev.size(),
+                 qPrintable(QStringLiteral("запрос %1 не вырос").arg(i + 1)));
+        for (int j = 0; j < prev.size(); ++j) {
+            QVERIFY2(next.at(j) == prev.at(j),
+                     qPrintable(QStringLiteral("префикс запроса %1 изменился на сообщении %2")
+                                    .arg(i + 1)
+                                    .arg(j)));
+        }
+    }
+    // На пятом шаге (запрос 5) старая группа ещё цела: пачка не набралась.
+    // На шестом (запрос 6) групп старше kStepKeepGroups стало четыре — пачка
+    // ужалась целиком, и вот тут префикс меняется один раз.
+    const QString before = findMessage(sent(5), QStringLiteral("tool"), QStringLiteral("call_1"))
+                               .value(QStringLiteral("content"))
+                               .toString();
+    const QString after = findMessage(sent(6), QStringLiteral("tool"), QStringLiteral("call_1"))
+                              .value(QStringLiteral("content"))
+                              .toString();
+    QVERIFY(before.contains(QStringLiteral("15|int value15 = 15;")));
+    QVERIFY(!before.contains(QStringLiteral("вывод шага сокращён")));
+    QVERIFY(after.contains(QStringLiteral("вывод шага сокращён")));
+    QVERIFY(!after.contains(QStringLiteral("15|int value15 = 15;")));
 }
 
 void TestChatController::repeatedReadInTurnIsShort()
@@ -1312,6 +1396,102 @@ void TestChatController::repeatedReadInTurnIsShort()
     QVERIFY2(second.size() * 4 < first.size(), qPrintable(second));
 }
 
+// Контекст хода — самая дорогая его часть, которая не меняется от шага к шагу:
+// активный файл (до 20 КБ ≈ 5–7К токенов) и картинки (до 4 × ~8К). Первый
+// запрос хода их несёт, дальше они уже были в диалоге — в запросе остаются
+// путь, выделение и имена, а картинки не отправляются вовсе.
+void TestChatController::contextDropsTextsOnLateSteps()
+{
+    ChatFixture f;
+    QStringList lines;
+    for (int i = 1; i <= 200; ++i)
+        lines.append(QStringLiteral("int active%1 = %1; // строка активного файла").arg(i));
+    const QString body = lines.join('\n');
+    QVERIFY(body.size() > 7000);
+    const QString notePath = f.project.filePath(QStringLiteral("note.txt"));
+    QVERIFY(!writeFile(f.project, QStringLiteral("note.txt"),
+                       QByteArrayLiteral("секретный текст вложения"))
+                 .isEmpty());
+    QVERIFY(
+        !writeFile(f.project, QStringLiteral("small.cpp"), QByteArrayLiteral("int small = 1;\n"))
+             .isEmpty());
+    const QString imagePath = f.project.filePath(QStringLiteral("shot.png"));
+    QVERIFY(testImage(64, 64).save(imagePath, "PNG"));
+    f.chat->setVision(true);
+
+    const QJsonObject readArgs{{QStringLiteral("path"), QStringLiteral("small.cpp")}};
+    const auto readCall = [&readArgs](const QString &id) {
+        return toolCall(id, QStringLiteral("read_file"), readArgs);
+    };
+    f.network.replies = {chatReply(QString(), {readCall(QStringLiteral("call_1"))}),
+                         chatReply(QString(), {readCall(QStringLiteral("call_2"))}),
+                         chatReply(QString(), {readCall(QStringLiteral("call_3"))}),
+                         chatReply(QStringLiteral("готово"))};
+
+    const QVariantMap file{{QStringLiteral("name"), QStringLiteral("note.txt")},
+                           {QStringLiteral("path"), notePath}};
+    const QVariantMap image{{QStringLiteral("name"), QStringLiteral("shot.png")},
+                            {QStringLiteral("path"), imagePath},
+                            {QStringLiteral("type"), QStringLiteral("image")},
+                            {QStringLiteral("width"), 64},
+                            {QStringLiteral("height"), 64},
+                            {QStringLiteral("tokens"), 1200}};
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("посмотри")},
+                                    {QStringLiteral("contextName"), QStringLiteral("active.cpp")},
+                                    {QStringLiteral("contextText"), body},
+                                    {QStringLiteral("attachments"), QVariantList{file, image}}});
+    QTRY_COMPARE(f.network.requests.size(), 4);
+    QTRY_VERIFY(!f.chat->busy());
+    const auto userMessage =
+        [&f](int index) {
+            const QJsonArray messages = QJsonDocument::fromJson(f.network.requests.at(index))
+                                            .object()
+                                            .value(QStringLiteral("messages"))
+                                            .toArray();
+            for (const QJsonValue &value : messages) {
+                const QJsonObject message = value.toObject();
+                if (message.value(QStringLiteral("role")).toString() == QLatin1String("user"))
+                    return message;
+            }
+            return QJsonObject();
+        };
+    // Текст вопроса: строкой или частью type=text, когда к нему приложены
+    // картинки (content тогда — массив частей).
+    const auto userText = [&userMessage](int index) {
+        const QJsonValue content = userMessage(index).value(QStringLiteral("content"));
+        if (!content.isArray())
+            return content.toString();
+        QStringList parts;
+        for (const QJsonValue &part : content.toArray()) {
+            const QJsonObject object = part.toObject();
+            if (object.value(QStringLiteral("type")).toString() == QLatin1String("text"))
+                parts.append(object.value(QStringLiteral("text")).toString());
+        }
+        return parts.join('\n');
+    };
+    // Запросы 0 и 1 (шаги 0 и 1): контекст целиком — модель читает файл и
+    // начинает править, картинка едет отдельной частью content.
+    QVERIFY(userText(0).contains(QStringLiteral("int active1 = 1;")));
+    QVERIFY(userText(0).contains(QStringLiteral("секретный текст вложения")));
+    QVERIFY(userMessage(0).value(QStringLiteral("content")).isArray());
+    QVERIFY(userText(1).contains(QStringLiteral("int active1 = 1;")));
+
+    // С шага 2 — только путь и пометка, что текст надо читать инструментом.
+    const QString late = userText(2);
+    QVERIFY(late.contains(QStringLiteral("active.cpp")));
+    QVERIFY(late.contains(QStringLiteral("read_file")));
+    QVERIFY(late.contains(QStringLiteral("note.txt")));
+    QVERIFY(late.contains(QStringLiteral("shot.png")));
+    QVERIFY(!late.contains(QStringLiteral("int active1 = 1;")));
+    QVERIFY(!late.contains(QStringLiteral("int active200 = 200;")));
+    QVERIFY(!late.contains(QStringLiteral("секретный текст вложения")));
+    // Картинки на компакте не отправляются вовсе: content — строка, не части.
+    QVERIFY(!userMessage(2).value(QStringLiteral("content")).isArray());
+    // Вопрос на шаге 3 тот же самый: префикс не меняется второй раз.
+    QCOMPARE(userText(3), late);
+    // И весь запрос шага 2 короче запроса шага 1 — в этом и экономия.
+    QVERIFY(f.network.requests.at(2).size() < f.network.requests.at(1).size());
+}
 // Активный файл в блоке контекста хода: предел — не только 20 КБ, но и окно
 // модели. На окне в 8К двадцать килобайт текста — это ≈5 тыс. токенов, и
 // вопрос вместе с ними не влезал в окно целиком: сжатие получало запрос

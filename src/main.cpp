@@ -3,6 +3,7 @@
 #include <QQmlApplicationEngine>
 #include <QQuickItem>
 #include <QDir>
+#include <QQuickStyle>
 #include <QQuickWindow>
 #ifdef CHUI_HAVE_QTTEST
 #include <QtTest/QTest>
@@ -10,6 +11,7 @@
 #include <QDateTime>
 #include <QFile>
 #include <QFileInfo>
+#include <QFont>
 #include <QFontDatabase>
 #include <QIcon>
 #include <QImage>
@@ -60,6 +62,17 @@ int main(int argc, char *argv[])
 
     QApplication app(argc, argv);
 
+    // Свой стиль — только ради тултипов (qml/style/ToolTip.qml): прикреплённую
+    // подсказку из QML не перекрасить, её рисует стиль. Остальные контролы
+    // остаются из системного стиля — он и становится запасным. Имя системного
+    // спрашивается до подмены: QQuickStyle::name() уже разрешил умолчание
+    // платформы (Breeze на KDE, Fusion в offscreen). Ставить до создания
+    // движка: стиль читается при первом обращении к контролам.
+    const QString systemStyle = QQuickStyle::name();
+    QQuickStyle::setStyle(QStringLiteral("ChuiStyle"));
+    if (!systemStyle.isEmpty())
+        QQuickStyle::setFallbackStyle(systemStyle);
+
     // Ярлыки не зависят от раскладки: с русской Ctrl+а — это Ctrl+F, иначе
     // команда молча не срабатывает (почему событие, а не сочетание — в
     // KeyboardLayout.h). Фильтр ставится до первого окна и живёт весь прогон:
@@ -67,18 +80,22 @@ int main(int argc, char *argv[])
     KeyboardLayoutFilter layoutFilter;
     app.installEventFilter(&layoutFilter);
 
-    // Embedded-шрифты: Inter для UI, JetBrains Mono для кода. Оба файла
-    // переменные (variable font): один ttf на всё семейство — начертания
-    // (Light…Bold, курсив) QFontDatabase берёт из named instance по wght/ital,
-    // поэтому отдельных файлов на вес больше не нужно. Семейства в файлах —
-    // ровно "Inter" и "JetBrains Mono": по ним и ищет Theme.uiFont/monoFont.
+    // Embedded-шрифты: Inter для UI, JetBrains Mono для кода. Файлы
+    // статические, по одному на начертание (Light/Medium/SemiBold/Bold):
+    // Regular и курсива в наборе нет, роль обычного играет Medium (ниже).
+    // Семейства в файлах — "Inter 24pt"
+    // (Inter v4) и "JetBrains Mono": по ним и ищет Theme.uiFont/monoFont.
     // Ресурсы объявлены в qml/assets/fonts.qrc. Загружать только после
     // создания QApplication: QFontDatabase требует живого QGuiApplication.
     static const char *const kFontFiles[] = {
-        ":/fonts/Inter/Inter.ttf",
-        ":/fonts/Inter/Inter-Italic.ttf",
-        ":/fonts/JetBrainsMono/JetBrainsMono.ttf",
-        ":/fonts/JetBrainsMono/JetBrainsMono-Italic.ttf",
+        ":/fonts/Inter/Inter-Light.ttf",
+        ":/fonts/Inter/Inter-Medium.ttf",
+        ":/fonts/Inter/Inter-SemiBold.ttf",
+        ":/fonts/Inter/Inter-Bold.ttf",
+        ":/fonts/JetBrainsMono/JetBrainsMono-Light.ttf",
+        ":/fonts/JetBrainsMono/JetBrainsMono-Medium.ttf",
+        ":/fonts/JetBrainsMono/JetBrainsMono-SemiBold.ttf",
+        ":/fonts/JetBrainsMono/JetBrainsMono-Bold.ttf",
     };
     for (const char *file : kFontFiles) {
         const int id = QFontDatabase::addApplicationFont(QString::fromLatin1(file));
@@ -88,6 +105,15 @@ int main(int argc, char *argv[])
             qInfo("font: loaded %s -> %s", file,
                   qPrintable(QFontDatabase::applicationFontFamilies(id).join(QLatin1Char(','))));
     }
+
+    // Regular в наборах нет, а «обычный» вес 400 Qt подобрал бы как Light —
+    // текст выглядит тоньше задуманного. Поэтому вес по умолчанию — Medium:
+    // QQuickTheme берёт шрифт по умолчанию у приложения, так что все Text и
+    // Control без явного font.weight получают Medium. TerminalItem строит
+    // QFont сам и ставит тот же вес (см. TerminalItem.cpp).
+    QFont appFont = QApplication::font();
+    appFont.setWeight(QFont::Medium);
+    QApplication::setFont(appFont);
 
     QApplication::setWindowIcon(QIcon::fromTheme(QStringLiteral("accessories-text-editor")));
 

@@ -340,27 +340,43 @@ void FileTreeModel::setFilterText(const QString &text)
 
 bool FileTreeModel::filterAcceptsRow(int sourceRow, const QModelIndex &sourceParent) const
 {
+    const QModelIndex idx = m_fs->index(sourceRow, 0, sourceParent);
+    if (!idx.isValid())
+        return false;
+    const QString name = m_fs->fileName(idx);
+
     // Шумные каталоги (.git, build, node_modules…) в дереве не показываем —
     // тот же список, что у поиска и агента. Сравниваем только имя: isDir()
     // на недогруженном узле из фонового потока читает диск и роняет прокси.
-    const QString name = m_fs->fileName(m_fs->index(sourceRow, 0, sourceParent));
     if (ProjectPath::isNoisyName(name))
         return false;
-    // .gitignore проекта: проверка по имени, а не по полному пути — по той же
-    // причине (фильтр зовётся и из рабочих потоков). Правила со слэшем
-    // («src/build») действуют только там, где путь известен: в индексе, поиске
-    // и агенте.
-    if (m_ignore && m_ignore->ignoresName(name))
-        return false;
+
+    // .gitignore проекта — по ПОЛНОМУ пути, как в git: правило вложенного
+    // файла правил действует только в своём каталоге, отрицания и шаблоны со
+    // слэшем работают.
+    //
+    // Проверка по одному имени (ignoresName) скрывала лишнее: правила всех
+    // вложенных .gitignore сведены в один снимок, и «*» из logs/.gitignore или
+    // «*.json» из data/.gitignore накрывали всё дерево, а «build/» — любой
+    // каталог с таким именем на любом уровне.
+    //
+    // filePath() диск не читает (это обход узлов), а «каталог ли это» знает
+    // только диск: спрашиваем у него и только тогда, когда путь задела маска
+    // «только каталоги». isDir() у модели здесь нельзя — она грузит каталог
+    // целиком, а filterAcceptsRow зовут и не из главного потока.
+    if (m_ignore && m_ignore->mayIgnoreName(name)) {
+        const QString path = m_fs->filePath(idx);
+        bool hidden = m_ignore->ignores(path, false);
+        if (!hidden && m_ignore->ignores(path, true))
+            hidden = QFileInfo(path).isDir();
+        if (hidden)
+            return false;
+    }
 
     if (m_filterText.isEmpty())
         return true;
 
-    const QModelIndex idx = m_fs->index(sourceRow, 0, sourceParent);
-    if (!idx.isValid())
-        return false;
-
-    if (m_fs->fileName(idx).contains(m_filterText, Qt::CaseInsensitive))
+    if (name.contains(m_filterText, Qt::CaseInsensitive))
         return true;
 
     // Папка видна, если совпал кто-то внутри неё.

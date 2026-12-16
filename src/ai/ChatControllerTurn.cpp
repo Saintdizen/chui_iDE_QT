@@ -52,6 +52,8 @@ void ChatController::sendRequest(const QVariantMap &payload)
     // не тогда. «Ещё раз» идёт другим входом (retryQuestion) и работает с
     // контекстом самой строки.
     m_contextBlock = contextBlock(payload);
+    // Тот же контекст без текстов — для шагов ≥ kContextCompactFromStep.
+    m_contextShort = contextBlock(payload, true);
     // Вложения — в том виде, в каком они живут в строке вопроса: отсюда же
     // берутся картинки запроса и оценка их цены.
     m_contextAttachments = storedAttachments(payload.value(QStringLiteral("attachments")).toList());
@@ -111,6 +113,7 @@ void ChatController::beginTurn(const QString &prompt, bool appendUser)
         // Контекст и команда хода живут в строке вопроса: по ним правка и
         // «ещё раз» соберут тот же запрос, даже если композер уже другой.
         m_messages[m_turnRow].contextBlock = m_contextBlock;
+        m_messages[m_turnRow].contextShort = m_contextShort;
         m_messages[m_turnRow].command = m_commandHint;
         // Вложения — тоже часть вопроса: без них «ещё раз» и правка после
         // перезапуска ушли бы без картинок (TASKS.md, P2.6).
@@ -649,6 +652,13 @@ void ChatController::dispatchCall(const QJsonObject &call, const QString &name,
 // диапазон и sha1: без них правка просила бы перечитать). Журнал прочитанных
 // диапазонов по ужатым путям снимается: «этот текст уже в диалоге» перестало
 // бы быть правдой, и повторное чтение снова отдаёт текст.
+//
+// Ужимаем пачкой, а не на каждом шаге: проход переписывает середину префикса,
+// и кэш промпта у сервера после него промахивается целиком, хотя порог
+// сжатия (75/50% при кэше, см. ContextBudget) на кэш и рассчитан. Пока
+// пачка kStepShrinkBatch групп не набралась, m_stepMessages не меняется
+// вовсе — растёт только хвост (сообщения нового шага), и запрос ложится на
+// кэш сервера.
 void ChatController::shrinkStepMessages()
 {
     // Сколько групп «вызов + его выводы» в диалоге шага: считаем по вызовам,
@@ -658,35 +668,46 @@ void ChatController::shrinkStepMessages()
         if (!step.toObject().value(QStringLiteral("tool_calls")).toArray().isEmpty())
             ++total;
     }
-    if (total <= kStepKeepGroups)
-        return;
     const int cutGroups = total - kStepKeepGroups;
+    if (cutGroups <= 0)
+        return;
     const QString mark = stepShrunkMark();
 
     int groups = 0;
+    int pending = 0; // старых групп с выводом, который есть что ужимать
     bool cutting = false;
+    bool counted = false; // группа считается в пачку один раз
     bool changed = false;
     QJsonArray kept;
+    // Журнал диапазонов снимаем только с тех групп, что ужались в этом
+    // проходе: у группы с коротким выводом текст остался в диалоге, и
+    // «без изменений» на повторное чтение было бы враньём.
+    QStringList groupCovers; // ключи журнала вызовов read_file текущей группы
+    QStringList dropCovers; // что снять, если пачка всё же набралась
     for (const QJsonValue &step : m_stepMessages) {
         QJsonObject object = step.toObject();
         const QJsonArray calls = object.value(QStringLiteral("tool_calls")).toArray();
         if (!calls.isEmpty()) {
             cutting = ++groups <= cutGroups;
-            // Ужимаем группу — снимаем и журнал диапазонов по её путям.
-            for (const QJsonValue &call : calls) {
-                const QJsonObject function =
-                    call.toObject().value(QStringLiteral("function")).toObject();
-                if (function.value(QStringLiteral("name")).toString() != QLatin1String("read_file"))
-                    continue;
-                const QJsonObject args =
-                    QJsonDocument::fromJson(
-                        function.value(QStringLiteral("arguments")).toString().toUtf8())
-                        .object();
-                bool inside = false;
-                const QString absolute = FileTools::resolveInProject(
-                    m_projectRoot, args.value(QStringLiteral("path")).toString(), &inside);
-                if (inside)
-                    m_readCovers.remove(FileTools::journalKey(m_projectRoot, absolute));
+            counted = false;
+            groupCovers.clear();
+            if (cutting) {
+                for (const QJsonValue &call : calls) {
+                    const QJsonObject function =
+                        call.toObject().value(QStringLiteral("function")).toObject();
+                    if (function.value(QStringLiteral("name")).toString() !=
+                        QLatin1String("read_file"))
+                        continue;
+                    const QJsonObject args =
+                        QJsonDocument::fromJson(
+                            function.value(QStringLiteral("arguments")).toString().toUtf8())
+                            .object();
+                    bool inside = false;
+                    const QString absolute = FileTools::resolveInProject(
+                        m_projectRoot, args.value(QStringLiteral("path")).toString(), &inside);
+                    if (inside)
+                        groupCovers.append(FileTools::journalKey(m_projectRoot, absolute));
+                }
             }
             kept.append(object);
             continue;
@@ -700,6 +721,11 @@ void ChatController::shrinkStepMessages()
             kept.append(object);
             continue;
         }
+        if (!counted) {
+            counted = true;
+            ++pending;
+        }
+        dropCovers.append(groupCovers);
         object.insert(QStringLiteral("content"),
                       content.left(kStepHeadKeep) +
                           QStringLiteral("\n… вывод шага сокращён (%1 КБ): он уже был в диалоге и "
@@ -709,11 +735,15 @@ void ChatController::shrinkStepMessages()
         changed = true;
         kept.append(object);
     }
-    if (!changed)
+    // Пачка не набралась — префикс остался байт в байт прежним, кэш сервера
+    // попадает: ужимать по одной группе на шаг и было той ошибкой.
+    if (!changed || pending < kStepShrinkBatch)
         return;
     m_stepMessages = kept;
+    for (const QString &key : dropCovers)
+        m_readCovers.remove(key);
     touchContextState();
-    qInfo("[INFO] CONTEXT step-shrink groups=%d messages=%d", cutGroups,
+    qInfo("[INFO] CONTEXT step-shrink groups=%d batch=%d messages=%d", cutGroups, pending,
           int(m_stepMessages.size()));
 }
 

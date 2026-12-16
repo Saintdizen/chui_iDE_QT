@@ -77,7 +77,7 @@ QString globToRegex(const QString &glob)
 
 } // namespace
 
-bool IgnoreRules::parseLine(const QString &raw, Pattern *pattern, bool *anchored)
+bool IgnoreRules::parseLine(const QString &raw, Pattern *pattern, bool *anchored, QString *mask)
 {
     QString line = raw;
     if (line.isEmpty())
@@ -122,6 +122,8 @@ bool IgnoreRules::parseLine(const QString &raw, Pattern *pattern, bool *anchored
         return false;
 
     *anchored = leadingSlash || line.contains(QLatin1Char('/'));
+    if (mask)
+        *mask = line;
 
     // Без слэша шаблон сверяется с хвостом пути: в git это «имя на любом
     // уровне». Якорь на конец, а не на всё имя, чтобы та же регулярка годилась
@@ -159,7 +161,8 @@ QSharedPointer<const IgnoreRules> IgnoreRules::load(const QString &root)
             for (const QString &line : lines) {
                 Pattern pattern;
                 bool anchored = false;
-                if (!parseLine(line, &pattern, &anchored))
+                QString mask;
+                if (!parseLine(line, &pattern, &anchored, &mask))
                     continue;
                 patterns.append(pattern);
                 ++rules->m_patterns;
@@ -169,6 +172,19 @@ QSharedPointer<const IgnoreRules> IgnoreRules::load(const QString &root)
                     QVector<QRegularExpression> &target =
                         pattern.negated ? rules->m_nameExceptions : rules->m_namePatterns;
                     target.append(pattern.regex);
+                }
+                // Отсечка по имени для проводника (mayIgnoreName): последняя
+                // часть маски, в том числе у масок со слэшем — «src/build»
+                // ловит строку с именем build. Отрицания сюда не идут: они
+                // только возвращают строку.
+                if (!pattern.negated) {
+                    const int cut = mask.lastIndexOf(QLatin1Char('/'));
+                    const QString tail = cut < 0 ? mask : mask.mid(cut + 1);
+                    if (!tail.isEmpty()) {
+                        const QRegularExpression tailRegex(globToRegex(tail) + QStringLiteral("$"));
+                        if (tailRegex.isValid())
+                            rules->m_tailPatterns.append(tailRegex);
+                    }
                 }
             }
             if (!patterns.isEmpty())
@@ -222,8 +238,8 @@ bool IgnoreRules::ignores(const QString &absolutePath, bool isDir) const
     if (QDir::isAbsolutePath(relative))
         relative = QDir(m_root).relativeFilePath(relative);
     relative.replace(QLatin1Char('\\'), QLatin1Char('/'));
-    if (relative.isEmpty() || relative == QLatin1String(".")
-        || relative.startsWith(QLatin1String("../")) || relative == QLatin1String(".."))
+    if (relative.isEmpty() || relative == QLatin1String(".") ||
+        relative.startsWith(QLatin1String("../")) || relative == QLatin1String(".."))
         return false;
 
     const QStringList parts = relative.split(QLatin1Char('/'), Qt::SkipEmptyParts);
@@ -240,7 +256,8 @@ bool IgnoreRules::ignores(const QString &absolutePath, bool isDir) const
             const auto entry = m_dirs.constFind(owner);
             if (entry == m_dirs.constEnd())
                 continue;
-            const QString tail = QStringList(parts.mid(level, i - level + 1)).join(QLatin1Char('/'));
+            const QString tail =
+                QStringList(parts.mid(level, i - level + 1)).join(QLatin1Char('/'));
             for (const Pattern &pattern : *entry) {
                 if (pattern.dirOnly && !prefixIsDir)
                     continue;
@@ -249,6 +266,17 @@ bool IgnoreRules::ignores(const QString &absolutePath, bool isDir) const
             }
         }
         if (ignored)
+            return true;
+    }
+    return false;
+}
+
+bool IgnoreRules::mayIgnoreName(const QString &name) const
+{
+    if (name.isEmpty())
+        return false;
+    for (const QRegularExpression &pattern : m_tailPatterns) {
+        if (pattern.match(name).hasMatch())
             return true;
     }
     return false;

@@ -39,11 +39,17 @@ public:
     // Скрыт ли путь (абсолютный) — файл или каталог.
     bool ignores(const QString &absolutePath, bool isDir) const;
 
-    // Скрыто ли имя — быстрая проверка для проводника: он знает только имя
-    // строки и в фоновом потоке не может прочитать полный путь. Слэш в
-    // шаблоне («src/build») сюда не входит — такие правила действуют там, где
-    // путь известен, то есть в индексе и поиске.
+    // Скрыто ли имя целиком, без пути. Для проводника это НЕ годится: правила
+    // всех вложенных .gitignore собраны в один снимок, и «*» из logs/.gitignore
+    // или «*.json» из data/.gitignore накрывали бы всё дерево. Дерево
+    // спрашивает ignores() по полному пути, а отсюда берёт только отсечку
+    // mayIgnoreName().
     bool ignoresName(const QString &name) const;
+
+    // Отсечка для проводника: может ли хоть одно правило задеть строку с таким
+    // именем. «Нет» — надёжно: скрывать её нечем, полный путь не нужен.
+    // «Да» — только повод проверить ignores() по пути: решает он.
+    bool mayIgnoreName(const QString &name) const;
 
     // Одна маска против пути — та же грамматика, что у gitignore: «*» не
     // пересекает слэш, «**» пересекает, шаблон без слэша судится по имени на
@@ -60,8 +66,10 @@ private:
 
     // Одна строка .gitignore → шаблон. false — строка пустая, комментарий или
     // битая: правило из неё не выйдет. anchored — шаблон со слэшем (привязан к
-    // каталогу файла), такой в проверку по имени не идёт.
-    static bool parseLine(const QString &line, Pattern *pattern, bool *anchored);
+    // каталогу файла), такой в проверку по имени не идёт. mask — сама маска
+    // после чистки (без «!» и хвостового слэша): из неё берётся последняя
+    // часть для mayIgnoreName.
+    static bool parseLine(const QString &line, Pattern *pattern, bool *anchored, QString *mask);
 
     QHash<QString, QVector<Pattern>> m_dirs; // каталог → его правила
     QString m_root;
@@ -70,4 +78,6 @@ private:
     // Для ignoresName: имена и маски без слэша, отрицания — отдельно.
     QVector<QRegularExpression> m_namePatterns;
     QVector<QRegularExpression> m_nameExceptions;
+    // Для mayIgnoreName: последняя часть каждой маски (со слэшем тоже).
+    QVector<QRegularExpression> m_tailPatterns;
 };

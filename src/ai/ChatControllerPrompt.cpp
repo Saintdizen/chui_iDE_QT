@@ -36,6 +36,7 @@ QString ChatController::rewindToQuestion(int row)
     // Контекст хода берём из самой строки: активный файл и вложения — часть
     // вопроса, а не сегодняшнее состояние композера.
     m_contextBlock = question.contextBlock;
+    m_contextShort = question.contextShort;
     m_commandHint = question.command;
     // Вложения — тоже из строки: в ней пути, а не байты base64, поэтому картинки
     // собираются заново для любого вопроса, а не только для последнего.
@@ -164,6 +165,7 @@ bool ChatController::resumeTurn()
     m_turnRow = row;
     m_answerRow = -1;
     m_contextBlock = question.contextBlock;
+    m_contextShort = question.contextShort;
     m_commandHint = question.command;
     m_contextAttachments = question.attachments;
     m_contextImages = contextImageParts(m_contextAttachments);

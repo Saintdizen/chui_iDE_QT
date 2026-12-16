@@ -658,7 +658,11 @@ private:
     void syncProfileName();
     // Контекст хода одним блоком: активный файл, вложения, упоминания.
     // Собирается здесь, а не в QML: существование и размер файла проверяет C++.
-    QString contextBlock(const QVariantMap &payload) const;
+    // compact — без текстов: только пути, выделение и имена (нужен текст —
+    // read_file): на шаге ≥ kContextCompactFromStep тексты уже были в диалоге.
+    QString contextBlock(const QVariantMap &payload, bool compact = false) const;
+    // Едет ли контекст хода без текстов на этом шаге (см. kContextCompactFromStep).
+    bool contextCompact() const;
     // Картинки-вложения отдельными частями content (image_url + data URL):
     // текстом их не прочитать, а в контекст-блок они попасть не должны.
     // Формат — OpenAI-совместимый; сервер без vision вернёт 400 на таком шаге.
@@ -781,6 +785,7 @@ private:
         int historyStart = -1;
         int stepMessages = -1;
         int contextBlock = -1;
+        bool compact = false;
         int summary = -1;
         int images = -1;
         int rulesSize = -1;
@@ -1050,6 +1055,10 @@ private:
     // Контекст хода (активный файл, вложения, упоминания) — уже собранный блок:
     // buildBody приклеивает его к последнему вопросу пользователя.
     QString m_contextBlock;
+    // Тот же контекст без текстов активного файла и вложений — для шагов, где
+    // он уже был в диалоге (см. kContextCompactFromStep). Пусто — компакт не
+    // собрать, едет полный блок (старые треды, контекст без файлов).
+    QString m_contextShort;
     // Вложения того же хода (см. Message::attachments): из них собираются и
     // m_contextImages, и m_attachmentTokens — при старте хода, «ещё раз» и
     // правке вопроса. Живут весь ход: контекст приклеивается к последнему

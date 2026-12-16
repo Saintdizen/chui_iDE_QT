@@ -39,16 +39,28 @@ void ChatController::noteClampedBudget(int budget)
 
 // Контекст хода: активный файл редактора + вложения + упоминания @.
 // Целиком в один блок — в buildBody он приклеивается к последнему вопросу.
-QString ChatController::contextBlock(const QVariantMap &payload) const
+QString ChatController::contextBlock(const QVariantMap &payload, bool compact) const
 {
     QString block;
 
-    const auto addFile = [&block](const QString &name, const QString &path) {
+    // Сжатый контекст (шаг ≥ kContextCompactFromStep): тексты уже были в первом
+    // запросе хода, здесь — только имя и путь. Нужен текст — read_file, и то
+    // не всегда, а когда он модели правда понадобился.
+    const auto addFile = [this, &block, compact](const QString &name, const QString &path) {
+        const QString label = name.isEmpty() ? QFileInfo(path).fileName() : name;
+        if (compact) {
+            QString where = QDir(m_projectRoot).relativeFilePath(path);
+            if (where.startsWith(QLatin1String("../")) || QDir::isAbsolutePath(where))
+                where = path;
+            block += QStringLiteral("Вложение %1 (%2): текст не повторяется на этом шаге — "
+                                    "нужен, читай read_file.\n\n")
+                         .arg(label, where);
+            return;
+        }
         const QString content = readContextFile(path);
         if (content.isEmpty())
             return;
-        block += QStringLiteral("Файл %1:\n```\n%2\n```\n\n")
-                     .arg(name.isEmpty() ? QFileInfo(path).fileName() : name, content);
+        block += QStringLiteral("Файл %1:\n```\n%2\n```\n\n").arg(label, content);
     };
 
     // Шапка шага: где сейчас человек. Путь открытого файла и диапазон
@@ -105,7 +117,11 @@ QString ChatController::contextBlock(const QVariantMap &payload) const
     if (!activeText.isEmpty()) {
         const QString activeName = payload.value(QStringLiteral("contextName")).toString();
         const QString label = activeName.isEmpty() ? QStringLiteral("без имени") : activeName;
-        if (selectionSent && sameContextFile(activeName, editorPath, m_projectRoot))
+        if (compact)
+            block += QStringLiteral("Файл %1: текст не повторяется на этом шаге — нужен, "
+                                    "читай read_file.\n\n")
+                         .arg(label);
+        else if (selectionSent && sameContextFile(activeName, editorPath, m_projectRoot))
             block += QStringLiteral("Файл %1 целиком не приложен: выше — выделение из него. "
                                     "Нужен остальной текст — read_file.\n\n")
                          .arg(label);
@@ -116,7 +132,8 @@ QString ChatController::contextBlock(const QVariantMap &payload) const
     // Картинка — не текст: читать PNG как UTF-8 нельзя (в блок попал бы мусор),
     // она едет отдельной частью content (см. contextImageParts), а здесь только
     // говорим модели, что изображение приложено.
-    const auto addFiles = [this, &addFile, &block](const QString &key, const QVariantMap &source) {
+    const auto addFiles = [this, &addFile, &block, compact](const QString &key,
+                                                            const QVariantMap &source) {
         const QVariantList files = source.value(key).toList();
         for (const QVariant &value : files) {
             const QVariantMap file = value.toMap();
@@ -129,12 +146,22 @@ QString ChatController::contextBlock(const QVariantMap &payload) const
                 // Флаг «модель понимает изображения» выключен — картинка не едет
                 // (сервер без vision ответил бы 400). Молчать нельзя: человек
                 // приложил файл и ждёт, что модель его видит.
-                block += m_settings.vision
-                             ? QStringLiteral("Изображение %1 приложено к вопросу.\n\n").arg(label)
-                             : QStringLiteral("Изображение %1 приложено, но не отправлено: "
-                                              "в настройках AI у модели выключены "
-                                              "изображения.\n\n")
-                                   .arg(label);
+                // Картинка стоит ~8К токенов: на шаге ≥ порога она уже была
+                // в диалоге, а content без image_url — та же картинка, но
+                // бесплатно. Сказано словами, чтобы модель не считала её
+                // пропавшей и не просила заново.
+                if (compact)
+                    block += QStringLiteral("Изображение %1 приложено к вопросу ранее; на этом "
+                                            "шаге не отправляется.\n\n")
+                                 .arg(label);
+                else
+                    block +=
+                        m_settings.vision
+                            ? QStringLiteral("Изображение %1 приложено к вопросу.\n\n").arg(label)
+                            : QStringLiteral("Изображение %1 приложено, но не отправлено: "
+                                             "в настройках AI у модели выключены "
+                                             "изображения.\n\n")
+                                  .arg(label);
                 continue;
             }
             addFile(name, path);
@@ -159,9 +186,19 @@ QString ChatController::contextBlock(const QVariantMap &payload) const
     return block;
 }
 
+// Компактный контекст хода: с шага kContextCompactFromStep (m_step, с нуля)
+// вместо текстов активного файла и вложений едут только путь, выделение и
+// имена, а картинки не отправляются вовсе. Первый запрос хода их уже нёс;
+// на каждом следующем это 5–7К токенов (активный файл) плюс до 4×8К (картинки)
+// — и деньги, и половина окна модели. Пустой m_contextShort (старый тред,
+// контекст без файлов) — компакт не собрать, едет полный блок.
+bool ChatController::contextCompact() const
+{
+    return m_step >= kContextCompactFromStep && !m_contextShort.isEmpty();
+}
+
 // Картинки идут не в текст, а отдельными частями content последнего вопроса:
 // {"type":"image_url","image_url":{"url":"data:image/png;base64,…"}}. Так их
-// понимает любой OpenAI-совместимый сервер с vision; сервер без него ответит
 // 400 — поэтому у модели есть флаг «понимает изображения» в настройках, и при
 // выключенном флаге картинки не отправляются вовсе (см. contextBlock).
 // Правила потолков (число картинок, байты, токены) — в ChatImages.
@@ -378,11 +415,16 @@ QJsonArray ChatController::composeMessages() const
         // Контекст (активный файл, вложения, упоминания) прикладываем к
         // последнему вопросу пользователя. Сравнивать с m_messages.size()-1
         // нельзя: после вопроса уже добавлена строка «assistant» с pending.
+        // На шаге ≥ kContextCompactFromStep — без текстов активного файла и
+        // вложений: они были в первом запросе хода, а платить за них 5–7К
+        // токенов на каждом шаге незачем (см. contextCompact).
         if (i == lastUser && !m_contextBlock.isEmpty())
-            content = m_contextBlock + content;
+            content = (contextCompact() ? m_contextShort : m_contextBlock) + content;
         // Картинки — только у последнего вопроса: строка их не выражает, поэтому
-        // content становится массивом частей [текст, image_url, …].
-        if (i == lastUser && !m_contextImages.isEmpty()) {
+        // content становится массивом частей [текст, image_url, …]. На компакте
+        // их нет вовсе: ~8К токенов за штуку, а в блоке уже сказано, что они
+        // были (см. contextBlock).
+        if (i == lastUser && !m_contextImages.isEmpty() && !contextCompact()) {
             QJsonArray parts;
             parts.append(QJsonObject{{QStringLiteral("type"), QStringLiteral("text")},
                                      {QStringLiteral("text"), content}});
@@ -464,6 +506,7 @@ int ChatController::contextMessagesTokens() const
         m_contextStamp.historyStart == m_historyStart &&
         m_contextStamp.stepMessages == m_stepMessages.size() &&
         m_contextStamp.contextBlock == m_contextBlock.size() &&
+        m_contextStamp.compact == contextCompact() &&
         m_contextStamp.summary == m_contextSummary.size() &&
         m_contextStamp.images == m_contextImages.size() &&
         m_contextStamp.rulesSize == rulesCacheSize() && m_contextStamp.mode == m_settings.mode &&
@@ -480,6 +523,7 @@ int ChatController::contextMessagesTokens() const
     m_contextStamp.historyStart = m_historyStart;
     m_contextStamp.stepMessages = m_stepMessages.size();
     m_contextStamp.contextBlock = m_contextBlock.size();
+    m_contextStamp.compact = contextCompact();
     m_contextStamp.summary = m_contextSummary.size();
     m_contextStamp.images = m_contextImages.size();
     m_contextStamp.rulesSize = rulesCacheSize();

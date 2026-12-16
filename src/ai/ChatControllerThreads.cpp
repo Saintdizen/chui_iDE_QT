@@ -51,6 +51,7 @@ void ChatController::dropFeed()
     m_answerRow = -1;
     m_promptRow = -1;
     m_contextBlock.clear();
+    m_contextShort.clear();
     m_contextAttachments.clear();
     m_contextImages = QJsonArray();
     emit turnUsageChanged();
@@ -123,6 +124,7 @@ bool ChatController::openThread(const QString &id)
     m_promptRow = -1;
     m_compactBefore = 0;
     m_contextBlock.clear();
+    m_contextShort.clear();
     m_contextAttachments.clear();
     m_contextImages = QJsonArray();
     m_stepMessages = QJsonArray();
@@ -401,6 +403,10 @@ QJsonObject ChatController::threadJson() const
         // собрать тот же запрос.
         if (!message.contextBlock.isEmpty())
             entry.insert(QStringLiteral("context"), message.contextBlock);
+        // Сжатый контекст (см. kContextCompactFromStep): без него «ещё раз»
+        // после перезапуска ехал бы с полным текстом файла на каждом шаге.
+        if (!message.contextShort.isEmpty())
+            entry.insert(QStringLiteral("contextShort"), message.contextShort);
         if (!message.command.isEmpty())
             entry.insert(QStringLiteral("command"), message.command);
         // Вложения: пути и размеры, без байтов. Без них «ещё раз» после
@@ -488,7 +494,7 @@ bool ChatController::loadThreadJson(const QJsonObject &root)
         message.preamble = entry.value(QStringLiteral("preamble")).toBool();
         message.turnTokens = entry.value(QStringLiteral("turnTokens")).toInt();
         message.contextBlock = entry.value(QStringLiteral("context")).toString();
-        message.command = entry.value(QStringLiteral("command")).toString();
+        message.contextShort = entry.value(QStringLiteral("contextShort")).toString();
         message.attachments =
             storedAttachments(entry.value(QStringLiteral("attachments")).toArray().toVariantList());
         // Развёрнутость — по плотности ленты, как у нового сообщения: свёрнутое
