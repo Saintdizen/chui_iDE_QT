@@ -2,6 +2,7 @@
 
 #include "TerminalSession.h"
 #include "VtScreen.h"
+#include "app/FontRendering.h"
 
 #include <QtCore/QFileInfo>
 #include <QtCore/QMimeData>
@@ -22,10 +23,8 @@ namespace {
 
 // Палитра xterm-256 в духе тёмной темы редактора (VS Code Dark+).
 const QRgb kAnsiColors[16] = {
-    0x000000, 0xcd3131, 0x0dbc79, 0xe5e510,
-    0x2472c8, 0xbc3fbc, 0x11a8cd, 0xe5e5e5,
-    0x666666, 0xf14c4c, 0x23d18b, 0xf5f543,
-    0x3b8eea, 0xd670d6, 0x29b8db, 0xffffff,
+    0x000000, 0xcd3131, 0x0dbc79, 0xe5e510, 0x2472c8, 0xbc3fbc, 0x11a8cd, 0xe5e5e5,
+    0x666666, 0xf14c4c, 0x23d18b, 0xf5f543, 0x3b8eea, 0xd670d6, 0x29b8db, 0xffffff,
 };
 
 QColor paletteColor(int index)
@@ -44,15 +43,13 @@ QColor paletteColor(int index)
 
 bool isWordChar(char32_t ch)
 {
-    return (ch >= U'a' && ch <= U'z') || (ch >= U'A' && ch <= U'Z')
-        || (ch >= U'0' && ch <= U'9') || ch == U'_' || ch == U'-' || ch == U'.'
-        || ch == U'/' || ch == U':' || ch > 0x7F;
+    return (ch >= U'a' && ch <= U'z') || (ch >= U'A' && ch <= U'Z') || (ch >= U'0' && ch <= U'9') ||
+           ch == U'_' || ch == U'-' || ch == U'.' || ch == U'/' || ch == U':' || ch > 0x7F;
 }
 
 } // namespace
 
-TerminalItem::TerminalItem(QQuickItem *parent)
-    : QQuickPaintedItem(parent)
+TerminalItem::TerminalItem(QQuickItem *parent) : QQuickPaintedItem(parent)
 {
     setFlag(ItemAcceptsInputMethod, true);
     setFlag(ItemIsFocusScope, false);
@@ -71,6 +68,9 @@ TerminalItem::TerminalItem(QQuickItem *parent)
     // тот же вес назначен шрифтом приложения по умолчанию).
     m_font.setWeight(QFont::Medium);
     m_font.setPixelSize(13);
+    // Шрифт терминала собирается здесь, а не берётся у приложения, —
+    // сглаживание задаётся тем же помощником, что и в main.cpp.
+    FontRendering::apply(m_font);
     applyFont();
 
     m_blinkTimer.setInterval(530);

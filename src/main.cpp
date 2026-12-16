@@ -26,6 +26,7 @@
 #include "ai/ChatThreads.h"
 #include "ai/FileHistory.h"
 #include "app/ApplicationController.h"
+#include "app/FontRendering.h"
 #include "app/KeyboardLayout.h"
 #include "app/Notifier.h"
 #include "app/RecentFilesModel.h"
@@ -113,6 +114,9 @@ int main(int argc, char *argv[])
     // QFont сам и ставит тот же вес (см. TerminalItem.cpp).
     QFont appFont = QApplication::font();
     appFont.setWeight(QFont::Medium);
+    // Сглаживание — там же, где вес: QQuickTheme наследует шрифт приложения,
+    // поэтому флаги доходят до всех Text и Control без правок в QML.
+    FontRendering::apply(appFont);
     QApplication::setFont(appFont);
 
     QApplication::setWindowIcon(QIcon::fromTheme(QStringLiteral("accessories-text-editor")));

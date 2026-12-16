@@ -56,7 +56,13 @@ Rectangle {
     property var restoreQueue: []
     property string restoreSelected: ""
     property int restoreScrollRow: -1
-    property int restoreAttempts: 0
+    // Восстановление раскрытия: сколько тиков подряд не было прогресса и до
+    // какого срока вообще ждём. Счётчик шагов не годится: пока QFileSystemModel
+    // грузит каталоги в фоне, шаги уходят впустую, и жёсткий предел в 40 шагов
+    // (≈5 с) сдавался раньше, чем путь появлялся в модели, — дерево оставалось
+    // не таким, каким его оставили.
+    property int restoreIdle: 0
+    property double restoreDeadline: 0
     readonly property string stateRoot: treeModel ? treeModel.rootPath : ""
 
     ColumnLayout {
@@ -930,7 +936,8 @@ Rectangle {
         panel.restoreQueue = []
         panel.restoreSelected = ""
         panel.restoreScrollRow = -1
-        panel.restoreAttempts = 0
+        panel.restoreIdle = 0
+        panel.restoreDeadline = Date.now() + 30000
         panel.lastTreeState = ""
         if (!panel.controller || !panel.stateRoot.length)
             return
@@ -948,13 +955,14 @@ Rectangle {
     }
 
     // Один шаг раскрытия: раскрываем то, что уже загружено, остальное оставляем
-    // в очереди. true — раскрывать больше нечего (или попытки кончились).
+    // в очереди. true — раскрывать больше нечего (или ждать больше нечего).
     function stepRestore() {
         if (!panel.treeModel) {
             restoreTimer.stop()
             return true
         }
         const pending = []
+        let progress = false
         for (const path of panel.restoreQueue) {
             const idx = panel.treeModel.indexForPath(path)
             if (!idx || !idx.valid) {
@@ -975,15 +983,19 @@ Rectangle {
             treeView.forceLayout()
             // Раскрылось ли на самом деле — проверяем по строке: раскрытие
             // невидимой строки молчит, и такой путь остаётся на следующий шаг.
-            if (treeView.isExpanded(row))
+            if (treeView.isExpanded(row)) {
+                progress = true
                 continue
+            }
             pending.push(path)
         }
         panel.restoreQueue = pending
-        panel.restoreAttempts += 1
-        // Больше пяти секунд (40 шагов по 120 мс) на восстановление не тратим:
-        // человек уже работает с деревом, а не ждёт, пока доедет раскрытие.
-        if (pending.length === 0 || panel.restoreAttempts > 40)
+        // Прогресс — это раскрытый путь: пока он есть, ждём дальше, даже если
+        // каталоги грузятся медленно. Сдаёмся, только когда модель молчит
+        // подряд (12 с без единого раскрытия) или вышел общий срок.
+        panel.restoreIdle = progress ? 0 : panel.restoreIdle + 1
+        if (pending.length === 0 || panel.restoreIdle > 100
+                || Date.now() > panel.restoreDeadline)
             return panel.finishRestore()
         return false
     }

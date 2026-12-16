@@ -1,5 +1,6 @@
 #include "editor/CodeEditorItem.h"
 
+#include "app/FontRendering.h"
 #include "document/CodeDocument.h"
 #include "editor/CppHighlighter.h"
 #include "editor/WordChars.h"
@@ -332,9 +333,13 @@ void CodeEditorItem::attachTextDocument(QObject *quickDocument)
 
 void CodeEditorItem::setEditorFont(const QFont &font)
 {
-    if (m_editorFont == font)
+    // QML собирает view.font из family и pixelSize, настройка сглаживания
+    // приложения в него не доезжает — те же флаги, что и в main.cpp.
+    QFont smoothed = font;
+    FontRendering::apply(smoothed);
+    if (m_editorFont == smoothed)
         return;
-    m_editorFont = font;
+    m_editorFont = smoothed;
     applyDocumentFont();
     emit contentWidthChanged();
     emit contentHeightChanged();
