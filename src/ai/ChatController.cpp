@@ -132,11 +132,15 @@ bool ChatController::normalizeEffortForModel()
 // урезать обещанный бюджет: «1024 / 4096 / 4096 ток.» на маленьком окне.
 QString ChatController::effortBudgetText() const
 {
+    // Оценка контекста — один раз на подсказку: до правки contextTokens()
+    // звался на каждый уровень, то есть три полные сборки запроса ради трёх
+    // одинаковых чисел.
+    const int used = contextTokens();
     QStringList parts;
     for (const QString &level :
          {QStringLiteral("low"), QStringLiteral("medium"), QStringLiteral("high")}) {
         parts.append(QString::number(ContextBudget::fitAnswerTokens(
-            AiSettings::effortTokensFor(level), m_contextWindow, contextTokens())));
+            AiSettings::effortTokensFor(level), m_contextWindow, used)));
     }
     return QStringLiteral("%1 ток.").arg(parts.join(QStringLiteral(" / ")));
 }

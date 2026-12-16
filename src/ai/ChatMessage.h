@@ -45,6 +45,13 @@ struct ChatBatchCall
     bool ok = true;
     bool done = false;
     int elapsedMs = 0;
+    // Что read_file отдал модели: путь журнала, отпечаток и диапазон — из них
+    // контроллер дописывает журнал диапазонов (m_readCovers) при выдаче
+    // пачки. У остальных инструментов readFirst == -1.
+    QString readKey;
+    QString readStamp;
+    int readFirst = -1;
+    int readLast = -1;
 };
 
 // Строка ленты: сообщение человека, ответ модели, карточка инструмента,

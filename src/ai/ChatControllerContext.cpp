@@ -146,9 +146,15 @@ QString ChatController::contextBlock(const QVariantMap &payload) const
     // Всё вместе не должно раздувать запрос: прежний предел действовал для
     // одного активного файла, теперь — на весь контекст хода. Обрезка молча
     // съела бы половину файла — модели уходит пометка, что она видит часть.
-    if (block.size() > kContextLimit) {
-        block = block.left(kContextLimit) +
-                QStringLiteral("\n… контекст обрезан: часть вложений не влезла");
+    //
+    // Предел ещё и по окну модели (contextBlockLimit): активный файл в 20 КБ —
+    // это ≈5–7 тыс. токенов, и на модели с окном в 8К один вопрос с ним уже
+    // не влезал в окно целиком — сжатие получало запрос больше самого окна.
+    // На большом окне предел остаётся прежним (kContextLimit).
+    const int limit = contextBlockLimit(m_contextWindow);
+    if (block.size() > limit) {
+        block =
+            block.left(limit) + QStringLiteral("\n… контекст обрезан: часть вложений не влезла");
     }
     return block;
 }
@@ -192,6 +198,17 @@ ChatUsage::Usage ChatController::addUsage(const QJsonObject &root)
         return step;
     m_turnUsage += step;
     m_stepUsage = step;
+    // Кэш префикса запроса у сервера: от него зависит порог сжатия
+    // (ContextBudget::triggerPercent). Попадание в cached_tokens — сразу «кэш
+    // есть»; чтобы сказать «кэша нет», нужны два шага с usage: на первом
+    // запросе сеанса кэшировать ещё нечего, и промах там — норма.
+    if (step.prompt > 0) {
+        ++m_usageSteps;
+        if (step.cached > 0)
+            m_promptCache = 1;
+        else if (m_promptCache < 0 && m_usageSteps >= 2)
+            m_promptCache = 0;
+    }
     // Цена хода — в строку вопроса: итог по разговору считается суммой по
     // строкам (threadTokens), поэтому он переживает и смену треда, и перезапуск.
     if (m_turnRow >= 0 && m_turnRow < m_messages.size())
@@ -332,12 +349,8 @@ QJsonArray ChatController::composeMessages() const
     QVector<int> rows;
     rows.reserve(m_messages.size());
     for (int i = qMax(0, m_historyStart); i < m_messages.size(); ++i) {
-        const Message &message = m_messages.at(i);
-        if (message.kind != QLatin1String("user") && message.kind != QLatin1String("assistant"))
-            continue;
-        if (message.text.isEmpty() || message.preamble)
-            continue;
-        rows.append(i);
+        if (modelVisibleRow(m_messages.at(i)))
+            rows.append(i);
     }
     int from = 0;
     if (rows.size() > kHistoryLimit)
@@ -347,11 +360,21 @@ QJsonArray ChatController::composeMessages() const
         if (i >= from && m_messages.at(i).kind == QLatin1String("user"))
             lastUser = i;
     }
-    for (const int i : rows) {
+    for (int pos = 0; pos < rows.size(); ++pos) {
+        const int i = rows.at(pos);
         if (i < from)
             continue;
         const Message &message = m_messages.at(i);
         QString content = message.text;
+        // Длинный прошлый ответ едет целиком в каждом следующем запросе, пока
+        // не выпадет из окна истории: блок кода на 3–4 тыс. токенов платится
+        // и через десять вопросов. Последние две пары реплик не трогаем — по
+        // ним модель и понимает, о чём речь, — а у более старых ответ
+        // обрезается с пометкой: подробности можно спросить заново.
+        if (rows.size() - pos > kHistoryKeepRecent && message.kind == QLatin1String("assistant") &&
+            content.size() > kHistoryAnswerLimit)
+            content = content.left(kHistoryAnswerLimit) +
+                      QStringLiteral("\n… (ответ сокращён; подробности — в файлах или переспроси)");
         // Контекст (активный файл, вложения, упоминания) прикладываем к
         // последнему вопросу пользователя. Сравнивать с m_messages.size()-1
         // нельзя: после вопроса уже добавлена строка «assistant» с pending.
@@ -422,7 +445,83 @@ QByteArray ChatController::buildBody(const QJsonArray &messages) const
 // большую сторону на сотни токенов и сжатие опаздывает.
 int ChatController::contextTokens() const
 {
-    return contextTokensFor(composeMessages());
+    return ContextBudget::kRequestOverhead + contextMessagesTokens() + toolsTokens();
+}
+
+// Оценка сообщений запроса с запоминанием: contextText/contextPercent зовут её
+// на каждый пересчёт вёрстки из QML, toolClipLimit — на каждый вызов
+// инструмента, addUsage — на каждый шаг цикла. Вход у всех один и тот же: это
+// тот же запрос, что уедет следующим, и пока состояние не менялось, собирать
+// массив и проходить оценкой по всем текстам второй раз нечего.
+int ChatController::contextMessagesTokens() const
+{
+    // Опись сверяется по полям, а не склеенной строкой-ключом (см. ContextStamp):
+    // join и сравнение строк — выделение памяти на каждый зов. Сравнение идёт по
+    // месту и с коротким замыканием: на попадании читаются только размеры и
+    // строки, на промахе — первое же несовпадение.
+    const bool same =
+        m_contextStamp.state == m_contextState && m_contextStamp.messages == m_messages.size() &&
+        m_contextStamp.historyStart == m_historyStart &&
+        m_contextStamp.stepMessages == m_stepMessages.size() &&
+        m_contextStamp.contextBlock == m_contextBlock.size() &&
+        m_contextStamp.summary == m_contextSummary.size() &&
+        m_contextStamp.images == m_contextImages.size() &&
+        m_contextStamp.rulesSize == rulesCacheSize() && m_contextStamp.mode == m_settings.mode &&
+        m_contextStamp.access == m_settings.access && m_contextStamp.commandHint == m_commandHint &&
+        m_contextStamp.projectRoot == m_projectRoot &&
+        m_contextStamp.disabledTools == m_settings.disabledTools &&
+        m_contextStamp.vision == m_settings.vision;
+    if (same)
+        return m_contextCacheTokens;
+    // Запоминаем ровно ту опись, по которой только что сравнили, — та же
+    // последовательность полей, иначе кэш промахивался бы вечно.
+    m_contextStamp.state = m_contextState;
+    m_contextStamp.messages = m_messages.size();
+    m_contextStamp.historyStart = m_historyStart;
+    m_contextStamp.stepMessages = m_stepMessages.size();
+    m_contextStamp.contextBlock = m_contextBlock.size();
+    m_contextStamp.summary = m_contextSummary.size();
+    m_contextStamp.images = m_contextImages.size();
+    m_contextStamp.rulesSize = rulesCacheSize();
+    m_contextStamp.mode = m_settings.mode;
+    m_contextStamp.access = m_settings.access;
+    m_contextStamp.commandHint = m_commandHint;
+    m_contextStamp.projectRoot = m_projectRoot;
+    m_contextStamp.disabledTools = m_settings.disabledTools;
+    m_contextStamp.vision = m_settings.vision;
+    m_contextCacheTokens = ContextBudget::messagesTokens(composeMessages());
+    return m_contextCacheTokens;
+}
+
+// Размер правил проекта для описи кэша. ProjectRules::text сам держит текст в
+// кэше, но файл на диске (stat через QFileInfo) проверяет на каждый зов, а
+// опись сверяется на каждый contextTokens() — из вёрстки QML тоже. Поэтому диск
+// опрашивается не чаще раза в kRulesRecheckMs: запрос всё равно собирается
+// заново и правила берёт свежие, здесь опаздывает только цифра оценки.
+int ChatController::rulesCacheSize() const
+{
+    if (!m_rulesClock.isValid() || m_rulesRoot != m_projectRoot ||
+        m_rulesClock.elapsed() >= kRulesRecheckMs) {
+        m_rulesRoot = m_projectRoot;
+        m_rulesSize = ProjectRules::text(m_projectRoot).size();
+        m_rulesClock.restart();
+    }
+    return m_rulesSize;
+}
+
+// Опись состояния запроса (см. ContextStamp в ChatController.h). Главная часть —
+// версия (m_contextState): её поднимает touchContextState() там, где меняется
+// содержимое, в том числе когда текст заменяется на такой же длины. Остальное —
+// страховка на забытое место и на то, что меняется мимо контроллера: размеры
+// ленты, шага и контекста хода, поля system и правила проекта (AGENTS.md
+// читается с диска и мог измениться — с проверкой не чаще kRulesRecheckMs).
+
+// Содержимое запроса изменилось: следующий contextTokens() пересоберёт сообщения
+// заново. Дешёвая опись (ContextStamp) ловит такое по размерам, но правка
+// той же длины (переписанный вопрос, обновлённый ответ) видна только здесь.
+void ChatController::touchContextState()
+{
+    ++m_contextState;
 }
 
 // Та же оценка, но по массиву, который уже собран: оценка и тело запроса — один
@@ -452,11 +551,15 @@ QString ChatController::contextText() const
 {
     if (m_contextWindow <= 0)
         return QString();
+    // Оценка считается один раз на строку: contextPercent() зовёт contextTokens()
+    // заново, а каждая такая поездка — полная сборка запроса, которую QML
+    // заказывает на каждый пересчёт вёрстки.
+    const int tokens = contextTokens();
     // «≈» не для красоты: цифра — оценка, а не usage сервера.
     return QStringLiteral("≈ %1 / %2 ток. · %3%")
-        .arg(contextTokens())
+        .arg(tokens)
         .arg(m_contextWindow)
-        .arg(contextPercent());
+        .arg(ContextBudget::percentOf(tokens, m_contextWindow));
 }
 
 // Сжимать есть что, когда есть что выкинуть: переписка или рабочий диалог хода.
@@ -475,8 +578,11 @@ int ChatController::toolsTokens() const
         return 0;
     // Команда входит в ключ: тот же проект в новом ходу может прийти
     // с /explain — схема там короче, и старая цифра соврала бы в бюджете.
+    // Выключенные человеком инструменты — тоже: раньше их не было в ключе, и
+    // после галочки в настройках бюджет считался по старой, полной схеме.
     const QString key = m_settings.mode + QLatin1Char('|') + m_settings.access + QLatin1Char('|') +
-                        m_commandHint + QLatin1Char('|') + m_projectRoot;
+                        m_commandHint + QLatin1Char('|') + m_projectRoot + QLatin1Char('|') +
+                        m_settings.disabledTools.join(QLatin1Char(','));
     if (m_toolsTokensKey == key)
         return m_toolsTokens;
     m_toolsTokensKey = key;
@@ -495,6 +601,22 @@ int ChatController::toolsTokens() const
     return m_toolsTokens;
 }
 
+// Кэш префикса у сервера. Неизвестно (-1) — считаем, что он есть: порог 75%
+// безопаснее, а решать по одному шагу «мимо кэша» значило бы резать историю зря.
+bool ChatController::promptCacheActive() const
+{
+    return m_promptCache != 0;
+}
+
+// Потолок вывода инструмента на этом шаге: жёсткий kToolClipLimit на большом
+// окне и доля остатка окна — на маленьком (см. toolClipLimitFor). Остаток
+// считается по тому же массиву, что уедет в запрос: схема инструментов в нём
+// уже есть, а она на игрушечном окне и есть львиная доля.
+int ChatController::toolClipLimit() const
+{
+    return toolClipLimitFor(m_contextWindow, contextTokens());
+}
+
 // Сжатие контекста: из запроса уходят самые старые сообщения, вместо них —
 // сводка модели. Лента не меняется: сжимается то, что уйдёт, а не то, что уже
 // показано. force — кнопка «Сжать контекст» (без ожидания порога).
@@ -508,13 +630,17 @@ bool ChatController::compactContext(bool force, const QJsonArray &messages)
     // Порог считается по тому же массиву, что уйдёт в запрос (см. postStep):
     // когда postStep не сжимает, массив уже собран — второй раз не зовём.
     const int before = contextTokensFor(messages);
-    const int trigger = int(qint64(m_contextWindow) * ContextBudget::kTriggerPercent / 100);
+    // Порог — по тому, кэширует ли сервер префикс запроса: там, где кэш есть,
+    // сжатие сдвигает начало истории и убивает его, а там, где нет — каждый
+    // пересланный килобайт платится полностью (см. ContextBudget).
+    const bool cache = promptCacheActive();
+    const int trigger = int(qint64(m_contextWindow) * ContextBudget::triggerPercent(cache) / 100);
     if (!force && before <= trigger)
         return false;
 
     // Сколько токенов оставляем в запросе: доля окна минус запас на ответ
     // и цена схемы инструментов — она уходит целиком, её не сжать.
-    int budget = int(qint64(m_contextWindow) * ContextBudget::kTargetPercent / 100) -
+    int budget = int(qint64(m_contextWindow) * ContextBudget::targetPercent(cache) / 100) -
                  toolsTokens() - ContextBudget::kAnswerReserve;
     if (budget < 512)
         budget = 512;
@@ -565,8 +691,14 @@ bool ChatController::compactContext(bool force, const QJsonArray &messages)
         m_historyStart = lastUser;
     // Пустой cut — это «в рабочий диалог не влезло ничего лишнего»: kept
     // в нём пуст, и присваивать его без проверки значило бы стереть шаг.
-    if (!cut.empty())
+    if (!cut.empty()) {
         m_stepMessages = cut.kept;
+        // Часть выводов выпала из диалога шага: «этот текст уже выше» стало
+        // бы ложью, и повторное чтение снова дало бы текст.
+        m_readCovers.clear();
+    }
+    // Выпавшие сообщения и обрезанный рабочий диалог — это другой запрос.
+    touchContextState();
     m_compactBefore = before;
     qInfo("[INFO] CONTEXT compact start before=%d stepDropped=%d historyDropped=%d window=%d",
           before, int(cut.dropped.size()), int(droppable.size()), m_contextWindow);
@@ -691,6 +823,7 @@ void ChatController::applyCompaction(QNetworkReply *reply)
                                  "(ошибка связи или пустой ответ)");
 
     m_contextSummary = summary;
+    touchContextState();
     const int after = contextTokens();
     qInfo("[INFO] CONTEXT compact done before=%d after=%d window=%d", m_compactBefore, after,
           m_contextWindow);

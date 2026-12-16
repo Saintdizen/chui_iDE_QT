@@ -256,6 +256,25 @@ private slots:
     void streamingTextArrivesBeforeFinish();
     void streamingReplyCompletesTurn();
     void streamingCallArgumentsJoin();
+    // Старые выводы инструментов в рабочем диалоге хода: каждый следующий шаг
+    // пересылал их целиком. Теперь свежие два шага остаются как были, а старые
+    // ужимаются до шапки и хвоста.
+    void oldToolOutputsShrinkInLongTurn();
+    // Повторное чтение того же диапазона того же файла в одном ходу — шапка
+    // «без изменений», а не текст заново: он уже в диалоге шага.
+    void repeatedReadInTurnIsShort();
+    // Блок контекста хода режется не только по 20 КБ, но и по окну модели:
+    // на окне в 8К вопрос с активным файлом не влезал в окно целиком.
+    void activeFileBlockFitsSmallWindow();
+    // Длинный старый ответ в истории обрезается: в окно по числу сообщений
+    // он попадает целиком и платится в каждом следующем вопросе.
+    void longOldAnswerIsShortened();
+    // Выключенный инструмент убирается из схемы и из бюджета: ключ кэша цены
+    // схемы раньше его не учитывал, и счётчик врал.
+    void disabledToolLeavesContextBudget();
+    // Вывод инструмента на маленьком окне режется по остатку окна, а не по
+    // общему потолку в 12 КБ: иначе один read_file съедает весь контекст шага.
+    void smallWindowClipsToolOutput();
     // Повтор при 429/5xx и обрыве сети: шаг повторяется сам, «стоп» снимает паузу.
     void retriesAfterServerError();
     // Сервер без stream_options: поле снимается, шаг повторяется сразу.
@@ -321,6 +340,12 @@ private slots:
     void agentsRulesTravelInSystem();
     // Один запрос — одна сборка сообщений: тело и бюджет делят массив (P5).
     void oneRequestBuildsMessagesOnce();
+    // Оценка контекста с запоминанием: пока запрос не менялся, повторные зовы
+    // (счётчик вёрстки, потолок вывода) не собирают его заново.
+    void contextTokensCachedUntilStateChanges();
+    // Правила проекта сверяются с диском не чаще раза в секунду: правка
+    // AGENTS.md доезжает до цифры бюджета после перепроверки, а не мгновенно.
+    void rulesChangeReachesContextBudget();
     // Треды: файл на разговор, переключение, заголовок и итог токенов по треду.
     void threadsSwitchAndPersist();
     // Поиск по разговорам: заголовок и текст строк, со строкой совпадения.
@@ -1189,6 +1214,242 @@ void TestChatController::streamingReplyCompletesTurn()
                  .value(QStringLiteral("include_usage"))
                  .toBool(),
              true);
+}
+
+// Четыре шага с одним и тем же чтением: к четвёртому запросу первая группа
+// ужимается, две последние ещут полный текст. Раньше все три ехали целиком
+// и каждый шаг стоил бы как первый.
+void TestChatController::oldToolOutputsShrinkInLongTurn()
+{
+    ChatFixture f;
+    QStringList lines;
+    for (int i = 1; i <= 70; ++i)
+        lines.append(QStringLiteral("int value%1 = %1; // строка файла").arg(i));
+    QFile file(f.project.filePath(QStringLiteral("big.cpp")));
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    file.write(lines.join('\n').toUtf8());
+    file.close();
+
+    // Три разных диапазона одного файла: каждый отдаёт свой текст целиком
+    // (иначе второй и третий ответили бы «без изменений» — см.
+    // repeatedReadInTurnIsShort), и к четвёртому шагу видно, что ужимается
+    // именно старый, а не свежие.
+    const auto rangeArgs = [](int from, int to) {
+        return QJsonObject{{QStringLiteral("path"), QStringLiteral("big.cpp")},
+                           {QStringLiteral("start_line"), from},
+                           {QStringLiteral("end_line"), to}};
+    };
+    f.network.replies = {
+        chatReply(QString(), {toolCall(QStringLiteral("call_1"), QStringLiteral("read_file"),
+                                       rangeArgs(1, 20))}),
+        chatReply(QString(), {toolCall(QStringLiteral("call_2"), QStringLiteral("read_file"),
+                                       rangeArgs(21, 40))}),
+        chatReply(QString(), {toolCall(QStringLiteral("call_3"), QStringLiteral("read_file"),
+                                       rangeArgs(41, 60))}),
+        chatReply(QStringLiteral("готово"))};
+
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("прочитай")}});
+    QTRY_COMPARE(f.network.requests.size(), 4);
+    QTRY_VERIFY(!f.chat->busy());
+
+    const QJsonArray sent = f.lastMessages();
+    const QString first = findMessage(sent, QStringLiteral("tool"), QStringLiteral("call_1"))
+                              .value(QStringLiteral("content"))
+                              .toString();
+    const QString last = findMessage(sent, QStringLiteral("tool"), QStringLiteral("call_3"))
+                             .value(QStringLiteral("content"))
+                             .toString();
+    // Старая группа: шапка и пометка, а не двадцать строк с номерами.
+    QVERIFY(first.contains(QStringLiteral("вывод шага сокращён")));
+    QVERIFY(first.contains(QStringLiteral("big.cpp")));
+    QVERIFY(!first.contains(QStringLiteral("15|int value15 = 15;")));
+    QVERIFY(first.size() < 1200);
+    // Свежая группа не тронута: по ней модель ещё работает.
+    QVERIFY(last.contains(QStringLiteral("50|int value50 = 50;")));
+    QVERIFY(!last.contains(QStringLiteral("вывод шага сокращён")));
+    // Сжатие ужимает старый шаг, а не ломает пару tool_calls–вывод.
+    QVERIFY(!findMessage(sent, QStringLiteral("tool"), QStringLiteral("call_1")).isEmpty());
+}
+
+void TestChatController::repeatedReadInTurnIsShort()
+{
+    ChatFixture f;
+    QStringList lines;
+    for (int i = 1; i <= 60; ++i)
+        lines.append(QStringLiteral("int value%1 = %1;").arg(i));
+    QFile file(f.project.filePath(QStringLiteral("a.cpp")));
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    file.write(lines.join('\n').toUtf8());
+    file.close();
+
+    const QJsonObject readArgs{{QStringLiteral("path"), QStringLiteral("a.cpp")},
+                               {QStringLiteral("start_line"), 5},
+                               {QStringLiteral("end_line"), 50}};
+    f.network.replies = {
+        chatReply(QString(),
+                  {toolCall(QStringLiteral("call_1"), QStringLiteral("read_file"), readArgs)}),
+        chatReply(QString(),
+                  {toolCall(QStringLiteral("call_2"), QStringLiteral("read_file"), readArgs)}),
+        chatReply(QStringLiteral("готово"))};
+
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("прочитай")}});
+    QTRY_COMPARE(f.network.requests.size(), 3);
+    QTRY_VERIFY(!f.chat->busy());
+
+    const QJsonArray sent = f.lastMessages();
+    const QString first = findMessage(sent, QStringLiteral("tool"), QStringLiteral("call_1"))
+                              .value(QStringLiteral("content"))
+                              .toString();
+    const QString second = findMessage(sent, QStringLiteral("tool"), QStringLiteral("call_2"))
+                               .value(QStringLiteral("content"))
+                               .toString();
+    // Первое чтение — текст, второе — шапка «без изменений»: тот же диапазон
+    // того же файла уже в диалоге шага.
+    QVERIFY(first.contains(QStringLiteral("5|int value5 = 5;")));
+    QVERIFY(second.contains(QStringLiteral("без изменений")));
+    QVERIFY(!second.contains(QStringLiteral("int value5 = 5;")));
+    // Шапка второго чтения короче первого на порядок — в этом и экономия.
+    QVERIFY2(second.size() * 4 < first.size(), qPrintable(second));
+}
+
+// Активный файл в блоке контекста хода: предел — не только 20 КБ, но и окно
+// модели. На окне в 8К двадцать килобайт текста — это ≈5 тыс. токенов, и
+// вопрос вместе с ними не влезал в окно целиком: сжатие получало запрос
+// больше самого окна.
+void TestChatController::activeFileBlockFitsSmallWindow()
+{
+    ChatFixture f(QByteArray(), QByteArrayLiteral("8000"));
+    QStringList lines;
+    for (int i = 1; i <= 400; ++i)
+        lines.append(QStringLiteral("int activeLine%1 = %1; // строка активного файла").arg(i));
+    const QString body = lines.join('\n');
+    QVERIFY(body.size() > 15000);
+
+    const auto lastUser = [&f]() {
+        QString text;
+        for (const QJsonValue &value : f.lastMessages()) {
+            const QJsonObject message = value.toObject();
+            if (message.value(QStringLiteral("role")).toString() == QLatin1String("user"))
+                text = message.value(QStringLiteral("content")).toString();
+        }
+        return text;
+    };
+
+    f.network.replies = {chatReply(QStringLiteral("вижу файл"))};
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("что тут?")},
+                                    {QStringLiteral("contextName"), QStringLiteral("big.cpp")},
+                                    {QStringLiteral("contextText"), body}});
+    QTRY_VERIFY_WITH_TIMEOUT(!f.chat->busy(), 20000);
+
+    const QString user = lastUser();
+    // Блок обрезан по окну, а не по 20 КБ, и пометка об этом на месте:
+    // молча урезанный файл модель приняла бы за файл целиком.
+    QVERIFY2(user.contains(QStringLiteral("контекст обрезан")), qPrintable(user.right(200)));
+    QVERIFY2(user.size() < 9000, qPrintable(QString::number(user.size())));
+    QVERIFY(user.contains(QStringLiteral("int activeLine1 = 1;")));
+    QVERIFY(!user.contains(QStringLiteral("int activeLine400 = 400;")));
+}
+
+// История режется по числу сообщений, а не по токенам: один длинный ответ
+// ехал целиком в каждом следующем вопросе. Последние две пары реплик остаются
+// как были, у более старых ответ ассистента обрезается с пометкой.
+void TestChatController::longOldAnswerIsShortened()
+{
+    ChatFixture f;
+    const QString longAnswer = QStringLiteral("начало ответа ") + QString(3000, QLatin1Char('a')) +
+                               QStringLiteral(" хвост-ответа");
+
+    // Ответ ложится в строку асинхронно (блоки markdown считаются в пуле):
+    // без ожидания следующий вопрос снял бы ещё пустую заглушку, и до модели
+    // не доехал бы вовсе.
+    const auto ask = [&f](const QString &question, const QString &reply) {
+        f.network.replies = {chatReply(reply)};
+        f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), question}});
+        QTRY_VERIFY_WITH_TIMEOUT(!f.chat->busy(), 20000);
+        QTRY_VERIFY_WITH_TIMEOUT(
+            !f.role(f.chat->rowCount() - 1, ChatController::TextRole).toString().isEmpty(), 20000);
+    };
+
+    ask(QStringLiteral("вопрос 1"), longAnswer);
+    // Ещё три пары: первая уходит за пределы последних двух пар.
+    for (int i = 2; i <= 4; ++i)
+        ask(QStringLiteral("вопрос %1").arg(i), QStringLiteral("короткий ответ %1").arg(i));
+
+    const QJsonArray sent = f.lastMessages();
+    QString firstAnswer;
+    QString lastAnswer;
+    for (const QJsonValue &value : sent) {
+        const QJsonObject message = value.toObject();
+        if (message.value(QStringLiteral("role")).toString() != QLatin1String("assistant"))
+            continue;
+        const QString content = message.value(QStringLiteral("content")).toString();
+        if (content.contains(QStringLiteral("начало ответа")))
+            firstAnswer = content;
+        if (content.contains(QStringLiteral("короткий ответ 3")))
+            lastAnswer = content;
+    }
+    // Старый длинный ответ обрезан и помечен: хвост до модели не доехал.
+    QVERIFY2(firstAnswer.contains(QStringLiteral("ответ сокращён")), qPrintable(firstAnswer));
+    QVERIFY(!firstAnswer.contains(QStringLiteral("хвост-ответа")));
+    QVERIFY(firstAnswer.size() < 2000);
+    // Свежие пары не тронуты: по ним модель и понимает, о чём речь.
+    QCOMPARE(lastAnswer, QStringLiteral("короткий ответ 3"));
+}
+
+// Выключенный человеком инструмент уходит из схемы — значит и цена схемы в
+// бюджете меняется. Ключ кэша цены схемы раньше галочек не учитывал, и
+// счётчик контекста оставался от прежнего набора.
+void TestChatController::disabledToolLeavesContextBudget()
+{
+    ChatFixture f;
+    f.network.replies = {chatReply(QStringLiteral("ок"))};
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("привет")}});
+    QTRY_VERIFY_WITH_TIMEOUT(!f.chat->busy(), 20000);
+
+    const int before = f.chat->contextTokens();
+    f.chat->setToolEnabled(QStringLiteral("run_command"), false);
+    const int after = f.chat->contextTokens();
+    QVERIFY2(after < before, qPrintable(QStringLiteral("%1 -> %2").arg(before).arg(after)));
+
+    // Галочка обратно — цена схемы возвращается: кэш не залип на урезанной.
+    f.chat->setToolEnabled(QStringLiteral("run_command"), true);
+    QCOMPARE(f.chat->contextTokens(), before);
+}
+
+// Маленькое окно: потолок вывода считается от остатка окна, а не берётся
+// константой 12 КБ — иначе один read_file съедает весь контекст шага.
+void TestChatController::smallWindowClipsToolOutput()
+{
+    ChatFixture f(QByteArray(), QByteArrayLiteral("8000"));
+    QStringList lines;
+    for (int i = 1; i <= 400; ++i)
+        lines.append(QStringLiteral("int line%1 = %1; // длинная строка файла для замера").arg(i));
+    QFile file(f.project.filePath(QStringLiteral("wide.cpp")));
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    file.write(lines.join('\n').toUtf8());
+    file.close();
+
+    f.network.replies = {
+        chatReply(QString(),
+                  {toolCall(QStringLiteral("call_read"), QStringLiteral("read_file"),
+                            QJsonObject{{QStringLiteral("path"), QStringLiteral("wide.cpp")},
+                                        {QStringLiteral("start_line"), 1},
+                                        {QStringLiteral("end_line"), 400}})}),
+        chatReply(QStringLiteral("готово"))};
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("посмотри файл")}});
+    QTRY_COMPARE_WITH_TIMEOUT(f.network.requests.size(), 2, 20000);
+    QTRY_VERIFY(!f.chat->busy());
+
+    const QJsonArray sent = f.lastMessages();
+    const QString content = findMessage(sent, QStringLiteral("tool"), QStringLiteral("call_read"))
+                                .value(QStringLiteral("content"))
+                                .toString();
+    QVERIFY(!content.isEmpty());
+    // Файл целиком — 19 КБ; в окно 8000 он не влезает даже обрезанным по
+    // общему потолку, поэтому предел — доля остатка окна.
+    QVERIFY2(content.size() < 6000, qPrintable(QString::number(content.size())));
+    // Пометка об обрезке на месте: молча урезанного вывода модель не поймёт.
+    QVERIFY2(content.contains(QStringLiteral("обрезан")), qPrintable(content.right(200)));
 }
 
 // Аргументы вызова в потоке приходят кусками: без склейки по index инструмент
@@ -2720,6 +2981,75 @@ void TestChatController::oneRequestBuildsMessagesOnce()
     QTRY_VERIFY(!f.chat->busy());
     QCOMPARE(f.network.requests.size(), 1);
     QCOMPARE(f.chat->composeCount() - before, 2);
+}
+
+// Оценку контекста зовут часто и по разным поводам: contextText/contextPercent —
+// на каждый пересчёт вёрстки из QML, toolClipLimit — на каждый вызов
+// инструмента, addUsage — на каждый шаг цикла. Пока запрос не менялся, вход у
+// всех один и тот же — сборка нужна один раз; изменилось содержимое — кэш снят.
+void TestChatController::contextTokensCachedUntilStateChanges()
+{
+    ChatFixture f;
+    f.network.replies = {chatReply(QStringLiteral("ок ответ"))};
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("привет")}});
+    QTRY_VERIFY_WITH_TIMEOUT(!f.chat->busy(), 20000);
+    // Ответ ложится в строку асинхронно (блоки markdown считаются в пуле):
+    // без ожидания оценка считалась бы по ещё пустой заглушке.
+    QTRY_VERIFY_WITH_TIMEOUT(
+        !f.role(f.chat->rowCount() - 1, ChatController::TextRole).toString().isEmpty(), 20000);
+
+    const int before = f.chat->composeCount();
+    const int tokens = f.chat->contextTokens();
+    QCOMPARE(f.chat->composeCount() - before, 1);
+    QCOMPARE(f.chat->contextTokens(), tokens);
+    QVERIFY(!f.chat->contextText().isEmpty());
+    QVERIFY(f.chat->contextPercent() >= 0);
+    QCOMPARE(f.chat->composeCount() - before, 1);
+
+    // Лента выросла (новый вопрос и ответ) — запрос другой, и кэш снят: оценка
+    // пересобирает его заново, а не показывает вчерашнюю цифру.
+    f.network.replies = {chatReply(QStringLiteral("второй ответ"))};
+    f.chat->sendRequest(
+        QVariantMap{{QStringLiteral("text"), QStringLiteral("второй вопрос подлиннее")}});
+    QTRY_VERIFY_WITH_TIMEOUT(!f.chat->busy(), 20000);
+    QTRY_VERIFY_WITH_TIMEOUT(
+        !f.role(f.chat->rowCount() - 1, ChatController::TextRole).toString().isEmpty(), 20000);
+
+    const int afterTurn = f.chat->composeCount();
+    const int grown = f.chat->contextTokens();
+    QCOMPARE(f.chat->composeCount() - afterTurn, 1);
+    QVERIFY2(grown > tokens, qPrintable(QStringLiteral("%1 -> %2").arg(tokens).arg(grown)));
+    // И снова без пересборки, сколько ни спрашивай.
+    f.chat->contextTokens();
+    f.chat->contextText();
+    QCOMPARE(f.chat->composeCount() - afterTurn, 1);
+}
+
+// Опись кэша оценки сверяется по полям, а правила проекта — с диска: AGENTS.md
+// проверяется статом на каждый зов ProjectRules::text, поэтому опись опрашивает
+// его не чаще раза в kRulesRecheckMs. Правка правил доезжает до цифры бюджета
+// после перепроверки (сам запрос всё это время собирается заново и правила берёт
+// свежие), а до неё оценки не пересобираются зря.
+void TestChatController::rulesChangeReachesContextBudget()
+{
+    ChatFixture f;
+    QVERIFY(writeFile(f.project, QStringLiteral("AGENTS.md"), QByteArray("Коротко.\n")) ==
+            f.project.filePath(QStringLiteral("AGENTS.md")));
+    const int before = f.chat->contextTokens();
+    const int composes = f.chat->composeCount();
+
+    QByteArray big;
+    for (int i = 0; i < 60; ++i)
+        big += QByteArray("Собирать только через cmake --build build, иначе мимо.\n");
+    QVERIFY(writeFile(f.project, QStringLiteral("AGENTS.md"), big) ==
+            f.project.filePath(QStringLiteral("AGENTS.md")));
+
+    // Тут же после записи — ещё старая цифра и ни одной сборки: диск опрашивается
+    // по часам, а не на каждый зов вёрстки.
+    QCOMPARE(f.chat->contextTokens(), before);
+    QCOMPARE(f.chat->composeCount(), composes);
+    // Перепроверка прошла — правила выросли, и оценка это увидела.
+    QTRY_VERIFY_WITH_TIMEOUT(f.chat->contextTokens() > before, 5000);
 }
 
 // Треды: разговор — файл в каталоге истории. Новый разговор сохраняет прежний,

@@ -56,6 +56,8 @@ void ChatController::sendRequest(const QVariantMap &payload)
     // берутся картинки запроса и оценка их цены.
     m_contextAttachments = storedAttachments(payload.value(QStringLiteral("attachments")).toList());
     m_contextImages = contextImageParts(m_contextAttachments);
+    // Контекст хода сменился — это уже другой запрос (кэш оценки — в contextTokens).
+    touchContextState();
     // Оценка «сколько стоит картинка»: пока сервер не ответил usage, индикатор
     // хода показывает её. Тот же отбор, что и у contextImageParts.
     m_attachmentTokens = m_settings.vision ? ChatImages::estimateTokens(m_contextAttachments) : 0;
@@ -140,6 +142,10 @@ void ChatController::beginTurn(const QString &prompt, bool appendUser)
     // Контекст хода запоминаем на весь ход: следующие шаги агента идут без
     // аргументов из QML, а в запросе контекст должен быть снова.
     m_stepMessages = QJsonArray();
+    touchContextState();
+    // Прочитанное в прошлом ходу в новый запрос не едет: без текста в
+    // диалоге дедуп соврал бы «уже выше».
+    m_readCovers.clear();
     m_calls = QJsonArray();
     m_step = 0;
     // Счётчик попыток шага: новый ход начинает с первой (см. scheduleRetry).
@@ -259,12 +265,15 @@ void ChatController::completeCall(const QJsonObject &call, const QString &output
         call.value(QStringLiteral("function")).toObject().value(QStringLiteral("name")).toString();
     // Шум команды снимаем ДО потолка: иначе повторы съели бы бюджет, а полезное
     // в конец уже не влезло бы (см. ContextBudget::compactCommandOutput).
-    const QString content = clipForModel(compactToolOutput(name, output));
+    // Потолок — по окну этого шага (см. toolClipLimit): на маленьком окне
+    // 12 КБ съели бы весь контекст, который ещё остался.
+    const QString content = clipForModel(compactToolOutput(name, output), toolClipLimit());
     m_stepMessages.append(QJsonObject{
         {QStringLiteral("role"), QStringLiteral("tool")},
         {QStringLiteral("tool_call_id"), call.value(QStringLiteral("id")).toString()},
         {QStringLiteral("content"), content},
     });
+    touchContextState();
     noteToolOutput(name, content);
     appendToolCard(name.isEmpty() ? QStringLiteral("tool") : name, feed, elapsedMs, ok, undo);
 }
@@ -276,12 +285,13 @@ void ChatController::completeCallAsync(const QJsonObject &call, const QString &o
 {
     const QString name =
         call.value(QStringLiteral("function")).toObject().value(QStringLiteral("name")).toString();
-    const QString content = clipForModel(compactToolOutput(name, output));
+    const QString content = clipForModel(compactToolOutput(name, output), toolClipLimit());
     m_stepMessages.append(QJsonObject{
         {QStringLiteral("role"), QStringLiteral("tool")},
         {QStringLiteral("tool_call_id"), call.value(QStringLiteral("id")).toString()},
         {QStringLiteral("content"), content},
     });
+    touchContextState();
     noteToolOutput(name, content);
 
     const quint64 seq = ++m_toolSeq;
@@ -366,6 +376,11 @@ void ChatController::startParallelCalls(int from, int to)
         // поля контроллера, а журнал чтения идёт копией.
         FileTools::Context context{m_projectRoot, m_settings.access};
         context.readStamps = m_readStamps;
+        // Журнал диапазонов — снимком, как и отпечатки: в пачке оба вызова
+        // стартуют одновременно, и второй уже не узнает, что первый прочитал
+        // то же самое. Два одинаковых чтения в одном шаге остаются двумя
+        // ответами — редкость, а гонка снимка хуже лишнего абзаца.
+        context.readCovers = m_readCovers;
         // Свои часы на вызов: у пачки общий старт, а в карточке должна быть
         // длительность именно этого вызова.
         QElapsedTimer callClock;
@@ -393,6 +408,10 @@ void ChatController::startParallelCalls(int from, int to)
                     entry.output = outcome.output;
                     entry.feed = outcome.feed;
                     entry.ok = outcome.ok;
+                    entry.readKey = outcome.stampPath;
+                    entry.readStamp = outcome.stamp;
+                    entry.readFirst = outcome.readFirst;
+                    entry.readLast = outcome.readLast;
                     entry.done = true;
                     entry.elapsedMs = int(callClock.elapsed());
                     qInfo("[INFO] TOOL %s ok=%d %dms parallel", qUtf8Printable(toolName),
@@ -427,6 +446,14 @@ void ChatController::commitParallelCalls()
             appendToolCard(toolName.isEmpty() ? QStringLiteral("tool") : toolName, stopped,
                            entry.elapsedMs, false);
             continue;
+        }
+        // Журнал прочитанных диапазонов: вывод этого вызова сейчас уйдёт в
+        // диалог шага, и повторное чтение того же диапазона уже не нужно.
+        if (entry.ok && entry.readFirst > 0 && !entry.readKey.isEmpty()) {
+            m_readCovers.insert(entry.readKey,
+                                FileTools::coverMerge(m_readCovers.value(entry.readKey),
+                                                      entry.readStamp, entry.readFirst,
+                                                      entry.readLast));
         }
         completeCall(entry.call, entry.output, entry.feed, entry.elapsedMs, entry.ok);
     }
@@ -614,12 +641,91 @@ void ChatController::dispatchCall(const QJsonObject &call, const QString &name,
     startFileTool(call, name, arguments);
 }
 
+// Старые выводы инструментов в рабочем диалоге хода. Каждый следующий шаг
+// пересылает m_stepMessages целиком, а 12 КБ вывода read_file — это ≈3 тыс.
+// токенов на каждом из оставшихся шагов, хотя модель уже прочитала его и
+// сделала вывод. Свежие kStepKeepGroups групп не трогаем — по ним она ещё
+// работает; у старых оставляем шапку и хвост (в шапке read_file — путь,
+// диапазон и sha1: без них правка просила бы перечитать). Журнал прочитанных
+// диапазонов по ужатым путям снимается: «этот текст уже в диалоге» перестало
+// бы быть правдой, и повторное чтение снова отдаёт текст.
+void ChatController::shrinkStepMessages()
+{
+    // Сколько групп «вызов + его выводы» в диалоге шага: считаем по вызовам,
+    // а не по сообщениям — у одного шага их бывает несколько.
+    int total = 0;
+    for (const QJsonValue &step : m_stepMessages) {
+        if (!step.toObject().value(QStringLiteral("tool_calls")).toArray().isEmpty())
+            ++total;
+    }
+    if (total <= kStepKeepGroups)
+        return;
+    const int cutGroups = total - kStepKeepGroups;
+    const QString mark = stepShrunkMark();
+
+    int groups = 0;
+    bool cutting = false;
+    bool changed = false;
+    QJsonArray kept;
+    for (const QJsonValue &step : m_stepMessages) {
+        QJsonObject object = step.toObject();
+        const QJsonArray calls = object.value(QStringLiteral("tool_calls")).toArray();
+        if (!calls.isEmpty()) {
+            cutting = ++groups <= cutGroups;
+            // Ужимаем группу — снимаем и журнал диапазонов по её путям.
+            for (const QJsonValue &call : calls) {
+                const QJsonObject function =
+                    call.toObject().value(QStringLiteral("function")).toObject();
+                if (function.value(QStringLiteral("name")).toString() != QLatin1String("read_file"))
+                    continue;
+                const QJsonObject args =
+                    QJsonDocument::fromJson(
+                        function.value(QStringLiteral("arguments")).toString().toUtf8())
+                        .object();
+                bool inside = false;
+                const QString absolute = FileTools::resolveInProject(
+                    m_projectRoot, args.value(QStringLiteral("path")).toString(), &inside);
+                if (inside)
+                    m_readCovers.remove(FileTools::journalKey(m_projectRoot, absolute));
+            }
+            kept.append(object);
+            continue;
+        }
+        const QString content = object.value(QStringLiteral("content")).toString();
+        const int bytes = FileTools::utf8Bytes(content);
+        // Короткое (и уже ужатое прошлым проходом) не трогаем: пометка об
+        // ужимании короче самого текста не будет.
+        if (!cutting || object.value(QStringLiteral("role")).toString() != QLatin1String("tool") ||
+            bytes <= 1024 || content.contains(mark)) {
+            kept.append(object);
+            continue;
+        }
+        object.insert(QStringLiteral("content"),
+                      content.left(kStepHeadKeep) +
+                          QStringLiteral("\n… вывод шага сокращён (%1 КБ): он уже был в диалоге и "
+                                         "использован; нужен снова — повтори вызов\n")
+                              .arg((bytes + 512) / 1024) +
+                          content.right(kStepTailKeep));
+        changed = true;
+        kept.append(object);
+    }
+    if (!changed)
+        return;
+    m_stepMessages = kept;
+    touchContextState();
+    qInfo("[INFO] CONTEXT step-shrink groups=%d messages=%d", cutGroups,
+          int(m_stepMessages.size()));
+}
+
 void ChatController::postStep()
 {
     // Ход отменён — слать нечего. Сюда же приходит продолжение после сводки
     // сжатия: пока она считалась, человек мог нажать «стоп».
     if (!m_busy)
         return;
+    // Старые выводы ужимаются ДО сборки запроса: composeMessages ниже отдаёт
+    // то, что реально уйдёт модели, а порог сжатия считается по тому же массиву.
+    shrinkStepMessages();
     // Снимок запроса — один раз на шаг: тот же массив идёт порогу сжатия,
     // подсказке про урезанный потолок и телу запроса. Собирать system с
     // правилами проекта и всю историю на каждую нужду — плата ни за что
@@ -775,7 +881,8 @@ void ChatController::consumeStreamLine(const QByteArray &line)
     const QJsonArray fragments = delta.value(QStringLiteral("tool_calls")).toArray();
     for (const QJsonValue &value : fragments) {
         const QJsonObject fragment = value.toObject();
-        const int slot = qMax(0, fragment.value(QStringLiteral("index")).toInt(m_streamCalls.size()));
+        const int slot =
+            qMax(0, fragment.value(QStringLiteral("index")).toInt(m_streamCalls.size()));
         while (m_streamCalls.size() <= slot)
             m_streamCalls.append(QJsonObject());
         QJsonObject call = m_streamCalls.at(slot).toObject();
@@ -824,6 +931,8 @@ void ChatController::flushStreamText(bool force)
         m_streamPaint.restart();
     message.text = m_streamText;
     message.thinking = m_streamThinking;
+    // Дельта дописана в строку ответа — оценка запроса изменилась.
+    touchContextState();
     if (m_settings.density == QLatin1String("detailed") && !m_streamThinking.isEmpty())
         message.thinkingExpanded = true;
     const QModelIndex changed = index(m_streamRow);
@@ -874,23 +983,19 @@ void ChatController::resetStream()
 // попадают: повтор не исправит ни формат запроса, ни ключ.
 bool ChatController::scheduleRetry(const QString &reason, int status, int errorCode)
 {
-    const QNetworkReply::NetworkError error =
-        static_cast<QNetworkReply::NetworkError>(errorCode);
+    const QNetworkReply::NetworkError error = static_cast<QNetworkReply::NetworkError>(errorCode);
     if (error == QNetworkReply::OperationCanceledError)
         return false; // это «стоп», а не сбой
-    bool transient = status == 408 || status == 429 || status == 500 || status == 502
-                     || status == 503 || status == 504;
+    bool transient = status == 408 || status == 429 || status == 500 || status == 502 ||
+                     status == 503 || status == 504;
     switch (error) {
     case QNetworkReply::TimeoutError:
     case QNetworkReply::TemporaryNetworkFailureError:
     case QNetworkReply::NetworkSessionFailedError:
     case QNetworkReply::ProxyTimeoutError:
     case QNetworkReply::RemoteHostClosedError:
-    case QNetworkReply::ConnectionRefusedError:
-        transient = true;
-        break;
-    default:
-        break;
+    case QNetworkReply::ConnectionRefusedError: transient = true; break;
+    default: break;
     }
     if (!transient || !m_busy || m_tryIndex >= kMaxTries)
         return false;
@@ -915,15 +1020,13 @@ void ChatController::handleStep(QNetworkReply *reply)
     // них (см. streamRoot) — дальше путь один и тот же.
     const QByteArray payload = m_streamBuf + reply->readAll();
     const bool streamed = m_streamMode == StreamMode::Sse;
-    const QJsonObject root =
-        streamed ? streamRoot() : QJsonDocument::fromJson(payload).object();
+    const QJsonObject root = streamed ? streamRoot() : QJsonDocument::fromJson(payload).object();
     // Состояние стрима шага больше не нужно: дельты уже в root.
     resetStream();
 
     const QJsonArray choices = root.value(QStringLiteral("choices")).toArray();
     const QJsonObject choice = choices.isEmpty() ? QJsonObject() : choices.first().toObject();
-    const QJsonObject message =
-        choice.value(QStringLiteral("message")).toObject();
+    const QJsonObject message = choice.value(QStringLiteral("message")).toObject();
     const QJsonArray calls = message.value(QStringLiteral("tool_calls")).toArray();
     // finish_reason: length — потолок ответа (см. ниже), прочие значения нам
     // ничего не меняют.
@@ -945,9 +1048,9 @@ void ChatController::handleStep(QNetworkReply *reply)
         // Сервер не знает stream_options — это не сбой, а другая база: снимаем
         // поле и повторяем сразу, без паузы и без строки «повтор» (иначе
         // человек видел бы две ошибки на ровном месте).
-        if (!m_usageOptOut && (status == 400 || status == 422)
-            && (detail.contains(QLatin1String("stream_options"))
-                || detail.contains(QLatin1String("include_usage")))) {
+        if (!m_usageOptOut && (status == 400 || status == 422) &&
+            (detail.contains(QLatin1String("stream_options")) ||
+             detail.contains(QLatin1String("include_usage")))) {
             m_usageOptOut = true;
             finishAnswerRow();
             appendMessage(QStringLiteral("notice"),
@@ -978,8 +1081,8 @@ void ChatController::handleStep(QNetworkReply *reply)
     // Без этой ветки человек увидел бы пустой ответ вместо причины.
     const QString streamError =
         root.value(QStringLiteral("error")).toObject().value(QStringLiteral("message")).toString();
-    if (streamed && !streamError.isEmpty() && calls.isEmpty()
-        && message.value(QStringLiteral("content")).toString().trimmed().isEmpty()) {
+    if (streamed && !streamError.isEmpty() && calls.isEmpty() &&
+        message.value(QStringLiteral("content")).toString().trimmed().isEmpty()) {
         finishAnswerRow();
         appendMessage(QStringLiteral("error"), streamError);
         setTurnPhase(QStringLiteral("idle"));
@@ -1028,6 +1131,7 @@ void ChatController::handleStep(QNetworkReply *reply)
         {QStringLiteral("content"), message.value(QStringLiteral("content")).toString()},
         {QStringLiteral("tool_calls"), calls},
     });
+    touchContextState();
 
     // Модель иногда пишет текст и в шаге с вызовами («сейчас посмотрю…»).
     // Показываем его над карточками, а не выбрасываем; пустую заглушку
@@ -1036,13 +1140,17 @@ void ChatController::handleStep(QNetworkReply *reply)
     if (preamble.isEmpty()) {
         removeEmptyAnswerRow();
     } else {
-        const QString thinking = message.value(QStringLiteral("reasoning_content")).toString().trimmed();
-        const int thinkingMs = thinking.isEmpty() || !m_stepClock.isValid()
-                                   ? 0
-                                   : int(m_stepClock.elapsed());
+        const QString thinking =
+            message.value(QStringLiteral("reasoning_content")).toString().trimmed();
+        const int thinkingMs =
+            thinking.isEmpty() || !m_stepClock.isValid() ? 0 : int(m_stepClock.elapsed());
         setMessageText(m_answerRow, preamble, thinking, false, thinkingMs);
-        if (m_answerRow >= 0)
+        if (m_answerRow >= 0) {
             m_messages[m_answerRow].preamble = true;
+            // Преамбула шага в запрос не едет (см. modelVisibleRow): строка только
+            // что выпала из запроса, и оценка изменилась ещё раз.
+            touchContextState();
+        }
         // Строка преамбулы закрыта: финальный текст шага обязан открыть новую
         // ПОД карточками, иначе он допишется выше них (см. beginAnswerRow).
         m_answerRow = -1;

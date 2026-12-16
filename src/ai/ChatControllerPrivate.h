@@ -57,8 +57,27 @@
 #include "ai/ModelCaps.h"
 
 namespace chui::ai::chatdetail {
+// Как часто опись кэша оценки перепроверяет правила проекта (AGENTS.md):
+// ProjectRules::text держит текст в кэше, но файл на диске (stat) проверяет на
+// каждый зов, а опись сверяется из вёрстки QML на каждый пересчёт. Запрос всё
+// равно собирается заново и правила берёт свежие — здесь опаздывает только
+// цифра оценки, а секунда после правки правил ничего не ломает.
+constexpr int kRulesRecheckMs = 1000;
 // Больше контекста модели всё равно не влезет в окно, а запрос станет дорогим.
 constexpr int kContextLimit = 20000;
+// Предел блока контекста хода (активный файл, вложения, упоминания) в
+// символах — он же и по окну модели: 20 КБ текста — это ≈5–7 тыс. токенов
+// (≈4 знака на токен у латиницы), и на модели с окном в 8К один вопрос с
+// активным файлом не влезал в окно целиком — сжатие получало запрос больше
+// самого окна. Четверть окна на контекст: на большом окне (от kContextLimit)
+// предел остаётся прежним, на маленьком — режется по окну.
+constexpr int kContextMinLimit = 4000;
+inline int contextBlockLimit(int window)
+{
+    if (window <= 0)
+        return kContextLimit;
+    return qBound(kContextMinLimit, window, kContextLimit);
+}
 
 // Потолок заголовка разговора: список разговоров — одна строка на разговор,
 // поэтому и первый вопрос, и имя, вписанное руками, обрезаются одинаково.
@@ -144,6 +163,24 @@ inline QString plainHttpNote(const AiSettings &settings)
 // не идут, иначе ход с десятком карточек съедал окно и предыдущий вопрос
 // уже не ехал в запрос.
 constexpr int kHistoryLimit = 20;
+// Окно истории считается по числу сообщений, а не по токенам, поэтому один
+// длинный ответ (блок кода на 3–4 тыс. токенов) едет целиком в каждом
+// следующем вопросе, пока не выпадет из окна. Последние kHistoryKeepRecent
+// сообщений (две пары «вопрос-ответ») остаются как есть, у более старых ответ
+// ассистента обрезается до kHistoryAnswerLimit: подробности всегда можно
+// спросить заново, а платить за них на каждом ходу — нет.
+constexpr int kHistoryKeepRecent = 4;
+constexpr int kHistoryAnswerLimit = 1500;
+
+// Строка ленты, которая уезжает модели: только реплики user/assistant, не
+// пустые и не преамбулы шага. Отбор один на сборку запроса и на окно истории:
+// служебные строки ленты (usage, notice, карточки) в счёт не идут.
+inline bool modelVisibleRow(const ChatMessage &message)
+{
+    if (message.kind != QLatin1String("user") && message.kind != QLatin1String("assistant"))
+        return false;
+    return !message.text.isEmpty() && !message.preamble;
+}
 // Стриминг (см. readStream): как часто дописывать накопленный текст в ленту.
 // Мерка — пересборка вёрстки: на каждую дельту она дороже самого ответа.
 constexpr int kStreamPaintMs = 80;
@@ -326,6 +363,22 @@ inline QString compactToolOutput(const QString &name, const QString &output)
 
 // Сколько вывода инструмента уходит модели, а сколько показываем в карточке.
 constexpr int kToolClipLimit = 12000;
+// Старые выводы инструментов в рабочем диалоге хода (см.
+// ChatController::shrinkStepMessages): каждый следующий шаг пересылает их
+// целиком, а модель уже с ними поработала. Свежие kStepKeepGroups групп
+// не трогаем — по ним она ещё думает; у старых остаются шапка и хвост
+// (в шапке read_file — путь, диапазон и sha1: без них правка просила бы
+// перечитать, в хвосте — подсказка «продолжай с…»). Символы, не байты:
+// точность здесь ни к чему, пометка и так даёт запас.
+constexpr int kStepKeepGroups = 2;
+constexpr int kStepHeadKeep = 600;
+constexpr int kStepTailKeep = 200;
+// Пометка урезанного шага: по ней уже ужатое не ужимается второй раз —
+// postStep зовёт ужимание на каждом шаге, а не один раз.
+inline QString stepShrunkMark()
+{
+    return QStringLiteral("вывод шага сокращён");
+}
 constexpr int kToolFeedLimit = 4000;
 constexpr int kToolFeedLines = 120;
 constexpr int kToolSummaryLimit = 72;
@@ -338,9 +391,24 @@ constexpr int kReadStampsMax = 128;
 // (её режет prepareToolFeed), но модель получает дословный ответ с этим
 // потолком — иначе шаг агента стоит как мегабайтный лог. Счёт в байтах UTF-8,
 // как и у файловых инструментов: вывод команды тоже бывает кириллицей.
-inline QString clipForModel(const QString &text)
+inline QString clipForModel(const QString &text, int limit = kToolClipLimit)
 {
-    return FileTools::clipToBytes(text, kToolClipLimit);
+    return FileTools::clipToBytes(text, limit);
+}
+// Потолок вывода на маленьком окне: kToolClipLimit — константа, а на модели
+// с окном в 8К один read_file в 12 КБ занимает треть окна и сразу тянет
+// сжатие всего остального. Поэтому предел — доля остатка окна (room/
+// kToolClipRoomDiv) в границах [kToolClipMinLimit, kToolClipLimit]: на
+// большом окне не меняется ничего, на маленьком шаг перестаёт стоить как
+// целый контекст. window <= 0 (окно неизвестно) — прежний потолок.
+constexpr int kToolClipMinLimit = 4000;
+constexpr int kToolClipRoomDiv = 4;
+inline int toolClipLimitFor(int window, int used)
+{
+    if (window <= 0)
+        return kToolClipLimit;
+    const int room = qMax(0, window - qMax(0, used));
+    return qBound(kToolClipMinLimit, room / kToolClipRoomDiv, kToolClipLimit);
 }
 // Карточка ask_user: какой длины может быть ответ. Варианты и их потолки —
 // в PromptOptions (проверяются тестами), здесь только ответ пользователя.
@@ -494,10 +562,14 @@ struct FileToolOutcome
     // id снимка прежнего текста (ai/FileHistory): по нему карточка
     // предлагает «вернуть как было».
     QString snapshotId;
+    // Какой диапазон строк отдал read_file: по нему контроллер дописывает
+    // журнал прочитанных диапазонов (m_readCovers). -1 — файла не читали.
+    int readFirst = -1;
+    int readLast = -1;
 };
 
 inline FileToolOutcome runFileTool(const FileTools::Context &context, const QString &name,
-                            const QJsonObject &arguments)
+                                   const QJsonObject &arguments)
 {
     const FileTools::Result result = FileTools::run(context, name, arguments);
     return FileToolOutcome{result.output,
@@ -509,7 +581,9 @@ inline FileToolOutcome runFileTool(const FileTools::Context &context, const QStr
                            result.changeStartLine,
                            result.changeEndLine,
                            result.writtenPaths,
-                           result.snapshotId};
+                           result.snapshotId,
+                           result.readFirst,
+                           result.readLast};
 }
 
 // Секунды в «м:сс» — одна склейка на карточку и на статус: две разные

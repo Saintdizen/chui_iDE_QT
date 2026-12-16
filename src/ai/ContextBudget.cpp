@@ -65,6 +65,16 @@ int percentOf(int tokens, int window)
     return int(qint64(tokens) * 100 / window);
 }
 
+int triggerPercent(bool promptCache)
+{
+    return promptCache ? kTriggerPercent : kTriggerPercentPlain;
+}
+
+int targetPercent(bool promptCache)
+{
+    return promptCache ? kTargetPercent : kTargetPercentPlain;
+}
+
 int fitAnswerTokens(int asked, int window, int used)
 {
     // 0 — «не навязывать»: max_tokens не шлётся вовсе (см. buildBody).
@@ -246,7 +256,19 @@ QString compactCommandOutput(const QString &text)
 Cut dropOldest(const QJsonArray &messages, int keepTokens)
 {
     Cut cut;
-    if (messages.isEmpty() || messagesTokens(messages) <= keepTokens)
+    if (messages.isEmpty())
+        return cut;
+    // Цена каждого сообщения считается один раз: до правки массив проходился
+    // дважды (сначала сумма, потом по группам), а на длинном шаге это была
+    // вторая полная оценка токенов — самая дорогая часть сжатия.
+    const int count = int(messages.size());
+    QVector<int> cost(count, 0);
+    int total = 0;
+    for (int i = 0; i < count; ++i) {
+        cost[i] = messageTokens(messages.at(i).toObject());
+        total += cost[i];
+    }
+    if (total <= keepTokens)
         return cut;
 
     // Границы групп: группа начинается с сообщения, которое не `tool`, и тянет
@@ -255,8 +277,8 @@ Cut dropOldest(const QJsonArray &messages, int keepTokens)
     QVector<int> starts;
     starts.reserve(messages.size());
     for (int i = 0; i < messages.size(); ++i) {
-        if (messages.at(i).toObject().value(QStringLiteral("role")).toString()
-            != QLatin1String("tool"))
+        if (messages.at(i).toObject().value(QStringLiteral("role")).toString() !=
+            QLatin1String("tool"))
             starts.append(i);
     }
     if (starts.isEmpty())
@@ -269,7 +291,7 @@ Cut dropOldest(const QJsonArray &messages, int keepTokens)
         const int to = group + 1 < starts.size() ? starts.at(group + 1) : messages.size();
         int groupTokens = 0;
         for (int i = from; i < to; ++i)
-            groupTokens += messageTokens(messages.at(i).toObject());
+            groupTokens += cost.at(i);
         // Последняя группа остаётся всегда: без неё шаг продолжать нечем.
         if (keepFrom < messages.size() && kept + groupTokens > keepTokens)
             break;

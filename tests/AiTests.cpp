@@ -457,6 +457,7 @@ class TestContextBudget : public QObject
 private slots:
     void windowByModelId();
     void percentOfWindow();
+    void triggerPercentFollowsPromptCache();
     void messageTokensCountsCalls();
     void toolSchemaCountsOverhead();
     void dropOldestKeepsGroupsWhole();
@@ -490,6 +491,21 @@ void TestContextBudget::percentOfWindow()
     // Больше окна — больше 100%, а не «уперлось в потолок»: именно эта цифра
     // показывает, что запрос вообще не влезет.
     QCOMPARE(ContextBudget::percentOf(160000, 128000), 125);
+}
+
+// Порог сжатия зависит от кэша префикса у сервера: там, где кэш есть, сжатие
+// сдвигает начало истории и убивает его, а там, где кэша нет, каждый
+// пересланный килобайт платится полностью — резать надо раньше.
+void TestContextBudget::triggerPercentFollowsPromptCache()
+{
+    QCOMPARE(ContextBudget::triggerPercent(true), ContextBudget::kTriggerPercent);
+    QCOMPARE(ContextBudget::targetPercent(true), ContextBudget::kTargetPercent);
+    QCOMPARE(ContextBudget::triggerPercent(false), ContextBudget::kTriggerPercentPlain);
+    QCOMPARE(ContextBudget::targetPercent(false), ContextBudget::kTargetPercentPlain);
+    // Без кэша и порог, и цель ниже, а цель всегда ниже порога: иначе сжатие
+    // срабатывало бы на каждом шаге подряд.
+    QVERIFY(ContextBudget::triggerPercent(false) < ContextBudget::triggerPercent(true));
+    QVERIFY(ContextBudget::targetPercent(false) < ContextBudget::kTriggerPercentPlain);
 }
 
 void TestContextBudget::messageTokensCountsCalls()

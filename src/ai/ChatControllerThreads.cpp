@@ -58,6 +58,7 @@ void ChatController::dropFeed()
     m_historyStart = 0;
     m_contextSummary.clear();
     m_compactBefore = 0;
+    touchContextState();
     emit contextChanged();
     // Лента пустая — и хода нет: селектор стадии не должен показывать вчерашнюю.
     setTurnPhase(QStringLiteral("idle"));
@@ -125,7 +126,9 @@ bool ChatController::openThread(const QString &id)
     m_contextAttachments.clear();
     m_contextImages = QJsonArray();
     m_stepMessages = QJsonArray();
+    m_readCovers.clear();
     m_calls = QJsonArray();
+    touchContextState();
     setTurnPhase(QStringLiteral("idle"));
     setStatus(defaultStatus());
     emit turnUsageChanged();
@@ -501,6 +504,8 @@ bool ChatController::loadThreadJson(const QJsonObject &root)
 
     m_historyStart = meta.value(QStringLiteral("historyStart")).toInt();
     m_contextSummary = meta.value(QStringLiteral("summary")).toString();
+    // Другая лента, другая граница истории, другая сводка — запрос другой.
+    touchContextState();
     m_threadTitle = meta.value(QStringLiteral("title")).toString();
     // Проект, с которым работал агент в этом разговоре (пусто — файл старше
     // поля): по нему список делит разговоры на свои и чужие.
@@ -578,6 +583,10 @@ void ChatController::cancel()
     dropPostEditCheck();
     m_calls = QJsonArray();
     m_stepMessages = QJsonArray();
+    touchContextState();
+    // Диалога шага больше нет: журнал прочитанных диапазонов без него врал бы
+    // «этот текст уже выше».
+    m_readCovers.clear();
     // Считающуюся пачку отменяем вместе с шагом: её результаты придут с чужим
     // поколением и в ленту не попадут.
     m_parallel.clear();

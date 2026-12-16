@@ -1655,3 +1655,57 @@ and local models» (до локальных моделей), плюс оглав
   дополнен строкой «извне» (url → путь, копия в цели, источник цел, копия
   открыта вкладкой).
 
+- [x] (P9) Экономия токенов на длинном ходу агента. Старые выводы инструментов
+  в рабочем диалоге хода ужимаются до шапки и хвоста
+  (`ChatController::shrinkStepMessages`: свежие `kStepKeepGroups` групп не
+  тронуты, в шапке `read_file` остаётся путь, диапазон и sha1); повторное
+  чтение того же диапазона того же файла при неизменном отпечатке отвечает
+  шапкой «без изменений» (`FileTools::coverContains/coverMerge`, журнал
+  `Context::readCovers` в снимке контроллера — снимается новым ходом,
+  сжатием, продолжением из треда и ужатым шагом). Тесты:
+  `TestFileTools::readSameRangeTwiceIsShort`, `TestFileTools::coverJournalRanges`,
+  `TestChatController::oldToolOutputsShrinkInLongTurn`,
+  `TestChatController::repeatedReadInTurnIsShort`.
+- [x] (P9) Бюджет контекста по цене, а не по константам. Порог и цель сжатия
+  зависят от кэша префикса у сервера (`ContextBudget::triggerPercent` /
+  `targetPercent`: 75/50% при `cached_tokens > 0`, 55/40% без кэша;
+  `ChatController::promptCacheActive` решает по usage двух шагов). Потолок
+  вывода инструмента — доля остатка окна (`toolClipLimitFor`,
+  `ChatController::toolClipLimit`), предел блока контекста хода — тоже по окну
+  (`contextBlockLimit`). Длинный прошлый ответ обрезается до
+  `kHistoryAnswerLimit` (последние две пары реплик не тронуты —
+  `modelVisibleRow` и окно истории в `composeMessages`). Ключ кэша цены схемы
+  теперь включает `disabledTools` (`setToolEnabled` шлёт `contextChanged`);
+  `effortBudgetText` и `contextText` считают оценку контекста один раз;
+  `dropOldest` считает токены сообщений за один проход. Тесты:
+  `TestContextBudget::triggerPercentFollowsPromptCache`,
+  `TestChatController::activeFileBlockFitsSmallWindow`,
+  `TestChatController::longOldAnswerIsShortened`,
+  `TestChatController::disabledToolLeavesContextBudget`,
+  `TestChatController::smallWindowClipsToolOutput`.
+- [x] (P9) Оценка контекста с запоминанием: `contextTokens()` зовут на каждый
+  пересчёт вёрстки из QML (`contextText`/`contextPercent`), на каждый вызов
+  инструмента (`toolClipLimit`) и на каждый шаг (`addUsage`), а каждый такой зов
+  собирал `composeMessages()` заново и проходил оценкой по всем текстам.
+  Теперь оценки сообщений кэшируется (`contextMessagesTokens`), ключ — опись
+  состояния (`ContextStamp`: версия содержимого `m_contextState`, размеры
+  ленты/шага/контекста хода/сводки, поля system и размер AGENTS.md). Версию
+  поднимает `touchContextState()` в местах записи того, что уедет модели:
+  строки ленты (`appendMessage`/`setMessageText`/`applyAnswer`/стрим),
+  рабочий диалог шага (`m_stepMessages`), контекст хода, сжатие и сводка,
+  смена/загрузка/очистка треда, отмена хода. Тело запроса и порог сжатия
+  по-прежнему считаются по одному массиву (`postStep`), но счётчик вёрстки
+  и потолок вывода больше не платят за пересборку. Тест:
+  `TestChatController::contextTokensCachedUntilStateChanges`.
+- [x] (P9) Опись кэша оценки — по полям, без строки-ключа: `contextCacheKey`
+  склеивал 14 значений через `join` на каждый `contextTokens()` (а его зовут
+  из вёрстки QML и из потолка вывода на каждый вызов инструмента). Теперь
+  сверка по месту (`ChatController::ContextStamp` в `contextMessagesTokens`: та же
+  последовательность полей, короткое замыкание, строки разделяемые — на
+  попадании сравнение отсекается по указателю на общие данные, на промахе —
+  первое несовпадение). Размер AGENTS.md опись спрашивает не чаще раза в
+  `kRulesRecheckMs` (`rulesCacheSize`, `QElapsedTimer`): `ProjectRules::text`
+  делал stat файла на каждый зов, а вместе с `QDir`/`QFileInfo` это дороже
+  строки-ключа; запрос всё равно собирается заново и правила берёт свежие —
+  опаздывает только цифра оценки. Тест:
+  `TestChatController::rulesChangeReachesContextBudget`.

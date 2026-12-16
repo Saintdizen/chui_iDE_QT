@@ -20,6 +20,9 @@ void ChatController::startFileTool(const QJsonObject &call, const QString &name,
     // чтение от устаревшего (файл могла изменить команда run_command).
     FileTools::Context context{m_projectRoot, m_settings.access};
     context.readStamps = m_readStamps;
+    // Журнал диапазонов — чтобы повторное чтение того же куска файла в этом
+    // ходе отвечало шапкой «без изменений», а не текстом заново.
+    context.readCovers = m_readCovers;
     const quint64 seq = ++m_toolSeq;
 
     // Автопроверка правки: сколько ошибок было в файле до записи. Снимаем
@@ -113,6 +116,15 @@ void ChatController::startFileTool(const QJsonObject &call, const QString &name,
             startPostEditCheck(call, outcome.output, elapsedMs, outcome.ok, undo,
                                QDir(m_projectRoot).absoluteFilePath(outcome.stampPath))) {
             return;
+        }
+        // Журнал прочитанных диапазонов — только здесь: вывод этого вызова
+        // действительно уходит в диалог шага, а дедуп обещает «этот текст уже
+        // выше». Брошенный (стоп) и отменённый вызов его не пишет.
+        if (outcome.ok && outcome.readFirst > 0 && !outcome.stampPath.isEmpty()) {
+            m_readCovers.insert(outcome.stampPath,
+                                FileTools::coverMerge(m_readCovers.value(outcome.stampPath),
+                                                      outcome.stamp, outcome.readFirst,
+                                                      outcome.readLast));
         }
         completeCall(call, outcome.output, outcome.feed, elapsedMs, outcome.ok, undo);
         runNextCall();

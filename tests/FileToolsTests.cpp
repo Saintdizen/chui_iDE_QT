@@ -53,6 +53,11 @@ private slots:
     void readRefusesDenseFileWithoutRange();
     void readCutsSingleHugeLine();
     void readReportsJournalStamp();
+    // Повторное чтение того же диапазона того же файла — шапка «без изменений»
+    // вместо текста: текст уже в диалоге шага, и второй раз он стоил бы столько же.
+    void readSameRangeTwiceIsShort();
+    // Журнал диапазонов: покрытие, слияние и сброс на чужом отпечатке.
+    void coverJournalRanges();
     void editWithoutBaseRejectsCommandChange();
     void editWithoutBaseAcceptsFreshRead();
     void editUpdatesJournal();
@@ -98,7 +103,6 @@ private slots:
     void editSymbolQmlBody();
     void editSymbolAfterQtMacro();
 };
-
 
 void TestFileTools::readRefusesHugeWithoutRange()
 {
@@ -1412,6 +1416,83 @@ void TestFileTools::readReportsJournalStamp()
     QVERIFY(result.ok);
     QCOMPARE(result.stampPath, QStringLiteral("a.cpp"));
     QCOMPARE(result.stamp, sha1FromOutput(result.output));
+}
+
+// Тот же диапазон того же файла, уже отданный модели в этом ходе, второй раз
+// текстом не едет: модель его прочитала, а шаг с 12 КБ стоил бы ≈3 тыс.
+// токенов ещё раз. Право на дедуп даёт журнал диапазонов (Context::readCovers).
+void TestFileTools::readSameRangeTwiceIsShort()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QStringList lines;
+    for (int i = 1; i <= 60; ++i)
+        lines.append(QStringLiteral("int value%1 = %1;").arg(i));
+    QVERIFY(!writeFile(dir, QStringLiteral("a.cpp"), lines.join('\n').toUtf8()).isEmpty());
+
+    FileTools::Context context{dir.path(), QStringLiteral("full")};
+    QJsonObject range = toolArgs(QStringLiteral("a.cpp"));
+    range.insert(QStringLiteral("start_line"), 10);
+    range.insert(QStringLiteral("end_line"), 30);
+    const FileTools::Result first = FileTools::run(context, QStringLiteral("read_file"), range);
+    QVERIFY(first.ok);
+    QVERIFY(first.output.contains(QStringLiteral("10|int value10 = 10;")));
+    // Диапазон, который вызов отдал модели, — по нему и работает дедуп.
+    QCOMPARE(first.readFirst, 10);
+    QCOMPARE(first.readLast, 30);
+    context.readCovers.insert(
+        first.stampPath,
+        FileTools::coverMerge(QString(), first.stamp, first.readFirst, first.readLast));
+
+    // Тот же диапазон — шапка вместо текста: ни строк, ни цены.
+    const FileTools::Result second = FileTools::run(context, QStringLiteral("read_file"), range);
+    QVERIFY(second.ok);
+    QVERIFY(second.output.contains(QStringLiteral("без изменений")));
+    QVERIFY(!second.output.contains(QStringLiteral("int value10 = 10;")));
+    QVERIFY(second.output.size() < 300);
+
+    // Другой диапазон того же файла — полноценное чтение: в диалоге его нет.
+    QJsonObject wider = toolArgs(QStringLiteral("a.cpp"));
+    wider.insert(QStringLiteral("start_line"), 10);
+    wider.insert(QStringLiteral("end_line"), 40);
+    const FileTools::Result third = FileTools::run(context, QStringLiteral("read_file"), wider);
+    QVERIFY(third.ok);
+    QVERIFY(third.output.contains(QStringLiteral("10|int value10 = 10;")));
+
+    // Файл изменился — старый диапазон к новому тексту не относится.
+    QStringList changed = lines;
+    changed[4] = QStringLiteral("int value5 = 555;");
+    QVERIFY(!writeFile(dir, QStringLiteral("a.cpp"), changed.join('\n').toUtf8()).isEmpty());
+    const FileTools::Result fourth = FileTools::run(context, QStringLiteral("read_file"), range);
+    QVERIFY(fourth.ok);
+    QVERIFY(fourth.output.contains(QStringLiteral("10|int value10 = 10;")));
+}
+
+void TestFileTools::coverJournalRanges()
+{
+    const QString stamp = QStringLiteral("a1b2");
+    QString cover = FileTools::coverMerge(QString(), stamp, 10, 60);
+    QVERIFY(FileTools::coverContains(cover, stamp, 10, 60));
+    // Вложенный диапазон покрыт, выходящий за записанный — нет.
+    QVERIFY(FileTools::coverContains(cover, stamp, 20, 40));
+    QVERIFY(!FileTools::coverContains(cover, stamp, 5, 60));
+    QVERIFY(!FileTools::coverContains(cover, stamp, 10, 61));
+    // Другой отпечаток — файл менялся, журнал к нему не относится.
+    QVERIFY(!FileTools::coverContains(cover, QStringLiteral("ffff"), 10, 60));
+
+    // Второй диапазон дописывается и не теряет первый.
+    cover = FileTools::coverMerge(cover, stamp, 100, 120);
+    QVERIFY(FileTools::coverContains(cover, stamp, 10, 60));
+    QVERIFY(FileTools::coverContains(cover, stamp, 100, 120));
+    // Повтор того же диапазона запись не дублирует.
+    cover = FileTools::coverMerge(cover, stamp, 100, 120);
+    QCOMPARE(cover.count(QLatin1Char(';')) + 1, 2);
+    // Новый отпечаток начинает журнал заново: старые диапазоны врут про текст.
+    cover = FileTools::coverMerge(cover, QStringLiteral("ffff"), 1, 5);
+    QVERIFY(!FileTools::coverContains(cover, stamp, 10, 60));
+    QVERIFY(FileTools::coverContains(cover, QStringLiteral("ffff"), 1, 5));
+    // Пустая запись — не покрытие ни для чего.
+    QVERIFY(!FileTools::coverContains(QString(), stamp, 1, 1));
 }
 
 // Команда (git checkout, скрипт) меняет файл в обход отпечатка модели: раньше

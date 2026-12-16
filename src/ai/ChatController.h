@@ -761,6 +761,44 @@ private:
     // без второй сборки — она и есть самая дорогая часть шага (system с
     // правилами проекта плюс вся история).
     int contextTokensFor(const QJsonArray &messages) const;
+    // Оценка токенов сообщений с запоминанием. contextTokens() зовут часто и по
+    // разным поводам: contextText/contextPercent — на каждый пересчёт вёрстки из
+    // QML, toolClipLimit — на каждый вызов инструмента, addUsage — на каждый шаг
+    // цикла. Сборка всего массива заново (JSON-объекты, копии текстов, проход
+    // оценки по всем символам) на каждый такой зов — плата ни за что: вход у них
+    // один и тот же, это тот же запрос, что уедет следующим.
+    int contextMessagesTokens() const;
+    // Опись состояния запроса для кэша выше: версия содержимого плюс то, что
+    // меняется мимо неё (размеры ленты и шага, поля system, правила проекта).
+    // Сверяется по полям, без строки-ключа: склейка через join на каждый зов
+    // (а зовут contextTokens из вёрстки QML) — выделение памяти ради сравнения,
+    // которое и так поэлементное. QString-поля разделяемые: пока строка не
+    // менялась, сравнение отсекается по указателю на общие данные.
+    struct ContextStamp
+    {
+        quint64 state = 0;
+        int messages = -1;
+        int historyStart = -1;
+        int stepMessages = -1;
+        int contextBlock = -1;
+        int summary = -1;
+        int images = -1;
+        int rulesSize = -1;
+        QString mode;
+        QString access;
+        QString commandHint;
+        QString projectRoot;
+        QStringList disabledTools;
+        bool vision = false;
+    };
+    // Размер правил проекта для описи: ProjectRules::text кэширует текст, но
+    // файл на диске (stat) проверяет на каждый зов, а опись сверяется из вёрстки
+    // на каждый пересчёт — поэтому диск опрашивается не чаще kRulesRecheckMs.
+    int rulesCacheSize() const;
+    // Содержимое запроса изменилось: строки ленты, рабочий диалог шага, контекст
+    // хода, сводка, границы истории. Зовётся в местах записи — там же, где
+    // меняется то, что уедет модели.
+    void touchContextState();
     // Инструкция для system: режим, доступ, команда композера.
     QString systemPrompt() const;
     // Тело запроса из уже собранных сообщений: оценка бюджета и тело — один
@@ -777,8 +815,20 @@ private:
     // Токены схемы инструментов с кэшем по настройкам: JSON строится тяжело,
     // а contextTokens читается из QML на каждый пересчёт вёрстки.
     int toolsTokens() const;
+    // Работает ли у сервера кэш префикса запроса: usage с cached_tokens > 0
+    // уже приходил. От этого зависит порог сжатия (ContextBudget): там, где
+    // кэша нет, каждый пересланный килобайт платится полностью.
+    bool promptCacheActive() const;
+    // Сколько байт вывода инструмента уходит модели в этом шаге (см.
+    // toolClipLimitFor): на большом окне потолок kToolClipLimit, на маленьком —
+    // доля остатка окна, иначе один read_file съедает весь контекст шага.
+    int toolClipLimit() const;
     // Текст выпавших сообщений для сводки: роли, вызовы и начала выводов.
     QString dumpForSummary(const QVector<int> &historyRows, const QJsonArray &stepMessages) const;
+    // Ужимает старые выводы инструментов в рабочем диалоге хода (см. шаг 1026
+    // и ChatControllerTurn.cpp): каждый следующий шаг пересылает их целиком,
+    // а модель уже с ними поработала. Зовётся из postStep перед сборкой запроса.
+    void shrinkStepMessages();
     // Шаговый цикл агента: один запрос — либо tool_calls, либо финальный ответ.
     void postStep();
     void handleStep(QNetworkReply *reply);
@@ -986,6 +1036,17 @@ private:
     QString m_projectRoot;
     // Счётчик сборок запроса (см. composeCount): mutable — composeMessages const.
     mutable int m_composeCalls = 0;
+    // Кэш оценки сообщений (см. contextMessagesTokens): версия содержимого
+    // запроса, которую поднимает touchContextState, и опись, по которой сверяется
+    // кэш. mutable — contextTokens() const.
+    quint64 m_contextState = 1;
+    mutable ContextStamp m_contextStamp;
+    mutable int m_contextCacheTokens = -1;
+    // Замер размера правил проекта (см. rulesCacheSize): корень, для которого он
+    // снят, и часы, по которым диск опрашивается заново.
+    mutable int m_rulesSize = -1;
+    mutable QString m_rulesRoot;
+    mutable QElapsedTimer m_rulesClock;
     // Контекст хода (активный файл, вложения, упоминания) — уже собранный блок:
     // buildBody приклеивает его к последнему вопросу пользователя.
     QString m_contextBlock;
@@ -1062,6 +1123,12 @@ private:
     // широком разбросе — признак того, что веса верны, а гуляет состав шага.
     int m_calibLow = 0;
     int m_calibHigh = 0;
+    // Кэш префикса у сервера: -1 — ещё не знаем (usage без cached не видели),
+    // 0 — usage приходит, а cached_tokens всегда нулевой, 1 — попадания были.
+    // Несколько шагов выборки на «нет кэша» — чтобы промах первого запроса
+    // (кэша ещё не с чем сравнивать) не считался отсутствием кэша.
+    int m_promptCache = -1;
+    int m_usageSteps = 0;
 
     // Бюджет контекста (ai/ContextBudget.h). Окно — по id модели, а окружение
     // (CHUI_AI_CONTEXT_TOKENS) перекрывает: у локального сервера окно задано
@@ -1276,6 +1343,12 @@ private:
     // (см. FileTools::Context::readStamps). Нужны, чтобы правка без base_sha1
     // не легла поверх файла, изменённого после чтения командой run_command.
     QHash<QString, QString> m_readStamps;
+    // Что модель уже прочитала в этом ходе: путь -> «sha1|first-last;…»
+    // (см. FileTools::coverMerge). По нему повторное чтение того же диапазона
+    // при неизменном файле отвечает шапкой «без изменений», а не текстом.
+    // Живёт ровно столько, сколько текст живёт в диалоге: новый ход, сжатие
+    // и сокращённый шаг журнал снимают.
+    QHash<QString, QString> m_readCovers;
 
     // Свой пул агента: файловые инструменты и подготовка ленты не занимают
     // глобальный пул QtConcurrent (там же могут считаться чужие задачи) — и

@@ -326,6 +326,7 @@ int ChatController::appendMessage(const QString &kind, const QString &text, bool
     if (text.size() > kSyncMarkdownLimit)
         updateBlocks(row, text);
     // Строка ленты — то же, что строка запроса: бюджет контекста изменился.
+    touchContextState();
     emit contextChanged();
     // Разговор на диск — отложенно (см. m_threadSaveTimer).
     scheduleThreadSave();
@@ -365,6 +366,9 @@ void ChatController::setMessageText(int row, const QString &text, const QString 
     message.text = text;
     message.thinking = thinking;
     message.pending = pending;
+    // Текст строки мог смениться на такой же длины (правка вопроса, финальный
+    // ответ вместо стрима) — опись кэша такое не видит, видит версия.
+    touchContextState();
     // 0 — «неизвестно»: при отмене и правках текста длительность не сбрасываем.
     if (thinkingMs > 0)
         message.thinkingMs = thinkingMs;
@@ -450,6 +454,7 @@ void ChatController::applyAnswer(int row, const QString &text, const QString &th
                 message.thinking = thinking;
                 message.pending = false;
                 message.blocks = blocks;
+                touchContextState();
                 if (thinkingMs > 0)
                     message.thinkingMs = thinkingMs;
                 if (m_settings.density == QLatin1String("detailed") && !thinking.isEmpty())

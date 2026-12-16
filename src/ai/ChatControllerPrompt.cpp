@@ -51,6 +51,8 @@ QString ChatController::rewindToQuestion(int row)
     // Сжатие: вопрос обязан попасть в запрос — m_historyStart сдвигает начало
     // истории вперёд, и вопрос ниже этой границы уехал бы только в сводку.
     m_historyStart = qMin(m_historyStart, row);
+    // Лента обрезана до вопроса и контекст взят из его строки — запрос другой.
+    touchContextState();
     m_turnRow = row;
     m_answerRow = -1;
     emit contextChanged();
@@ -169,6 +171,10 @@ bool ChatController::resumeTurn()
     // Сделанные вызовы — из файла: повторять их незачем, иначе модель снова
     // читала бы те же файлы.
     m_stepMessages = steps;
+    touchContextState();
+    // Журнал диапазонов из файла треда не поднимается: без него повторное
+    // чтение просто снова отдаёт текст — лишний абзац, но не ложь.
+    m_readCovers.clear();
     m_calls = QJsonArray();
     m_callIndex = 0;
     // Номер шага — по сохранённым вызовам: он виден в статусе и в карточках.
@@ -308,6 +314,7 @@ void ChatController::finishPrompt(const QString &toolContent, const QString &car
         {QStringLiteral("tool_call_id"), call.value(QStringLiteral("id")).toString()},
         {QStringLiteral("content"), toolContent},
     });
+    touchContextState();
 
     setBusy(true);
     setStatus(QStringLiteral("продолжаю…"));
@@ -454,6 +461,9 @@ void ChatController::setToolEnabled(const QString &name, bool on)
         m_settings.disabledTools.append(trimmed);
     m_settings.save();
     emit settingsChanged();
+    // Набор инструментов изменился — цена схемы и бюджет контекста тоже:
+    // без сигнала счётчик на экране остался бы от прежнего набора.
+    emit contextChanged();
 }
 
 QVariantList ChatController::approvalKinds() const
