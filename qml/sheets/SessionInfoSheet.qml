@@ -156,7 +156,7 @@ AppDialog {
                           : qsTr("окно модели неизвестно")
                     color: Theme.text
                     font.pixelSize: 13
-                    font.bold: true
+                    font.variableAxes: Theme.boldAxes
                     wrapMode: Text.Wrap
                 }
 
@@ -215,7 +215,7 @@ AppDialog {
                     color: sheet.chat && sheet.chat.balanceText.length > 0 ? Theme.text
                                                                            : Theme.textTertiary
                     font.pixelSize: 13
-                    font.bold: sheet.chat && sheet.chat.balanceText.length > 0
+                    font.variableAxes: (sheet.chat && sheet.chat.balanceText.length > 0) ? Theme.boldAxes : Theme.textAxes
                     wrapMode: Text.Wrap
                 }
 

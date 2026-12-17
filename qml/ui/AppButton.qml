@@ -22,7 +22,7 @@ Button {
         id: label
         text: btn.text
         font.pixelSize: 12
-        font.bold: btn.primary || btn.danger
+        font.variableAxes: (btn.primary || btn.danger) ? Theme.boldAxes : Theme.textAxes
         color: !btn.enabled ? Theme.textDisabled
              : (btn.primary || btn.danger) ? Theme.textHover : Theme.text
         horizontalAlignment: Text.AlignHCenter

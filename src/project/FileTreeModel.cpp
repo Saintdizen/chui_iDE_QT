@@ -454,6 +454,21 @@ QHash<int, QByteArray> FileTreeModel::roleNames() const
     return roles;
 }
 
+int FileTreeModel::rowCount(const QModelIndex &parent) const
+{
+    // Родитель — индекс дерева; содержимое его каталога QFileSystemModel
+    // отдаёт только по fetchMore, а TreeView (в отличие от QTreeView) его не
+    // зовёт. Спрашивать строки каталога — это и есть «его раскрыли»: просим
+    // загрузку. Она асинхронная, строки придут следом (directoryLoaded →
+    // rowsInserted), и вид их подхватит. Без этого раскрытая папка оставалась
+    // пустой: в ней были видны только те имена, о которых модель уже знала по
+    // другим запросам (например, по открытому файлу).
+    const QModelIndex src = mapToSource(parent);
+    if (src.isValid() && m_fs->isDir(src) && m_fs->canFetchMore(src))
+        m_fs->fetchMore(src);
+    return QSortFilterProxyModel::rowCount(parent);
+}
+
 QVariant FileTreeModel::data(const QModelIndex &index, int role) const
 {
     if (!index.isValid())

@@ -63,7 +63,7 @@ Rectangle {
                 text: island.title
                 elide: Text.ElideMiddle
                 color: Theme.textDim
-                font.bold: true
+                font.variableAxes: Theme.boldAxes
                 font.pixelSize: 11
                 verticalAlignment: Text.AlignVCenter
             }

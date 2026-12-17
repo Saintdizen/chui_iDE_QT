@@ -1,6 +1,6 @@
 # Живой взгляд на заметки о настройках (TASKS.md, волна 1).
-# Запуск:
-#   CHUI_DRIVE_ROOT=/tmp/chui-drive-notes/project \
+правка # Запуск:
+ещё #   CHUI_DRIVE_ROOT=/tmp/chui-drive-notes/project \
 #       ./run.sh --drive tools/scenarios/settings-notes.jsonl
 #
 # Что видно только глазом и проверяется здесь:

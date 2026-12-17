@@ -15,6 +15,10 @@ QTextCharFormat makeFormat(const QColor &color, bool bold = false, bool italic =
 {
     QTextCharFormat fmt;
     fmt.setForeground(color);
+    // Жирный тут только весом: ось wght в QTextCharFormat не положить, а
+    // font.variableAxes в QML до форматов подсветки не достаёт. Значит, к
+    // оси тела (FontRendering::kTextWeight) Qt добавит синтетическое
+    // утолщение — для ключевых слов это и нужно, вид почти как у 700.
     if (bold)
         fmt.setFontWeight(QFont::Bold);
     if (italic)

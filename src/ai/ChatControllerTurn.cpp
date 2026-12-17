@@ -181,10 +181,6 @@ void ChatController::beginTurn(const QString &prompt, bool appendUser)
     m_browserSpentMs = 0;
     // Про урезанный бюджет ответа в новом ходу говорим заново.
     m_budgetNoteShown = false;
-    m_prevPrompt = 0;
-    m_toolNames.clear();
-    m_toolOutBytes = 0;
-    m_toolOutTokens = 0;
     emit turnUsageChanged();
 
     m_answerRow = beginAnswerRow();
@@ -269,15 +265,17 @@ void ChatController::completeCall(const QJsonObject &call, const QString &output
     // Шум команды снимаем ДО потолка: иначе повторы съели бы бюджет, а полезное
     // в конец уже не влезло бы (см. ContextBudget::compactCommandOutput).
     // Потолок — по окну этого шага (см. toolClipLimit): на маленьком окне
-    // 12 КБ съели бы весь контекст, который ещё остался.
-    const QString content = clipForModel(compactToolOutput(name, output), toolClipLimit());
+    // 12 КБ съели бы весь контекст, который ещё остался. У пачки параллельных
+    // вызовов потолок один на всех (см. batchClipLimit): четыре чтения по
+    // 12 КБ — это до 48 КБ (≈12K токенов) в одном шаге.
+    const QString content = clipForModel(compactToolOutput(name, output),
+                                         batchClipLimit(toolClipLimit(), m_batchClipDiv));
     m_stepMessages.append(QJsonObject{
         {QStringLiteral("role"), QStringLiteral("tool")},
         {QStringLiteral("tool_call_id"), call.value(QStringLiteral("id")).toString()},
         {QStringLiteral("content"), content},
     });
     touchContextState();
-    noteToolOutput(name, content);
     appendToolCard(name.isEmpty() ? QStringLiteral("tool") : name, feed, elapsedMs, ok, undo);
 }
 
@@ -295,7 +293,6 @@ void ChatController::completeCallAsync(const QJsonObject &call, const QString &o
         {QStringLiteral("content"), content},
     });
     touchContextState();
-    noteToolOutput(name, content);
 
     const quint64 seq = ++m_toolSeq;
     auto *watcher = new QFutureWatcher<ToolFeed>(this);
@@ -361,6 +358,8 @@ void ChatController::startParallelCalls(int from, int to)
                          .value(QStringLiteral("name"))
                          .toString());
     }
+    // Потолок вывода делится на всех участников пачки (см. batchClipLimit).
+    m_batchClipDiv = qMax(1, int(m_parallel.size()));
     // Номер в очереди сдвигается сразу: новые вызовы пачкой не досылаются, а
     // границу шага держит parallelBusy (см. threadJson).
     m_callIndex = to;
@@ -460,6 +459,8 @@ void ChatController::commitParallelCalls()
         }
         completeCall(entry.call, entry.output, entry.feed, entry.elapsedMs, entry.ok);
     }
+    // Пачка отработана: следующие вызовы идут по одному, потолок — полный.
+    m_batchClipDiv = 1;
     if (m_busy)
         runNextCall();
     else
@@ -534,8 +535,8 @@ void ChatController::dispatchCall(const QJsonObject &call, const QString &name,
                                   const QJsonObject &arguments)
 {
     // Статус: имя вызова и цена запроса, который его попросил. Номер шага
-    // сюда не входит: он есть в ленте (`ChatUsage::formatStep`), а строка
-    // статусбара должна быть короткой (qml/panels/StatusBar.qml).
+    // сюда не входит — строка статусбара должна быть короткой
+    // (qml/panels/StatusBar.qml).
     const QString cost =
         m_stepUsage.isEmpty() ? QString() : QStringLiteral(" · %1 ток.").arg(m_stepUsage.total());
     setStatus(name + cost);
@@ -692,21 +693,46 @@ void ChatController::shrinkStepMessages()
             counted = false;
             groupCovers.clear();
             if (cutting) {
+                QJsonArray shrunkCalls;
+                bool argsShrunk = false;
                 for (const QJsonValue &call : calls) {
+                    QJsonObject callObject = call.toObject();
                     const QJsonObject function =
-                        call.toObject().value(QStringLiteral("function")).toObject();
-                    if (function.value(QStringLiteral("name")).toString() !=
-                        QLatin1String("read_file"))
-                        continue;
-                    const QJsonObject args =
-                        QJsonDocument::fromJson(
-                            function.value(QStringLiteral("arguments")).toString().toUtf8())
-                            .object();
-                    bool inside = false;
-                    const QString absolute = FileTools::resolveInProject(
-                        m_projectRoot, args.value(QStringLiteral("path")).toString(), &inside);
-                    if (inside)
-                        groupCovers.append(FileTools::journalKey(m_projectRoot, absolute));
+                        callObject.value(QStringLiteral("function")).toObject();
+                    const QString name = function.value(QStringLiteral("name")).toString();
+                    const QString rawArgs = function.value(QStringLiteral("arguments")).toString();
+                    // Полный текст write_file.content или edit_file.body едет в
+                    // контексте до конца хода и дублирует вывод («файл записан»):
+                    // в старой группе от аргументов остаётся сводка
+                    // {path, bytes, sha1} (см. shrunkCallArguments).
+                    if (FileTools::utf8Bytes(rawArgs) > kStepArgsKeep) {
+                        QJsonObject shrunkFunction = function;
+                        shrunkFunction.insert(QStringLiteral("arguments"),
+                                              shrunkCallArguments(rawArgs));
+                        callObject.insert(QStringLiteral("function"), shrunkFunction);
+                        argsShrunk = true;
+                    }
+                    if (name == QLatin1String("read_file")) {
+                        const QJsonObject args = QJsonDocument::fromJson(rawArgs.toUtf8()).object();
+                        bool inside = false;
+                        const QString absolute = FileTools::resolveInProject(
+                            m_projectRoot, args.value(QStringLiteral("path")).toString(), &inside);
+                        if (inside)
+                            groupCovers.append(FileTools::journalKey(m_projectRoot, absolute));
+                    }
+                    shrunkCalls.append(callObject);
+                }
+                // Группа с одними аргументами тоже считается в пачку: иначе
+                // write_file с коротким выводом и полным content не ужался бы
+                // никогда (вывод короче порога, а текст в аргументах велик).
+                if (argsShrunk) {
+                    object.insert(QStringLiteral("tool_calls"), shrunkCalls);
+                    if (!counted) {
+                        counted = true;
+                        ++pending;
+                    }
+                    changed = true;
+                    dropCovers.append(groupCovers);
                 }
             }
             kept.append(object);
@@ -1062,8 +1088,8 @@ void ChatController::handleStep(QNetworkReply *reply)
     // ничего не меняют.
     const QString finish = choice.value(QStringLiteral("finish_reason")).toString();
 
-    // Токены шага — из usage ответа. Ошибок сети это не касается: там usage нет.
-    const ChatUsage::Usage stepUsage = addUsage(root);
+    // Счёт хода — из usage ответа. Ошибок сети это не касается: там usage нет.
+    addUsage(root);
 
     // Ошибки сети/прокси разбираем ОТДЕЛЬНО от ответа: handleReply ожидает
     // choices и на HTML-странице прокси выдаст пустой бабл вместо причины.
@@ -1150,8 +1176,8 @@ void ChatController::handleStep(QNetworkReply *reply)
         return;
     }
 
-    // Предела шагов нет: цикл идёт, пока модель сама не отдаст текстовый ответ
-    // или пользователь не нажмёт «стоп». Счётчик нужен только для статуса.
+    // Предела шагов у хода нет: цикл идёт, пока модель не отдаст текстовый
+    // ответ, а останавливает его человек кнопкой «стоп».
     ++m_step;
 
     // Модели нужно вернуть её же вызов инструмента дословно, иначе следующий шаг
@@ -1185,14 +1211,6 @@ void ChatController::handleStep(QNetworkReply *reply)
         // ПОД карточками, иначе он допишется выше них (см. beginAnswerRow).
         m_answerRow = -1;
     }
-
-    // Цена шага — отдельной строкой ленты над карточками его вызовов: в
-    // длинном агентском ходе видно, сколько стоил каждый запрос, а не только
-    // весь ход. Место — здесь, пока не побежали инструменты: тогда строка
-    // будет выше своих карточек.
-    const QString stepLine = ChatUsage::formatStep(m_step, stepUsage);
-    if (!stepLine.isEmpty())
-        appendMessage(QStringLiteral("usage"), stepLine);
 
     // Вызовы шага идут строго по очереди: run_command асинхронный, поэтому
     // следующий инструмент стартует уже из его finished (см. runNextCall).

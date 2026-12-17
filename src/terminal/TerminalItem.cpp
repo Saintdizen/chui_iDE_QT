@@ -64,13 +64,13 @@ TerminalItem::TerminalItem(QQuickItem *parent) : QQuickPaintedItem(parent)
     m_font.setFamilies({QStringLiteral("JetBrains Mono"), QStringLiteral("monospace")});
     m_font.setStyleHint(QFont::Monospace);
     m_font.setFixedPitch(true);
-    // Regular в наборе нет: обычный текст рисуется Medium (см. main.cpp, где
-    // тот же вес назначен шрифтом приложения по умолчанию).
-    m_font.setWeight(QFont::Medium);
+    // Обычный текст — ось wght 450: Regular в наборе есть, но на тёмной теме
+    // он тоньше, чем нужно (тот же вес у шрифта приложения, см. main.cpp).
     m_font.setPixelSize(13);
     // Шрифт терминала собирается здесь, а не берётся у приложения, —
-    // сглаживание задаётся тем же помощником, что и в main.cpp.
+    // сглаживание и вес задаются теми же помощниками, что и в main.cpp.
     FontRendering::apply(m_font);
+    FontRendering::setWeight(m_font, FontRendering::kTextWeight);
     applyFont();
 
     m_blinkTimer.setInterval(530);
@@ -360,7 +360,7 @@ QFont TerminalItem::runFont(quint16 attrs) const
 {
     QFont font = m_font;
     if (attrs & VtScreen::AttrBold)
-        font.setWeight(QFont::Bold);
+        FontRendering::setWeight(font, FontRendering::kBoldWeight);
     if (attrs & VtScreen::AttrItalic)
         font.setItalic(true);
     return font;

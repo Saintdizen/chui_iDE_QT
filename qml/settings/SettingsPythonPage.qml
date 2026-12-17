@@ -96,7 +96,7 @@ Item {
             text: qsTr("Интерпретатор")
             color: Theme.textDim
             font.pixelSize: 11
-            font.bold: true
+            font.variableAxes: Theme.boldAxes
         }
 
         // Кандидаты — из проекта и PATH. «Автоматически» — пустое значение:
@@ -162,9 +162,9 @@ Item {
                     return qsTr("Этот путь ещё не проверялся")
                 const mark = (on) => on ? qsTr("есть") : qsTr("нет")
                 let text = qsTr("pylsp: %1 · pyflakes: %2 · pytest: %3")
-                           .arg(mark(check.pylsp))
-                           .arg(mark(check.pyflakes))
-                           .arg(mark(check.pytest))
+                .arg(mark(check.pylsp))
+                .arg(mark(check.pyflakes))
+                .arg(mark(check.pytest))
                 if (check.version)
                     text = qsTr("Python %1 · %2").arg(check.version).arg(text)
                 return text
@@ -187,7 +187,7 @@ Item {
         Label {
             Layout.fillWidth: true
             text: qsTr("Этот же интерпретатор запускает pylsp — диагностика импортов "
-                      + "совпадает с реальным запуском.")
+                       + "совпадает с реальным запуском.")
             color: Theme.textTertiary
             font.pixelSize: 10
             wrapMode: Text.WordWrap
@@ -204,7 +204,7 @@ Item {
             text: qsTr("Аргументы pytest")
             color: Theme.textDim
             font.pixelSize: 11
-            font.bold: true
+            font.variableAxes: Theme.boldAxes
         }
 
         AppTextField {

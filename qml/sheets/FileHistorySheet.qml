@@ -283,7 +283,7 @@ AppDialog {
                                                                                                  : Theme.textTertiary
                                     font.family: Theme.monoFont
                                     font.pixelSize: 11
-                                    font.bold: diffRow.changed
+                                    font.variableAxes: diffRow.changed ? Theme.boldAxes : Theme.textAxes
                                 }
                                 Label {
                                     objectName: "historyDiffText"
@@ -294,7 +294,7 @@ AppDialog {
                                                                                              : Theme.text
                                     font.family: Theme.monoFont
                                     font.pixelSize: 11
-                                    font.bold: diffRow.kind === "hunk"
+                                    font.variableAxes: diffRow.kind === "hunk" ? Theme.boldAxes : Theme.textAxes
                                     textFormat: Text.PlainText
                                     wrapMode: Text.Wrap
                                 }

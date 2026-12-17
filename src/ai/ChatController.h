@@ -194,7 +194,7 @@ class ChatController : public QAbstractListModel
 public:
     enum Roles {
         // user | assistant | notice | tool | prompt | error | usage.
-        // usage — цена одного шага (строка вида «шаг 2 · 812 ток.»).
+        // usage — служебная строка ленты (демо-набор в отладочной сборке).
         KindRole = Qt::UserRole + 1,
         TextRole,
         ThinkingRole, // reasoning_content у размышляющей модели (может быть пустым)
@@ -1016,9 +1016,6 @@ private:
     void finishBrowser(const QString &output, bool ok);
     // «Стоп»: бросить вызов и погасить браузер с его группой процессов.
     void abortBrowser();
-    // Учитывает вывод инструмента для замера по usage (лог BUDGET):
-    // сколько байт и токенов реально ушло модели за текущий шаг.
-    void noteToolOutput(const QString &name, const QString &content);
     // Потолок ответа для запроса: уровень размышлений или maxTokens, урезанные
     // по окну модели (ContextBudget::fitAnswerTokens). Нужен buildBody и
     // подсказке пилюли: они обязаны считать одинаково.
@@ -1116,13 +1113,9 @@ private:
     ChatUsage::Usage m_turnUsage;
     ChatUsage::Usage m_stepUsage;
     int m_attachmentTokens = 0;
-    // Замер цены вывода инструментов (TASKS.md, пороги read_file/skeleton):
-    // что ушло модели за шаг и какой был prompt у предыдущего запроса — их
-    // разница и есть фактическая цена вывода в токенах (лог BUDGET).
-    QStringList m_toolNames;
-    int m_toolOutBytes = 0;
-    int m_toolOutTokens = 0;
-    int m_prevPrompt = 0;
+    // Делитель потолка вывода для пачки шага: сколько вызовов идёт разом
+    // (см. batchClipLimit). У одиночного вызова — 1.
+    int m_batchClipDiv = 1;
     // Калибровка оценки токенов по живому счёту: накопленные за сеанс est и
     // prompt сервера. Отношение в логе CALIB — поправка для
     // ChatUsage::estimateTokens на десятке шагов, а не на одной паре (TASKS.md).

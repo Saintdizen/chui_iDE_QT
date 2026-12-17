@@ -21,7 +21,7 @@ ApplicationWindow {
     // фон окна прозрачный — заливку даёт скруглённый слой ниже
     color: "transparent"
 
-    // UI-шрифт приложения — Inter (embedded, см. Theme.uiFont).
+    // UI-шрифт приложения — Inter Variable (embedded, см. Theme.uiFont).
     // Моноширинный для кода задаётся там, где нужен: Theme.monoFont.
     font.family: Theme.uiFont
     font.pixelSize: Theme.fontSize
@@ -196,7 +196,7 @@ ApplicationWindow {
             text: root.projectName
             elide: Text.ElideMiddle
             color: Theme.textDim
-            font.bold: true
+            font.variableAxes: Theme.boldAxes
             font.pixelSize: 12
             ToolTip.text: root.ctrl ? root.ctrl.projectPath : ""
             ToolTip.visible: titleHover.hovered && text.length > 0

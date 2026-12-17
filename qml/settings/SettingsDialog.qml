@@ -144,7 +144,7 @@ AppDialog {
                             text: sectionRow.modelData.title
                             color: sectionRow.current ? Theme.textHover : Theme.textSecondary
                             font.pixelSize: Theme.fontSize - 1
-                            font.bold: sectionRow.current
+                            font.variableAxes: sectionRow.current ? Theme.boldAxes : Theme.textAxes
                         }
 
                         // Пометка у раздела, который мешает сохранению: иначе
@@ -157,7 +157,7 @@ AppDialog {
                             text: "!"
                             color: Theme.warning
                             font.pixelSize: Theme.fontSize
-                            font.bold: true
+                            font.variableAxes: Theme.boldAxes
                         }
 
                         HoverHandler {

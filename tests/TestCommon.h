@@ -47,6 +47,9 @@
 // Карта файла: островок символов (Ctrl+Shift+O), крошки и закреплённая строка.
 #include "app/FileSymbolsModel.h"
 #include "app/FindHistory.h"
+// Сглаживание и вес текста: QML берёт те же числа осей wght, что и C++
+// (Theme.textAxes/boldAxes), поэтому тесты вёрстки сверяются с этими.
+#include "app/FontRendering.h"
 // Ярлыки при русской раскладке: ЙЦУКЕН → QWERTY и фильтр событий, который
 // заменяет кириллическую букву латинской клавишей той же позиции.
 #include "app/KeyboardLayout.h"

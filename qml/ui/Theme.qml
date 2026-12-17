@@ -170,14 +170,21 @@ QtObject {
     readonly property int headerHeight: 28
     readonly property real lineHeight: 1.45
 
-    // Семейства embedded-шрифтов (см. qml/assets/fonts.qrc,
-    // регистрируются в main.cpp через QFontDatabase::addApplicationFont).
-    // Файлы статические, по одному на начертание (Light/Medium/SemiBold/
-    // Bold); семейство Inter внутри файлов называется "Inter 24pt"
-    // (Inter v4), поэтому здесь именно оно. Regular в наборе нет, его роль
-    // играет Medium: вес по умолчанию задан шрифтом приложения в main.cpp,
-    // свои font.weight в QML нужны только для явных Bold/SemiBold. Курсива
-    // в наборе нет.
-    readonly property string uiFont: "Inter 24pt"
+    // Семейства embedded-шрифтов (см. qml/assets/fonts.qrc, регистрируются
+    // в main.cpp через QFontDatabase::addApplicationFont). Оба файла
+    // переменные, ось wght — начертаний в ресурсах нет. Семейства внутри
+    // файлов называются "Inter Variable" и "JetBrains Mono" — отсюда имена.
+    // Курсива в наборах нет.
+    readonly property string uiFont: "Inter Variable"
     readonly property string monoFont: "JetBrains Mono"
-}
+
+    // Вес текста — ось wght, а не font.bold: в ось Qt font.weight не
+    // переносит (500 и 400 рисуются одинаково), а с Bold добавляет поверх неё
+    // синтетическое утолщение — обводку контура, от которой на 13 px буквы
+    // заплывают. Поэтому жирный текст в QML просит ось сам:
+    //     font.variableAxes: Theme.boldAxes
+    // а условный — выбирает между двумя наборами осей. Значения те же, что у
+    // FontRendering::kTextWeight/kBoldWeight в src/app/FontRendering.h.
+    readonly property var textAxes: ({ "wght": 450 })
+    readonly property var boldAxes: ({ "wght": 700 })
+ }

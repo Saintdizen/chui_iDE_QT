@@ -68,6 +68,9 @@ private slots:
     void readFilesRegistersStamps();
     void clipKeepsBudget();
     void readKeepsTailHintOnDeepPath();
+    // Вывод read_file режется по границе строки, а не по байтам: строка
+    // всегда целая, а указатель «продолжай с N» на месте.
+    void readClipsByLineBoundary();
     void detectsTestCommand();
     void referencesShowContext();
     void diagnosticsListFormat();
@@ -1808,6 +1811,54 @@ void TestFileTools::readKeepsTailHintOnDeepPath()
     QVERIFY(result.ok);
     QVERIFY(FileTools::utf8Bytes(result.output) <= FileTools::kToolClipLimit);
     QVERIFY(result.output.contains(QStringLiteral("продолжай с start_line=")));
+}
+
+// clipToBytes по всему выводу резал посреди строки и съедал хвост с
+// «продолжай с…» — ровно то, по чему модель узнаёт, откуда читать дальше.
+// Теперь строки отбрасываются с конца целиком: ответ влезает в потолок,
+// каждая строка целая, а указатель называет первую непоказанную строку.
+void TestFileTools::readClipsByLineBoundary()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QStringList lines;
+    for (int i = 1; i <= 400; ++i)
+        lines.append(QStringLiteral("%1:%2")
+                         .arg(i, 4, 10, QLatin1Char('0'))
+                         .arg(QString(60, QLatin1Char('x'))));
+    QVERIFY(putFile(dir.path() + QStringLiteral("/dense.cpp"), lines.join('\n').toUtf8()));
+
+    const FileTools::Context context{dir.path(), QStringLiteral("full")};
+    const QJsonObject arguments{{QStringLiteral("path"), QStringLiteral("dense.cpp")},
+                                {QStringLiteral("start_line"), 1},
+                                {QStringLiteral("end_line"), 400}};
+    const FileTools::Result result =
+        FileTools::run(context, QStringLiteral("read_file"), arguments);
+    QVERIFY(result.ok);
+    QVERIFY(FileTools::utf8Bytes(result.output) <= FileTools::kToolClipLimit);
+
+    // Хвост с указателем на месте, и называет он первую непоказанную строку.
+    const QRegularExpression pointer(QStringLiteral("продолжай с start_line=(\\d+)"));
+    const QRegularExpressionMatch match = pointer.match(result.output);
+    QVERIFY2(match.hasMatch(), qPrintable(result.output.right(200)));
+    const int next = match.captured(1).toInt();
+    QVERIFY(next > 1 && next <= 400);
+    // Строка перед указателем показана целиком, следующая за ней — не показана.
+    QVERIFY(result.output.contains(lines.at(next - 2)));
+    QVERIFY(!result.output.contains(lines.at(next - 1)));
+
+    // Ни одной резаной строки: у каждой строки тела — номер, «|» и ровно
+    // столько символов содержимого, сколько в строке файла.
+    const QStringList outLines = result.output.split(QLatin1Char('\n'));
+    int numbered = 0;
+    for (const QString &line : outLines) {
+        const int bar = line.indexOf(QLatin1Char('|'));
+        if (bar < 0)
+            continue; // шапка и пометки
+        QCOMPARE(line.mid(bar + 1).size(), lines.first().size());
+        ++numbered;
+    }
+    QVERIFY(numbered > 10);
 }
 
 // find_references: «путь:строка: строка-контекст», путь от корня проекта,

@@ -81,22 +81,16 @@ int main(int argc, char *argv[])
     KeyboardLayoutFilter layoutFilter;
     app.installEventFilter(&layoutFilter);
 
-    // Embedded-шрифты: Inter для UI, JetBrains Mono для кода. Файлы
-    // статические, по одному на начертание (Light/Medium/SemiBold/Bold):
-    // Regular и курсива в наборе нет, роль обычного играет Medium (ниже).
-    // Семейства в файлах — "Inter 24pt"
-    // (Inter v4) и "JetBrains Mono": по ним и ищет Theme.uiFont/monoFont.
+    // Embedded-шрифты: Inter Variable для UI, JetBrains Mono для кода. Оба
+    // файла переменные (ось wght), поэтому начертаний в ресурсах ровно два:
+    // вес задаётся осью, а не отдельным файлом — см. FontRendering.h.
+    // Семейства в файлах — "Inter Variable" и "JetBrains Mono": по ним и ищут
+    // Theme.uiFont/monoFont.
     // Ресурсы объявлены в qml/assets/fonts.qrc. Загружать только после
     // создания QApplication: QFontDatabase требует живого QGuiApplication.
     static const char *const kFontFiles[] = {
-        ":/fonts/Inter/Inter-Light.ttf",
-        ":/fonts/Inter/Inter-Medium.ttf",
-        ":/fonts/Inter/Inter-SemiBold.ttf",
-        ":/fonts/Inter/Inter-Bold.ttf",
-        ":/fonts/JetBrainsMono/JetBrainsMono-Light.ttf",
-        ":/fonts/JetBrainsMono/JetBrainsMono-Medium.ttf",
-        ":/fonts/JetBrainsMono/JetBrainsMono-SemiBold.ttf",
-        ":/fonts/JetBrainsMono/JetBrainsMono-Bold.ttf",
+        ":/fonts/InterVariable.ttf",
+        ":/fonts/JetBrainsMono.ttf",
     };
     for (const char *file : kFontFiles) {
         const int id = QFontDatabase::addApplicationFont(QString::fromLatin1(file));
@@ -107,16 +101,15 @@ int main(int argc, char *argv[])
                   qPrintable(QFontDatabase::applicationFontFamilies(id).join(QLatin1Char(','))));
     }
 
-    // Regular в наборах нет, а «обычный» вес 400 Qt подобрал бы как Light —
-    // текст выглядит тоньше задуманного. Поэтому вес по умолчанию — Medium:
-    // QQuickTheme берёт шрифт по умолчанию у приложения, так что все Text и
-    // Control без явного font.weight получают Medium. TerminalItem строит
-    // QFont сам и ставит тот же вес (см. TerminalItem.cpp).
+    // QQuickTheme берёт шрифт по умолчанию у приложения, поэтому сглаживание и
+    // вес, выставленные здесь, доходят до всех Text и Control без правок в QML.
+    // Вес — осью wght (450: тело чуть плотнее Regular, на тёмной теме так
+    // спокойнее тонким штрихам), а не QFont::Medium: weight на переменном
+    // шрифте Qt в ось не переносит. Жирный текст в QML просит ось сам —
+    // font.variableAxes из Theme.boldAxes.
     QFont appFont = QApplication::font();
-    appFont.setWeight(QFont::Medium);
-    // Сглаживание — там же, где вес: QQuickTheme наследует шрифт приложения,
-    // поэтому флаги доходят до всех Text и Control без правок в QML.
     FontRendering::apply(appFont);
+    FontRendering::setWeight(appFont, FontRendering::kTextWeight);
     QApplication::setFont(appFont);
 
     QApplication::setWindowIcon(QIcon::fromTheme(QStringLiteral("accessories-text-editor")));

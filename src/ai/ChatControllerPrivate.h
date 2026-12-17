@@ -40,6 +40,7 @@
 #include <QRegularExpression>
 #include <QTimer>
 #include <QJsonArray>
+#include <QCryptographicHash>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QMimeDatabase>
@@ -168,15 +169,28 @@ inline QString plainHttpNote(const AiSettings &settings)
 // composeMessages): служебные строки ленты и карточки инструментов в счёт
 // не идут, иначе ход с десятком карточек съедал окно и предыдущий вопрос
 // уже не ехал в запрос.
-constexpr int kHistoryLimit = 20;
-// Окно истории считается по числу сообщений, а не по токенам, поэтому один
-// длинный ответ (блок кода на 3–4 тыс. токенов) едет целиком в каждом
-// следующем вопросе, пока не выпадет из окна. Последние kHistoryKeepRecent
-// сообщений (две пары «вопрос-ответ») остаются как есть, у более старых ответ
-// ассистента обрезается до kHistoryAnswerLimit: подробности всегда можно
-// спросить заново, а платить за них на каждом ходу — нет.
+//
+// Размер окна — доля окна модели (historyBudgetTokens), а не число сообщений:
+// двадцать реплик — это и 500 токенов, и 15 тысяч, а платятся они на каждом
+// вопросе. 10% окна (в границах) оставляют место под правила, контекст хода и
+// сам ответ; контекст модели неизвестен — берём верхнюю границу, лучше
+// недовложить историю, чем удивить сервер ошибкой окна.
+//
+// Внутри окна: последние kHistoryKeepRecent сообщений (две пары
+// «вопрос-ответ») остаются как есть, у более старых ответ ассистента
+// обрезается до kHistoryAnswerLimit: подробности всегда можно спросить
+// заново, а платить за них на каждом ходу — нет.
+constexpr int kHistoryBudgetPercent = 10;
+constexpr int kHistoryBudgetMin = 1200;
+constexpr int kHistoryBudgetMax = 9000;
 constexpr int kHistoryKeepRecent = 4;
 constexpr int kHistoryAnswerLimit = 1500;
+inline int historyBudgetTokens(int window)
+{
+    if (window <= 0)
+        return kHistoryBudgetMax;
+    return qBound(kHistoryBudgetMin, window * kHistoryBudgetPercent / 100, kHistoryBudgetMax);
+}
 
 // Строка ленты, которая уезжает модели: только реплики user/assistant, не
 // пустые и не преамбулы шага. Отбор один на сборку запроса и на окно истории:
@@ -360,9 +374,15 @@ inline int resolveContextWindow(const QString &model, const QHash<QString, int> 
 // ANSI, повторы) — см. ContextBudget::compactCommandOutput. Файловые
 // инструменты не трогаем: в прочитанном файле повтор строки — это содержание,
 // а не спам, и выкидывать его нельзя.
+//
+// test_command — тот же вывод сборки и тестов (ANSI от ctest, прогресс
+// ninja/make, повторы одинаковых строк «ok» по десяткам тестов): шум там
+// точно такой же, как у run_command, и снимать его незачем только потому, что
+// запускает не модель, а кнопка.
 inline QString compactToolOutput(const QString &name, const QString &output)
 {
-    if (name == QLatin1String("run_command") || name == QLatin1String("git_diff"))
+    if (name == QLatin1String("run_command") || name == QLatin1String("git_diff") ||
+        name == QLatin1String("test_command"))
         return ContextBudget::compactCommandOutput(output);
     return output;
 }
@@ -389,6 +409,31 @@ constexpr int kStepTailKeep = 200;
 inline QString stepShrunkMark()
 {
     return QStringLiteral("вывод шага сокращён");
+}
+// Аргументы вызова в ужатой группе. write_file.content и edit_file.body с
+// полным текстом файла едут в рабочем диалоге до конца хода и дублируют вывод
+// («файл записан»), хотя модель уже сделала работу. В старой группе аргументы
+// длиннее этого порога заменяются сводкой {path, bytes, sha1}: по ней видно,
+// что вызов был и с каким текстом, а сам текст всегда можно получить
+// повторным вызовом (read_file вернёт его с диска).
+constexpr int kStepArgsKeep = 512;
+inline QString shrunkCallArguments(const QString &arguments)
+{
+    const QJsonObject args = QJsonDocument::fromJson(arguments.toUtf8()).object();
+    QJsonObject summary;
+    const QString path = args.value(QStringLiteral("path")).toString();
+    if (!path.isEmpty())
+        summary.insert(QStringLiteral("path"), path);
+    summary.insert(QStringLiteral("bytes"), FileTools::utf8Bytes(arguments));
+    summary.insert(
+        QStringLiteral("sha1"),
+        QString::fromLatin1(QCryptographicHash::hash(arguments.toUtf8(), QCryptographicHash::Sha1)
+                                .toHex()
+                                .left(12)));
+    summary.insert(QStringLiteral("shrunk"), true);
+    summary.insert(QStringLiteral("note"), QStringLiteral("аргументы сокращены: полный текст "
+                                                          "— повтори вызов"));
+    return QString::fromUtf8(QJsonDocument(summary).toJson(QJsonDocument::Compact));
 }
 constexpr int kToolFeedLimit = 4000;
 constexpr int kToolFeedLines = 120;
@@ -420,6 +465,21 @@ inline int toolClipLimitFor(int window, int used)
         return kToolClipLimit;
     const int room = qMax(0, window - qMax(0, used));
     return qBound(kToolClipMinLimit, room / kToolClipRoomDiv, kToolClipLimit);
+}
+// Общий бюджет вывода на пачку вызовов одного шага. read_file, read_files,
+// search_text, list_dir идут параллельно, и каждый резался своим потолком:
+// четыре чтения — до 48 КБ (≈12K токенов) в одном шаге. Делим один потолок
+// между вызовами пачки; меньше kBatchClipMin не даём — ответ инструмента
+// короче трёх килобайт уже бесполезен, а пачек из восьми вызовов не бывает
+// (больше kBatchClipMax вызовов в пачке не запускаем).
+constexpr int kBatchClipMin = 3000;
+constexpr int kBatchClipMax = 4;
+inline int batchClipLimit(int limit, int calls)
+{
+    const int inBatch = qBound(1, calls, kBatchClipMax);
+    if (inBatch <= 1)
+        return limit;
+    return qMax(kBatchClipMin, limit / inBatch);
 }
 // Карточка ask_user: какой длины может быть ответ. Варианты и их потолки —
 // в PromptOptions (проверяются тестами), здесь только ответ пользователя.

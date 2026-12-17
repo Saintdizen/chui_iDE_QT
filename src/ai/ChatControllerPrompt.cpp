@@ -195,10 +195,6 @@ bool ChatController::resumeTurn()
     m_browserCalls = 0;
     m_browserSpentMs = 0;
     m_budgetNoteShown = false;
-    m_prevPrompt = 0;
-    m_toolNames.clear();
-    m_toolOutBytes = 0;
-    m_toolOutTokens = 0;
     m_turnOpen = true;
     emit turnUsageChanged();
     emit contextChanged();

@@ -280,35 +280,9 @@ ChatUsage::Usage ChatController::addUsage(const QJsonObject &root)
               m_step + 1, m_calibEst, m_calibPrompt, ratio, m_calibLow, m_calibHigh,
               calibrationPercent());
     }
-    // Цена вывода инструментов по живому usage: prompt шага вырос на их
-    // tool-сообщения (плюс ответ ассистента). delta и есть фактическая цена
-    // вывода предыдущего шага — по ней подбираются пороги read_file,
-    // file_skeleton и потолок правки (см. TASKS.md), а не на глаз.
-    if (step.prompt > 0 && !m_toolNames.isEmpty()) {
-        const int delta = m_prevPrompt > 0 ? step.prompt - m_prevPrompt : 0;
-        qInfo("[INFO] BUDGET step=%d tools=%s outBytes=%d outTokens≈%d prompt=%d delta=%d",
-              m_step + 1, qUtf8Printable(m_toolNames.join(QLatin1Char(','))), m_toolOutBytes,
-              m_toolOutTokens, step.prompt, delta);
-    }
-    if (step.prompt > 0) {
-        m_prevPrompt = step.prompt;
-        m_toolNames.clear();
-        m_toolOutBytes = 0;
-        m_toolOutTokens = 0;
-    }
     emit turnUsageChanged();
     return step;
 }
-
-// Вывод инструмента, который реально уйдёт модели: байты и оценка токенов
-// копятся за шаг и попадают в лог вместе с usage следующего запроса.
-void ChatController::noteToolOutput(const QString &name, const QString &content)
-{
-    m_toolNames.append(name.isEmpty() ? QStringLiteral("tool") : name);
-    m_toolOutBytes += int(content.toUtf8().size());
-    m_toolOutTokens += ChatUsage::estimateTokens(content);
-}
-
 // Инструкция для system: режим, доступ, команда композера. Отдельно от
 // composeMessages: это единственная часть запроса, которая не сжимается
 // никогда — терять её нельзя, а историю можно.
@@ -389,9 +363,26 @@ QJsonArray ChatController::composeMessages() const
         if (modelVisibleRow(m_messages.at(i)))
             rows.append(i);
     }
-    int from = 0;
-    if (rows.size() > kHistoryLimit)
-        from = rows.at(rows.size() - kHistoryLimit);
+    // Окно — доля окна модели (historyBudgetTokens), а не число сообщений:
+    // двадцать реплик — это и 500 токенов, и 15 тысяч, а платятся они на
+    // каждом вопросе. Идём от свежих к старым, пока влезаем в бюджет;
+    // последние kHistoryKeepRecent сообщений остаются всегда — по ним модель
+    // и понимает, о чём речь. Цена контекста хода (активный файл, упоминания)
+    // — из того же бюджета: иначе «≤10% окна» на деле оказывается четвертью.
+    int budget = historyBudgetTokens(m_contextWindow);
+    if (!m_contextBlock.isEmpty())
+        budget = qMax(0, budget - ChatUsage::estimateTokens(contextCompact() ? m_contextShort
+                                                                             : m_contextBlock));
+    int firstInWindow = rows.size();
+    int spent = 0;
+    for (int pos = rows.size() - 1; pos >= 0; --pos) {
+        const int cost = ChatUsage::estimateTokens(m_messages.at(rows.at(pos)).text);
+        if (rows.size() - pos > kHistoryKeepRecent && spent + cost > budget)
+            break;
+        spent += cost;
+        firstInWindow = pos;
+    }
+    const int from = firstInWindow < rows.size() ? rows.at(firstInWindow) : m_messages.size();
     int lastUser = -1;
     for (const int i : rows) {
         if (i >= from && m_messages.at(i).kind == QLatin1String("user"))

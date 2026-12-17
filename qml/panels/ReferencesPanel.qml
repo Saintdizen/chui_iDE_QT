@@ -51,7 +51,7 @@ Island {
                 text: qsTr("Ссылки")
                 color: Theme.textDim
                 font.pixelSize: 11
-                font.bold: true
+                font.variableAxes: Theme.boldAxes
                 verticalAlignment: Text.AlignVCenter
             }
 

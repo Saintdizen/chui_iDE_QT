@@ -230,7 +230,7 @@ Island {
                 text: qsTr("Проблемы")
                 color: Theme.textDim
                 font.pixelSize: 11
-                font.bold: true
+                font.variableAxes: Theme.boldAxes
                 verticalAlignment: Text.AlignVCenter
             }
             Text {
@@ -370,7 +370,7 @@ Island {
                     // строкой выше, а имя файла повторять незачем.
                     color: rowItem.kind === 0 ? Theme.textSecondary : Theme.text
                     font.pixelSize: 11
-                    font.bold: rowItem.kind === 0
+                    font.variableAxes: rowItem.kind === 0 ? Theme.boldAxes : Theme.textAxes
                     elide: Text.ElideMiddle
                 }
 

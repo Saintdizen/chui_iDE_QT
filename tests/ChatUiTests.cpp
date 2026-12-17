@@ -581,8 +581,10 @@ void TestChatTable::headerIsBoldAndRowsAreSeparated()
     QQuickItem *head = cellAt(table.item, true, 0, 0);
     QVERIFY(head);
     QCOMPARE(head->property("text").toString(), QStringLiteral("имя"));
-    QVERIFY(head->property("font").value<QFont>().bold());
-
+    // Жирный — ось wght переменного шрифта, а не font.bold: weight в ось Qt не
+    // переносит, а с Bold доклеивает синтетическое утолщение (см. Theme.qml).
+    QCOMPARE(head->property("font").value<QFont>().variableAxisValue(QFont::Tag("wght")),
+             FontRendering::kBoldWeight);
     QQuickItem *first = cellAt(table.item, false, 0, 0);
     QQuickItem *second = cellAt(table.item, false, 1, 0);
     QVERIFY(first && second);
@@ -990,8 +992,9 @@ void TestMessageBody::blocksRenderAsHeadingParagraphListAndQuote()
     const QFont heading = texts.at(0)->property("font").value<QFont>();
     const QFont paragraph = texts.at(1)->property("font").value<QFont>();
     const QFont quote = texts.at(2)->property("font").value<QFont>();
-    QVERIFY(heading.bold());
-    QVERIFY(!paragraph.bold());
+    // Жирный заголовок — ось wght, обычный абзац — ось тела текста.
+    QCOMPARE(heading.variableAxisValue(QFont::Tag("wght")), FontRendering::kBoldWeight);
+    QCOMPARE(paragraph.variableAxisValue(QFont::Tag("wght")), FontRendering::kTextWeight);
     QCOMPARE(heading.pixelSize(), paragraph.pixelSize() + 4);
     QVERIFY(quote.italic());
 

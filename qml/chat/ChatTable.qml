@@ -75,7 +75,7 @@ Column {
                     color: table.textColor
                     font.family: Theme.uiFont
                     font.pixelSize: Theme.chatFontSize
-                    font.bold: true
+                    font.variableAxes: Theme.boldAxes
                     lineHeight: Theme.chatLineHeight
                     horizontalAlignment: table.alignmentOf(index)
                     leftPadding: 6

@@ -334,9 +334,12 @@ void CodeEditorItem::attachTextDocument(QObject *quickDocument)
 void CodeEditorItem::setEditorFont(const QFont &font)
 {
     // QML собирает view.font из family и pixelSize, настройка сглаживания
-    // приложения в него не доезжает — те же флаги, что и в main.cpp.
+    // приложения в него не доезжает — те же помощники, что и в main.cpp.
+    // Вес — осью wght: font.weight из QML в ось не переносится, а с Bold Qt
+    // добавляет к ней синтетическое утолщение (см. FontRendering.h).
     QFont smoothed = font;
     FontRendering::apply(smoothed);
+    FontRendering::setWeight(smoothed, FontRendering::kTextWeight);
     if (m_editorFont == smoothed)
         return;
     m_editorFont = smoothed;

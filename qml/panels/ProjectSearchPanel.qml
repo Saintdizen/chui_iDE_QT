@@ -338,7 +338,7 @@ Rectangle {
                 contentItem: Text {
                     text: "\u2261"
                     font.pixelSize: 12
-                    font.bold: filtersButton.checked
+                    font.variableAxes: filtersButton.checked ? Theme.boldAxes : Theme.textAxes
                     color: filtersButton.checked ? Theme.textHover : Theme.textDim
                     horizontalAlignment: Text.AlignHCenter
                     verticalAlignment: Text.AlignVCenter
@@ -372,7 +372,7 @@ Rectangle {
                 contentItem: Text {
                     text: ".*"
                     font.pixelSize: 11
-                    font.bold: regexButton.checked
+                    font.variableAxes: regexButton.checked ? Theme.boldAxes : Theme.textAxes
                     color: regexButton.checked ? Theme.textHover : Theme.textDim
                     horizontalAlignment: Text.AlignHCenter
                     verticalAlignment: Text.AlignVCenter
@@ -546,7 +546,7 @@ Rectangle {
                     contentItem: Text {
                         text: "Aa"
                         font.pixelSize: 11
-                        font.bold: caseButton.checked
+                        font.variableAxes: caseButton.checked ? Theme.boldAxes : Theme.textAxes
                         color: caseButton.checked ? Theme.textHover : Theme.textDim
                         horizontalAlignment: Text.AlignHCenter
                         verticalAlignment: Text.AlignVCenter
@@ -573,7 +573,7 @@ Rectangle {
                     contentItem: Text {
                         text: "W"
                         font.pixelSize: 11
-                        font.bold: wordButton.checked
+                        font.variableAxes: wordButton.checked ? Theme.boldAxes : Theme.textAxes
                         color: wordButton.checked ? Theme.textHover : Theme.textDim
                         horizontalAlignment: Text.AlignHCenter
                         verticalAlignment: Text.AlignVCenter

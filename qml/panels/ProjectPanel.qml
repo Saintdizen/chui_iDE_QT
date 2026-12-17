@@ -62,6 +62,9 @@ Rectangle {
     // (≈5 с) сдавался раньше, чем путь появлялся в модели, — дерево оставалось
     // не таким, каким его оставили.
     property int restoreIdle: 0
+    // Сколько тиков подряд ждём один и тот же путь: пропавшая папка не должна
+    // держать очередь раскрытия.
+    property int restoreStuck: 0
     property double restoreDeadline: 0
     readonly property string stateRoot: treeModel ? treeModel.rootPath : ""
 
@@ -536,7 +539,7 @@ Rectangle {
                                                                                                                                              : rowItem.gitStatus === "U" ? Theme.conflicted
                                                                                                                                                                          : Theme.textDim
                         font.pixelSize: 11
-                        font.bold: true
+                        font.variableAxes: Theme.boldAxes
                         horizontalAlignment: Text.AlignHCenter
                         verticalAlignment: Text.AlignVCenter
                     }
@@ -937,6 +940,7 @@ Rectangle {
         panel.restoreSelected = ""
         panel.restoreScrollRow = -1
         panel.restoreIdle = 0
+        panel.restoreStuck = 0
         panel.restoreDeadline = Date.now() + 30000
         panel.lastTreeState = ""
         if (!panel.controller || !panel.stateRoot.length)
@@ -961,45 +965,44 @@ Rectangle {
             restoreTimer.stop()
             return true
         }
-        const pending = []
+        // За шаг — один путь, и делает он что-то одно: либо раскрывает, либо
+        // убеждается, что раскрылось. Строки раскрытого родителя вид
+        // перестраивает не сразу: rowAtIndex() для вложенной папки, спрошенный в
+        // том же проходе, отдавал строку ещё не сдвинутого дерева — и
+        // раскрывалась чужая папка (src/ai вместо src/terminal). Снимаем с
+        // очереди только тогда, когда isExpanded() уже говорит «да».
         let progress = false
-        for (const path of panel.restoreQueue) {
+        if (panel.restoreQueue.length > 0) {
+            const path = panel.restoreQueue[0]
             const idx = panel.treeModel.indexForPath(path)
-            if (!idx || !idx.valid) {
-                pending.push(path)
-                continue
-            }
-            // Раскрываем по СТРОКЕ, а не по индексу (expandToIndex): пути идут от
-            // коротких к длинным, поэтому родитель раскрыт раньше, а строка
-            // ребёнка к этому шагу уже есть.
-            const row = treeView.rowAtIndex(idx)
-            if (row < 0) {
-                pending.push(path)
-                continue
-            }
-            treeView.expand(row)
-            // Строки раскрытого родителя появляются только после раскладки: без
-            // forceLayout вложенная папка ещё не имеет строки.
-            treeView.forceLayout()
-            // Раскрылось ли на самом деле — проверяем по строке: раскрытие
-            // невидимой строки молчит, и такой путь остаётся на следующий шаг.
-            if (treeView.isExpanded(row)) {
+            const row = (idx && idx.valid) ? treeView.rowAtIndex(idx) : -1
+            if (row >= 0 && treeView.isExpanded(row)) {
+                panel.restoreQueue.shift()
+                panel.restoreStuck = 0
                 progress = true
-                continue
+            } else if (row >= 0) {
+                treeView.expand(row)
+                treeView.forceLayout()
             }
-            pending.push(path)
+            if (!progress) {
+                // Путь, который так и не появился (папки уже нет, её скрыл
+                // фильтр), не должен держать остальную очередь.
+                panel.restoreStuck += 1
+                if (panel.restoreStuck > 40) {
+                    panel.restoreQueue.shift()
+                    panel.restoreStuck = 0
+                }
+            }
         }
-        panel.restoreQueue = pending
         // Прогресс — это раскрытый путь: пока он есть, ждём дальше, даже если
         // каталоги грузятся медленно. Сдаёмся, только когда модель молчит
         // подряд (12 с без единого раскрытия) или вышел общий срок.
         panel.restoreIdle = progress ? 0 : panel.restoreIdle + 1
-        if (pending.length === 0 || panel.restoreIdle > 100
+        if (panel.restoreQueue.length === 0 || panel.restoreIdle > 100
                 || Date.now() > panel.restoreDeadline)
             return panel.finishRestore()
         return false
     }
-
     function finishRestore() {
         restoreTimer.stop()
         if (panel.treeModel)

@@ -52,6 +52,9 @@ SessionSnapshot::Session ApplicationController::currentSession() const
         if (m_multiBuffer && doc == m_multiBuffer->document())
             continue;
         SessionSnapshot::Entry entry;
+        // Путь вкладки — то, по чему восстановление найдёт файл на диске:
+        // без него любая вкладка становится «Без имени» с текстом из снимка.
+        entry.path = doc->filePath();
         // Имя есть только у вкладки без файла: у остальных оно берётся из пути.
         if (entry.path.isEmpty())
             entry.displayName = doc->fileName();

@@ -2032,7 +2032,7 @@ Island {
                             text: ChatController.busy ? "■" : "↑"
                             color: Theme.textHover
                             font.pixelSize: ChatController.busy ? 8 : 13
-                            font.bold: true
+                            font.variableAxes: Theme.boldAxes
                         }
 
                         MouseArea {

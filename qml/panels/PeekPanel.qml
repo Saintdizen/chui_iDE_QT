@@ -108,7 +108,7 @@ Rectangle {
                     text: qsTr("Определение")
                     color: Theme.textDim
                     font.pixelSize: 11
-                    font.bold: true
+                    font.variableAxes: Theme.boldAxes
                 }
 
                 Text {

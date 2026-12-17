@@ -90,7 +90,7 @@ Column {
                     color: card.ok ? Theme.green : Theme.red
                     font.family: Theme.uiFont
                     font.pixelSize: Theme.chatMetaFontSize
-                    font.bold: true
+                    font.variableAxes: Theme.boldAxes
                 }
 
                 Label {

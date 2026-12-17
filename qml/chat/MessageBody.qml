@@ -128,7 +128,7 @@ Column {
                     color: blockRow.blockKind === "quote" ? Theme.textSecondary : blockRow.blockColor
                     font.family: Theme.uiFont
                     font.pixelSize: blockRow.fontSize
-                    font.bold: blockRow.blockKind === "heading"
+                    font.variableAxes: blockRow.blockKind === "heading" ? Theme.boldAxes : Theme.textAxes
                     font.italic: blockRow.blockKind === "quote"
                     lineHeight: Theme.chatLineHeight
                     // Заголовок отрывается от предыдущего блока, цитата —
@@ -152,7 +152,7 @@ Column {
                         color: blockRow.done ? Theme.accent : Theme.textTertiary
                         font.family: Theme.uiFont
                         font.pixelSize: Theme.chatFontSize
-                        font.bold: blockRow.marker !== "•"
+                        font.variableAxes: blockRow.marker !== "•" ? Theme.boldAxes : Theme.textAxes
                     }
 
                     Label {

@@ -47,7 +47,7 @@ Dialog {
             text: dialog.title
             color: Theme.text
             font.pixelSize: Theme.fontSize
-            font.bold: true
+            font.variableAxes: Theme.boldAxes
             elide: Text.ElideRight
         }
     }

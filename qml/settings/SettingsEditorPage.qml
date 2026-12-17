@@ -120,7 +120,7 @@ Item {
             text: qsTr("Шрифт")
             color: Theme.textDim
             font.pixelSize: 11
-            font.bold: true
+            font.variableAxes: Theme.boldAxes
         }
 
         RowLayout {
@@ -196,7 +196,7 @@ Item {
             text: qsTr("Перенос строк")
             color: Theme.textDim
             font.pixelSize: 11
-            font.bold: true
+            font.variableAxes: Theme.boldAxes
         }
 
         RowLayout {
@@ -238,7 +238,7 @@ Item {
             text: qsTr("Ширина шага отступа")
             color: Theme.textDim
             font.pixelSize: 11
-            font.bold: true
+            font.variableAxes: Theme.boldAxes
         }
 
         RowLayout {
@@ -281,7 +281,7 @@ Item {
             text: qsTr("Скобки и кавычки")
             color: Theme.textDim
             font.pixelSize: 11
-            font.bold: true
+            font.variableAxes: Theme.boldAxes
         }
 
         RowLayout {
@@ -367,7 +367,7 @@ Item {
             text: qsTr("Сохранение")
             color: Theme.textDim
             font.pixelSize: 11
-            font.bold: true
+            font.variableAxes: Theme.boldAxes
         }
 
         RowLayout {
@@ -505,7 +505,7 @@ Item {
             text: qsTr("Подсказка модели (ghost-text)")
             color: Theme.textDim
             font.pixelSize: 11
-            font.bold: true
+            font.variableAxes: Theme.boldAxes
         }
 
         RowLayout {
@@ -549,7 +549,7 @@ Item {
             text: qsTr("Проводник")
             color: Theme.textDim
             font.pixelSize: 11
-            font.bold: true
+            font.variableAxes: Theme.boldAxes
         }
 
         RowLayout {
@@ -592,7 +592,7 @@ Item {
             text: qsTr("Поиск по файлу")
             color: Theme.textDim
             font.pixelSize: 11
-            font.bold: true
+            font.variableAxes: Theme.boldAxes
         }
 
         RowLayout {

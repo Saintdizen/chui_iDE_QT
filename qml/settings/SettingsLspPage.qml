@@ -143,7 +143,7 @@ Item {
                             text: card.modelData.title
                             color: Theme.text
                             font.pixelSize: 12
-                            font.bold: true
+                            font.variableAxes: Theme.boldAxes
                         }
 
                         Label {

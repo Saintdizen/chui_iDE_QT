@@ -82,6 +82,11 @@ public:
     };
     QHash<int, QByteArray> roleNames() const override;
     QVariant data(const QModelIndex &index, int role = Qt::DisplayRole) const override;
+    // QFileSystemModel отдаёт содержимое каталога только по fetchMore, а
+    // TreeView его не зовёт: раскрытая папка оставалась пустой — в ней были
+    // видны лишь те имена, о которых модель уже знала по другим запросам.
+    // Спрашивают строки каталога — значит, его раскрыли: просим загрузку.
+    int rowCount(const QModelIndex &parent = QModelIndex()) const override;
 
     Q_INVOKABLE QModelIndex indexForPath(const QString &path) const;
     // План «показать в дереве» (Alt+F1). Раскрытие узла виду мало: QFileSystemModel

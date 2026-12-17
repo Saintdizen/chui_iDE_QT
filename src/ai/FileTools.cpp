@@ -24,8 +24,9 @@ namespace FileTools {
 namespace {
 
 // Сколько совпадений отдаёт search_text: больше модель всё равно не читает,
-// а контекст шага дорожает с каждой строкой.
-constexpr int kSearchHits = 60;
+// а контекст шага дорожает с каждой строкой. 60 × 160 символов — до 10 КБ
+// на один поиск; 30 совпадений хватает, чтобы увидеть картину и сузить запрос.
+constexpr int kSearchHits = 30;
 
 // Сколько файлов просматривает globFiles, прежде чем отсортировать и срезать
 // по limit. Потолок есть потому, что отбор «первые по алфавиту» иначе стоил бы
@@ -893,7 +894,16 @@ QString clipToBytes(const QString &text, int limit)
     // добавлялась поверх него, и обещанные 12 КБ превращались в 12 КБ плюс
     // длина пометки. Поэтому срезаем по бюджете минус сама пометка.
     const QString mark = QStringLiteral("\n… ответ обрезан");
-    return text.left(cutByBytes(text, qMax(0, limit - utf8Bytes(mark)))) + mark;
+    const int keep = qMax(0, limit - utf8Bytes(mark));
+    int cut = cutByBytes(text, keep);
+    // Резать по границе строки: половина строки модели бесполезна, а вывод
+    // инструментов и так построчный. Берём последний перевод строки в
+    // отрезанной части, но не раньше половины бюджета — иначе одна длинная
+    // первая строка (минифицированный файл) съела бы весь вывод.
+    const int lineBreak = text.lastIndexOf(QLatin1Char('\n'), cut);
+    if (lineBreak > cut / 2)
+        cut = lineBreak;
+    return text.left(cut) + mark;
 }
 
 QString resolveInProject(const QString &root, const QString &path, bool *ok)
@@ -1808,23 +1818,37 @@ Result run(const Context &context, const QString &name, const QJsonObject &argum
 
         // Отпечаток в шапке: его же модель вернёт в edit_file.base_sha1, иначе
         // правка поверх устаревшего чтения затрёт чужие изменения.
-        const QString head = QStringLiteral("%1 (строки %2-%3 из %4, sha1=%5)")
-                                 .arg(path)
-                                 .arg(first)
-                                 .arg(shownLast < first ? first : shownLast)
-                                 .arg(all.size())
-                                 .arg(stamp);
-        QString tail;
-        if (shownLast < askedLast) {
-            tail = QStringLiteral("\n… дальше не прочитано (лимит вывода %1 КБ): "
-                                  "продолжай с start_line=%2")
-                       .arg(kToolClipLimit / 1024)
-                       .arg(qMax(first, shownLast) + 1);
+        //
+        // Сборка вывода — по строкам, а не clipToBytes по всему тексту: клип
+        // резал посреди строки и съедал хвост с «продолжай с…», то есть ровно
+        // то, по чему модель узнаёт, откуда читать дальше. Поэтому строки
+        // отбрасываются с конца (шапка и хвост пересчитываются), пока ответ не
+        // влезет в kToolClipLimit целиком: строка всегда целая, а указатель
+        // следующего диапазона на месте.
+        QString output;
+        for (;;) {
+            const QString head = QStringLiteral("%1 (строки %2-%3 из %4, sha1=%5)")
+                                     .arg(path)
+                                     .arg(first)
+                                     .arg(shownLast < first ? first : shownLast)
+                                     .arg(all.size())
+                                     .arg(stamp);
+            QString tail;
+            if (shownLast < askedLast) {
+                tail = QStringLiteral("\n… дальше не прочитано (лимит вывода %1 КБ): "
+                                      "продолжай с start_line=%2")
+                           .arg(kToolClipLimit / 1024)
+                           .arg(qMax(first, shownLast) + 1);
+            }
+            if (lineCut)
+                tail += QStringLiteral("\n… длинные строки обрезаны");
+            output = head + QLatin1Char('\n') + numbered.join(QLatin1Char('\n')) + tail;
+            if (utf8Bytes(output) <= kToolClipLimit || numbered.isEmpty())
+                break;
+            numbered.removeLast();
+            --shownLast;
         }
-        if (lineCut)
-            tail += QStringLiteral("\n… длинные строки обрезаны");
-        result.output = clipToBytes(
-            head + QLatin1Char('\n') + numbered.join(QLatin1Char('\n')) + tail, kToolClipLimit);
+        result.output = output;
         return result;
     }
 

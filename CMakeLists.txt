@@ -48,12 +48,15 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)
 endif()
 
-find_package(Qt6 6.5 REQUIRED COMPONENTS
+# Шрифты набора переменные (ось wght), а вес текста задаётся именно ею:
+# QFont::setVariableAxis появился в Qt 6.7, font.variableAxes в QML — в 6.9.
+# На более старом Qt жирный и тело рисовались бы одним Regular.
+find_package(Qt6 6.9 REQUIRED COMPONENTS
     Core Gui Widgets Qml Quick QuickControls2 Concurrent Network
 )
 
 # Только для отладочной проверки кликов (CHUI_DEBUG_CLICK).
-find_package(Qt6 6.5 QUIET COMPONENTS Test)
+find_package(Qt6 6.9 QUIET COMPONENTS Test)
 
 # Уведомления ОС: на Linux QSystemTrayIcon молчит без трея (GNOME), а
 # org.freedesktop.Notifications есть почти всегда — поэтому спрашиваем его
