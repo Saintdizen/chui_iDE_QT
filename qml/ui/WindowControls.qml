@@ -5,10 +5,11 @@ import QtQuick.Controls.Basic
 import QtQuick.Shapes
 import ChuiIde
 
-// Кнопки управления окном: значок берётся из темы иконок системы (Breeze у
-// Plasma, Adwaita у GNOME) — так кнопки выглядят как у соседних окон рабочего
-// стола. Если темы иконок нет (минимальная тема, Windows/macOS без XDG-темы),
-// рисуем резервный глиф теми же линиями 16×16, что были раньше.
+// Кнопки управления окном: три значка рисуем сами, одной толщиной штриха и
+// одним цветом. Значки из темы рабочего стола (Breeze/Adwaita) пробовали
+// брать раньше — но у «свернуть», «развернуть» и «закрыть» там разная толщина
+// штриха и (у крестика) свой цвет, поэтому кнопки выглядели неровно и лезли
+// вперёд заголовка. Свои линии 16×16 дают одинаковый вес всем трём.
 Row {
     id: root
 
@@ -16,15 +17,21 @@ Row {
     property int controlSize: 26
     readonly property bool maximized: target && target.visibility === Window.Maximized
 
+    // Толщина штриха одна на все кнопки — ровно 2 px по целым координатам
+    // сетки 16×16: штрих 1.5 с полупиксельными концами размазывался на два
+    // пикселя, и горизонталь «свернуть» выглядела тоньше диагоналей крестика.
+    // 2 px — та же толщина, что у полосок меню в шапке.
+    readonly property real glyphWeight: 2
+
     height: controlSize
     spacing: 2
 
-    // Запасной значок — линии 16×16 из окна-примера (example src/renderer/ui/dom.ts).
+    // Значок — линии 16×16 из окна-примера (example src/renderer/ui/dom.ts).
     component Glyph: Item {
         id: glyphItem
         property var paths: []
-        property color stroke: Theme.textSecondary
-        property real weight: 1.4
+        property color stroke: Theme.textDim
+        property real weight: root.glyphWeight
 
         implicitWidth: 16
         implicitHeight: 16
@@ -58,16 +65,17 @@ Row {
 
     component Control: Rectangle {
         id: btn
-        // iconNames — имена в теме иконок, первое найденное и берётся;
-        // paths — резервный глиф, если в теме ничего нет.
-        property var iconNames: []
+        // paths — глиф кнопки, строки SVG на сетке 16×16.
         property var paths: []
         property bool danger: false
         property string tip: ""
         signal clicked()
 
-        readonly property bool themeIcon: iconNames.length > 0 && SystemIcons.hasThemeIcon(iconNames)
-        readonly property color glyphColor: btn.danger && hoverHandler.hovered ? "#ffffff" : Theme.text
+        // Покой — приглушённый цвет: кнопки видны, но не спорят с заголовком.
+        // Наведение — светлее; «закрыть» на своей красной подсветке — белым.
+        readonly property color glyphColor: btn.danger && hoverHandler.hovered
+                                            ? "#ffffff"
+                                            : (hoverHandler.hovered ? Theme.text : Theme.textDim)
 
         width: root.controlSize
         height: root.controlSize
@@ -76,29 +84,9 @@ Row {
                ? (btn.danger ? Theme.error : Theme.control)
                : "transparent"
 
-        // Значок из темы: у обычных кнопок он тонируется в цвет палитры, у
-        // «закрыть» цвета остаются системные (в Breeze крестик красный),
-        // а на красной подсветке — белый.
-        Image {
-            anchors.centerIn: parent
-            visible: btn.themeIcon
-            sourceSize: Qt.size(16, 16)
-            fillMode: Image.PreserveAspectFit
-            smooth: true
-            source: {
-                if (!btn.themeIcon)
-                    return "";
-                if (btn.danger && !hoverHandler.hovered)
-                    return SystemIcons.themeIconUrl(btn.iconNames, 16);
-                return SystemIcons.iconUrl(btn.iconNames, 16, btn.glyphColor);
-            }
-        }
-
         Glyph {
             anchors.centerIn: parent
-            visible: !btn.themeIcon
             paths: btn.paths
-            weight: 1.6
             stroke: btn.glyphColor
         }
 
@@ -114,16 +102,13 @@ Row {
     }
 
     Control {
-        iconNames: ["window-minimize", "go-down"]
-        paths: ["M4 6.5l4 4 4-4"]
+        paths: ["M4 8h8"]
         tip: qsTr("Свернуть")
         onClicked: if (root.target) root.target.showMinimized()
     }
     Control {
-        iconNames: root.maximized ? ["window-restore", "view-restore", "go-up"]
-                                  : ["window-maximize", "go-up"]
-        paths: root.maximized ? ["M4 9.5l4-4 4 4", "M4 13l4-4 4 4"]
-                              : ["M4 9.5l4-4 4 4"]
+        paths: root.maximized ? ["M6 3h7v7", "M3 6h7v7h-7z"]
+                              : ["M4 4h8v8h-8z"]
         tip: root.maximized ? qsTr("Восстановить") : qsTr("Развернуть")
         onClicked: {
             if (!root.target)
@@ -135,8 +120,7 @@ Row {
         }
     }
     Control {
-        iconNames: ["window-close", "dialog-close"]
-        paths: ["M4.6 4.6l6.8 6.8", "M11.4 4.6l-6.8 6.8"]
+        paths: ["M4 4l8 8", "M12 4l-8 8"]
         tip: qsTr("Закрыть")
         danger: true
         onClicked: if (root.target) root.target.close()

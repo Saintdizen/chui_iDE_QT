@@ -10,45 +10,73 @@ import ChuiIde
 // (TASKS.md: «ещё раз» не должен плодить вторую пару «вопрос-ответ» в ленте).
 // Как и ToolCallCard, строка ничего не знает о модели: номер строки ленты
 // знает делегат, а щелчок уходит сигналом.
+//
+// Кнопки — пилюли, как действия под ответом (FeedActionButton в ChatPanel):
+// у мелких действий ленты одна форма. Фон только на наведении — в пузыре
+// вопроса подложка была бы вторым фоном, а не подсказкой «сюда можно».
 Row {
     id: actions
 
     signal edited()
     signal retried()
 
-    spacing: 10
+    spacing: 2
     // Скрытая строка не держит высоту: у реплики пользователя она есть всегда,
     // у остальных — нет, и Column делегата не должен оставлять пустое место.
     height: visible ? implicitHeight : 0
 
-    Label {
-        objectName: "questionEdit"
-        text: "править"
-        color: editQuestionMouse.containsMouse ? Theme.accent : Theme.textTertiary
-        font.family: Theme.uiFont
-        font.pixelSize: 10
+    Rectangle {
+        implicitWidth: editLabel.implicitWidth + 16
+        implicitHeight: 22
+        radius: Theme.radiusLarge
+        color: editQuestionMouse.containsMouse ? Theme.chatActionFill : "transparent"
+
+        Label {
+            id: editLabel
+            objectName: "questionEdit"
+            anchors.centerIn: parent
+            text: "править"
+            color: editQuestionMouse.containsMouse ? Theme.text : Theme.textTertiary
+            font.family: Theme.uiFont
+            font.pixelSize: 10
+
+            Behavior on color {
+                ColorAnimation { duration: 120 }
+            }
+        }
 
         MouseArea {
             id: editQuestionMouse
             anchors.fill: parent
-            anchors.margins: -3
             hoverEnabled: true
             cursorShape: Qt.PointingHandCursor
             onClicked: actions.edited()
         }
     }
 
-    Label {
-        objectName: "questionRetry"
-        text: "ещё раз"
-        color: retryQuestionMouse.containsMouse ? Theme.accent : Theme.textTertiary
-        font.family: Theme.uiFont
-        font.pixelSize: 10
+    Rectangle {
+        implicitWidth: retryLabel.implicitWidth + 16
+        implicitHeight: 22
+        radius: Theme.radiusLarge
+        color: retryQuestionMouse.containsMouse ? Theme.chatActionFill : "transparent"
+
+        Label {
+            id: retryLabel
+            objectName: "questionRetry"
+            anchors.centerIn: parent
+            text: "ещё раз"
+            color: retryQuestionMouse.containsMouse ? Theme.text : Theme.textTertiary
+            font.family: Theme.uiFont
+            font.pixelSize: 10
+
+            Behavior on color {
+                ColorAnimation { duration: 120 }
+            }
+        }
 
         MouseArea {
             id: retryQuestionMouse
             anchors.fill: parent
-            anchors.margins: -3
             hoverEnabled: true
             cursorShape: Qt.PointingHandCursor
             onClicked: actions.retried()

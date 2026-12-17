@@ -51,15 +51,26 @@ Column {
         width: parent.width
         // Высота шапки — рядок со сводкой плюс поля сверху и снизу.
         height: toolCardColumn.implicitHeight + 2 * Theme.chatCardPadding
-        color: Theme.chatCard
+        // Подложка #232326 на полотне ленты #1e1e1e почти сливается, поэтому
+        // карточку держит кромка: обычная — тихий блик, на наведении — чуть
+        // светлее (карточка щёлкает, и это видно до клика).
+        color: headerMouse.containsMouse ? Theme.chatCardHover : Theme.chatCard
         topLeftRadius: Theme.chatCardRadius
         topRightRadius: Theme.chatCardRadius
         bottomLeftRadius: Theme.chatCardRadius
         bottomRightRadius: Theme.chatCardRadius
         // Ошибку инструмента не прячем и не красим в «предупреждение»:
         // это сбой, а не совет.
-        border.width: card.ok ? 0 : 1
-        border.color: Theme.red
+        border.width: 1
+        border.color: card.ok ? Theme.chatCardBorder : Theme.red
+
+        Behavior on color {
+            ColorAnimation { duration: 120 }
+        }
+
+        Behavior on border.color {
+            ColorAnimation { duration: 120 }
+        }
 
         ColumnLayout {
             id: toolCardColumn

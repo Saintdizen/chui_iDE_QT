@@ -64,7 +64,14 @@ Rectangle {
     bottomLeftRadius: Theme.chatCardRadius
     bottomRightRadius: Theme.chatCardRadius
     border.width: 1
-    border.color: card.answered ? Theme.border : Theme.accent
+    // Порог ожидания — акцентом: вопрос агента стоит в ленте, пока ход
+    // стоит, и это единственное, что просит человека. Ответили — кромка
+    // гаснет до обычной; переход цвета, а не щелчок.
+    border.color: card.answered ? Theme.chatCardBorder : Theme.accent
+
+    Behavior on border.color {
+        ColorAnimation { duration: 180 }
+    }
     // Карточка появилась (или делегат достался новому вопросу из reuseItems) —
     // фокус в поле.
     onVisibleChanged: if (visible && card.autoFocus && !card.answered)

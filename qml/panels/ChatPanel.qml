@@ -629,6 +629,44 @@ Island {
         }
     }
 
+    // Кнопка-пилюля в ленте (действия под ответом). Фон — только на
+    // наведении: в ленте много ответов, и ряд кнопок не должен спорить с
+    // текстом. Подпись остаётся Label: драйвер окна читает её text по
+    // objectName (labelName), а не у прямоугольника.
+    component FeedActionButton: Rectangle {
+        id: actionButton
+        property string label: ""
+        property string labelName: ""
+        signal clicked()
+
+        implicitWidth: actionLabel.implicitWidth + 16
+        implicitHeight: 22
+        radius: Theme.radiusLarge
+        color: actionMouse.containsMouse ? Theme.chatActionFill : "transparent"
+
+        Label {
+            id: actionLabel
+            objectName: actionButton.labelName
+            anchors.centerIn: parent
+            text: actionButton.label
+            color: actionMouse.containsMouse ? Theme.text : Theme.textTertiary
+            font.family: Theme.uiFont
+            font.pixelSize: 10
+
+            Behavior on color {
+                ColorAnimation { duration: 120 }
+            }
+        }
+
+        MouseArea {
+            id: actionMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: actionButton.clicked()
+        }
+    }
+
     // Чип файла в композере: вложение или упоминание. Крестик убирает файл
     // из запроса, текст вопроса при этом не трогается. У картинки чип —
     // миниатюра 64×64 с тем же крестиком и кликом на превью.
@@ -1035,7 +1073,25 @@ Island {
                 cacheBuffer: 2000
                 boundsBehavior: Flickable.StopAtBounds
                 model: ChatController
-                onCountChanged: requestStick()
+                onCountChanged: {
+                    requestStick()
+                    // Последняя дописанная строка — свежая: её делегат
+                    // въезжает снизу (см. reveal в делегате). reuseItems
+                    // переиспользует делегаты, поэтому «новизна» — это индекс,
+                    // а не создание элемента.
+                    if (count > 0)
+                        revealRow = count - 1
+                    revealTimer.restart()
+                }
+                // Строка, которая ещё считается свежей. Гаснет по таймеру:
+                // делегат, отданный этому индексу при прокрутке через
+                // полсекунды, уже не должен вспыхивать заново.
+                property int revealRow: -1
+                Timer {
+                    id: revealTimer
+                    interval: 220
+                    onTriggered: log.revealRow = -1
+                }
                 ScrollBar.vertical: AppScrollBar { }
 
                 // Автоскролл: держимся за низ, пока пользователь сам не отлистал
@@ -1204,6 +1260,36 @@ Island {
                                                          && panel.density !== "compact"
 
                     width: log.width
+                    // Появление строки: свежая (её только что дописали в конец)
+                    // въезжает на 6 px снизу и проявляется. Свойство
+                    // анимирует NumberAnimation ниже, а раскладку двигает
+                    // Translate: список считает по height и прыжков не видит.
+                    property real reveal: 1
+                    readonly property bool fresh: log.revealRow === index && index >= 0
+                    // Момент у делегата разный: старый ловит смену индекса
+                    // (reuseItems), новый — своё создание. Поэтому и
+                    // обработчик, и onCompleted: какой из двух сработает
+                    // раньше, тот и запустит въезд.
+                    function playReveal() {
+                        if (!fresh)
+                            return
+                        reveal = 0
+                        revealAnim.restart()
+                    }
+                    onFreshChanged: playReveal()
+                    Component.onCompleted: playReveal()
+                    opacity: reveal
+                    transform: Translate { y: (1 - messageRow.reveal) * 6 }
+                    NumberAnimation {
+                        id: revealAnim
+                        target: messageRow
+                        property: "reveal"
+                        from: 0
+                        to: 1
+                        duration: 180
+                        easing.type: Easing.OutCubic
+                    }
+
                     // Ритм ленты: 12 px даёт spacing самого ListView, ещё 4
                     // добавляем в начале новой «смысловой» реплики — итого 16
                     // между вопросом и ответом, но 12 внутри одной реплики.
@@ -1291,8 +1377,21 @@ Island {
                                                : messageRow.notice ? Theme.surfacePopup
                                                                    : messageRow.isError ? Theme.chatErrorFill
                                                                                         : "transparent"
-                        border.width: messageRow.notice || messageRow.isError ? 1 : 0
-                        border.color: messageRow.isError ? Theme.red : Theme.warning
+                        // Кромка есть у всех «цветных» веток: свой пузырь
+                        // (#171717) без неё растворяется в полотне ленты, а
+                        // notice и ошибка без цвета друг от друга не
+                        // отличаются. Градиент — только у своего пузыря: на
+                        // цветных подложках красить нечем.
+                        border.width: messageRow.mine || messageRow.notice || messageRow.isError ? 1 : 0
+                        border.color: messageRow.isError ? Theme.red
+                                                         : messageRow.notice ? Theme.warning
+                                                                             : Theme.chatBubbleBorder
+                        gradient: messageRow.mine ? mineGradient : null
+                        Gradient {
+                            id: mineGradient
+                            GradientStop { position: 0.0; color: Theme.chatBubbleTop }
+                            GradientStop { position: 1.0; color: Theme.chatBubble }
+                        }
 
                         Column {
                             id: bubbleColumn
@@ -1320,9 +1419,10 @@ Island {
                                 onRetried: ChatController.retryQuestion(messageRow.index)
                             }
 
-                            // Размышления модели: свёрнутая полоска
-                            // [▸] размышления · 4.2 с [показать], разворот —
-                            // серый курсив 12 px. Состояние разворота живёт
+                            // Размышления модели: карточка с акцентной полосой слева и
+                            // пилюлей-лампочкой в шапке — [💡] Размышления · 4.2 с …
+                            // показать [▸]. Разворот плавный: высота тела едет от нуля,
+                            // текст — серый курсив 12 px. Состояние разворота живёт
                             // в модели (reuseItems), текст в API не возвращается.
                             Rectangle {
                                 id: thinkingCard
@@ -1335,6 +1435,25 @@ Island {
                                 topRightRadius: Theme.chatCardRadius
                                 bottomLeftRadius: Theme.chatCardRadius
                                 bottomRightRadius: Theme.chatCardRadius
+                                // Тело разворачивается из нулевой высоты — без
+                                // обрезки оно вылезало бы за скруглённые углы.
+                                clip: true
+
+                                // Полоса у левого края: приглушена в свёрнутом виде
+                                // и загорается на наведении и в развороте — по ней
+                                // видно, что карточка живая и её можно ткнуть.
+                                Rectangle {
+                                    anchors.left: parent.left
+                                    anchors.top: parent.top
+                                    anchors.bottom: parent.bottom
+                                    width: 2
+                                    color: Theme.accent
+                                    opacity: messageRow.thinkingExpanded || thinkingMouse.containsMouse
+                                             ? 1 : 0.35
+                                    Behavior on opacity {
+                                        NumberAnimation { duration: 150 }
+                                    }
+                                }
 
                                 Column {
                                     id: thinkingColumn
@@ -1342,58 +1461,107 @@ Island {
                                     anchors.right: parent.right
                                     anchors.top: parent.top
                                     // Те же поля, что у шапки инструмента и блока
-                                    // кода: карточки ленты не должны гулять.
+                                    // кода: карточки ленты не должны гулять. Слева
+                                    // ещё 4 px — зазор до акцентной полосы.
                                     topPadding: Theme.chatCardPadding
                                     bottomPadding: Theme.chatCardPadding
-                                    leftPadding: Theme.chatCardPadding
+                                    leftPadding: Theme.chatCardPadding + 4
                                     rightPadding: Theme.chatCardPadding
-                                    spacing: 4
+                                    // Зазор до тела живёт внутри тела (y: 4), иначе
+                                    // Column оставлял бы щель под свёрнутой шапкой.
+                                    spacing: 0
 
                                     // Шапка-хитбокс: клик по пустому месту
                                     // RowLayout не ловит, поэтому MouseArea —
                                     // в обёртке, а не в самой раскладке.
                                     Item {
                                         width: parent.width
-                                        height: thinkingRow.implicitHeight
+                                        height: thinkingPill.height
 
-                                        RowLayout {
-                                            id: thinkingRow
-                                            anchors.fill: parent
-                                            spacing: 6
-
-                                            Label {
-                                                text: messageRow.thinkingExpanded ? "▾" : "▸"
-                                                color: thinkingMouse.containsMouse ? Theme.accent
-                                                                                   : Theme.textTertiary
-                                                font.family: Theme.uiFont
-                                                font.pixelSize: 10
+                                        // Пилюля та же, что у композера: control,
+                                        // radiusLarge, высота 22 — ряд управления и
+                                        // карточка выглядят одной породой.
+                                        Rectangle {
+                                            id: thinkingPill
+                                            anchors.left: parent.left
+                                            anchors.right: parent.right
+                                            height: 22
+                                            radius: Theme.radiusLarge
+                                            color: thinkingMouse.containsMouse
+                                                   ? Theme.controlHover : Theme.control
+                                            Behavior on color {
+                                                ColorAnimation { duration: 120 }
                                             }
 
-                                            Label {
-                                                text: "размышления"
-                                                color: thinkingMouse.containsMouse ? Theme.text
-                                                                                   : Theme.textSecondary
-                                                font.family: Theme.uiFont
-                                                font.pixelSize: Theme.chatMetaFontSize
-                                            }
+                                            RowLayout {
+                                                id: thinkingRow
+                                                anchors.fill: parent
+                                                anchors.leftMargin: 7
+                                                anchors.rightMargin: 7
+                                                spacing: 5
 
-                                            Label {
-                                                visible: messageRow.thinkingMs > 0
-                                                text: "· " + panel.formatMs(messageRow.thinkingMs)
-                                                color: Theme.textTertiary
-                                                font.family: Theme.uiFont
-                                                font.pixelSize: Theme.chatMetaFontSize
-                                            }
+                                                PillIcon {
+                                                    Layout.alignment: Qt.AlignVCenter
+                                                    kind: "bulb"
+                                                    tint: messageRow.thinkingExpanded
+                                                          || thinkingMouse.containsMouse
+                                                          ? Theme.accentText
+                                                          : Theme.textSecondary
+                                                    Behavior on tint {
+                                                        ColorAnimation { duration: 120 }
+                                                    }
+                                                }
 
-                                            Item { Layout.fillWidth: true }
+                                                Label {
+                                                    text: "Размышления"
+                                                    color: messageRow.thinkingExpanded
+                                                           || thinkingMouse.containsMouse
+                                                           ? Theme.text : Theme.textSecondary
+                                                    font.family: Theme.uiFont
+                                                    font.pixelSize: 11
+                                                }
 
-                                            Label {
-                                                text: messageRow.thinkingExpanded ? "свернуть"
-                                                                                  : "показать"
-                                                color: thinkingMouse.containsMouse ? Theme.accent
-                                                                                   : Theme.textTertiary
-                                                font.family: Theme.uiFont
-                                                font.pixelSize: Theme.chatMetaFontSize
+                                                Label {
+                                                    visible: messageRow.thinkingMs > 0
+                                                    text: "· " + panel.formatMs(messageRow.thinkingMs)
+                                                    color: Theme.textTertiary
+                                                    font.family: Theme.uiFont
+                                                    font.pixelSize: 11
+                                                }
+
+                                                Item { Layout.fillWidth: true }
+
+                                                Label {
+                                                    text: messageRow.thinkingExpanded ? "свернуть"
+                                                                                      : "показать"
+                                                    color: thinkingMouse.containsMouse
+                                                           ? Theme.accent : Theme.textTertiary
+                                                    font.family: Theme.uiFont
+                                                    font.pixelSize: 11
+                                                }
+
+                                                // Шеврон справа, а не слева: слева теперь
+                                                // лампа. В развороте он доворачивается
+                                                // на 90° — та же анимация, что у высоты.
+                                                Label {
+                                                    Layout.alignment: Qt.AlignVCenter
+                                                    text: "▸"
+                                                    rotation: messageRow.thinkingExpanded ? 90 : 0
+                                                    color: messageRow.thinkingExpanded
+                                                           || thinkingMouse.containsMouse
+                                                           ? Theme.accent : Theme.textTertiary
+                                                    font.family: Theme.uiFont
+                                                    font.pixelSize: 10
+                                                    Behavior on rotation {
+                                                        NumberAnimation {
+                                                            duration: 150
+                                                            easing.type: Easing.OutCubic
+                                                        }
+                                                    }
+                                                    Behavior on color {
+                                                        ColorAnimation { duration: 120 }
+                                                    }
+                                                }
                                             }
                                         }
 
@@ -1406,17 +1574,37 @@ Island {
                                         }
                                     }
 
-                                    Label {
+                                    // Тело едет по высоте (0 ↔ текст + 4), поэтому
+                                    // разворот и сворачивание — плавные, а не рывком.
+                                    Item {
                                         width: parent.width
-                                        visible: messageRow.thinkingExpanded
-                                        text: messageRow.thinking
-                                        textFormat: Text.PlainText
-                                        wrapMode: Text.Wrap
-                                        color: Theme.textTertiary
-                                        font.family: Theme.uiFont
-                                        font.pixelSize: Theme.chatSecondaryFontSize
-                                        font.italic: true
-                                        lineHeight: 1.6
+                                        height: messageRow.thinkingExpanded
+                                                ? thinkingBody.implicitHeight + 4 : 0
+                                        clip: true
+                                        Behavior on height {
+                                            NumberAnimation {
+                                                duration: 150
+                                                easing.type: Easing.OutCubic
+                                            }
+                                        }
+
+                                        Label {
+                                            id: thinkingBody
+                                            y: 4
+                                            width: parent.width
+                                            text: messageRow.thinking
+                                            textFormat: Text.PlainText
+                                            wrapMode: Text.Wrap
+                                            color: Theme.textTertiary
+                                            font.family: Theme.uiFont
+                                            font.pixelSize: Theme.chatSecondaryFontSize
+                                            font.italic: true
+                                            lineHeight: 1.6
+                                            opacity: messageRow.thinkingExpanded ? 1 : 0
+                                            Behavior on opacity {
+                                                NumberAnimation { duration: 150 }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1424,15 +1612,36 @@ Island {
                             // Цена шага: одна серая строка над карточками вызовов,
                             // которые этот запрос попросил (ChatUsage::formatStep).
                             // Владелец формата — C++: QML только выводит строку.
-                            Label {
+                            // По бокам — тонкие черты: строка читается как пауза
+                            // между репликами, а не как ещё одна карточка, и не
+                            // висит в воздухе посреди полотна.
+                            RowLayout {
                                 anchors.left: parent.left
                                 anchors.right: parent.right
                                 visible: messageRow.isUsage
-                                text: messageRow.text
-                                elide: Text.ElideRight
-                                color: Theme.textTertiary
-                                font.family: Theme.uiFont
-                                font.pixelSize: Theme.chatMetaFontSize
+                                spacing: 8
+
+                                Rectangle {
+                                    Layout.fillWidth: true
+                                    Layout.preferredHeight: 1
+                                    Layout.alignment: Qt.AlignVCenter
+                                    color: Theme.chatDivider
+                                }
+
+                                Label {
+                                    text: messageRow.text
+                                    elide: Text.ElideRight
+                                    color: Theme.textTertiary
+                                    font.family: Theme.uiFont
+                                    font.pixelSize: Theme.chatMetaFontSize
+                                }
+
+                                Rectangle {
+                                    Layout.fillWidth: true
+                                    Layout.preferredHeight: 1
+                                    Layout.alignment: Qt.AlignVCenter
+                                    color: Theme.chatDivider
+                                }
                             }
 
                             // Карточка вызова инструмента: шапка вызова и дифф
@@ -1494,30 +1703,83 @@ Island {
                             // в MessageBody: она не знает ни строки ленты, ни
                             // контроллера, поэтому её поднимает тест без модели
                             // и без сети (TestMessageBody).
-                            MessageBody {
-                                id: messageBody
-                                // Анкоры, а не `parent.width`: у плоского
-                                // полотна ширина колонки не задана, и тело
-                                // схлопывалось в нулевую ширину — текст ответа
-                                // агента просто не рисовался.
+                            // Тело строки в обёртке: у вывода инструмента оно
+                            // разворачивается по клику, и высота должна ехать,
+                            // а не прыгать. Свёрнутое — высота 0 и обрезка:
+                            // в списке файлов шапка и есть весь ответ, а
+                            // вылезающее за неё тело ломало бы ритм ленты.
+                            Item {
+                                id: bodyBox
                                 anchors.left: parent.left
                                 anchors.right: parent.right
                                 // Карточка вопроса и цена шага рисуют текст
                                 // сами: второй раз (блоками markdown) он не
                                 // нужен.
-                                visible: (!messageRow.isTool || messageRow.toolExpanded)
-                                         && !messageRow.isPrompt && !messageRow.isUsage
-                                blocks: messageRow.blocks
-                                text: messageRow.text
-                                pending: messageRow.pending
-                                isError: messageRow.isError
-                                notice: messageRow.notice
-                                isTool: messageRow.isTool
-                                toolExpanded: messageRow.toolExpanded
-                                // Буфер обмена и подпись «скопировано» —
-                                // панели: у тела ответа их нет.
-                                onCopyRequested: function (code) {
-                                    panel.copyToClipboard(code)
+                                readonly property bool shown: (!messageRow.isTool || messageRow.toolExpanded)
+                                                              && !messageRow.isPrompt && !messageRow.isUsage
+                                // Видимость — от `shown`, а не от `height > 0`:
+                                // Column-позиционер внутри невидимого элемента
+                                // implicitHeight не пересчитывает, высота
+                                // оставалась нулевой и текст в пузыре не
+                                // рисовался вовсе. Таймер держит тело видимым,
+                                // пока едет высота сворачивания (см. ниже).
+                                visible: shown || bodyHide.running
+                                height: shown ? messageBody.implicitHeight : 0
+                                clip: true
+
+                                // Свёрнутое тело отпускает блоки не сразу, а когда
+                                // доедет высота: иначе при сворачивании текст
+                                // пропадал бы рывком, а пустота ещё 160 мс
+                                // сокращалась. Как таймер отзвенел — Content
+                                // (Repeater) отпускает делегаты.
+                                onShownChanged: if (!shown)
+                                                    bodyHide.restart()
+
+                                Timer {
+                                    id: bodyHide
+                                    interval: 180
+                                }
+
+                                // Едет только разворот карточки инструмента.
+                                // У остальных строк смена содержимого — это
+                                // переиспользованный делегат (reuseItems), и
+                                // анимация высоты там была бы дрожью при
+                                // прокрутке.
+                                Behavior on height {
+                                    enabled: messageRow.isTool
+                                    NumberAnimation {
+                                        duration: 160
+                                        easing.type: Easing.OutCubic
+                                    }
+                                }
+
+                                MessageBody {
+                                    id: messageBody
+                                    // Анкоры, а не `parent.width`: у плоского
+                                    // полотна ширина колонки не задана, и тело
+                                    // схлопывалось в нулевую ширину — текст ответа
+                                    // агента просто не рисовался.
+                                    anchors.left: parent.left
+                                    anchors.right: parent.right
+                                    // Видимость — та же, что была у строки до
+                                    // обёртки: по ней Repeater внутри держит
+                                    // или не держит блоки (свёрнутый вывод
+                                    // инструмента — самый дорогой markdown в
+                                    // ленте). Таймер держит её ещё мгновение
+                                    // после сворачивания, пока едет высота.
+                                    visible: bodyBox.shown || bodyHide.running
+                                    blocks: messageRow.blocks
+                                    text: messageRow.text
+                                    pending: messageRow.pending
+                                    isError: messageRow.isError
+                                    notice: messageRow.notice
+                                    isTool: messageRow.isTool
+                                    toolExpanded: messageRow.toolExpanded
+                                    // Буфер обмена и подпись «скопировано» —
+                                    // панели: у тела ответа их нет.
+                                    onCopyRequested: function (code) {
+                                        panel.copyToClipboard(code)
+                                    }
                                 }
                             }
 
@@ -1560,26 +1822,14 @@ Island {
                                 objectName: "answerActions"
                                 visible: messageRow.answer && messageRow.text.length > 0
                                 height: visible ? implicitHeight : 0
-                                spacing: 10
+                                spacing: 2
 
-                                Label {
-                                    objectName: "answerCopy"
-                                    text: answerCopyTimer.running ? "скопировано" : "копировать"
-                                    color: answerCopyMouse.containsMouse ? Theme.accent
-                                                                         : Theme.textTertiary
-                                    font.family: Theme.uiFont
-                                    font.pixelSize: 10
-
-                                    MouseArea {
-                                        id: answerCopyMouse
-                                        anchors.fill: parent
-                                        anchors.margins: -3
-                                        hoverEnabled: true
-                                        cursorShape: Qt.PointingHandCursor
-                                        onClicked: {
-                                            panel.copyToClipboard(messageRow.text)
-                                            answerCopyTimer.restart()
-                                        }
+                                FeedActionButton {
+                                    labelName: "answerCopy"
+                                    label: answerCopyTimer.running ? "скопировано" : "копировать"
+                                    onClicked: {
+                                        panel.copyToClipboard(messageRow.text)
+                                        answerCopyTimer.restart()
                                     }
 
                                     Timer {
@@ -1588,23 +1838,11 @@ Island {
                                     }
                                 }
 
-                                Label {
-                                    objectName: "answerContinue"
+                                FeedActionButton {
+                                    labelName: "answerContinue"
                                     visible: messageRow.truncated
-                                    text: "продолжить"
-                                    color: answerContinueMouse.containsMouse ? Theme.accent
-                                                                             : Theme.textTertiary
-                                    font.family: Theme.uiFont
-                                    font.pixelSize: 10
-
-                                    MouseArea {
-                                        id: answerContinueMouse
-                                        anchors.fill: parent
-                                        anchors.margins: -3
-                                        hoverEnabled: true
-                                        cursorShape: Qt.PointingHandCursor
-                                        onClicked: ChatController.continueAnswer(messageRow.index)
-                                    }
+                                    label: "продолжить"
+                                    onClicked: ChatController.continueAnswer(messageRow.index)
                                 }
                             }
                         }
@@ -1622,7 +1860,16 @@ Island {
                 height: 28
                 // Скругление — как у пилюль и чипов композера (см. Pill).
                 radius: Theme.radiusLarge
-                visible: !log.autoScroll && log.count > 0
+                // Появление и уход — проявлением, а не рывком: плашка
+                // всплывает над лентой и так же тихо растворяется, когда
+                // лента вернулась к низу. visible привязан к opacity, чтобы
+                // погасшая плашка не ловила клики и не мешала колесу.
+                visible: opacity > 0
+                opacity: (!log.autoScroll && log.count > 0) ? 1 : 0
+                scale: 0.9 + 0.1 * opacity
+                Behavior on opacity {
+                    NumberAnimation { duration: 140; easing.type: Easing.OutCubic }
+                }
                 color: jumpMouse.containsMouse ? Theme.accentFill : Theme.surfacePopup
                 border.width: 1
                 // На синей заливке рамка-акцент не видна — по наведению
@@ -1658,8 +1905,19 @@ Island {
             Column {
                 anchors.centerIn: parent
                 width: parent.width - 32
-                spacing: 8
+                spacing: 10
                 visible: log.count === 0
+
+                // Тихий знак над подсказкой: пустая панель не выглядит
+                // сломанной, а подсказка — повисшей в пустоте.
+                Label {
+                    width: parent.width
+                    text: "✦"
+                    color: Theme.accent
+                    opacity: 0.55
+                    font.pixelSize: 18
+                    horizontalAlignment: Text.AlignHCenter
+                }
 
                 Label {
                     width: parent.width
