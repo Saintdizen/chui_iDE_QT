@@ -93,7 +93,7 @@ AppDialog {
                     model: sheet.rows
                     spacing: 2
                     boundsBehavior: Flickable.StopAtBounds
-                    ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                    ScrollBar.vertical: AppScrollBar { policy: ScrollBar.AsNeeded }
 
                     delegate: Rectangle {
                         id: fileRow

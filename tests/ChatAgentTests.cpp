@@ -34,6 +34,23 @@ QJsonObject toolCall(const QString &id, const QString &name, const QJsonObject &
                                                       QJsonDocument::Compact))}}}};
 }
 
+// Ответ модели с размышлениями: reasoning_content приходит вместе с ответом
+// или вызовом — так же, как у размышляющих моделей.
+QString chatReplyThinking(const QString &thinking, const QString &content,
+                          const QJsonArray &calls = QJsonArray())
+{
+    QJsonObject message{{QStringLiteral("role"), QStringLiteral("assistant")},
+                        {QStringLiteral("content"), content},
+                        {QStringLiteral("reasoning_content"), thinking}};
+    if (!calls.isEmpty())
+        message.insert(QStringLiteral("tool_calls"), calls);
+    const QJsonObject root{
+        {QStringLiteral("choices"), QJsonArray{QJsonObject{{QStringLiteral("message"), message}}}},
+        {QStringLiteral("usage"), QJsonObject{{QStringLiteral("prompt_tokens"), 100},
+                                              {QStringLiteral("completion_tokens"), 10}}}};
+    return QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Compact));
+}
+
 // Вызов ask_user в том виде, в каком его присылает модель.
 QJsonObject askUserCall(const QString &question, const QStringList &options,
                         const QString &id = QStringLiteral("call_ask"))
@@ -239,9 +256,12 @@ private slots:
     // Точка стопа: «стоп» посреди хода запоминает правки, сделанные до него,
     // и откат возвращает файлы именно к ней.
     void stopMarkRevertsToPointOfStop();
-    // Заметка про открытый http: молчим на https и на локальном сервере,
-    // предупреждаем только про http к удалённой базе.
-    void httpNoteOnlyOnPlainHttp();
+    // http на чужую машину — не заметка, а отказ: адрес не сохраняется,
+    // а локальный сервер (localhost/127.0.0.1/::1) — обычное дело.
+    void httpOnlyForLocalBase();
+    // Профиль из старого ai.ini с http на чужую машину виден в списке,
+    // но переключение на него не уводит ключ открытым текстом.
+    void legacyInsecureProfileIsRefused();
     // Переключение профиля — тоже смена сервера: сброшенный уровень
     // размышлений и ключ по открытому http сказаны словами, а не молча.
     void profileSwitchSpeaksNotes();
@@ -407,6 +427,7 @@ private slots:
     void clampedBudgetNoteRepeatsEachTurn();
     void levelResetSpeaksWords();
     void thinkingCapabilityComesFromServer();
+    void thinkingStaysInTheLadder();
     // Живой прогон сети (CHUI_AI_LIVE=1): зовёт ли модель web_fetch сама,
     // хватает ли ей 12 КБ текста с шапкой и сколько это стоит по времени.
     // Объявлен раньше соседнего живого слота намеренно: тот снимает
@@ -675,58 +696,66 @@ void TestChatController::presetSwitchesWholeTurn()
 // Заметка про открытый http — единственная защита от отправки ключа по
 // открытому каналу, и проверка была перевёрнута: молчала на «http://» и
 // ругалась на «https://». Теста не было ни одного — ни на один случай.
-void TestChatController::httpNoteOnlyOnPlainHttp()
+void TestChatController::httpOnlyForLocalBase()
 {
     ChatFixture f;
 
-    // Открытый http к удалённой базе: предупреждаем, и прежняя строка
-    // («сохранено в …») остаётся первой — она про настройки, а не про ключ.
-    f.chat->applySettings(QStringLiteral("test-key"), QStringLiteral("http://api.example.com"),
-                          QStringLiteral("test-model"), 0, -1);
-    QVERIFY(f.chat->settingsNote().contains(QStringLiteral("по открытому http")));
-    QVERIFY(f.chat->settingsNote().contains(QStringLiteral("сохранено в")));
-
-    // https — это и есть «как надо»: заметки нет, строка о сохранении есть.
+    // http на чужую машину — адрес не принимается вовсе: ключ уходит в
+    // заголовке каждого запроса, и по открытому проводу его видно целиком.
+    // Ничего не меняется (иначе ключ нового сервера ушёл бы на старый адрес),
+    // заметка говорит, почему.
     f.chat->applySettings(QStringLiteral("test-key"), QStringLiteral("https://api.deepseek.com"),
                           QStringLiteral("test-model"), 0, -1);
-    QVERIFY(!f.chat->settingsNote().contains(QStringLiteral("открытому http")));
+    QCOMPARE(f.chat->baseUrl(), QStringLiteral("https://api.deepseek.com"));
     QVERIFY(f.chat->settingsNote().contains(QStringLiteral("сохранено в")));
 
-    // Локальный сервер по http — обычное дело (ollama, llama.cpp): молчим.
-    f.chat->applySettings(QStringLiteral("test-key"), QStringLiteral("http://127.0.0.1:11434"),
-                          QStringLiteral("test-model"), 0, -1);
-    QVERIFY(!f.chat->settingsNote().contains(QStringLiteral("открытому http")));
-
-    // Ключа нет — по открытому каналу уходит только вопрос: про ключ не врём.
-    f.chat->applySettings(QString(), QStringLiteral("http://api.example.com"),
-                          QStringLiteral("test-model"), 0, -1);
-    QVERIFY(!f.chat->settingsNote().contains(QStringLiteral("открытому http")));
-
-    // Своя сеть (192.168.*, 10.*, *.local) — тоже другая машина: ключ и вопросы
-    // идут по проводу открытым текстом, и заметка говорит именно про эту сеть.
-    // Раньше здесь стоял isLocalHost, и вся домашняя сеть молчала.
-    f.chat->applySettings(QStringLiteral("test-key"), QStringLiteral("http://192.168.1.50:8000/v1"),
-                          QStringLiteral("test-model"), 0, -1);
-    QVERIFY2(f.chat->settingsNote().contains(QStringLiteral("по открытому http")),
+    f.chat->applySettings(QStringLiteral("other-key"), QStringLiteral("http://api.example.com"),
+                          QStringLiteral("other-model"), 0, -1);
+    QCOMPARE(f.chat->baseUrl(), QStringLiteral("https://api.deepseek.com"));
+    QCOMPARE(f.chat->apiKey(), QStringLiteral("test-key"));
+    QCOMPARE(f.chat->modelName(), QStringLiteral("test-model"));
+    QVERIFY2(f.chat->settingsNote().contains(QStringLiteral("только по https")),
              qPrintable(f.chat->settingsNote()));
-    QVERIFY(f.chat->settingsNote().contains(QStringLiteral("192.168.1.50")));
-    f.chat->applySettings(QStringLiteral("test-key"), QStringLiteral("http://10.0.0.7"),
+    QVERIFY(f.chat->settingsNote().contains(QStringLiteral("api.example.com")));
+
+    // Своя сеть (192.168.*, 10.*) — тоже другая машина, ключ шёл бы по проводу.
+    for (const QString &remote :
+         {QStringLiteral("http://192.168.1.50:8000/v1"), QStringLiteral("http://10.0.0.7"),
+          QStringLiteral("http://[fd00::1]:8080"), QStringLiteral("ftp://example.com")}) {
+        f.chat->applySettings(QStringLiteral("test-key"), remote, QStringLiteral("test-model"), 0,
+                              -1);
+        QCOMPARE(f.chat->baseUrl(), QStringLiteral("https://api.deepseek.com"));
+        QVERIFY2(f.chat->settingsNote().contains(QStringLiteral("только по https")),
+                 qPrintable(remote + QStringLiteral(": ") + f.chat->settingsNote()));
+    }
+
+    // Локальный сервер по http — обычное дело (ollama, llama.cpp): адрес
+    // сохраняется, отказа в заметке нет.
+    for (const QString &local :
+         {QStringLiteral("http://127.0.0.1:11434"), QStringLiteral("http://localhost:8080"),
+          QStringLiteral("http://[::1]:8000/v1")}) {
+        f.chat->applySettings(QStringLiteral("test-key"), local, QStringLiteral("test-model"), 0,
+                              -1);
+        QCOMPARE(f.chat->baseUrl(), local);
+        QVERIFY2(!f.chat->settingsNote().contains(QStringLiteral("только по https")),
+                 qPrintable(local + QStringLiteral(": ") + f.chat->settingsNote()));
+        QVERIFY(f.chat->settingsNote().contains(QStringLiteral("сохранено в")));
+    }
+
+    // https — как надо: адрес сохранён.
+    f.chat->applySettings(QStringLiteral("test-key"), QStringLiteral("https://api.deepseek.com/"),
                           QStringLiteral("test-model"), 0, -1);
-    QVERIFY2(f.chat->settingsNote().contains(QStringLiteral("по открытому http")),
-             qPrintable(f.chat->settingsNote()));
-    // «Та же машина» по имени — по-прежнему тишина.
-    f.chat->applySettings(QStringLiteral("test-key"), QStringLiteral("http://localhost:8080"),
-                          QStringLiteral("test-model"), 0, -1);
-    QVERIFY(!f.chat->settingsNote().contains(QStringLiteral("открытому http")));
+    QCOMPARE(f.chat->baseUrl(), QStringLiteral("https://api.deepseek.com"));
+    QVERIFY(!f.chat->settingsNote().contains(QStringLiteral("только по https")));
 }
 
-// Переключение профиля — тоже смена сервера: быстрый профиль гасит «Высокую»,
-// а профиль по открытому http шлёт ключ открытым текстом. Сказать об этом
-// словами — то же, что при сохранении настроек (applySettings).
+// Переключение профиля — тоже смена сервера: быстрый профиль гасит «Высокую»
+// (сказать словами), а профиль с http на чужую машину не переключается вовсе.
 void TestChatController::profileSwitchSpeaksNotes()
 {
     ChatFixture f;
-    f.chat->applySettings(QStringLiteral("lan-key"), QStringLiteral("http://192.168.1.50:8000/v1"),
+    // Профиль локального сервера: http на 127.0.0.1 — законный адрес.
+    f.chat->applySettings(QStringLiteral("lan-key"), QStringLiteral("http://127.0.0.1:11434/v1"),
                           QStringLiteral("deepseek-flash"), 0, -1);
     f.chat->saveProfile(QStringLiteral("LAN"));
     f.chat->applySettings(QStringLiteral("test-key"), QStringLiteral("https://api.deepseek.com"),
@@ -738,20 +767,82 @@ void TestChatController::profileSwitchSpeaksNotes()
 
     f.chat->setProfile(QStringLiteral("LAN"));
     QCOMPARE(f.chat->modelName(), QStringLiteral("deepseek-flash"));
+    QCOMPARE(f.chat->baseUrl(), QStringLiteral("http://127.0.0.1:11434/v1"));
     QCOMPARE(f.chat->effort(), QStringLiteral("auto"));
-    QVERIFY2(f.chat->settingsNote().startsWith(QStringLiteral("профиль «LAN»: 192.168.1.50")),
+    QVERIFY2(f.chat->settingsNote().startsWith(QStringLiteral("профиль «LAN»: 127.0.0.1")),
              qPrintable(f.chat->settingsNote()));
     QVERIFY2(f.chat->settingsNote().contains(QStringLiteral("уровень размышлений сброшен")),
              qPrintable(f.chat->settingsNote()));
-    QVERIFY2(f.chat->settingsNote().contains(QStringLiteral("по открытому http")),
+    QVERIFY2(!f.chat->settingsNote().contains(QStringLiteral("только по https")),
              qPrintable(f.chat->settingsNote()));
 
     // Обратно — https и думающая модель: лишних строк в заметке нет.
     f.chat->setProfile(QStringLiteral("DeepSeek"));
-    QVERIFY2(!f.chat->settingsNote().contains(QStringLiteral("по открытому http")),
+    QVERIFY2(!f.chat->settingsNote().contains(QStringLiteral("только по https")),
              qPrintable(f.chat->settingsNote()));
     QVERIFY2(!f.chat->settingsNote().contains(QStringLiteral("уровень размышлений сброшен")),
              qPrintable(f.chat->settingsNote()));
+}
+
+// Старый ai.ini мог хранить профиль с http на чужую машину: он остаётся в
+// списке (человек видит свой адрес и правит его), но переключение на него
+// не уводит ключ этого профиля открытым текстом и не подменяет базу.
+void TestChatController::legacyInsecureProfileIsRefused()
+{
+    ChatFixture f;
+    f.chat->applySettings(QStringLiteral("test-key"), QStringLiteral("https://api.deepseek.com"),
+                          QStringLiteral("deepseek-flash"), 0, -1);
+    f.chat->saveProfile(QStringLiteral("DeepSeek"));
+
+    QTemporaryDir config;
+    QVERIFY(config.isValid());
+    const QString path = config.filePath(QStringLiteral("ai.ini"));
+    {
+        QSettings ini(path, QSettings::IniFormat);
+        ini.beginGroup(QStringLiteral("ai"));
+        ini.setValue(QStringLiteral("baseUrl"), QStringLiteral("https://api.deepseek.com"));
+        ini.setValue(QStringLiteral("apiKey"), QStringLiteral("test-key"));
+        ini.setValue(QStringLiteral("model"), QStringLiteral("deepseek-flash"));
+        ini.beginWriteArray(QStringLiteral("profiles"));
+        ini.setArrayIndex(0);
+        ini.setValue(QStringLiteral("name"), QStringLiteral("DeepSeek"));
+        ini.setValue(QStringLiteral("baseUrl"), QStringLiteral("https://api.deepseek.com"));
+        ini.setValue(QStringLiteral("apiKey"), QStringLiteral("test-key"));
+        ini.setValue(QStringLiteral("model"), QStringLiteral("deepseek-flash"));
+        ini.setArrayIndex(1);
+        ini.setValue(QStringLiteral("name"), QStringLiteral("LAN"));
+        ini.setValue(QStringLiteral("baseUrl"), QStringLiteral("http://192.168.1.50:8000/v1"));
+        ini.setValue(QStringLiteral("apiKey"), QStringLiteral("lan-key"));
+        ini.setValue(QStringLiteral("model"), QStringLiteral("other-model"));
+        ini.endArray();
+        ini.endGroup();
+    }
+
+    const QByteArray saved = qgetenv("CHUI_AI_INI");
+    qputenv("CHUI_AI_INI", path.toUtf8());
+    ChatController chat;
+    chat.setTransport(&f.network);
+
+    // Профиль виден в списке со своим адресом — правится он в ai.ini руками.
+    QStringList hints;
+    for (const QVariant &item : chat.profileOptions())
+        hints << item.toMap().value(QStringLiteral("hint")).toString();
+    QVERIFY2(hints.join(QLatin1Char('|')).contains(QStringLiteral("192.168.1.50")),
+             qPrintable(hints.join(QLatin1Char('|'))));
+
+    chat.setProfile(QStringLiteral("LAN"));
+    QCOMPARE(chat.profile(), QString());
+    QCOMPARE(chat.baseUrl(), QStringLiteral("https://api.deepseek.com"));
+    QCOMPARE(chat.apiKey(), QStringLiteral("test-key"));
+    QCOMPARE(chat.modelName(), QStringLiteral("deepseek-flash"));
+    QVERIFY2(chat.settingsNote().contains(QStringLiteral("только по https")),
+             qPrintable(chat.settingsNote()));
+    QVERIFY2(chat.settingsNote().contains(QStringLiteral("192.168.1.50")),
+             qPrintable(chat.settingsNote()));
+
+    qunsetenv("CHUI_AI_INI");
+    if (!saved.isEmpty())
+        qputenv("CHUI_AI_INI", saved);
 }
 
 // Файл разговора — это вся переписка: вопросы, ответы и вывод команд. По umask
@@ -5407,6 +5498,39 @@ void TestChatController::reasoningRemembersPreviousModel()
 
 // Признак «думает» — из ответа /models, а не из имени: выбор модели и пилюля
 // уровня идут по тому же ответу, что и список моделей.
+// Размышления шага — своя строка ленты (kind "thinking"): они приходят раньше
+// ответа, встают ступенью лестницы шага (ChatFeedModel группирует их с
+// вызовами) и остаются в ленте. Раньше мысли лежали в строке ответа и уходили
+// вместе с её пустой заглушкой, если шаг отдал одни вызовы без преамбулы.
+void TestChatController::thinkingStaysInTheLadder()
+{
+    ChatFixture f;
+    f.network.replies = {
+        chatReplyThinking(QStringLiteral("Сначала спрошу, какой файл править."), QString(),
+                          {askUserCall(QStringLiteral("Какой файл править?"),
+                                       {QStringLiteral("a.cpp")})}),
+        chatReplyThinking(QStringLiteral("Ответ готов."), QStringLiteral("готово"))};
+
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("привет")}});
+    QTRY_VERIFY(f.chat->promptPending());
+    f.chat->answerPrompt(f.promptRow(), QStringLiteral("a.cpp"));
+    QTRY_VERIFY(!f.chat->busy());
+    QTRY_VERIFY(f.role(f.chat->rowCount() - 1, ChatController::TextRole)
+                    .toString() == QStringLiteral("готово"));
+
+    int thinkingRows = 0;
+    for (int row = 0; row < f.chat->rowCount(); ++row) {
+        if (f.role(row, ChatController::KindRole).toString() != QLatin1String("thinking"))
+            continue;
+        ++thinkingRows;
+        QVERIFY2(!f.role(row, ChatController::ThinkingRole).toString().isEmpty(),
+                 qPrintable(QStringLiteral("пустая строка мыслей: %1").arg(row)));
+        // Мысли стоят выше ответа того же шага, а не под ним.
+        QVERIFY(row + 1 < f.chat->rowCount());
+    }
+    QCOMPARE(thinkingRows, 2);
+}
+
 void TestChatController::thinkingCapabilityComesFromServer()
 {
     ChatFixture f;

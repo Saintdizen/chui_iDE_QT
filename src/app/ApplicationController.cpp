@@ -8,6 +8,7 @@
 #include "ai/ProjectIndex.h"
 #include "ai/Skeleton.h"
 #include "app/OutputLinks.h"
+#include "app/RecentProjects.h"
 #include "document/CodeDocument.h"
 #include "editor/CppHighlighter.h"
 #include "editor/DocumentEdits.h"
@@ -56,6 +57,9 @@ ApplicationController::ApplicationController(QObject *parent)
     // Пока ничего не запускали, панель «Вывод» показывает Python: она же и
     // раньше была его панелью, и подсказка в ней — про pytest и ruff.
     m_activeRunner = m_python;
+    // Недавние проекты — из файла, а не по факту открытия: меню «Проект»
+    // показывает историю сразу, ещё до первого setProjectPath.
+    m_recentProjects = RecentProjects::load();
     // Проверка интерпретаторов — свой пул на два потока: каждый кандидат — это
     // три-четыре процесса python, и в UI-потоке они держали бы весь лист
     // настроек, а в глобальном пуле QtConcurrent ждали бы чужих задач.
@@ -378,6 +382,65 @@ void ApplicationController::setProjectPath(const QString &path)
     // своим, и подпись его запуска считается по новому корню.
     applyPythonSettings();
     emit projectPathChanged();
+    // Смена корня — это и есть «открыли проект»: история пополняется одним
+    // путём и из argv, и из меню, и из строки недавних.
+    rememberProject(abs);
+}
+
+void ApplicationController::closeProject()
+{
+    if (m_projectPath.isEmpty())
+        return;
+    const QString previous = m_projectPath;
+    // Пустая строка — это «проекта нет», а не текущий каталог процесса:
+    // QDir("").absolutePath() вернул бы именно его, поэтому ни setProjectPath,
+    // ни дерево сюда этот путь не подставляют.
+    m_projectPath.clear();
+    // Дерево без корня: заодно rootPathChanged переставит корень панели поиска
+    // и палитры и сообщит QML, что projectPath сменился.
+    m_fileTree->setRootPath(QString());
+    // Индекс прежнего корня больше не нужен: иначе поиск отвечал бы по старому
+    // дереву. Наблюдатель снимается там же, где и ставился — в ProjectIndex.
+    ProjectIndex::invalidate(previous);
+    m_python->setProjectRoot(QString());
+    m_node->setProjectRoot(QString());
+    m_lsp->setProjectRoot(QString());
+    m_diagnostics->setRootPath(QString());
+    // Только после сброса корня: иначе pylsp узнает про venv прежнего проекта.
+    applyPythonSettings();
+    // Вкладки не закрываются: «Закрыть проект» — не «Закрыть файлы», и
+    // несохранённое терять нельзя. Файлы вне корня редактор и так открывает.
+    // В историю недавних путь не добавляется — он там уже был.
+    postStatus(QStringLiteral("Проект закрыт: %1").arg(previous));
+}
+
+void ApplicationController::rememberProject(const QString &root)
+{
+    const QStringList next = RecentProjects::touch(m_recentProjects, root);
+    if (next == m_recentProjects)
+        return;
+
+    QString error;
+    if (!RecentProjects::save(next, &error))
+        postStatus(error);
+
+    m_recentProjects = next;
+    emit recentProjectsChanged();
+}
+
+bool ApplicationController::openProject(const QString &path)
+{
+    const QFileInfo info(path);
+    // Пустой путь — это QDir("").absolutePath(), то есть текущий каталог
+    // процесса: молча открывать его вместо ошибки нельзя.
+    if (path.isEmpty() || !info.isDir()) {
+        postStatus(QStringLiteral("Проект не открыт — папки нет: %1")
+                       .arg(path.isEmpty() ? QStringLiteral("(пустой путь)") : path));
+        return false;
+    }
+
+    setProjectPath(info.absoluteFilePath());
+    return true;
 }
 
 void ApplicationController::postStatus(const QString &text)

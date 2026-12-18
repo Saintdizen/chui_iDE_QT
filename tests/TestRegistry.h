@@ -30,6 +30,8 @@ int runTestContextBudget(int argc, char **argv);
 int runTestChatController(int argc, char **argv);
 int runTestPromptCard(int argc, char **argv);
 int runTestFileIcons(int argc, char **argv);
+// Значок инструмента в шапке карточки вызова: имя → файл значка (ToolIcon).
+int runTestToolIcons(int argc, char **argv);
 int runTestMarkdown(int argc, char **argv);
 int runTestChatTable(int argc, char **argv);
 // Карточка вызова инструмента, строка вопроса и тело ответа — части панели
@@ -37,6 +39,10 @@ int runTestChatTable(int argc, char **argv);
 int runTestToolCallCard(int argc, char **argv);
 int runTestQuestionActions(int argc, char **argv);
 int runTestMessageBody(int argc, char **argv);
+// Лента снизу вверх: перевёрнутая модель контроллера (ChatFeedModel).
+int runTestChatFeedModel(int argc, char **argv);
+// Отпечаток вида ленты: кегль, интерлиньяж, шина и светодиод карточек.
+int runTestFeedLook(int argc, char **argv);
 // Поле ввода композера и список подсказок «/» и «@» — тоже части панели.
 int runTestComposerInput(int argc, char **argv);
 int runTestComposerSuggest(int argc, char **argv);
@@ -53,6 +59,8 @@ int runTestSettingsDialog(int argc, char **argv);
 int runTestProjectPath(int argc, char **argv);
 // Файл настроек узла: путь из окружения, каталог и проверенная запись ini.
 int runTestSettingsFile(int argc, char **argv);
+// Раскладка окна (layout.ini): флажки панелей в шапке переживают перезапуск.
+int runTestLayoutState(int argc, char **argv);
 int runTestIgnoreRules(int argc, char **argv);
 int runTestDocumentIO(int argc, char **argv);
 int runTestSessionSnapshot(int argc, char **argv);
@@ -75,6 +83,8 @@ int runTestMenuList(int argc, char **argv);
 int runTestCommandRegistry(int argc, char **argv);
 int runTestFilePalette(int argc, char **argv);
 int runTestRecentFiles(int argc, char **argv);
+// Недавние проекты (recent-projects.json): MRU, потолок и чтение-запись.
+int runTestRecentProjects(int argc, char **argv);
 int runTestDiskDiff(int argc, char **argv);
 // Правка агента в самом редакторе: участки, приёмка по кускам, «было/стало».
 int runTestEditReview(int argc, char **argv);

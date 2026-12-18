@@ -4,7 +4,9 @@
 #include "ai/ToolSchema.h"
 #include "app/SettingsFile.h"
 
+#include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QRegularExpression>
 #include <QSettings>
 #include <QUrl>
@@ -14,14 +16,98 @@ namespace ApprovalRules {
 namespace {
 
 // Границы пути: «src» покрывает «src/a.cpp», но не «src2/a.cpp».
-bool pathCovered(const QString &path, const QString &folder)
+bool insideFolder(const QString &path, const QString &folder)
+{
+    return path == folder || path.startsWith(folder + QLatin1Char('/'));
+}
+
+// Метасимволы shell вне кавычек: цепочка команд, подстановка, перенаправление.
+// Одинарные кавычки глушат всё, двойные — только пробелы и разделители;
+// подстановка и обратная кавычка работают и внутри двойных.
+bool hasShellMeta(const QString &command)
+{
+    QChar quote;
+    for (int i = 0; i < command.size(); ++i) {
+        const QChar ch = command.at(i);
+        const bool nextOpen = i + 1 < command.size() && command.at(i + 1) == QLatin1Char('(');
+        if (!quote.isNull()) {
+            if (ch == QLatin1Char('\\') && quote == QLatin1Char('"')) {
+                ++i;
+                continue;
+            }
+            if (ch == quote) {
+                quote = QChar();
+                continue;
+            }
+            if (quote == QLatin1Char('"') &&
+                (ch == QLatin1Char('`') || (ch == QLatin1Char('$') && nextOpen)))
+                return true;
+            continue;
+        }
+        if (ch == QLatin1Char('\\')) {
+            ++i;
+            continue;
+        }
+        if (ch == QLatin1Char('\'') || ch == QLatin1Char('"')) {
+            quote = ch;
+            continue;
+        }
+        if (ch == QLatin1Char(';') || ch == QLatin1Char('&') || ch == QLatin1Char('|') ||
+            ch == QLatin1Char('<') || ch == QLatin1Char('>') || ch == QLatin1Char('\n') ||
+            ch == QLatin1Char('`'))
+            return true;
+        if (ch == QLatin1Char('$') && nextOpen)
+            return true;
+    }
+    return false;
+}
+
+// Путь на диске как есть: существующая часть — через реальные симлинки,
+// несуществующий хвост — как написан. Пусто — раскрыть не удалось.
+QString realPath(const QString &absolute)
+{
+    QString path = QDir::cleanPath(absolute);
+    QString tail;
+    while (!path.isEmpty() && !QFileInfo::exists(path) && !QFileInfo(path).isSymLink()) {
+        const int slash = path.lastIndexOf(QLatin1Char('/'));
+        if (slash <= 0)
+            break;
+        tail.prepend(QLatin1Char('/') + path.mid(slash + 1));
+        path = path.left(slash);
+    }
+    const QString real = QFileInfo(path).canonicalFilePath();
+    if (real.isEmpty())
+        return QString();
+    return QDir::cleanPath(real + tail);
+}
+
+QString inRoot(const QString &path, const QString &root)
+{
+    if (path.startsWith(QLatin1Char('/')))
+        return path;
+    return QDir(root).absoluteFilePath(path);
+}
+
+// Правило пути: «..» уже свёрнуты (normalizePath), а симлинк наружу из
+// одобренной папки не выводит — сверяются пути на диске, не строки.
+// root пуст (юнит без проекта) — сверка остаётся лексической.
+bool pathCovered(const QString &path, const QString &folder, const QString &root)
 {
     const QString normalizedPath = normalizePath(path);
     const QString normalizedFolder = normalizePath(folder);
     if (normalizedPath.isEmpty() || normalizedFolder.isEmpty())
         return false;
-    return normalizedPath == normalizedFolder
-           || normalizedPath.startsWith(normalizedFolder + QLatin1Char('/'));
+    if (!insideFolder(normalizedPath, normalizedFolder))
+        return false;
+    if (root.isEmpty())
+        return true;
+    const QString realFolder = realPath(inRoot(normalizedFolder, root));
+    if (realFolder.isEmpty())
+        return true;
+    const QString realFile = realPath(inRoot(normalizedPath, root));
+    if (realFile.isEmpty())
+        return false;
+    return insideFolder(realFile, realFolder);
 }
 
 } // namespace
@@ -29,7 +115,7 @@ bool pathCovered(const QString &path, const QString &folder)
 QStringList kinds()
 {
     return {QStringLiteral("exact"), QStringLiteral("prefix"), QStringLiteral("regex"),
-            QStringLiteral("host"),    QStringLiteral("path"),   QStringLiteral("tool")};
+            QStringLiteral("host"),  QStringLiteral("path"),   QStringLiteral("tool")};
 }
 
 QString kindTitle(const QString &kind)
@@ -69,8 +155,8 @@ QString hostOf(const QString &url)
         return parsed.host();
     // Схему модель иногда опускает («example.com/page»): разбираем как адрес
     // без схемы, а не как пустоту.
-    const QString bare = url.contains(QStringLiteral("://")) ? QString()
-                                                             : QStringLiteral("http://") + url;
+    const QString bare =
+        url.contains(QStringLiteral("://")) ? QString() : QStringLiteral("http://") + url;
     if (!bare.isEmpty()) {
         const QUrl fallback(bare);
         if (fallback.isValid())
@@ -83,13 +169,16 @@ QString normalizePath(const QString &path)
 {
     QString value = path.trimmed();
     value.replace(QLatin1Char('\\'), QLatin1Char('/'));
+    if (value.isEmpty())
+        return QString();
+    // «..» и «.» сворачиваются лексически: «src/../.env» — это «.env», а не
+    // «внутри src» (P1.11). Симлинки — уже на диске, см. pathCovered.
+    value = QDir::cleanPath(value);
     while (value.startsWith(QLatin1String("./")))
         value.remove(0, 2);
-    while (value.contains(QLatin1String("//")))
-        value.replace(QLatin1String("//"), QLatin1String("/"));
     while (value.endsWith(QLatin1Char('/')))
         value.chop(1);
-    if (value == QLatin1String("."))
+    if (value == QLatin1String(".") || value.isEmpty())
         return QString();
     return value;
 }
@@ -120,8 +209,7 @@ QString validate(const Rule &rule)
     if (rule.kind == QLatin1String("regex")) {
         const QRegularExpression re(value);
         if (!re.isValid())
-            return QStringLiteral("регулярка не разбирается: %1")
-                .arg(re.errorString());
+            return QStringLiteral("регулярка не разбирается: %1").arg(re.errorString());
         return QString();
     }
     if (rule.kind == QLatin1String("host")) {
@@ -168,7 +256,8 @@ Rule fromCall(const QString &tool, const QJsonObject &arguments)
     return canonical(rule);
 }
 
-bool matches(const Rule &rule, const QString &tool, const QJsonObject &arguments)
+bool matches(const Rule &rule, const QString &tool, const QJsonObject &arguments,
+             const QString &root)
 {
     const Rule canonicalRule = canonical(rule);
     if (canonicalRule.tool != tool)
@@ -183,30 +272,35 @@ bool matches(const Rule &rule, const QString &tool, const QJsonObject &arguments
     const QString value = target(tool, arguments);
     if (value.isEmpty())
         return false;
+    // run_command уходит в «sh -c»: правило «ctest» одобрило бы «ctest; rm -rf»,
+    // «ctest && curl …» или «ctest $(id)» — человек одобрял одну команду (P1.10).
+    if (tool == QLatin1String("run_command") && hasShellMeta(value))
+        return false;
     if (canonicalRule.kind == QLatin1String("exact"))
         return value == canonicalRule.value;
     if (canonicalRule.kind == QLatin1String("prefix"))
-        return value == canonicalRule.value
-               || value.startsWith(canonicalRule.value + QLatin1Char(' '));
+        return value == canonicalRule.value ||
+               value.startsWith(canonicalRule.value + QLatin1Char(' '));
     if (canonicalRule.kind == QLatin1String("regex")) {
         const QRegularExpression re(canonicalRule.value);
         const QRegularExpressionMatch match = re.match(value);
         // Регулярка — по всей строке целиком: «^ctest$» означает «только без
         // аргументов», а не «где-то есть ctest».
-        return match.hasMatch() && match.capturedStart() == 0
-               && match.capturedLength() == value.size();
+        return match.hasMatch() && match.capturedStart() == 0 &&
+               match.capturedLength() == value.size();
     }
     if (canonicalRule.kind == QLatin1String("host"))
         return hostOf(value).compare(canonicalRule.value, Qt::CaseInsensitive) == 0;
     if (canonicalRule.kind == QLatin1String("path"))
-        return pathCovered(value, canonicalRule.value);
+        return pathCovered(value, canonicalRule.value, root);
     return false;
 }
 
-bool allows(const QVector<Rule> &rules, const QString &tool, const QJsonObject &arguments)
+bool allows(const QVector<Rule> &rules, const QString &tool, const QJsonObject &arguments,
+            const QString &root)
 {
     for (const Rule &rule : rules) {
-        if (matches(rule, tool, arguments))
+        if (matches(rule, tool, arguments, root))
             return true;
     }
     return false;

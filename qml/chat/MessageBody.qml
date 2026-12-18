@@ -24,9 +24,13 @@ Column {
     property var blocks: []
     // Сырой текст ответа: единственное, что видно, пока блоков нет.
     property string text: ""
+    // Ход идёт (ответ ещё не пришёл) — тело это не рисует: «думает» теперь
+    // живёт анимацией на композере (см. ChatPanel), а не строкой в ленте.
     property bool pending: false
     property bool isError: false
     property bool notice: false
+    // Свой пузырь: заливка акцентная — текст белый.
+    property bool own: false
     // Вывод инструмента: свёрнутый прячет блоки целиком (в списке файлов
     // шапка и есть весь ответ), развёрнутый показывает как есть — но код в нём
     // обрезается первыми 12 строками.
@@ -77,10 +81,11 @@ Column {
                                                 Theme.chatFontSize][Math.min(level, 3) - 1])
                                             : Theme.chatFontSize
             readonly property color blockColor:
-                blockKind === "quote" ? Theme.textSecondary
-                                      : body.isError ? Theme.textError
-                                                     : body.notice ? Theme.warning
-                                                                   : Theme.text
+                body.own ? Theme.textHover
+                         : blockKind === "quote" ? Theme.textSecondary
+                                                 : body.isError ? Theme.textError
+                                                                : body.notice ? Theme.warning
+                                                                              : Theme.text
 
             width: body.width
             height: blockColumn.implicitHeight + topPad
@@ -96,11 +101,13 @@ Column {
                                                                                    : blockKind === "item" ? 3 : 8
 
             // Акцентная черта цитаты — фоном, не элементом: Column не должна
-            // считать её отдельным блоком.
+            // считать её отдельным блоком. Лежит ВНУТРИ полотна и на всю
+            // высоту текста: у плоского ответа левого поля нет, и вынесенная
+            // за край черта (было x: -8) срезалась кромкой ленты.
             Rectangle {
                 visible: blockRow.blockKind === "quote"
-                x: -8
-                y: 1
+                x: 0
+                y: blockRow.topPad + 1
                 width: 2
                 height: Math.max(0, blockColumn.implicitHeight - 2)
                 radius: width / 2
@@ -110,7 +117,10 @@ Column {
 
             Column {
                 id: blockColumn
-                width: parent.width
+                // Цитата уступает черту слева, остальные блоки — во всю ширину.
+                readonly property int quoteInset: blockRow.blockKind === "quote" ? 10 : 0
+                x: quoteInset
+                width: parent.width - quoteInset
                 y: blockRow.topPad
                 spacing: 4
 
@@ -125,7 +135,8 @@ Column {
                     text: blockRow.modelData.html || ""
                     textFormat: Text.RichText
                     wrapMode: Text.Wrap
-                    color: blockRow.blockKind === "quote" ? Theme.textSecondary : blockRow.blockColor
+                    color: blockRow.blockKind === "quote" && !body.own ? Theme.textSecondary
+                                                                       : blockRow.blockColor
                     font.family: Theme.uiFont
                     font.pixelSize: blockRow.fontSize
                     font.variableAxes: blockRow.blockKind === "heading" ? Theme.boldAxes : Theme.textAxes
@@ -220,17 +231,35 @@ Column {
                                                clipped ? clippedHeight
                                                        : codeInner.implicitHeight)
                                       + 2 * Theme.chatCardPadding : 0
-                    radius: Theme.radius
+                    radius: Theme.chatCardRadius
                     color: Theme.codeBlockBackground
-                    border.width: 1
-                    border.color: Theme.border
+                    // Обводки нет: блок кода отделяется от текста подложкой
+                    // и шиной языка.
+                    border.width: 0
                     clip: true
+
+                    // Шина языка слева: тот же знак, что у шины исхода
+                    // карточки вызова, но тише — код читается как вставка из
+                    // консоли, а не как ещё одна карточка.
+                    Rectangle {
+                        objectName: "mdCodeRail"
+                        anchors.left: parent.left
+                        anchors.top: parent.top
+                        anchors.bottom: parent.bottom
+                        anchors.leftMargin: 2
+                        anchors.topMargin: 6
+                        anchors.bottomMargin: 6
+                        width: Theme.chatRailWidth
+                        radius: width / 2
+                        color: Theme.chatCodeRail
+                        opacity: 0.8
+                    }
 
                     Column {
                         id: codeInner
-                        x: Theme.chatCardPadding
+                        x: Theme.chatCardPadding + 4
                         y: Theme.chatCardPadding
-                        width: parent.width - 2 * Theme.chatCardPadding
+                        width: parent.width - 2 * Theme.chatCardPadding - 4
                         spacing: 4
 
                         // Шапка блока: язык и «копировать». Её высота нужна
@@ -244,9 +273,10 @@ Column {
                                 objectName: "mdCodeLang"
                                 text: blockRow.codeLang.length > 0
                                       ? blockRow.codeLang : "код"
-                                color: Theme.textTertiary
-                                font.family: Theme.uiFont
+                                color: Theme.accent
+                                font.family: Theme.monoFont
                                 font.pixelSize: 10
+                                font.letterSpacing: Theme.chatMetaLetterSpacing
                             }
 
                             Item { Layout.fillWidth: true }
@@ -347,11 +377,10 @@ Column {
         anchors.left: parent.left
         anchors.right: parent.right
         // В стриме текст растёт на глазах, а блоки markdown до конца ответа
-        // не считаются: пока они пусты, показываем сырой текст, а «…» —
-        // только когда текста ещё нет вовсе.
-        visible: body.blocks.length === 0
-                 && (body.text.length > 0 || body.pending)
-        text: body.pending && body.text.length === 0 ? "…" : body.text
+        // не считаются: пока они пусты, показываем сырой текст. Пустая пауза
+        // в ленте ничего не рисует — её показывает блик на композере.
+        visible: body.blocks.length === 0 && body.text.length > 0
+        text: body.text
         textFormat: Text.PlainText
         wrapMode: Text.Wrap
         color: body.isError ? Theme.textError
@@ -360,4 +389,5 @@ Column {
         font.pixelSize: Theme.chatFontSize
         lineHeight: Theme.chatLineHeight
     }
-}
+
+ }

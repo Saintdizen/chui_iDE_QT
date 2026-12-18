@@ -551,7 +551,7 @@ Item {
                     }
                 }
 
-                CheckBox {
+                AppCheckBox {
                     id: reasoningBox
                     text: page.reasoner ? "включены" : "выключены"
                     checked: page.reasoner
@@ -603,7 +603,7 @@ Item {
                     }
                 }
 
-                CheckBox {
+                AppCheckBox {
                     text: page.draftVision ? "включено" : "выключено"
                     checked: page.draftVision
                     onToggled: {
@@ -641,7 +641,7 @@ Item {
                     }
                 }
 
-                CheckBox {
+                AppCheckBox {
                     text: page.draftNotify ? "включено" : "выключено"
                     checked: page.draftNotify
                     onToggled: {
@@ -788,86 +788,14 @@ Item {
                         color: Theme.textTertiary
                         font.pixelSize: 11
                     }
-                    ComboBox {
+                    AppComboBox {
                         id: tempBox
                         Layout.fillWidth: true
                         enabled: !page.reasoner
                         property var values: [-1, 0.0, 0.3, 0.7, 1.0, 1.3]
                         model: ["по умолчанию", "0.0", "0.3", "0.7", "1.0", "1.3"]
                         currentIndex: Math.max(0, values.indexOf(page.draftTemperature))
-
-                        implicitHeight: 24
-                        font.pixelSize: 12
-
-                        background: Rectangle {
-                            radius: Theme.radius
-                            color: Theme.surface
-                            opacity: tempBox.enabled ? 1 : 0.5
-                            border.width: 1
-                            border.color: tempBox.activeFocus ? Theme.accent
-                                                              : tempBox.hovered ? Theme.borderHover : Theme.border
-                        }
-
-                        contentItem: Label {
-                            leftPadding: 10
-                            text: tempBox.displayText
-                            color: Theme.text
-                            font.pixelSize: 12
-                            verticalAlignment: Text.AlignVCenter
-                            elide: Text.ElideRight
-                            opacity: tempBox.enabled ? 1 : 0.5
-                        }
-
-                        indicator: Label {
-                            x: tempBox.width - 22
-                            y: (tempBox.height - height) / 2
-                            text: "⌄"
-                            color: Theme.textTertiary
-                            font.pixelSize: 12
-                        }
                         onActivated: page.draftTemperature = values[currentIndex]
-
-                        popup: Popup {
-                            y: tempBox.height + 2
-                            width: tempBox.width
-                            padding: 1
-                            contentItem: ListView {
-                                clip: true
-                                implicitHeight: contentHeight
-                                model: tempBox.popup.visible ? tempBox.delegateModel : null
-                                currentIndex: tempBox.highlightedIndex
-                            }
-                            background: Rectangle {
-                                radius: Theme.radius
-                                color: Theme.panel
-                                border.color: Theme.border
-                            }
-                        }
-
-                        delegate: ItemDelegate {
-                            id: tempRow
-                            required property var modelData
-                            required property int index
-
-                            width: tempBox.width
-                            height: 26
-                            contentItem: Label {
-                                leftPadding: 8
-                                text: tempRow.modelData
-                                color: Theme.text
-                                font.pixelSize: 12
-                                verticalAlignment: Text.AlignVCenter
-                            }
-                            background: Rectangle {
-                                color: tempRow.highlighted ? Theme.controlHover
-                                                           : "transparent"
-                            }
-                            onClicked: {
-                                tempBox.currentIndex = tempRow.index;
-                                page.draftTemperature = tempBox.values[tempRow.index];
-                                tempBox.popup.close();
-                            }
-                        }
                     }
                 }
             }

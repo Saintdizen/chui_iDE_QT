@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
+  <!-- pill-chip: кристалл с ножками — обычная модель провайдера. -->
+  <rect x="6" y="6" width="12" height="12" rx="2.8" fill="none" stroke="#ffffff" stroke-width="2.6"/>
+  <path d="M9 6V2.8M9 18V21.2M6 9H2.8M18 9H21.2" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round"/>
+  <path d="M15 6V2.8M15 18V21.2M6 15H2.8M18 15H21.2" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round"/>
+</svg>

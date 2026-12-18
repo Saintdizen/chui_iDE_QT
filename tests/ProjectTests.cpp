@@ -30,6 +30,7 @@ private slots:
     void regexSearchUsesIndexToo();
     void regexPrefilterKeepsMatches();
     void regexPrefilterUsesSegment();
+    void foreignSegmentIsNotTrusted();
     void bigTreeMeasurements();
 };
 
@@ -274,6 +275,72 @@ void TestProjectIndex::regexPrefilterUsesSegment()
         ProjectIndex::searchRegex(dir.path(), QRegularExpression(QStringLiteral("alp(ha)\\b")));
     QCOMPARE(hitFiles(found), QStringList{QStringLiteral("a.cpp")});
     QCOMPARE(found.fromDisk, 1);
+
+    ProjectIndex::setTextBudget(0);
+    ProjectIndex::invalidate();
+    qunsetenv("CHUI_INDEX_CACHE");
+}
+
+// Сегмент индекса — файл в каталоге, открытом для всей машины: чужой файл
+// или симлинк на чужой не читается и не применяется, а пересобирается свой
+// (TASKS.md, P1.8).
+void TestProjectIndex::foreignSegmentIsNotTrusted()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QTemporaryDir cache;
+    QVERIFY(cache.isValid());
+    qputenv("CHUI_INDEX_CACHE", QFile::encodeName(cache.path()));
+    QVERIFY(
+        !writeFile(dir, QStringLiteral("a.cpp"), QByteArrayLiteral("int alpha = 1;\n")).isEmpty());
+
+    // Бюджет меньше любого файла: постинги живут только сегментом на диске.
+    ProjectIndex::setTextBudget(1);
+    ProjectIndex::invalidate(dir.path());
+    const ProjectIndex::Search first =
+        ProjectIndex::search(dir.path(), QStringLiteral("alpha"));
+    QCOMPARE(hitFiles(first), QStringList{QStringLiteral("a.cpp")});
+    const QStringList written = QDir(cache.path()).entryList(QDir::Files);
+    QCOMPARE(written.size(), 1);
+    const QString segment = cache.filePath(written.first());
+    QVERIFY(ProjectIndex::stats(dir.path()).segment);
+
+    // Тот же байт-в-байт сегмент, но подложенный симлинком: подпись списка
+    // сходится, и без проверки владельца/типа чужой файл был бы принят.
+    QTemporaryDir elsewhere;
+    QVERIFY(elsewhere.isValid());
+    const QString foreign = elsewhere.filePath(QStringLiteral("theirs.idx"));
+    QVERIFY(QFile::copy(segment, foreign));
+    QVERIFY(QFile::remove(segment));
+    QVERIFY(QFile::link(foreign, segment));
+    QVERIFY(QFileInfo(segment).isSymLink());
+
+    // Байты чужого файла до пересборки: после — те же (ссылка снята, а не
+    // переписана по ту сторону, куда она ведёт).
+    QFile theirs(foreign);
+    QVERIFY(theirs.open(QIODevice::ReadOnly));
+    const QByteArray theirsBytes = theirs.readAll();
+    theirs.close();
+
+    ProjectIndex::invalidate(dir.path());
+    const ProjectIndex::Search second = ProjectIndex::search(dir.path(), QStringLiteral("alpha"));
+    QCOMPARE(hitFiles(second), QStringList{QStringLiteral("a.cpp")});
+    // Свой сегмент пересобран, чужой не тронут.
+    QVERIFY(!QFileInfo(segment).isSymLink());
+    QVERIFY(theirs.open(QIODevice::ReadOnly));
+    QCOMPARE(theirs.readAll(), theirsBytes);
+    theirs.close();
+
+    // И права: файл, доступный на запись группе и всем, — тоже не свой.
+    QVERIFY(QFile::setPermissions(segment, QFileDevice::ReadOwner | QFileDevice::WriteOwner |
+                                               QFileDevice::ReadGroup | QFileDevice::WriteGroup |
+                                               QFileDevice::ReadOther | QFileDevice::WriteOther));
+    ProjectIndex::invalidate(dir.path());
+    const ProjectIndex::Search third =
+        ProjectIndex::search(dir.path(), QStringLiteral("alpha"));
+    QCOMPARE(hitFiles(third), QStringList{QStringLiteral("a.cpp")});
+    QVERIFY(
+        !(QFileInfo(segment).permissions() & (QFileDevice::WriteGroup | QFileDevice::WriteOther)));
 
     ProjectIndex::setTextBudget(0);
     ProjectIndex::invalidate();
@@ -1331,6 +1398,7 @@ private slots:
     void gitDirAndWorktree();
     void watcherNoticesGitCommands();
     void treeModelSeesExternalGit();
+    void configCommandsDoNotRun();
 };
 
 void TestGitStatus::porcelainParse()
@@ -1585,6 +1653,36 @@ void TestGitStatus::treeModelSeesExternalGit()
     }
     QVERIFY(runGit(dir.path(), {QStringLiteral("add"), QStringLiteral("staged.txt")}));
     QTRY_VERIFY_WITH_TIMEOUT(model.gitSummary().contains(QStringLiteral("новых 1")), 15000);
+}
+
+// .git/config приезжает вместе с чужим архивом: core.fsmonitor — это команда,
+// которую git запустит при чтении статуса. Свой вызов её не выполняет.
+void TestGitStatus::configCommandsDoNotRun()
+{
+    if (QStandardPaths::findExecutable(QStringLiteral("git")).isEmpty())
+        QSKIP("git не установлен");
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(runGit(dir.path(), {QStringLiteral("init"), QStringLiteral("-q")}));
+
+    QTemporaryDir side;
+    QVERIFY(side.isValid());
+    const QString marker = side.filePath(QStringLiteral("ran.txt"));
+    const QString hook = side.filePath(QStringLiteral("hook.sh"));
+    {
+        QFile file(hook);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write("#!/bin/sh\n: > '" + QFile::encodeName(marker) + "'\nexit 0\n");
+    }
+    QVERIFY(QFile::setPermissions(hook, QFileDevice::ReadOwner | QFileDevice::WriteOwner |
+                                            QFileDevice::ExeOwner));
+    QVERIFY(runGit(dir.path(), {QStringLiteral("config"), QStringLiteral("core.fsmonitor"), hook}));
+    QVERIFY(runGit(dir.path(), {QStringLiteral("config"), QStringLiteral("core.pager"), hook}));
+
+    // Репозиторий чист — и хук из конфига не запускался.
+    QVERIFY(GitStatus::read(dir.path()).isEmpty());
+    QVERIFY(!QFile::exists(marker));
 }
 
 // ── Замена по файлам проекта ─────────────────────────────────────────────────

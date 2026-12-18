@@ -153,11 +153,27 @@ CommandRegistry::CommandRegistry(QObject *parent)
     // без вопроса, и то, что можно снять (TASKS.md, P6). Без сочетания.
     add(QStringLiteral("aiApprovals"), tr("Правила подтверждений…"), ai, QString());
 
-    // Проводник — отдельный раздел: команды про файлы на диске, а не про
-    // текст в буфере. Своих сочетаний нет: те же клавиши работают в дереве
-    // (Enter, F2, Delete), а здесь — путь мышью — для меню и палитры.
+    // Проект и проводник — один раздел меню: сначала сам корень (открыть,
+    // история, обновить, файловый менеджер), ниже — файлы на диске. Своих
+    // сочетаний у команд нет: те же клавиши работают в дереве (Enter, F2,
+    // Delete), а здесь — путь мышью — для меню и палитры.
     const QString project = tr("Проект");
-    add(QStringLiteral("treeNewFile"), tr("Новый файл в проводнике…"), project, QString());
+    // Корень проекта — из меню, а не только аргументом запуска: «Открыть
+    // проект…» зовёт диалог выбора папки, а строки истории подставляют путь
+    // без диалога (их добавляет menuSections).
+    add(QStringLiteral("projectOpen"), tr("Открыть проект…"), project, QString());
+    // «Закрыть проект» — сразу под историей (строки недавних встают между
+    // «Открыть…» и чертой, см. menuSections): открыть, выбрать из недавних,
+    // закрыть — один столбец про то, какой корень сейчас открыт.
+    add(QStringLiteral("projectClose"), tr("Закрыть проект"), project, QString());
+    add(QStringLiteral("projectRefresh"), tr("Обновить дерево"), project, QString(), true);
+    add(QStringLiteral("projectTerminal"), tr("Открыть терминал в проекте"), project, QString());
+    add(QStringLiteral("projectReveal"), tr("Показать в файловом менеджере"), project, QString());
+    add(QStringLiteral("projectCopyPath"), tr("Копировать путь проекта"), project, QString());
+    // Команды проводника — с чертой от проекта в целом: выше — что открыто, ниже —
+    // что сделать с файлами на диске. Сочетаний нет: те же клавиши работают в
+    // дереве (Enter, F2, Delete), а здесь — путь мышью — для меню и палитры.
+    add(QStringLiteral("treeNewFile"), tr("Новый файл в проводнике…"), project, QString(), true);
     add(QStringLiteral("treeNewFolder"), tr("Новая папка в проводнике…"), project, QString());
     add(QStringLiteral("treeRename"), tr("Переименовать в проводнике…"), project, QString());
     add(QStringLiteral("treeRemove"), tr("Удалить в проводнике"), project, QString());
@@ -181,16 +197,11 @@ QVariant CommandRegistry::data(const QModelIndex &index, int role) const
         return {};
     const Command &command = m_commands.at(m_visible.at(index.row()));
     switch (role) {
-    case IdRole:
-        return command.id;
-    case TitleRole:
-        return command.title;
-    case SectionRole:
-        return command.section;
-    case ShortcutRole:
-        return command.shortcut;
-    default:
-        return {};
+    case IdRole: return command.id;
+    case TitleRole: return command.title;
+    case SectionRole: return command.section;
+    case ShortcutRole: return command.shortcut;
+    default: return {};
     }
 }
 
@@ -313,8 +324,28 @@ QVariantList CommandRegistry::menuSections() const
         items.append(QVariantMap{{QStringLiteral("t"), command.title},
                                  {QStringLiteral("k"), command.shortcut},
                                  {QStringLiteral("a"), command.id}});
+        // Под «Открыть проект…» — сама история: путь строкой, текущий проект
+        // с галочкой, длинные пути обрезаются слева (у них разный конец, а не
+        // начало). Разделитель — только когда история есть.
+        if (command.id == QLatin1String("projectOpen") && !m_recentProjects.isEmpty()) {
+            items.append(QVariantMap{{QStringLiteral("sep"), true}});
+            for (const QString &path : m_recentProjects) {
+                items.append(
+                    QVariantMap{{QStringLiteral("t"), path},
+                                {QStringLiteral("a"), QStringLiteral("projectRecent:") + path},
+                                {QStringLiteral("check"), true},
+                                {QStringLiteral("checked"), path == m_currentProject},
+                                {QStringLiteral("el"), QStringLiteral("left")}});
+            }
+        }
         section.insert(QStringLiteral("items"), items);
         sections[it.value()] = section;
     }
     return sections;
+}
+
+void CommandRegistry::setRecentProjects(const QStringList &paths, const QString &current)
+{
+    m_recentProjects = paths;
+    m_currentProject = current;
 }

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
+  <!-- pill-retry: круговая стрелка «ещё раз» — дуга 300° с разрывом справа
+       (15°…315°) и наконечник в её конце: носик (17.09 6.91) лежит на самой
+       дуге (7.2 от центра 12,12), усики — назад по ходу, один наружу, другой
+       внутрь. Раньше наконечник стоял в стороне от дуги (радиусы 3.7…10.2). -->
+  <path d="M18.96 13.86A7.2 7.2 0 1 1 17.09 6.91" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round"/>
+  <path d="M16.81 3.72L17.09 6.91L13.9 6.63" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

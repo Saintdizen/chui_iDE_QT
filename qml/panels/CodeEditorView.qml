@@ -2668,7 +2668,7 @@ CodeEditorItem {
             font.pixelSize: view.font.pixelSize
         }
 
-        TextField {
+        AppTextField {
             id: gotoField
             anchors.left: gotoLabel.right
             anchors.leftMargin: 8
@@ -2714,7 +2714,7 @@ CodeEditorItem {
         border.width: 1
         z: 10
 
-        TextField {
+        AppTextField {
             id: findField
             objectName: "editorFindField"
             anchors.left: parent.left
@@ -2782,15 +2782,18 @@ CodeEditorItem {
             font.pixelSize: 12
         }
 
-        Button {
+        AppButton {
             id: closeButton
+            outlined: false
             anchors.right: parent.right
             anchors.rightMargin: 4
             anchors.top: parent.top
             anchors.topMargin: 6
             width: 28
             height: 28
-            flat: true
+            // Крестик один: без боковых полей подписи он по центру кнопки.
+            leftPadding: 0
+            rightPadding: 0
             text: "×"
             onClicked: root.closeFind()
         }
@@ -2809,7 +2812,7 @@ CodeEditorItem {
             anchors.topMargin: 42
             spacing: 6
 
-            TextField {
+            AppTextField {
                 id: replaceField
                 objectName: "editorReplaceField"
                 // Ширина от панели, а не от Row: у Row width — сумма детей,
@@ -2850,14 +2853,14 @@ CodeEditorItem {
                 }
             }
 
-            Button {
+            AppButton {
                 id: replaceOne
                 text: qsTr("Заменить")
                 enabled: root.findHits.length > 0
                 onClicked: root.replaceCurrent(replaceField.text)
             }
 
-            Button {
+            AppButton {
                 id: replaceAllButton
                 enabled: root.findHits.length > 0
                 // Необратимая на вид операция — подтверждаем количеством:

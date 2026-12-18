@@ -193,8 +193,9 @@ class ChatController : public QAbstractListModel
 
 public:
     enum Roles {
-        // user | assistant | notice | tool | prompt | error | usage.
-        // usage — служебная строка ленты (демо-набор в отладочной сборке).
+        // user | assistant | notice | tool | prompt | error | usage | thinking.
+        // usage — служебная строка ленты (демо-набор в отладочной сборке),
+        // thinking — размышления шага (ступень лестницы над карточками вызовов).
         KindRole = Qt::UserRole + 1,
         TextRole,
         ThinkingRole, // reasoning_content у размышляющей модели (может быть пустым)
@@ -726,15 +727,18 @@ private:
     // «ждёт ответа».
     QString promptWaitStatus() const;
     // Единая точка записи текста: текст и его блоки не должны разъезжаться.
-    void setMessageText(int row, const QString &text, const QString &thinking = QString(),
-                        bool pending = false, int thinkingMs = 0);
+    void setMessageText(int row, const QString &text, bool pending = false);
+    // Размышления — своя строка (kind "thinking"), поэтому и запись своя:
+    // текст ответа и мысли шага больше не делят одну запись.
+    void setThinkingText(int row, const QString &thinking, bool pending = false,
+                         int thinkingMs = 0);
     // Блоки markdown для строки: короткий текст разбирается сразу, длинный —
     // в пуле агента, и тогда в модель прилетает отдельное dataChanged(BlocksRole).
     // Синхронная ветка сама сигнал не шлёт — это делает вызывающий (setMessageText).
     void updateBlocks(int row, const QString &text);
     // Ответ модели: блоки markdown считаются в потоке агента, а не в UI-потоке
     // (ответ приходит целиком и бывает длинным).
-    void applyAnswer(int row, const QString &text, const QString &thinking, int thinkingMs);
+    void applyAnswer(int row, const QString &text);
     void setBusy(bool busy);
     // Отложить вопрос до конца хода: слот один, новый вопрос заменяет прежний
     // (второй текст человек набрал позже и он важнее).
@@ -839,7 +843,8 @@ private:
     void handleStep(QNetworkReply *reply);
     // Разбор уже разобранного ответа: handleStep отдаёт готовый JSON, чтобы
     // тело ответа не парсилось второй раз (оно бывает в сотни килобайт).
-    void handleReply(const QJsonObject &root, QNetworkReply *reply, int row);
+    // Возвращает номер строки ответа: строку размышлений он мог убрать.
+    int handleReply(const QJsonObject &root, QNetworkReply *reply, int row);
     // Стриминг ответа (SSE): readyRead копит байты, разбирает строки
     // «data: {…}» и дописывает текст в открытую строку ленты. Из дельт
     // собирается тот же JSON, что приходит без stream, поэтому дальше путь
@@ -964,6 +969,17 @@ private:
     // инструментов: иначе финальный текст дописывается в строку, созданную до
     // первого вызова, и оказывается выше карточек — то есть вне видимой области,
     // потому что лента держится за низ. Пустую заглушку прошлого шага убираем.
+    // Строка размышлений шага открывается РАНЬШЕ строки ответа: в ленте она
+    // стоит над ответом и над карточками вызовов, а ChatFeedModel собирает её
+    // с ними в одну лестницу (см. FeedStepRow). Пустую заглушку (модель без
+    // размышлений) убирает finishThinkingRow.
+    int beginThinkingRow(int beforeRow);
+    int insertMessageRow(int row, const QString &kind, const QString &text, bool pending);
+    void removeEmptyThinkingRow();
+    void finishThinkingRow();
+    // Удаление строки ленты с поправкой всех номеров, что на неё завязаны:
+    // строка размышлений стоит выше ответа, и его номер после удаления съезжает.
+    void removeMessageRow(int row);
     int beginAnswerRow();
     void removeEmptyAnswerRow();
     void finishAnswerRow();
@@ -1071,6 +1087,8 @@ private:
     QJsonArray m_stepMessages;
     int m_step = 0;
     int m_answerRow = -1;
+    // Строка размышлений текущего шага (kind "thinking"); -1 — шаг их не открывал.
+    int m_thinkingRow = -1;
 
     // Очередь вызовов текущего шага и позиция в ней.
     QJsonArray m_calls;

@@ -509,6 +509,10 @@ bool ChatController::loadThreadJson(const QJsonObject &root)
     endResetModel();
 
     m_historyStart = meta.value(QStringLiteral("historyStart")).toInt();
+    // Живого шага в прочитанном разговоре нет: открытые строки ответа и
+    // размышлений остались в прошлом процессе.
+    m_answerRow = -1;
+    m_thinkingRow = -1;
     m_contextSummary = meta.value(QStringLiteral("summary")).toString();
     // Другая лента, другая граница истории, другая сводка — запрос другой.
     touchContextState();
@@ -608,16 +612,20 @@ void ChatController::cancel()
     setTurnPhase(QStringLiteral("idle"));
     setBusy(false);
 
+    // Размышления шага: пустую заглушку убираем, непустые остаются в ленте
+    // ступенью лестницы (просят их не терять).
+    finishThinkingRow();
     // Индикатор у недописанного ответа гасим, иначе он крутится вечно.
     for (int row = 0; row < m_messages.size(); ++row) {
         if (!m_messages.at(row).pending)
             continue;
         const QString text = m_messages.at(row).text.isEmpty() ? QStringLiteral("остановлено")
                                                                : m_messages.at(row).text;
-        setMessageText(row, text, m_messages.at(row).thinking, false);
+        setMessageText(row, text, false);
     }
-    // Ход отменён: писать в эту строку больше некому.
+    // Ход отменён: писать в эти строки больше некому.
     m_answerRow = -1;
+    m_thinkingRow = -1;
 
     // Точка стопа (TASKS.md, волна 3): правки этого хода запоминаются сейчас,
     // а не выводятся потом из ленты: следующий вопрос сдвинет turnStart(), и

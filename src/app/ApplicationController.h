@@ -91,6 +91,9 @@ class ApplicationController : public QObject
     Q_PROPERTY(DocumentModel *documents READ documents CONSTANT)
     Q_PROPERTY(CodeDocument *activeDocument READ activeDocument NOTIFY activeDocumentChanged)
     Q_PROPERTY(QString projectPath READ projectPath NOTIFY projectPathChanged)
+    // Недавние проекты, свежий сверху: строки подменю «Проект» в гамбургер-меню.
+    // Список переживает перезапуск (recent-projects.json), а не только сессию.
+    Q_PROPERTY(QStringList recentProjects READ recentProjects NOTIFY recentProjectsChanged)
     Q_PROPERTY(int tabCount READ tabCount NOTIFY tabsChanged)
     Q_PROPERTY(int activeIndex READ activeIndex NOTIFY activeIndexChanged)
     Q_PROPERTY(QString statusText READ statusText NOTIFY statusTextChanged)
@@ -139,6 +142,7 @@ public:
     DocumentModel *documents() const { return m_documents; }
     CodeDocument *activeDocument() const { return m_activeDocument; }
     QString projectPath() const { return m_projectPath; }
+    QStringList recentProjects() const { return m_recentProjects; }
     int tabCount() const { return m_documents->count(); }
     int activeIndex() const { return m_activeIndex; }
     QString statusText() const { return m_statusText; }
@@ -164,6 +168,15 @@ public:
     // вкладку и поставить каретку.
     Q_INVOKABLE QVariantMap outputLinkAt(const QString &text, int position) const;
     Q_INVOKABLE void setProjectPath(const QString &path);
+    // «Открыть проект…» из меню: нужна папка, корень меняется тем же
+    // setProjectPath, что и на старте, а папка встаёт в начало недавних.
+    // false — папки нет (причина в статусе), проект остался прежним.
+    Q_INVOKABLE bool openProject(const QString &path);
+    // «Закрыть проект» из меню: корень пустеет (проекта нет — инструменты
+    // агента и поиск по проекту выключаются), открытые вкладки остаются:
+    // закрытие проекта — не закрытие файлов, несохранённое терять нельзя.
+    // В историю недавних путь при этом не попадает — он там уже есть.
+    Q_INVOKABLE void closeProject();
     Q_INVOKABLE void closeTab(int index);
     // Закрытие пачкой — из меню вкладки и по Ctrl+W с Shift. Изменённые вкладки
     // не теряются: они остаются открытыми, а число оставленных сказано в
@@ -308,6 +321,12 @@ public:
     Q_INVOKABLE bool savePythonSettings(const QVariantMap &values);
     Q_INVOKABLE QString pythonSettingsPath() const;
 
+    // --- Раскладка окна: какие панели видимы (layout.ini) ---
+    // Флажки «Проводник», «Редактор», «Чат» в шапке: Main читает их на старте
+    // и пишет при каждом переключении, поэтому выбор переживает перезапуск.
+    Q_INVOKABLE QVariantMap panelVisibility() const;
+    Q_INVOKABLE void savePanelVisibility(const QVariantMap &values);
+
     // --- Редактор: шрифт, перенос строк, ширина шага (editor.ini) ---
     // Читает раздел «Редактор» окна настроек; saveEditorSettings пишет файл
     // и будит сигнал editorSettingsChanged — Main применяет значения к Theme,
@@ -423,6 +442,8 @@ signals:
     void pythonChecksChanged();
     void activeIndexChanged();
     void projectPathChanged();
+    // Сменился список недавних проектов: меню «Проект» показывает его заново.
+    void recentProjectsChanged();
     void tabsChanged();
     void documentAdded(int index);
     void documentRemoved(int index);
@@ -558,6 +579,10 @@ private:
     void reloadAfterServerEdit(const QStringList &paths);
     // Путь от корня проекта — так его видно в панели и в статусбаре.
     QString relativeToProject(const QString &path) const;
+    // Запомнить корень в списке недавних (MRU): свежий сверху, без повторов,
+    // не больше потолка. Файл пишется сразу — история не должна теряться
+    // при падении, а размер у неё — десяток строк.
+    void rememberProject(const QString &root);
     // Общая обвязка новой вкладки: владение, история сессии, наблюдение за
     // файлом, языковой сервер и сигнал модели. Одна на открытие файла и на
     // восстановление снимка: две копии разъехались бы в том, что забыли.
@@ -632,6 +657,9 @@ private:
     QVector<CodeDocument *> m_ownedDocuments;
     CodeDocument *m_activeDocument = nullptr;
     QString m_projectPath;
+    // Недавние проекты (recent-projects.json): в памяти — та же десятка
+    // путей, что в меню «Проект».
+    QStringList m_recentProjects;
     int m_untitledCounter = 0;
     // Файлы открытых вкладок под наблюдением: путь может измениться
     // («Сохранить как…»), поэтому запоминаем, за чем именно следим.

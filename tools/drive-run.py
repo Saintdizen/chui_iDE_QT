@@ -119,6 +119,7 @@ STATE_FILES = {
     "CHUI_PYTHON_INI": "python.ini",
     "CHUI_EDITOR_INI": "editor.ini",
     "CHUI_TERMINAL_INI": "terminal.ini",
+    "CHUI_LAYOUT_INI": "layout.ini",
     "CHUI_FIND_JSON": "find.json",
     "CHUI_SESSION_JSON": "session.json",
     "CHUI_TREE_JSON": "tree.json",

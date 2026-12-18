@@ -139,30 +139,18 @@ inline QString effortResetNote()
                           "reasoning у провайдера.");
 }
 // Ключ уходит в заголовке Authorization, и вопрос — телом запроса. По открытому
-// http к удалённому хосту и то, и другое видно любому в сети; локальный сервер
-// (ollama, llama.cpp) — обычное дело, и предупреждения он не заслуживает.
-// Заметка для человека, а не запрет: поставить https за прокси — его выбор.
-inline QString plainHttpNote(const AiSettings &settings)
+// http к другой машине и то, и другое видно любому в сети, поэтому такой адрес
+// не сохраняется вовсе: AiSettings::normalizeBaseUrl вернёт пустую строку.
+// Локальный сервер (ollama, llama.cpp на localhost/127.0.0.1/::1) — обычное
+// дело и проходит. Строка — объяснение человеку, почему адрес не принят.
+inline QString baseRefusedNote(const QString &raw)
 {
-    if (settings.apiKey.isEmpty())
-        return QString();
-    const QUrl url(settings.baseUrl);
-    // Молчим про всё, кроме открытого http: https канал шифрует, а адрес без
-    // схемы разбирается как путь (хост пуст — его отсеет проверка ниже).
-    // Прежняя проверка была перевёрнута: «http://» выходил отсюда молча, а
-    // «https://» доходил до предупреждения — заметка ругалась на безопасный
-    // путь и молчала про опасный.
-    if (url.scheme().compare(QLatin1String("http"), Qt::CaseInsensitive) != 0)
-        return QString();
-    // Та же машина (localhost/127.0.0.1/::1) — обычное дело, молчим. Своя сеть
-    // (192.168.*, 10.*, *.local) — уже другая машина: ключ и вопросы идут по
-    // проводу открытым текстом, и заметка говорит именно об этом («в этой сети
-    // их видно»). Раньше здесь стоял isLocalHost, и вся домашняя сеть молчала.
-    if (url.host().isEmpty() || WebTools::isLoopbackHost(url.host()))
-        return QString();
-    return QStringLiteral("ключ и вопросы идут по открытому http на %1 — в этой сети их видно. "
-                          "Для удалённой базы нужен https.")
-        .arg(url.host());
+    const QString trimmed = raw.trimmed();
+    const QUrl url(trimmed);
+    const QString host = url.host();
+    return QStringLiteral("адрес %1 не сохранён: ключ и вопросы идут только по https, "
+                          "http — только для localhost")
+        .arg(host.isEmpty() ? trimmed : host);
 }
 
 // Окно истории — по сообщениям, которые реально уходят модели (см.

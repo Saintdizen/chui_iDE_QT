@@ -21,6 +21,56 @@
         <file alias="file-css.svg">file-css.svg</file>
         <file alias="file-image.svg">file-image.svg</file>
         <file alias="file-license.svg">file-license.svg</file>
+        <!-- Значки инструментов агента: белый контур, цвет даёт ToolIcon.
+             Один файл на инструмент, у незнакомого — tool-generic.svg. -->
+        <file alias="tool-generic.svg">tool-generic.svg</file>
+        <file alias="tool-list-dir.svg">tool-list-dir.svg</file>
+        <file alias="tool-read-file.svg">tool-read-file.svg</file>
+        <file alias="tool-read-files.svg">tool-read-files.svg</file>
+        <file alias="tool-file-skeleton.svg">tool-file-skeleton.svg</file>
+        <file alias="tool-search-text.svg">tool-search-text.svg</file>
+        <file alias="tool-find-symbol.svg">tool-find-symbol.svg</file>
+        <file alias="tool-find-references.svg">tool-find-references.svg</file>
+        <file alias="tool-call-hierarchy.svg">tool-call-hierarchy.svg</file>
+        <file alias="tool-diagnostics.svg">tool-diagnostics.svg</file>
+        <file alias="tool-edit-file.svg">tool-edit-file.svg</file>
+        <file alias="tool-write-file.svg">tool-write-file.svg</file>
+        <file alias="tool-delete-file.svg">tool-delete-file.svg</file>
+        <file alias="tool-move-file.svg">tool-move-file.svg</file>
+        <file alias="tool-rename-symbol.svg">tool-rename-symbol.svg</file>
+        <file alias="tool-code-action.svg">tool-code-action.svg</file>
+        <file alias="tool-run-command.svg">tool-run-command.svg</file>
+        <file alias="tool-test-command.svg">tool-test-command.svg</file>
+        <file alias="tool-git-diff.svg">tool-git-diff.svg</file>
+        <file alias="tool-web-fetch.svg">tool-web-fetch.svg</file>
+        <file alias="tool-web-answer.svg">tool-web-answer.svg</file>
+        <file alias="tool-browser.svg">tool-browser.svg</file>
+        <file alias="tool-ask-user.svg">tool-ask-user.svg</file>
+        <!-- Значки пилюль и стадий хода плюс галочка флажка: белый контур на
+             сетке 24×24, цвет им отдают PillIcon, PhaseIcon и AppCheckBox
+             через MultiEffect (как у tool-*). -->
+        <file alias="pill-bubble.svg">pill-bubble.svg</file>
+        <file alias="pill-robot.svg">pill-robot.svg</file>
+        <file alias="pill-plan.svg">pill-plan.svg</file>
+        <file alias="pill-lock.svg">pill-lock.svg</file>
+        <file alias="pill-key.svg">pill-key.svg</file>
+        <file alias="pill-lockOpen.svg">pill-lockOpen.svg</file>
+        <file alias="pill-chip.svg">pill-chip.svg</file>
+        <file alias="pill-bolt.svg">pill-bolt.svg</file>
+        <file alias="pill-sparkle.svg">pill-sparkle.svg</file>
+        <file alias="pill-bulb.svg">pill-bulb.svg</file>
+        <file alias="pill-copy.svg">pill-copy.svg</file>
+        <file alias="pill-check.svg">pill-check.svg</file>
+        <file alias="pill-retry.svg">pill-retry.svg</file>
+        <file alias="pill-edit.svg">pill-edit.svg</file>
+        <file alias="pill-goto.svg">pill-goto.svg</file>
+        <file alias="pill-diff.svg">pill-diff.svg</file>
+        <file alias="pill-info.svg">pill-info.svg</file>
+        <file alias="pill-undo.svg">pill-undo.svg</file>
+        <file alias="phase-think.svg">phase-think.svg</file>
+        <file alias="phase-tool.svg">phase-tool.svg</file>
+        <file alias="phase-answer.svg">phase-answer.svg</file>
+        <file alias="ui-check.svg">ui-check.svg</file>
     </qresource>
     <qresource prefix="/assets"/>
 </RCC>

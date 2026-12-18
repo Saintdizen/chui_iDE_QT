@@ -35,8 +35,13 @@ ApplicationWindow {
     // не задаёт, иначе «Выйти» в диалоге открывало бы его заново.
     property bool quitConfirmed: false
 
-    // Правая третья панель: переписка с AI. Скрывается из меню «Вид»
-    // и с Ctrl+Shift+A; SplitView просто выкидывает невидимый островок.
+    // Три панели рабочей области: проводник, редактор и чат. Скрываются
+    // флажками в шапке (и меню «Вид» / Ctrl+Shift+A для чата); SplitView
+    // просто выкидывает невидимый островок, а соседи занимают его место.
+    // Выбор помнит layout.ini: Main читает его на старте, пишет при каждом
+    // переключении (см. savePanelVisibility).
+    property bool explorerVisible: true
+    property bool editorVisible: true
     property bool chatVisible: true
 
     // Нижняя панель терминала: скрывается из меню «Вид» и по Ctrl+`.
@@ -86,6 +91,29 @@ ApplicationWindow {
         root.autosaveMs = (settings.autosaveSeconds || 0) * 1000
     }
 
+    // Раскладка окна (layout.ini): какие панели видимы. Флажки в шапке пишут
+    // сюда при каждом переключении, а на старте раскладка читается обратно —
+    // спрятанный проводник не возвращается после перезапуска.
+    function applyPanelVisibility() {
+        if (!root.ctrl)
+            return
+        const panels = root.ctrl.panelVisibility()
+        root.explorerVisible = panels.explorer !== false
+        root.editorVisible = panels.editor !== false
+        root.chatVisible = panels.chat !== false
+    }
+
+    function savePanelVisibility() {
+        if (root.ctrl)
+            root.ctrl.savePanelVisibility({ explorer: root.explorerVisible,
+                                              editor: root.editorVisible,
+                                              chat: root.chatVisible })
+    }
+
+    onExplorerVisibleChanged: root.savePanelVisibility()
+    onEditorVisibleChanged: root.savePanelVisibility()
+    onChatVisibleChanged: root.savePanelVisibility()
+
     // Режим автосохранения (editor.autosaveMode): "off", "afterDelay",
     // "onFocusChange", "onWindowChange". Политику решает C++
     // (EditorSettings::autosaveOn): здесь только сами события.
@@ -110,6 +138,9 @@ ApplicationWindow {
     Component.onCompleted: {
         applyEditorSettings()
         restoreSession()
+        // Раскладка — последней: restoreSession и настройки редактора ещё
+        // могут тронуть панели (панель «Вывод» и т. п.).
+        applyPanelVisibility()
     }
 
     // Снимок прошлой сессии (hot exit): вкладки, несохранённые буферы и вид
@@ -267,6 +298,10 @@ ApplicationWindow {
                         menuPopup.close()
                         return
                     }
+                    // История проектов — в подменю «Проект»: сам реестр команд
+                    // данных с диска не читает, список ведёт контроллер.
+                    if (root.ctrl)
+                        CommandRegistry.setRecentProjects(root.ctrl.recentProjects, root.ctrl.projectPath)
                     // Верхний уровень — только разделы: их пункты раскроются в
                     // подменю при наведении (submenuPopup).
                     menuPopup.items = CommandRegistry.menuSections()
@@ -281,6 +316,74 @@ ApplicationWindow {
 
             // Распорка: выталкивает кнопки управления к правому краю шапки.
             Item { Layout.fillWidth: true; Layout.preferredWidth: 0 }
+
+            // --- Панели: дропдаун с флажками, левее кнопок управления окном ---
+            // Иконка — три колонки рабочей области; список открывается под
+            // кнопкой и не закрывается после щелчка: панелей три, и обычно
+            // прячут не одну.
+            Item {
+                id: panelsButton
+                Layout.alignment: Qt.AlignVCenter
+                implicitWidth: 30
+                implicitHeight: 24
+                Layout.preferredWidth: 30
+                objectName: "panelsButton"
+                property bool hovered: false
+                readonly property bool active: hovered || panelsPopup.visible
+
+                Rectangle {
+                    anchors.fill: parent
+                    radius: Theme.radius
+                    color: panelsButton.active ? Theme.background : "transparent"
+                }
+
+                // Три колонки с шагом 2: узкая — проводник, широкая — редактор,
+                // узкая — чат. Погасшая колонка = скрытая панель.
+                Row {
+                    anchors.centerIn: parent
+                    spacing: 2
+                    Repeater {
+                        model: [
+                            { w: 3, on: root.explorerVisible },
+                            { w: 6, on: root.editorVisible },
+                            { w: 3, on: root.chatVisible }
+                        ]
+                        Rectangle {
+                            required property var modelData
+                            width: modelData.w
+                            height: 12
+                            radius: 1
+                            color: modelData.on
+                                   ? (panelsButton.active ? Theme.text : Theme.textDim)
+                                   : Theme.controlDisabled
+                        }
+                    }
+                }
+
+                HoverHandler {
+                    onHoveredChanged: panelsButton.hovered = hovered
+                }
+
+                TapHandler {
+                    acceptedButtons: Qt.LeftButton
+                    onTapped: panelsButton.togglePopup()
+                }
+
+                // Открыть список под кнопкой (или закрыть, если он уже открыт).
+                // Щелчок по кнопке при открытом списке — это нажатие «мимо
+                // попапа»: Popup закрывается сам, ещё до onTapped, поэтому
+                // «уже открыт» здесь не видно. О том, что список только что
+                // закрылся, говорит его же отметка времени: без неё кнопка
+                // тут же открывала бы список заново и не закрывала никогда.
+                function togglePopup() {
+                    if (panelsPopup.visible
+                            || Date.now() - panelsPopup.closedAt < 250) {
+                        panelsPopup.close()
+                        return
+                    }
+                    panelsPopup.open()
+                }
+            }
 
             // --- Кнопки управления окном ---
             // Центрируем по вертикали шапки (fillHeight прижимал их к верхнему краю).
@@ -325,6 +428,48 @@ ApplicationWindow {
         }
         // Меню закрылось — подменю без него не живёт.
         onClosed: submenuPopup.close()
+    }
+
+    // Список панелей из шапки: три флажка. Строки те же, что у меню (MenuList),
+    // и щелчок по строке не закрывает список — панелей три, и обычно прячут не
+    // одну. Галочка — из root.*Visible, поэтому состояние всегда честное.
+    Popup {
+        id: panelsPopup
+        objectName: "panelsPopup"
+        width: 220
+        padding: 6
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        // Момент закрытия: по нему кнопка в шапке отличает «нажатие мимо»
+        // (список закрылся сам) от щелчка, который список открывает заново.
+        property double closedAt: 0
+        onClosed: closedAt = Date.now()
+        // Список встаёт под кнопкой и прижимается правым краем к её правому
+        // краю: кнопка живёт у самого правого края шапки, а список шире неё.
+        onAboutToShow: {
+            const p = panelsButton.mapToItem(panelsPopup.parent, 0, panelsButton.height)
+            panelsPopup.x = Math.round(Math.max(8, p.x + panelsButton.width - panelsPopup.width))
+            panelsPopup.y = Math.round(p.y)
+        }
+        background: Rectangle {
+            color: Theme.surfacePopup
+            radius: Theme.islandRadius
+            border.width: 1
+            border.color: Theme.border
+        }
+        contentItem: MenuList {
+            width: panelsPopup.availableWidth
+            items: [
+                { n: "panelExplorer", t: "Проводник", a: "explorer",
+                    check: true, checked: root.explorerVisible },
+                { n: "panelEditor", t: "Редактор", a: "editor",
+                    check: true, checked: root.editorVisible },
+                { n: "panelChat", t: "Чат", a: "chat",
+                    check: true, checked: root.chatVisible }
+            ]
+            onActivated: (action) => {
+                root.runMenuAction(action)
+            }
+        }
     }
 
     // Подменю раздела: раскрывается справа от строки верхнего уровня — и по
@@ -404,9 +549,53 @@ ApplicationWindow {
     // Действие пункта меню и строки палитры: ключ a приходит из реестра команд
     // (CommandRegistry), поэтому меню и Ctrl+Shift+P зовут одно место — и своя
     // команда плагина попадёт в оба списка сразу.
+    // Проект из меню: путь проверяет контроллер (нужна папка), он же скажет
+    // в статусе, если папку успели удалить.
+    function openProject(path) {
+        if (root.ctrl)
+            root.ctrl.openProject(path)
+    }
+
+    // Путь из FolderDialog: url вида file:///… → обычный путь файловой
+    // системы (та же разборка, что в страницах настроек).
+    function localPath(url) {
+        let text = String(url)
+        if (text.indexOf("file://") === 0)
+            text = decodeURIComponent(text.substring(7))
+        return text
+    }
+
     function runMenuAction(a) {
+        // Недавний проект: ключ несёт путь целиком — «projectRecent:/путь».
+        // Отдельной команды на каждый путь нет: список живой, а меню — данные.
+        if (a.startsWith("projectRecent:")) {
+            root.openProject(a.substring("projectRecent:".length))
+            return
+        }
         switch (a) {
-        case "palette": root.openCommandPalette(); break;
+        case "projectOpen": projectDialog.open(); break;
+        case "projectClose":
+            if (root.ctrl)
+                root.ctrl.closeProject()
+            break;
+        case "projectRefresh":
+            if (root.ctrl)
+                root.ctrl.fileTree.refresh()
+            break;
+            // Терминал в корне проекта — то же, что «Открыть терминал в папке» в
+            // проводнике, только папка не выбранная, а сам корень.
+        case "projectTerminal":
+            if (root.ctrl && root.ctrl.projectPath.length > 0)
+                root.openTerminalAt(root.ctrl.projectPath)
+            break;
+        case "projectReveal":
+            if (root.ctrl)
+                root.ctrl.fileTree.openPathInSystem(root.ctrl.projectPath)
+            break;
+        case "projectCopyPath":
+            if (root.ctrl && root.ctrl.projectPath.length > 0)
+                root.copyPathText(root.ctrl.projectPath, "path")
+            break;
         case "new": if (root.ctrl) root.ctrl.newUntitled(); break;
         case "reopenClosed": root.reopenClosedTab(); break;
         case "recent": root.openRecentFiles(); break;
@@ -431,6 +620,9 @@ ApplicationWindow {
         case "saveAs": saveDialog.open(); break;
         case "quit": root.requestQuit(); break;
         case "maximize": root.toggleMaximize(); break;
+            // Панели: те же три ключа, что у флажков в шапке.
+        case "explorer": root.explorerVisible = !root.explorerVisible; break;
+        case "editor": root.editorVisible = !root.editorVisible; break;
         case "chat": root.chatVisible = !root.chatVisible; break;
         case "terminal": root.toggleTerminal(); break;
         case "projectSearch": root.toggleProjectSearch(); break;
@@ -676,6 +868,13 @@ ApplicationWindow {
     function copyActivePath(form) {
         const doc = root.ctrl ? root.ctrl.activeDocument : null
         const path = doc && doc.filePath ? doc.filePath : ""
+        root.copyPathText(path, form)
+    }
+
+    // Копирование пути, который не обязан быть активной вкладкой: «Копировать
+    // путь проекта» берёт корень. Форма та же, что у вкладки (path/relative/
+    // name), а текст и причину по-прежнему считает ClipboardHelper.
+    function copyPathText(path, form) {
         const projectRoot = root.ctrl && root.ctrl.projectPath ? root.ctrl.projectPath : ""
         const result = ClipboardHelper.copyPath(path, form, projectRoot)
         projectPanel.showNote(result.ok ? qsTr("Скопировано: %1").arg(result.text)
@@ -956,6 +1155,16 @@ ApplicationWindow {
         chat: ChatController
     }
 
+    // «Открыть проект…»: выбор папки — корень меняется тем же путём, что и
+    // при запуске (ctrl.openProject), а папка встаёт в начало недавних.
+    FolderDialog {
+        id: projectDialog
+        title: qsTr("Открыть проект")
+        currentFolder: root.ctrl && root.ctrl.projectPath.length > 0
+                       ? "file://" + root.ctrl.projectPath : ""
+        onAccepted: root.openProject(root.localPath(selectedFolder))
+    }
+
     FileDialog {
         id: saveDialog
         title: qsTr("Сохранить файл")
@@ -1204,6 +1413,13 @@ ApplicationWindow {
 
                 Island {
                     id: explorerIsland
+                    objectName: "explorerIsland"
+                    // Скрытый островок SplitView не раскладывает: место делят
+                    // оставшиеся панели.
+                    visible: root.explorerVisible
+                    // Если на экране только проводник (и редактор, и чат
+                    // скрыты), он забирает всю ширину, иначе справа пустота.
+                    SplitView.fillWidth: !root.editorVisible && !root.chatVisible
                     SplitView.preferredWidth: 260
                     SplitView.minimumWidth: 160
                     SplitView.fillHeight: true
@@ -1252,6 +1468,9 @@ ApplicationWindow {
 
                 Island {
                     id: editorIsland
+                    objectName: "editorIsland"
+                    // Скрыт — рабочую область целиком занимают соседи.
+                    visible: root.editorVisible
                     SplitView.fillWidth: true
                     SplitView.minimumWidth: 240
                     SplitView.fillHeight: true
@@ -1300,11 +1519,15 @@ ApplicationWindow {
                 // место редактору без ручной арифметики.
                 ChatPanel {
                     id: chatIsland
+                    objectName: "chatIsland"
                     controller: root.controller
                     visible: root.chatVisible
+                    // Редактор скрыт — чат занимает всё освободившееся место,
+                    // а не жмётся к своим 340 px с пустотой справа.
+                    SplitView.fillWidth: !root.editorVisible
                     SplitView.preferredWidth: 340
                     SplitView.minimumWidth: 260
-                    SplitView.maximumWidth: 560
+                    SplitView.maximumWidth: root.editorVisible ? 560 : Number.POSITIVE_INFINITY
                     SplitView.fillHeight: true
                     activeDocument: root.ctrl ? root.ctrl.activeDocument : null
                     // Выделение редактора на момент отправки — в шапку шага

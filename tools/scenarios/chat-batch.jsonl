@@ -34,20 +34,24 @@
 {"cmd":"expect","name":"statusTurn","visible":true}
 # Пока пачка считается, карточек в ленте ещё нет ни одной: все три придут
 # одним заходом, когда закончится самый долгий вызов.
-{"cmd":"find","text":"sha1=","visible":true,"max":0}
+# Сводки у карточки нет, поэтому признак «карточек ещё нет» — имя вызова: в
+# строке статуса «read_file +2 · параллельно» оно одно, карточка добавила бы
+# ещё одно на каждую.
+{"cmd":"find","text":"read_file","visible":true,"max":1}
 {"cmd":"shot","name":"statusTurn","path":"/tmp/chui-drive-batch-status-row.png"}
 {"cmd":"shot","path":"/tmp/chui-drive-batch-status.png"}
 # Пачка кончилась — карточки в ленте разом: все три.
-{"cmd":"waitFor","name":"toolCardSummary","prop":"text","contains":true,"value":"sha1=","timeout":8000}
-{"cmd":"find","text":"sha1=","visible":true,"min":3}
+{"cmd":"waitFor","name":"toolCardName","prop":"text","value":"read_file","timeout":8000}
 {"cmd":"find","text":"read_file","visible":true,"min":3}
-{"cmd":"inspect","names":["toolCardName","toolCardSummary"],"max":0}
+{"cmd":"inspect","names":["toolCardHeader","toolCardName"],"max":0}
 {"cmd":"shot","path":"/tmp/chui-drive-batch-cards.png"}
 # Порядок в ленте — порядок вызовов: сверху долгий файл, потом a.txt и c.txt.
-{"cmd":"expect","name":"toolCardSummary","index":0,"prop":"text","contains":true,"value":"slow.txt"}
-{"cmd":"expect","name":"toolCardSummary","index":1,"prop":"text","contains":true,"value":"a.txt"}
-{"cmd":"expect","name":"toolCardSummary","index":2,"prop":"text","contains":true,"value":"c.txt"}
+# Имени файла в шапке больше нет (сводку убрали), поэтому порядок виден
+# раскрытием: тело второй карточки — это a.txt.
 {"cmd":"expect","name":"toolCardName","index":0,"prop":"text","value":"read_file"}
+{"cmd":"click","name":"toolCardName","index":1}
+{"cmd":"wait","ms":600}
+{"cmd":"find","text":"альфа","visible":true,"min":1}
 # Ход дошёл до ответа: строка пачки в статусе сменилась обычной (хост модели),
 # а в ленте появился ответ.
 {"cmd":"waitFor","name":"statusTurnText","prop":"text","value":"127.0.0.1","timeout":8000}

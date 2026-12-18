@@ -203,7 +203,7 @@ Item {
             Layout.fillWidth: true
             spacing: 8
 
-            Switch {
+            AppSwitch {
                 id: wrapSwitch
                 checked: page.draft.wrapLines
                 onToggled: page.update("wrapLines", checked)
@@ -245,7 +245,7 @@ Item {
             Layout.fillWidth: true
             spacing: 8
 
-            ComboBox {
+            AppComboBox {
                 id: indentBox
                 Layout.preferredWidth: 120
                 model: ["1", "2", "3", "4", "5", "6", "7", "8"]
@@ -288,7 +288,7 @@ Item {
             Layout.fillWidth: true
             spacing: 8
 
-            ComboBox {
+            AppComboBox {
                 id: autoCloseBox
                 Layout.preferredWidth: 180
                 model: [qsTr("выключено"), qsTr("перед пробелом"),
@@ -322,7 +322,7 @@ Item {
             Layout.fillWidth: true
             spacing: 8
 
-            Switch {
+            AppSwitch {
                 id: autoCloseDeleteSwitch
                 checked: page.draft.autoClosingDelete
                 onToggled: page.update("autoClosingDelete", checked)
@@ -341,7 +341,7 @@ Item {
             Layout.fillWidth: true
             spacing: 8
 
-            Switch {
+            AppSwitch {
                 id: autoSurroundSwitch
                 checked: page.draft.autoSurround
                 onToggled: page.update("autoSurround", checked)
@@ -374,7 +374,7 @@ Item {
             Layout.fillWidth: true
             spacing: 8
 
-            Switch {
+            AppSwitch {
                 id: trimSwitch
                 checked: page.draft.trimTrailingWhitespace
                 onToggled: page.update("trimTrailingWhitespace", checked)
@@ -393,7 +393,7 @@ Item {
             Layout.fillWidth: true
             spacing: 8
 
-            Switch {
+            AppSwitch {
                 id: newlineSwitch
                 checked: page.draft.insertFinalNewline
                 onToggled: page.update("insertFinalNewline", checked)
@@ -412,7 +412,7 @@ Item {
             Layout.fillWidth: true
             spacing: 8
 
-            Switch {
+            AppSwitch {
                 id: formatSwitch
                 checked: page.draft.formatOnSave
                 onToggled: page.update("formatOnSave", checked)
@@ -431,7 +431,7 @@ Item {
             Layout.fillWidth: true
             spacing: 8
 
-            ComboBox {
+            AppComboBox {
                 id: autosaveModeBox
                 Layout.preferredWidth: 180
                 model: [qsTr("выключено"), qsTr("по таймеру"),
@@ -456,7 +456,7 @@ Item {
             visible: page.draft.autosaveMode === "afterDelay"
             spacing: 8
 
-            ComboBox {
+            AppComboBox {
                 id: autosaveBox
                 Layout.preferredWidth: 120
                 model: [qsTr("выключено"), qsTr("15 с"), qsTr("30 с"), qsTr("60 с"),
@@ -512,7 +512,7 @@ Item {
             Layout.fillWidth: true
             spacing: 8
 
-            Switch {
+            AppSwitch {
                 id: ghostSwitch
                 checked: page.draft.ghostText
                 onToggled: page.update("ghostText", checked)
@@ -556,7 +556,7 @@ Item {
             Layout.fillWidth: true
             spacing: 8
 
-            Switch {
+            AppSwitch {
                 id: autoOpenDroppedSwitch
                 checked: page.draft.autoOpenDroppedFile
                 onToggled: page.update("autoOpenDroppedFile", checked)

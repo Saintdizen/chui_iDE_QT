@@ -25,6 +25,7 @@
 #include <functional>
 
 class QProcess;
+class QTemporaryDir;
 class QTimer;
 class WebSocketClient;
 
@@ -97,6 +98,9 @@ private:
     QTimer *m_idleTimer = nullptr;
 
     QString m_profileDir;
+    // Свой временный профиль (mkdtemp, 0700). nullptr, если каталог задал
+    // человек через CHUI_BROWSER_PROFILE: его каталог нам не принадлежит.
+    QTemporaryDir *m_tempProfile = nullptr;
     QString m_sessionId;
     QString m_targetId;
     QString m_action;

@@ -1,8 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
   <!-- CSS: бирюзовый лист и решётка селектора. -->
   <!-- Лист и загнутый угол — тот же контур, что у file.svg: цвет несёт тип,
        форма остаётся общей, чтобы строки дерева читались одним списком. -->
-  <path d="M3.7 1.9h4.9l3.9 3.5v8.1a1.5 1.5 0 0 1-1.5 1.5H3.7a1.5 1.5 0 0 1-1.5-1.5V3.4a1.5 1.5 0 0 1 1.5-1.5z" fill="#14424f" stroke="#4a8fa0" stroke-width="1" stroke-linejoin="round"/>
-  <path d="M8.6 1.95v2.2a1.2 1.2 0 0 0 1.2 1.2h3z" fill="#1a5263" stroke="#4a8fa0" stroke-width="1" stroke-linejoin="round"/>
-  <path d="M7.2 8.5 6.6 12.3M9.8 8.5l-.6 3.8M6.1 9.8h4.3M5.8 11.2h4.3" fill="none" stroke="#8fe0f0" stroke-width="1" stroke-linecap="round"/>
+  <path d="M5.5 2.5h7.4l5.6 5.6V19a2 2 0 0 1-2 2H5.5a2 2 0 0 1-2-2V4.5a2 2 0 0 1 2-2z" fill="#14424f" stroke="#4a8fa0" stroke-width="1.5" stroke-linejoin="round"/>
+  <path d="M12.9 2.5v3.5a2 2 0 0 0 2 2h3.6z" fill="#1a5263" stroke="#4a8fa0" stroke-width="1.5" stroke-linejoin="round"/>
+  <path d="M10.8 12.8L9.9 18.4M14.7 12.8l-.9 5.6M9.2 14.7h6.4M8.7 16.8h6.4" fill="none" stroke="#8fe0f0" stroke-width="1.5" stroke-linecap="round"/>
 </svg>

@@ -1,0 +1,51 @@
+# Живой взгляд на флажки панелей в шапке: «Проводник», «Редактор», «Чат».
+# Запуск:
+#   ./run.sh --drive tools/scenarios/panels.jsonl
+#
+# Что проверяется здесь:
+#   * кнопка панелей стоит в правой части шапки, левее кнопок управления окном,
+#     и открывает список из трёх флажков;
+#   * щелчок по строке прячет панель: островок исчезает, а место делят соседи
+#     (SplitView не раскладывает невидимый элемент);
+#   * список после щелчка не закрывается — панелей три, и прячут обычно не одну;
+#   * выбор ложится в layout.ini и переживает перезапуск (CHUI_LAYOUT_INI
+#     уводит файл в отдельный каталог прогона, см. tools/drive-run.py).
+
+{"cmd":"waitFor","name":"statusInfo","visible":true,"timeout":20000}
+{"cmd":"expect","name":"explorerIsland","prop":"visible","value":true}
+{"cmd":"expect","name":"editorIsland","prop":"visible","value":true}
+{"cmd":"expect","name":"chatIsland","prop":"visible","value":true}
+{"cmd":"expect","name":"panelsButton","prop":"visible","value":true}
+
+{"cmd":"click","name":"panelsButton"}
+{"cmd":"wait","ms":300}
+{"cmd":"expect","name":"panelsPopup","prop":"visible","value":true}
+{"cmd":"find","text":"Проводник","visible":true,"min":1}
+{"cmd":"find","text":"Редактор","visible":true,"min":1}
+{"cmd":"find","text":"Чат","visible":true,"min":1}
+{"cmd":"shot","path":"/tmp/chui-drive-panels.png"}
+
+# Проводник спрятан — редактор и чат делят освободившееся место.
+{"cmd":"click","name":"panelExplorer"}
+{"cmd":"wait","ms":400}
+{"cmd":"expect","name":"explorerIsland","prop":"visible","value":false}
+{"cmd":"expect","name":"panelsPopup","prop":"visible","value":true}
+{"cmd":"expect","name":"editorIsland","prop":"visible","value":true}
+{"cmd":"inspect","names":["editorIsland","chatIsland"],"max":0}
+
+# Чат тоже: остаётся один редактор во всю рабочую область.
+{"cmd":"click","name":"panelChat"}
+{"cmd":"wait","ms":400}
+{"cmd":"expect","name":"chatIsland","prop":"visible","value":false}
+{"cmd":"inspect","names":["editorIsland"],"max":0}
+{"cmd":"shot","path":"/tmp/chui-drive-panels-one.png"}
+
+# Возвращаем всё на место: тот же список, те же строки.
+{"cmd":"click","name":"panelExplorer"}
+{"cmd":"click","name":"panelChat"}
+{"cmd":"wait","ms":400}
+{"cmd":"expect","name":"explorerIsland","prop":"visible","value":true}
+{"cmd":"expect","name":"chatIsland","prop":"visible","value":true}
+{"cmd":"click","name":"panelsButton"}
+{"cmd":"wait","ms":300}
+{"cmd":"expect","name":"panelsPopup","prop":"visible","value":false}

@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
+  <!-- run_command: окно терминала с подсказкой «>_». -->
+  <rect x="2.9" y="4" width="18.2" height="16" rx="2.5" fill="none" stroke="#ffffff" stroke-width="2"/>
+  <path d="M7.1 9.5l3.6 3.3-3.6 3.3" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M12.8 16.4h4.6" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round"/>
+</svg>

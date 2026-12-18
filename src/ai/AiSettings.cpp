@@ -2,9 +2,11 @@
 
 #include "app/SettingsFile.h"
 
+#include <QDebug>
 #include <QFile>
 #include <QSettings>
 #include <QStringList>
+#include <QUrl>
 
 #ifndef Q_OS_WIN
 #include <sys/stat.h>
@@ -21,6 +23,40 @@ void closeFromOthers(const QString &path)
 #else
     Q_UNUSED(path);
 #endif
+}
+
+// Адрес базы уходит в сеть вместе с ключом API, поэтому только https.
+// Исключение — http на loopback: локальный Ollama и подобные серверы
+// ключа наружу не несут, а сертификата у них нет.
+bool isLocalBaseHost(const QString &host)
+{
+    const QString h = host.toLower();
+    return h == QLatin1String("localhost") || h == QLatin1String("127.0.0.1") ||
+           h == QLatin1String("::1");
+}
+
+// Форма адреса: без пробелов по краям и хвостовой косой черты. Профили
+// хранят форму как есть — даже отвергнутый адрес человек должен видеть в
+// списке и править руками, а не искать, куда он делся.
+QString shapeBaseUrl(const QString &value)
+{
+    QString base = value.trimmed();
+    while (base.endsWith(QLatin1Char('/')))
+        base.chop(1);
+    return base;
+}
+
+// Пускать ли по этому адресу ключ API: https — да, http — только на свой
+// же компьютер (localhost/127.0.0.1/::1).
+bool allowedBaseUrl(const QString &base)
+{
+    const QUrl url(base);
+    if (!url.isValid() || url.host().isEmpty())
+        return false;
+    const QString scheme = url.scheme().toLower();
+    if (scheme == QLatin1String("https"))
+        return true;
+    return scheme == QLatin1String("http") && isLocalBaseHost(url.host());
 }
 
 } // namespace
@@ -112,7 +148,7 @@ AiSettings AiSettings::load()
         item.name = ini.value(QStringLiteral("name")).toString().trimmed();
         if (item.name.isEmpty())
             continue;
-        item.baseUrl = normalizeBaseUrl(ini.value(QStringLiteral("baseUrl")).toString());
+        item.baseUrl = shapeBaseUrl(ini.value(QStringLiteral("baseUrl")).toString());
         item.apiKey = ini.value(QStringLiteral("apiKey")).toString();
         item.model = ini.value(QStringLiteral("model")).toString().trimmed();
         item.authHeader = ini.value(QStringLiteral("authHeader")).toString().trimmed();
@@ -126,7 +162,10 @@ AiSettings AiSettings::load()
     const QString activeProfile = ini.value(QStringLiteral("profile")).toString();
     ini.endGroup();
 
-    settings.baseUrl = normalizeBaseUrl(settings.baseUrl);
+    const QString rawBase = settings.baseUrl.trimmed();
+    settings.baseUrl = normalizeBaseUrl(rawBase);
+    if (settings.baseUrl.isEmpty() && !rawBase.isEmpty())
+        settings.refusedBaseUrl = rawBase;
     // Имя выбранного профиля: если такого больше нет (файл правили руками),
     // настройки считаются своими — ключ с базой остаются как есть. Имя
     // снимается и тогда, когда ключ, база или модель разъехались с профилем:
@@ -204,7 +243,7 @@ void AiSettings::save() const
         for (int i = 0; i < profiles.size(); ++i) {
             ini.setArrayIndex(i);
             ini.setValue(QStringLiteral("name"), profiles.at(i).name);
-            ini.setValue(QStringLiteral("baseUrl"), normalizeBaseUrl(profiles.at(i).baseUrl));
+            ini.setValue(QStringLiteral("baseUrl"), profiles.at(i).baseUrl);
             ini.setValue(QStringLiteral("apiKey"), profiles.at(i).apiKey);
             ini.setValue(QStringLiteral("model"), profiles.at(i).model);
             ini.setValue(QStringLiteral("authHeader"), profiles.at(i).authHeader);
@@ -228,8 +267,11 @@ AiSettings AiSettings::fromEnvironment()
     if (settings.apiKey.isEmpty())
         settings.apiKey = qEnvironmentVariable("OPENAI_API_KEY");
 
-    settings.baseUrl = normalizeBaseUrl(
-        qEnvironmentVariable("CHUI_AI_BASE_URL", QString::fromLatin1(kDefaultBaseUrl)));
+    const QString envBase =
+        qEnvironmentVariable("CHUI_AI_BASE_URL", QString::fromLatin1(kDefaultBaseUrl)).trimmed();
+    settings.baseUrl = normalizeBaseUrl(envBase);
+    if (settings.baseUrl.isEmpty() && !envBase.isEmpty())
+        settings.refusedBaseUrl = envBase;
 
     settings.model = qEnvironmentVariable("CHUI_AI_MODEL", QString::fromLatin1(kChatModel));
     settings.maxTokens = qEnvironmentVariableIntValue("CHUI_AI_MAX_TOKENS");
@@ -481,12 +523,17 @@ QByteArray AiSettings::authHeaderValue() const
 
 // Адрес базы без хвостовой косой черты и пробелов: «https://api.deepseek.com/»
 // и «https://api.deepseek.com» — один сервер, а склеенный с ним «/models»
-// у первого — уже другой путь.
+// у первого — уже другой путь. Заодно проверка схемы: ключ API уходит на этот
+// адрес открытым текстом, поэтому http допустим только на loopback.
 QString AiSettings::normalizeBaseUrl(const QString &value)
 {
-    QString base = value.trimmed();
-    while (base.endsWith(QLatin1Char('/')))
-        base.chop(1);
+    const QString base = shapeBaseUrl(value);
+    if (base.isEmpty())
+        return base;
+    if (!allowedBaseUrl(base)) {
+        qWarning("baseUrl %s: нужен https (http — только для localhost)", qUtf8Printable(base));
+        return QString();
+    }
     return base;
 }
 
@@ -495,7 +542,9 @@ QString AiSettings::normalizeBaseUrl(const QString &value)
 // скриншоте, и в журнале.
 QString AiSettings::Profile::host() const
 {
-    const QString base = normalizeBaseUrl(baseUrl);
+    // Форма, а не проверка схемы: отвергнутый адрес всё равно должен быть
+    // виден в подписи — по нему человек и поймёт, что править в ai.ini.
+    const QString base = shapeBaseUrl(baseUrl);
     const int scheme = base.indexOf(QStringLiteral("://"));
     const QString rest = scheme >= 0 ? base.mid(scheme + 3) : base;
     const int slash = rest.indexOf(QLatin1Char('/'));

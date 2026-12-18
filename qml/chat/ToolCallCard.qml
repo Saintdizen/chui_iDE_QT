@@ -5,8 +5,9 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import ChuiIde
 
-// Карточка вызова инструмента в ленте: шапка «[✓/✗] [имя] [сводка] [время]»
-// с ссылками и (если контроллер посчитал дифф) карточка правки под ней.
+// Карточка вызова инструмента в ленте: шапка «[значок] [имя] [время]» с
+// кнопками-значками (перейти к файлу, дифф, откат) и (если контроллер посчитал
+// дифф) карточка правки под ней.
 //
 // Вёрстка ничего не знает ни о строке ленты (reuseItems, index), ни о
 // ChatController: состояние приходит свойствами, решения уходят сигналами.
@@ -15,12 +16,23 @@ import ChuiIde
 Column {
     id: card
 
-    // Шапка вызова: имя инструмента, сводка вывода, длительность и успех.
-    // Имя, время и статус живут в модели строки, поэтому пересоздание
-    // делегата ленты ничего не теряет.
+    // Шапка вызова: имя инструмента, длительность и успех. Имя, время и статус
+    // живут в модели строки, поэтому пересоздание делегата ленты ничего не
+    // теряет.
     property string name: ""
+    // Сводка вывода приходит из модели, но в карточке не рисуется: второй
+    // строкой она повторяла имя и путь, а в шапке отбирала ширину у ссылок.
+    // Свойство оставлено — по нему лента знает, что за вызов (тесты и
+    // делегат FeedStepRow передают его как раньше).
     property string summary: ""
     property bool ok: true
+    // Вызов ещё идёт: значок инструмента горит акцентом, как лампа
+    // размышлений, — по одному признаку «работает сейчас» у обеих карточек.
+    property bool pending: false
+    // Левая ось карточки: шина исхода и светодиод на ней. В лестнице вызовов
+    // (FeedStepRow) ось общая на весь шаг — её держит StepRail, а карточка
+    // свою шину гасит, чтобы не рисовать вторую рядом.
+    property bool rail: true
     // Готовая длительность («12 мс», «1,2 с»): формат один на всю ленту
     // (ChatPanel::formatMs), карточка его не пересчитывает и не дублирует.
     property string msText: ""
@@ -45,31 +57,65 @@ Column {
 
     spacing: 6
 
-    // Шапка: [✓/✗] [имя] [сводка] [время] [дифф] [перейти] [вернуть] [шеврон].
+    // Шапка: [имя] [время] [дифф] [перейти] [вернуть] [шеврон]. Статус шага
+    // несёт шина слева — отдельная галочка дублировала её и съедала ширину.
     Rectangle {
         id: toolCard
         width: parent.width
-        // Высота шапки — рядок со сводкой плюс поля сверху и снизу.
+        // Высота шапки — рядок шапки плюс поля сверху и снизу.
         height: toolCardColumn.implicitHeight + 2 * Theme.chatCardPadding
-        // Подложка #232326 на полотне ленты #1e1e1e почти сливается, поэтому
-        // карточку держит кромка: обычная — тихий блик, на наведении — чуть
-        // светлее (карточка щёлкает, и это видно до клика).
-        color: headerMouse.containsMouse ? Theme.chatCardHover : Theme.chatCard
-        topLeftRadius: Theme.chatCardRadius
-        topRightRadius: Theme.chatCardRadius
-        bottomLeftRadius: Theme.chatCardRadius
-        bottomRightRadius: Theme.chatCardRadius
-        // Ошибку инструмента не прячем и не красим в «предупреждение»:
-        // это сбой, а не совет.
-        border.width: 1
-        border.color: card.ok ? Theme.chatCardBorder : Theme.red
+        // Фон прозрачный: карточка живёт на полотне ленты и не отделяется от
+        // него плашкой — её держат цветная шина исхода и подложка наведения.
+        color: "transparent"
+        // Обводки у карточек ленты нет: сбой показывает шина исхода.
+        border.width: 0
 
-        Behavior on color {
-            ColorAnimation { duration: 120 }
+        // Подложка наведения — под текстом карточки, а не под всей строкой:
+        // от левого края она заезжала на шину и читалась кривой плашкой со
+        // срезанным углом. Тот же отступ, что у текста шапки.
+        Rectangle {
+            objectName: "toolCardHover"
+            anchors.fill: parent
+            anchors.leftMargin: Theme.chatCardTextIndent
+            radius: Theme.chatCardRadius
+            color: headerMouse.containsMouse ? Theme.chatCardHover : "transparent"
+
+            Behavior on color {
+                ColorAnimation { duration: 120 }
+            }
         }
 
-        Behavior on border.color {
-            ColorAnimation { duration: 120 }
+        // Световая шина исхода по левому краю карточки: волосок цвета
+        // светодиода. Сбой видно издалека, не читая шапку; на успехе шина
+        // тихая и держит левую ось карточки в ленте.
+        Rectangle {
+            objectName: "toolCardRail"
+            // Левая ось карточки: волосок не липнет к краю ленты.
+            visible: card.rail
+            anchors.left: parent.left
+            anchors.top: parent.top
+            anchors.bottom: parent.bottom
+            anchors.leftMargin: 1
+            anchors.topMargin: 5
+            anchors.bottomMargin: 5
+            width: Theme.chatRailWidth
+            radius: width / 2
+            color: card.ok ? Theme.chatLedOk : Theme.chatLedFail
+            opacity: 0.85
+
+            // Светодиод на самой шине: точка на волоске, а не ещё один
+            // столбец в шапке — шапка узкая, и лишние 6 px съедали ссылки
+            // «дифф» и «вернуть как было». Шина не обрезает детей, поэтому
+            // точка видна целиком.
+            Rectangle {
+                objectName: "toolCardLed"
+                anchors.horizontalCenter: parent.horizontalCenter
+                anchors.top: parent.top
+                width: 6
+                height: 6
+                radius: 3
+                color: card.ok ? Theme.chatLedOk : Theme.chatLedFail
+            }
         }
 
         ColumnLayout {
@@ -82,7 +128,8 @@ Column {
             anchors.left: parent.left
             anchors.right: parent.right
             anchors.top: parent.top
-            anchors.leftMargin: Theme.chatCardPadding
+            // Зазор до шины: текст не липнет к цветной полосе слева.
+            anchors.leftMargin: Theme.chatCardTextIndent
             anchors.rightMargin: Theme.chatCardPadding
             anchors.topMargin: Theme.chatCardPadding
             spacing: 2
@@ -95,21 +142,24 @@ Column {
                 Layout.fillWidth: true
                 spacing: 6
 
-                Label {
-                    objectName: "toolCardStatus"
-                    text: card.ok ? "✓" : "✗"
-                    color: card.ok ? Theme.green : Theme.red
-                    font.family: Theme.uiFont
-                    font.pixelSize: Theme.chatMetaFontSize
-                    font.variableAxes: Theme.boldAxes
+                // Значок инструмента слева от имени: свой знак у каждого
+                // вызова. Цвет — как у лампы размышлений: приглушённый
+                // третичный, пока вызов идёт — акцент. Имя инструмента
+                // остаётся ярким, поэтому шапка читается сверху вниз.
+                ToolIcon {
+                    objectName: "toolCardIcon"
+                    Layout.alignment: Qt.AlignVCenter
+                    tool: card.name
+                    tint: card.pending ? Theme.accent : Theme.textTertiary
                 }
 
                 Label {
                     objectName: "toolCardName"
                     text: card.name.length > 0 ? card.name : "инструмент"
-                    color: Theme.textSecondary
+                    color: Theme.text
                     font.family: Theme.monoFont
                     font.pixelSize: Theme.chatMetaFontSize
+                    font.letterSpacing: Theme.chatMetaLetterSpacing
                 }
 
                 Label {
@@ -117,85 +167,65 @@ Column {
                     visible: card.msText.length > 0
                     text: card.msText
                     color: Theme.textTertiary
-                    font.family: Theme.uiFont
+                    font.family: Theme.monoFont
                     font.pixelSize: 10
+                    font.letterSpacing: Theme.chatMetaLetterSpacing
                 }
-
-                // Дифф у самой карточки: тот же текст, что в панели «Правки хода»,
-                // но рядом с сообщением, которое правило файл.
-                Label {
+                // Дифф у самой карточки: тот же текст, что в панели «Правки
+                // хода», но рядом с сообщением, которое правило файл. Кнопки
+                // шапки — значки с подсказкой: словами три действия не
+                // влезают рядом с именем файла.
+                FeedActionButton {
                     objectName: "toolDiffToggle"
+                    Layout.alignment: Qt.AlignVCenter
                     visible: card.undo.length > 0
-                    text: card.diff.length > 0 ? "скрыть дифф" : "дифф"
-                    color: diffMouse.containsMouse ? Theme.accent : Theme.textTertiary
-                    font.family: Theme.uiFont
-                    font.pixelSize: 10
-
-                    MouseArea {
-                        id: diffMouse
-                        anchors.fill: parent
-                        anchors.margins: -4
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: card.diffToggled()
-                    }
+                    icon: "diff"
+                    label: card.diff.length > 0 ? "скрыть дифф" : "дифф"
+                    labelName: "toolDiffToggleLabel"
+                    hint: card.diff.length > 0 ? "Скрыть дифф" : "Показать дифф"
+                    onClicked: card.diffToggled()
                 }
 
                 // Куда ведёт вывод: первый «путь:строка» из него (search_text,
                 // diagnostics, git_diff, шапка read_file). Переход делает Main:
                 // у контроллера нет ни вкладок, ни редактора.
-                Label {
-                    objectName: "toolGoto"
+                FeedActionButton {
+                    objectName: "toolGotoButton"
+                    Layout.alignment: Qt.AlignVCenter
                     visible: card.targets.length > 0
-                    // Список может быть пустым: видимость не спасает от
-                    // разыменования — текст считается всегда.
-                    text: card.targets.length > 0
-                          ? "перейти · " + card.targets[0].label
-                          : ""
-                    Layout.maximumWidth: 160
-                    // Ссылка уступает сводке: в узкой колонке чата рядок не
-                    // вмещает всё сразу, и без минимума сводка отбиралась до нуля —
-                    // строка «где найдено» пропадала целиком, хотя она и есть
-                    // главное в карточке поиска.
-                    Layout.minimumWidth: 0
-                    Layout.preferredWidth: 80
-                    elide: Text.ElideMiddle
-                    color: gotoMouse.containsMouse ? Theme.accent : Theme.textTertiary
-                    font.family: Theme.uiFont
-                    font.pixelSize: 10
-
-                    MouseArea {
-                        id: gotoMouse
-                        anchors.fill: parent
-                        anchors.margins: -4
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: card.gotoRequested(card.targets[0].path, card.targets[0].line)
+                    icon: "goto"
+                    label: "перейти"
+                    labelName: "toolGotoAction"
+                    // Имя файла:строка — хвостом самой кнопки, справа от
+                    // стрелки: отдельной подписью оно висело между кнопками и
+                    // съедало шапку. Только имя: полный путь в узкой ленте
+                    // обрезался до «…:42», хвост режется по краю кнопки.
+                    cap: card.targets.length > 0 ? card.targets[0].label : ""
+                    capName: "toolGoto"
+                    hint: "Перейти · " + (card.targets.length > 0 ? card.targets[0].label : "")
+                    onClicked: {
+                        if (card.targets.length > 0)
+                            card.gotoRequested(card.targets[0].path, card.targets[0].line);
                     }
                 }
 
                 // Откат правки: снимок прежнего текста сделан до записи
                 // (ai/FileHistory). Видимость и путь — из модели: состояние строки
                 // переживает reuseItems.
-                Label {
+                FeedActionButton {
                     objectName: "toolUndo"
+                    Layout.alignment: Qt.AlignVCenter
                     visible: card.undo.length > 0
-                    text: "вернуть как было"
-                    color: undoMouse.containsMouse ? Theme.accent : Theme.textTertiary
-                    font.family: Theme.uiFont
-                    font.pixelSize: 10
-
-                    MouseArea {
-                        id: undoMouse
-                        // Поле вокруг текста: попасть в строку высотой 10 px мышью
-                        // нереально.
-                        anchors.fill: parent
-                        anchors.margins: -4
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: card.reverted()
-                    }
+                    icon: "undo"
+                    label: "вернуть как было"
+                    labelName: "toolUndoLabel"
+                    hint: "Вернуть как было"
+                    onClicked: card.reverted()
                 }
+
+                // Растяжка: шеврон упирается в правый край карточки, как у
+                // карточки размышлений, а не липнет к последней кнопке.
+                Item { Layout.fillWidth: true }
 
                 // Раскрытие показывает только значок: слово «подробнее»
                 // дублировало то, что и так видно по повороту шеврона (тот же
@@ -208,32 +238,14 @@ Column {
                     color: headerMouse.containsMouse ? Theme.accent : Theme.textTertiary
                 }
             }
-
-            // Сводка — своей строкой под шапкой, во всю ширину карточки. В
-            // рядке ей оставалось 39 px, когда там же живут ссылки «дифф» и
-            // «вернуть как было»: подпись «s.txt · возвращено как было · есть
-            // ещё шаг назад» читалась как «s.txt-…». Своя строка — потому что
-            // это то, что человек и читает в карточке; длинная сводка
-            // (search_text: путь и строка, 401 px) обрезается многоточием, а не
-            // растягивает карточку (видно сценарием CHUI_DEBUG_UI=chat-tools).
-            Label {
-                id: toolSummaryLabel
-                objectName: "toolCardSummary"
-                Layout.fillWidth: true
-                visible: card.summary.length > 0
-                text: card.summary
-                elide: Text.ElideRight
-                color: Theme.textTertiary
-                font.family: Theme.uiFont
-                font.pixelSize: Theme.chatMetaFontSize
-            }
         }
 
-        // Хитбокс — по всей карточке: клик по пустому месту шапки тоже
-        // разворачивает вывод.
+        // Хитбокс — по карточке без левой рельсы: там шина шага, и клик по
+        // ней карточку не разворачивает (так же у карточки размышлений).
         MouseArea {
             id: headerMouse
             anchors.fill: parent
+            anchors.leftMargin: Theme.chatCardTextIndent
             hoverEnabled: true
             cursorShape: Qt.PointingHandCursor
             onClicked: card.toggled()
@@ -252,8 +264,8 @@ Column {
         height: visible ? diffColumn.implicitHeight + 2 * Theme.chatCardPadding : 0
         color: Theme.codeBlockBackground
         radius: Theme.chatCardRadius
-        border.width: 1
-        border.color: Theme.border
+        // Обводки у карточек ленты нет: форма держится заливкой.
+        border.width: 0
         clip: true
 
         Column {

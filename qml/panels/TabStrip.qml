@@ -290,44 +290,27 @@ Rectangle {
     ToolTip.delay: 0
     ToolTip.timeout: 2500
 
-    Dialog {
+    AppDialog {
         id: closeDialog
-        parent: Overlay.overlay
-        anchors.centerIn: Overlay.overlay
-        modal: true
         width: 360
         title: qsTr("Есть несохранённые изменения")
-        standardButtons: Dialog.NoButton
+        acceptText: qsTr("Закрыть без сохранения")
+        cancelText: qsTr("Отмена")
+        danger: true
 
-        background: Rectangle {
-            color: Theme.surface
-            radius: Theme.popupRadius
-            border.color: Theme.border
-        }
-
-        Label {
-            width: parent.width
+        contentItem: Label {
+            leftPadding: 16
+            rightPadding: 16
+            bottomPadding: 8
             text: qsTr("Закрыть вкладку без сохранения?")
+            color: Theme.textSecondary
+            font.pixelSize: Theme.fontSize - 1
             wrapMode: Text.WordWrap
-            color: Theme.text
         }
 
-        footer: Row {
-            anchors.right: parent.right
-            spacing: 8
-
-            Button {
-                text: qsTr("Отмена")
-                onClicked: closeDialog.close()
-            }
-            Button {
-                text: qsTr("Закрыть без сохранения")
-                onClicked: {
-                    if (strip.controller)
-                        strip.controller.closeTab(strip.pendingIndex)
-                    closeDialog.close()
-                }
-            }
+        onAccepted: {
+            if (strip.controller)
+                strip.controller.closeTab(strip.pendingIndex)
         }
     }
 }

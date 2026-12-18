@@ -70,10 +70,10 @@
 # требованию, поэтому до щелчка блока с «−»/«+» и кнопками нет) и «вернуть
 # как было» в шапке. Щелчок по «дифф» раскрывает блок с обеими кнопками.
 {"cmd":"expect","name":"toolDiffToggle","prop":"visible","value":true}
-{"cmd":"expect","name":"toolDiffToggle","prop":"text","value":"дифф"}
+{"cmd":"expect","name":"toolDiffToggleLabel","prop":"text","value":"дифф"}
 {"cmd":"click","name":"toolDiffToggle"}
 {"cmd":"wait","ms":400}
-{"cmd":"expect","name":"toolDiffToggle","prop":"text","value":"скрыть дифф"}
+{"cmd":"expect","name":"toolDiffToggleLabel","prop":"text","value":"скрыть дифф"}
 {"cmd":"find","text":"Оставить","visible":true,"min":1}
 {"cmd":"find","text":"int total = 10;","visible":true,"min":1}
 {"cmd":"shot","path":"/tmp/chui-drive-rewrite-feed.png"}

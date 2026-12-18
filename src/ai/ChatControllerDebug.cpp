@@ -19,7 +19,16 @@ using namespace chui::ai::chatdetail;
 
 int ChatController::debugAppend(const QString &kind, const QString &text)
 {
-    return appendMessage(kind, text);
+    const int row = appendMessage(kind, text);
+    // Размышления живут не в text, а в своём поле (см. ThinkingRole): без
+    // этого отладочная строка «thinking» осталась бы пустой карточкой.
+    if (kind == QLatin1String("thinking") && row >= 0 && row < m_messages.size()) {
+        m_messages[row].thinking = text;
+        m_messages[row].thinkingMs = 1200;
+        const QModelIndex changed = index(row);
+        emit dataChanged(changed, changed, {ThinkingRole, ThinkingMsRole});
+    }
+    return row;
 }
 
 // Ответ на ask_user без клика: тем же путём, что и кнопка в карточке, —
@@ -95,14 +104,17 @@ void ChatController::debugSeedFeed(const QString &modeArg)
         "| `contentHeight` | после вставки строки | 1 кадр |\n"
         "| `atYEnd` | перед прокруткой | 0 |\n"
         "| `contentY` | в `onContentHeightChanged` | 1 кадр |");
-    const int row = appendMessage(QStringLiteral("assistant"), answer);
-    m_messages[row].thinking =
+    // Размышления шага — своя строка ленты (kind "thinking") и своя ступень
+    // лестницы: на снимке видно карточку мыслей над ответом.
+    const int thinkingRow = appendMessage(QStringLiteral("thinking"), QString());
+    m_messages[thinkingRow].thinking =
         QStringLiteral("Смотрю делегат: positionViewAtEnd() двигает позицию раньше, "
                        "чем contentHeight пересчитан по новым делегатам…");
-    m_messages[row].thinkingMs = 2400;
-    m_messages[row].thinkingExpanded = m_settings.density == QLatin1String("detailed");
-    const QModelIndex changed = index(row);
-    emit dataChanged(changed, changed, {ThinkingRole, ThinkingMsRole, ThinkingExpandedRole});
+    m_messages[thinkingRow].thinkingMs = 2400;
+    const QModelIndex thinkingChanged = index(thinkingRow);
+    emit dataChanged(thinkingChanged, thinkingChanged,
+                     {ThinkingRole, ThinkingMsRole, ThinkingExpandedRole});
+    appendMessage(QStringLiteral("assistant"), answer);
 
     // Строка цены шага — в том же виде, что и в живом ходе (ChatUsage):
     // на снимке проверяется её место над карточками и вёрстка.

@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
+  <!-- test_command: колба с уровнем — прогон тестов. -->
+  <path d="M9.3 2.9h5.4M10.3 2.9v5.4L5.9 18a2 2 0 0 0 1.8 3h8.6a2 2 0 0 0 1.8-3L13.7 8.3V2.9" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M8.2 14.4h7.6" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round"/>
+</svg>

@@ -227,6 +227,12 @@ bool isLoopbackHost(const QString &host)
     QHostAddress address;
     if (!address.setAddress(name))
         return false;
+    // ::ffff:127.0.0.1 — это IPv4 в IPv6-обёртке: без разворота проверки ниже
+    // его не видят.
+    bool mapped = false;
+    const quint32 mappedV4 = address.toIPv4Address(&mapped);
+    if (mapped)
+        address = QHostAddress(mappedV4);
     // 0.0.0.0 и :: — «любой интерфейс»: как цель соединения это та же машина.
     return address.isLoopback() || address == QHostAddress(QHostAddress::AnyIPv4) ||
            address == QHostAddress(QHostAddress::AnyIPv6);
@@ -246,6 +252,13 @@ bool isLocalHost(const QString &host)
     QHostAddress address;
     if (!address.setAddress(name))
         return false;
+    // ::ffff:10.0.0.1 — тот же IPv4 (домашняя сеть, метаданные), только в
+    // IPv6-обёртке: Qt держит такой адрес в IPv6-протоколе, и ни проверки по
+    // байтам, ни isLocal() до него не доходят. Разворачиваем в IPv4.
+    bool mapped = false;
+    const quint32 mappedV4 = address.toIPv4Address(&mapped);
+    if (mapped)
+        address = QHostAddress(mappedV4);
     // 0.0.0.0 и :: (Any) — это «любой интерфейс», тоже наружу нельзя.
     const bool any = address == QHostAddress(QHostAddress::AnyIPv4) ||
                      address == QHostAddress(QHostAddress::AnyIPv6);

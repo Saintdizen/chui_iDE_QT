@@ -1,0 +1,22 @@
+# Драйвер окна: отпечаток ленты чата со всеми видами строк разом — свой
+# вопрос, ответ с разметкой и блоком кода, карточки вызовов, цена шага,
+# размышления. Сеть не нужна: лента насыпается отладочным seed.
+# Запуск:
+#   ./run.sh --drive tools/scenarios/chat-feed.jsonl
+#
+# Это не проверка поведения (её держат chat-ask-search и chat-approval), а
+# отпечаток вида: снимок сравнивается с эталоном tools/baselines/offscreen/
+# chat-feed.png через drive-run.py --compare chat-feed. Сдвинулась лента —
+# дифф покажет, где именно.
+
+{"cmd":"waitFor","name":"chatInput","visible":true,"timeout":20000}
+{"cmd":"seed","what":"feed","mode":"all"}
+{"cmd":"wait","ms":1200}
+
+# Строки на месте и видны: пустая лента дала бы «зелёный» снимок.
+{"cmd":"find","text":"Лента чата прыгает","visible":true,"min":1}
+{"cmd":"expect","name":"answerActions","prop":"visible","value":true}
+{"cmd":"expect","name":"chatLog","prop":"clip","value":true}
+
+# Снимок ленты: эталон вида (пузырь, шина, чипы, карточки).
+{"cmd":"shot","path":"/tmp/chui-drive-feed.png","allow":1500}

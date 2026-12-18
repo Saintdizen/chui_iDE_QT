@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
+  <!-- pill-undo: круговая стрелка назад — «вернуть как было», зеркало retry:
+       дуга против часовой с разрывом слева (165°…225°), наконечник в её конце,
+       носик (6.91 6.91) — на дуге. -->
+  <path d="M5.04 13.86A7.2 7.2 0 1 0 6.91 6.91" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round"/>
+  <path d="M7.19 3.72L6.91 6.91L10.1 6.63" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

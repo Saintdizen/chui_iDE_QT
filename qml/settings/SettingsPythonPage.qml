@@ -101,7 +101,7 @@ Item {
 
         // Кандидаты — из проекта и PATH. «Автоматически» — пустое значение:
         // тогда берётся первый venv проекта, иначе python3 из PATH.
-        ComboBox {
+        AppComboBox {
             id: candidateBox
             Layout.fillWidth: true
             model: page.candidates

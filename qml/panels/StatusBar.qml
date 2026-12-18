@@ -284,11 +284,18 @@ Rectangle {
         border.width: 1
         border.color: infoHover.hovered ? Theme.borderHover : Theme.border
 
-        Text {
+        // Значок — файлом, как phase-* у стадий хода: перекрашивается тем же
+        // MultiEffect и в том же кегле 12, поэтому кнопка не выпадает из ряда.
+        PillIcon {
             anchors.centerIn: parent
-            text: "ⓘ"
-            color: Theme.textDim
-            font.pixelSize: Theme.fontSize - 2
+            width: 12
+            height: 12
+            kind: "info"
+            tint: infoHover.hovered ? Theme.accent : Theme.textSecondary
+
+            Behavior on tint {
+                ColorAnimation { duration: 120 }
+            }
         }
 
         HoverHandler { id: infoHover }

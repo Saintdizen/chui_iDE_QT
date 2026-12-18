@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
+  <!-- move_file: лист и стрелка вправо — файл уезжает на новое место. -->
+  <path d="M5.1 3h5.1l3.9 4.6v2.6" fill="none" stroke="#ffffff" stroke-width="2" stroke-linejoin="round"/>
+  <path d="M5.1 3A1.8 1.8 0 0 0 3.3 4.8V19.2A1.8 1.8 0 0 0 5.1 21h4.8" fill="none" stroke="#ffffff" stroke-width="2" stroke-linejoin="round"/>
+  <path d="M10.2 3v3.2a1.35 1.35 0 0 0 1.35 1.35h2.55" fill="none" stroke="#ffffff" stroke-width="2" stroke-linejoin="round"/>
+  <path d="M11.7 15.3h8.7M17 12l3.4 3.3-3.4 3.3" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

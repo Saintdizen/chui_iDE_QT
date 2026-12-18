@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
+  <!-- find_symbol: та же лупа, но внутри — объявление (рамка символа). -->
+  <circle cx="10.4" cy="10.4" r="6.6" fill="none" stroke="#ffffff" stroke-width="2"/>
+  <path d="M15.3 15.3l5.2 5.2" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round"/>
+  <rect x="8" y="8" width="4.8" height="4.8" rx="1" fill="none" stroke="#ffffff" stroke-width="1.8"/>
+</svg>

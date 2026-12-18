@@ -58,10 +58,14 @@
 #include "app/OutputLinks.h"
 #include "app/PathText.h"
 #include "app/RecentFilesModel.h"
+// Недавние проекты (recent-projects.json): история подменю «Проект».
+#include "app/RecentProjects.h"
 // Снимок сессии (hot exit): формат JSON, потолки, запись и чтение файла.
 #include "app/SessionSnapshot.h"
+// Видимость панелей окна (проводник, редактор, чат) в layout.ini.
+#include "app/LayoutState.h"
 // Файл настроек узла: путь с переопределением из окружения, каталог и
-// проверенная запись ini — одно правило на восемь файлов.
+// проверенная запись ini — одно правило на девять файлов.
 #include "app/SettingsFile.h"
 // Состояние дерева проводника (раскрытие, выбор, прокрутка) — своё для каждого
 // корня проекта, в tree.json.

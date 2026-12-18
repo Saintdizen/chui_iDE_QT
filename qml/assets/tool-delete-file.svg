@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
+  <!-- delete_file: лист с крестом — файл стирается. -->
+  <path d="M6 3h7.7l5.5 5.5V19.5a1.8 1.8 0 0 1-1.8 1.8H6a1.8 1.8 0 0 1-1.8-1.8V4.8A1.8 1.8 0 0 1 6 3z" fill="none" stroke="#ffffff" stroke-width="2" stroke-linejoin="round"/>
+  <path d="M13.7 3v4.2a1.4 1.4 0 0 0 1.4 1.4h4.1" fill="none" stroke="#ffffff" stroke-width="2" stroke-linejoin="round"/>
+  <path d="M8.6 14l5.1 5.1M13.7 14l-5.1 5.1" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round"/>
+</svg>

@@ -3,12 +3,13 @@
 #include "ai/BrowserTools.h"
 #include "ai/WebSocket.h"
 
-#include <QCoreApplication>
 #include <QDir>
+#include <QFileInfo>
 #include <QJsonDocument>
 #include <QProcess>
 #include <QStandardPaths>
 #include <QStringList>
+#include <QTemporaryDir>
 #include <QTimer>
 
 #ifdef Q_OS_UNIX
@@ -31,9 +32,8 @@ BrowserSession::BrowserSession(QObject *parent) : QObject(parent)
         const QString tail = m_tail.join(QStringLiteral(" | "));
         shutdown();
         const QString error = QStringLiteral("браузер не поднялся за %1 с%2")
-                                  .arg(BrowserTools::kStartupMs / 1000)
-                                  .arg(tail.isEmpty() ? QString()
-                                                      : QStringLiteral(": ") + tail);
+                                  .arg(BrowserTools::startupMs() / 1000)
+                                  .arg(tail.isEmpty() ? QString() : QStringLiteral(": ") + tail);
         if (m_readyReply) {
             takeReady(error);
             return;
@@ -98,7 +98,8 @@ void BrowserSession::run(const QString &action, const QJsonObject &arguments)
     m_clickLabel.clear();
     m_idleTimer->stop();
     m_clock.start();
-    emit phase(QStringLiteral("браузер: %1").arg(BrowserTools::describeAction(m_action, arguments)));
+    emit phase(
+        QStringLiteral("браузер: %1").arg(BrowserTools::describeAction(m_action, arguments)));
 
     if (m_action == QLatin1String("close")) {
         shutdown();
@@ -150,16 +151,42 @@ void BrowserSession::startProcess()
 
     // Профиль — свой и временный. Чужой профиль означал бы куки, пароли и
     // сессии человека в браузере, которым управляет модель.
-    QString dir = qEnvironmentVariable("CHUI_BROWSER_PROFILE").trimmed();
-    if (dir.isEmpty()) {
-        dir = QDir::tempPath()
-              + QStringLiteral("/chui-browser-%1").arg(QCoreApplication::applicationPid());
+    const QString chosen = qEnvironmentVariable("CHUI_BROWSER_PROFILE").trimmed();
+    if (!chosen.isEmpty()) {
+        // Каталог от человека: берём, только если это обычный каталог того же
+        // пользователя (не ссылка на чужой) и не удаляем его при закрытии.
+        const QFileInfo info(chosen);
+        if (info.exists() && (!info.isDir() || info.isSymLink())) {
+            takeReady(QStringLiteral("CHUI_BROWSER_PROFILE не каталог: %1").arg(chosen));
+            return;
+        }
+#ifdef Q_OS_UNIX
+        if (info.exists() && info.ownerId() != ::geteuid()) {
+            takeReady(QStringLiteral("CHUI_BROWSER_PROFILE чужой: %1").arg(chosen));
+            return;
+        }
+#endif
+        if (!info.exists() && !QDir().mkpath(chosen)) {
+            takeReady(QStringLiteral("нет каталога для профиля браузера: %1").arg(chosen));
+            return;
+        }
+        m_profileDir = chosen;
+    } else {
+        // Свой временный профиль: mkdtemp даёт непредсказуемое имя и права
+        // 0700 — чужой каталог в /tmp подсунуть нельзя.
+        delete m_tempProfile;
+        m_tempProfile =
+            new QTemporaryDir(QDir::tempPath() + QStringLiteral("/chui-browser-XXXXXX"));
+        if (!m_tempProfile->isValid()) {
+            const QString error = m_tempProfile->errorString();
+            delete m_tempProfile;
+            m_tempProfile = nullptr;
+            takeReady(
+                QStringLiteral("нет временного каталога для профиля браузера: %1").arg(error));
+            return;
+        }
+        m_profileDir = m_tempProfile->path();
     }
-    if (!QDir().mkpath(dir)) {
-        takeReady(QStringLiteral("нет временного каталога для профиля браузера: %1").arg(dir));
-        return;
-    }
-    m_profileDir = dir;
     m_log.clear();
     m_tail.clear();
 
@@ -177,22 +204,20 @@ void BrowserSession::startProcess()
     });
 #endif
     connect(m_process, &QProcess::readyRead, this, &BrowserSession::readProcessLog);
-    connect(m_process, &QProcess::finished, this,
-            [this](int exitCode, QProcess::ExitStatus) {
-                readProcessLog();
-                const QString tail = m_tail.join(QStringLiteral(" | "));
-                killProcess();
-                const QString error =
-                    QStringLiteral("браузер закрылся (код %1)%2")
-                        .arg(exitCode)
-                        .arg(tail.isEmpty() ? QString() : QStringLiteral(": ") + tail);
-                if (m_readyReply) {
-                    takeReady(error);
-                    return;
-                }
-                if (busy())
-                    fail(error);
-            });
+    connect(m_process, &QProcess::finished, this, [this](int exitCode, QProcess::ExitStatus) {
+        readProcessLog();
+        const QString tail = m_tail.join(QStringLiteral(" | "));
+        killProcess();
+        const QString error = QStringLiteral("браузер закрылся (код %1)%2")
+                                  .arg(exitCode)
+                                  .arg(tail.isEmpty() ? QString() : QStringLiteral(": ") + tail);
+        if (m_readyReply) {
+            takeReady(error);
+            return;
+        }
+        if (busy())
+            fail(error);
+    });
     connect(m_process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
         if (error != QProcess::FailedToStart || !m_process)
             return;
@@ -209,7 +234,7 @@ void BrowserSession::startProcess()
 
     emit phase(QStringLiteral("браузер: запускается"));
     m_process->start(program, BrowserTools::launchArguments(m_profileDir, 0));
-    m_startTimer->start(BrowserTools::kStartupMs);
+    m_startTimer->start(BrowserTools::startupMs());
 }
 
 void BrowserSession::readProcessLog()
@@ -431,7 +456,8 @@ void BrowserSession::evaluate(const QString &expression, ValueReply done)
                  done(QJsonObject(), error);
                  return;
              }
-             const QJsonObject details = result.value(QStringLiteral("exceptionDetails")).toObject();
+             const QJsonObject details =
+                 result.value(QStringLiteral("exceptionDetails")).toObject();
              if (!details.isEmpty()) {
                  QString text = details.value(QStringLiteral("text")).toString();
                  const QJsonObject exception =
@@ -541,39 +567,38 @@ void BrowserSession::stepClick()
         fail(QStringLiteral("для click нужен element — номер из снимка (начни с action snapshot)"));
         return;
     }
-    evaluate(BrowserTools::elementBoxScript(index),
-             [this, seq](const QJsonObject &box, const QString &error) {
-                 if (seq != m_seq)
-                     return;
-                 if (!error.isEmpty()) {
-                     fail(error);
-                     return;
-                 }
-                 if (!box.value(QStringLiteral("ok")).toBool()) {
-                     fail(box.value(QStringLiteral("error")).toString());
-                     return;
-                 }
-                 m_clickLabel = box.value(QStringLiteral("label")).toString().simplified();
-                 m_navDone = false;
-                 // После клика ждём меньше, чем после open: чаще всего перехода
-                 // нет, и пятнадцать секунд простоя на каждый клик — это ход,
-                 // который ничего не делает.
-                 m_navTimer->start(BrowserTools::kClickWaitMs);
-                 press(box.value(QStringLiteral("x")).toDouble(),
-                       box.value(QStringLiteral("y")).toDouble(),
-                       [this, seq](const QString &pressError) {
-                           if (seq != m_seq)
-                               return;
-                           if (!pressError.isEmpty()) {
-                               fail(pressError);
-                               return;
-                           }
-                           // Клик мог не вызвать перехода: тогда loadEventFired
-                           // не придёт и снимок сделает m_navTimer. Клик,
-                           // который ничего не изменил, — тоже ответ, а не
-                           // повод молчать.
-                       });
-             });
+    evaluate(BrowserTools::elementBoxScript(index), [this, seq](const QJsonObject &box,
+                                                                const QString &error) {
+        if (seq != m_seq)
+            return;
+        if (!error.isEmpty()) {
+            fail(error);
+            return;
+        }
+        if (!box.value(QStringLiteral("ok")).toBool()) {
+            fail(box.value(QStringLiteral("error")).toString());
+            return;
+        }
+        m_clickLabel = box.value(QStringLiteral("label")).toString().simplified();
+        m_navDone = false;
+        // После клика ждём меньше, чем после open: чаще всего перехода
+        // нет, и пятнадцать секунд простоя на каждый клик — это ход,
+        // который ничего не делает.
+        m_navTimer->start(BrowserTools::kClickWaitMs);
+        press(box.value(QStringLiteral("x")).toDouble(), box.value(QStringLiteral("y")).toDouble(),
+              [this, seq](const QString &pressError) {
+                  if (seq != m_seq)
+                      return;
+                  if (!pressError.isEmpty()) {
+                      fail(pressError);
+                      return;
+                  }
+                  // Клик мог не вызвать перехода: тогда loadEventFired
+                  // не придёт и снимок сделает m_navTimer. Клик,
+                  // который ничего не изменил, — тоже ответ, а не
+                  // повод молчать.
+              });
+    });
 }
 
 void BrowserSession::press(double x, double y, std::function<void(const QString &)> done)
@@ -598,9 +623,7 @@ void BrowserSession::press(double x, double y, std::function<void(const QString 
                  return;
              }
              send(QStringLiteral("Input.dispatchMouseEvent"), up,
-                  [done](const QJsonObject &, const QString &releaseError) {
-                      done(releaseError);
-                  });
+                  [done](const QJsonObject &, const QString &releaseError) { done(releaseError); });
          });
 }
 
@@ -617,45 +640,43 @@ void BrowserSession::stepType()
         fail(QStringLiteral("для type нужен text: пустая строка ничего не набирает"));
         return;
     }
-    evaluate(BrowserTools::focusScript(index),
-             [this, seq, index, text](const QJsonObject &focused, const QString &error) {
+    evaluate(BrowserTools::focusScript(index), [this, seq, index, text](const QJsonObject &focused,
+                                                                        const QString &error) {
+        if (seq != m_seq)
+            return;
+        if (!error.isEmpty()) {
+            fail(error);
+            return;
+        }
+        if (!focused.value(QStringLiteral("ok")).toBool()) {
+            fail(focused.value(QStringLiteral("error")).toString());
+            return;
+        }
+        // Input.insertText, а не el.value = …: управляемые поля
+        // (React и подобные) значение мимо событий ввода не принимают.
+        send(QStringLiteral("Input.insertText"), QJsonObject{{QStringLiteral("text"), text}},
+             [this, seq, index](const QJsonObject &, const QString &insertError) {
                  if (seq != m_seq)
                      return;
-                 if (!error.isEmpty()) {
-                     fail(error);
+                 if (!insertError.isEmpty()) {
+                     fail(insertError);
                      return;
                  }
-                 if (!focused.value(QStringLiteral("ok")).toBool()) {
-                     fail(focused.value(QStringLiteral("error")).toString());
-                     return;
-                 }
-                 // Input.insertText, а не el.value = …: управляемые поля
-                 // (React и подобные) значение мимо событий ввода не принимают.
-                 send(QStringLiteral("Input.insertText"),
-                      QJsonObject{{QStringLiteral("text"), text}},
-                      [this, seq, index](const QJsonObject &, const QString &insertError) {
-                          if (seq != m_seq)
-                              return;
-                          if (!insertError.isEmpty()) {
-                              fail(insertError);
-                              return;
-                          }
-                          evaluate(BrowserTools::elementScript(index),
-                                   [this, seq, index](const QJsonObject &element,
-                                                      const QString &readError) {
-                                       if (seq != m_seq)
-                                           return;
-                                       if (!readError.isEmpty()) {
-                                           fail(readError);
-                                           return;
-                                       }
-                                       finish(QStringLiteral("набрано в элемент %1\n%2")
-                                                  .arg(index)
-                                                  .arg(BrowserTools::formatElement(element)),
-                                              true);
-                                   });
-                      });
+                 evaluate(BrowserTools::elementScript(index),
+                          [this, seq, index](const QJsonObject &element, const QString &readError) {
+                              if (seq != m_seq)
+                                  return;
+                              if (!readError.isEmpty()) {
+                                  fail(readError);
+                                  return;
+                              }
+                              finish(QStringLiteral("набрано в элемент %1\n%2")
+                                         .arg(index)
+                                         .arg(BrowserTools::formatElement(element)),
+                                     true);
+                          });
              });
+    });
 }
 
 void BrowserSession::stepRead()
@@ -761,11 +782,15 @@ void BrowserSession::shutdown()
     // Профиль — временный каталог: без удаления каждый ход оставлял бы в /tmp
     // десятки мегабайт чужого кеша. CHUI_BROWSER_KEEP_PROFILE=1 оставляет его
     // для разбора (что именно увидел агент).
-    if (!m_profileDir.isEmpty()) {
-        if (qEnvironmentVariableIntValue("CHUI_BROWSER_KEEP_PROFILE") != 1)
-            QDir(m_profileDir).removeRecursively();
-        m_profileDir.clear();
+    if (m_tempProfile) {
+        // Убираем только то, что создали сами (mkdtemp, 0700): каталог из
+        // CHUI_BROWSER_PROFILE принадлежит человеку, его не трогаем.
+        if (qEnvironmentVariableIntValue("CHUI_BROWSER_KEEP_PROFILE") == 1)
+            m_tempProfile->setAutoRemove(false);
+        delete m_tempProfile;
+        m_tempProfile = nullptr;
     }
+    m_profileDir.clear();
 }
 
 void BrowserSession::killProcess()

@@ -1,0 +1,11 @@
+# Драйвер окна: отпечаток короткой ленты — только вопрос и ответ. Это
+# проверка пузыря своего вопроса и абзацев ответа без карточек: кегль,
+# интерлиньяж и холодный тон пузыря видно на снимке сразу.
+#   ./run.sh --drive tools/scenarios/chat-feed-short.jsonl
+# Эталон: tools/baselines/offscreen/chat-feed-short.png (--compare chat-feed-short).
+
+{"cmd":"waitFor","name":"chatInput","visible":true,"timeout":20000}
+{"cmd":"seed","what":"feed","mode":"short"}
+{"cmd":"wait","ms":400}
+{"cmd":"find","text":"Лента чата прыгает","visible":true,"min":1}
+{"cmd":"shot","path":"/tmp/chui-drive-feed-short.png","allow":1500}

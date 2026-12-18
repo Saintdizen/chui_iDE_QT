@@ -293,6 +293,10 @@ set(CHUI_APP_SOURCES
     # местом каретки (Ctrl+Shift+U) — потолки и строки проверяются без окна.
     src/app/RecentFilesModel.h
     src/app/RecentFilesModel.cpp
+    # Недавние проекты (recent-projects.json): правило MRU, потолок и запись
+    # файла — строки подменю «Проект», проверяются без окна.
+    src/app/RecentProjects.h
+    src/app/RecentProjects.cpp
     # Снимок сессии (hot exit): вкладки, несохранённые буферы и вид записи
     # (BOM/CRLF) — формат, потолки и запись файла проверяются без окна.
     src/app/SessionSnapshot.h
@@ -305,6 +309,10 @@ set(CHUI_APP_SOURCES
     # потолки и запись проверяются без окна.
     src/app/FindHistory.h
     src/app/FindHistory.cpp
+    # Видимость панелей окна (проводник, редактор, чат) в layout.ini: флажки в
+    # шапке должны помнить выбор после перезапуска — проверяется без окна.
+    src/app/LayoutState.h
+    src/app/LayoutState.cpp
     # Системное уведомление о конце хода и о вопросе ask_user (см. TASKS.md).
     src/app/Notifier.h
     src/app/Notifier.cpp
@@ -469,6 +477,10 @@ set(CHUI_APP_SOURCES
     # чистые данные, вынесенные из заголовка контроллера — он один держал их
     # описания, хотя части контроллера видят их одинаково.
     src/ai/ChatMessage.h
+    # Лента снизу вверх: перевёрнутая модель контроллера для ListView с
+    # verticalLayoutDirection: BottomToTop (строка 0 — у нижней кромки).
+    src/ai/ChatFeedModel.h
+    src/ai/ChatFeedModel.cpp
     src/ai/ChatControllerPrivate.h
     src/ai/ChatController.cpp
     src/ai/ChatControllerFeed.cpp
@@ -579,6 +591,9 @@ set(CHUI_QML_FILES
         qml/ui/Theme.qml
         qml/ui/AppButton.qml
         qml/ui/AppTextField.qml
+        qml/ui/AppComboBox.qml
+        qml/ui/AppSwitch.qml
+        qml/ui/AppCheckBox.qml
         qml/ui/AppDialog.qml
         qml/ui/AppMenu.qml
         qml/ui/AppMenuItem.qml
@@ -590,6 +605,9 @@ set(CHUI_QML_FILES
         qml/ui/Chevron.qml
         qml/ui/FileIcon.qml
         qml/ui/PhaseIcon.qml
+        qml/ui/ToolIcon.qml
+        qml/ui/StepList.qml
+        qml/ui/StepRail.qml
         qml/ui/Island.qml
         qml/ui/WindowControls.qml
         qml/ui/AppScrollBar.qml
@@ -610,11 +628,25 @@ set(CHUI_QML_FILES
         qml/panels/CommandPalette.qml
         qml/panels/FilePalette.qml
         # chat/ — лента чата: карточки хода, тело ответа, композер и его шиты.
-        qml/chat/PromptCard.qml
-        qml/chat/ChatTable.qml
-        qml/chat/ToolCallCard.qml
+        # Строки ленты: вид выбирает DelegateChooser по роли kind (см. ChatPanel),
+        # оболочка у всех одна — FeedRow, тело — FeedBody.
+        qml/chat/FeedRow.qml
+        qml/chat/FeedBody.qml
+        qml/chat/FeedActionButton.qml
+        qml/chat/FeedAttachmentChip.qml
         qml/chat/QuestionActions.qml
+        qml/chat/FeedUserRow.qml
+        qml/chat/FeedAnswerRow.qml
+        qml/chat/FeedStepRow.qml
+        qml/chat/FeedPromptRow.qml
+        qml/chat/FeedUsageRow.qml
+        qml/chat/FeedNoticeRow.qml
+        qml/chat/FeedErrorRow.qml
+        qml/chat/PromptCard.qml
+        qml/chat/ToolCallCard.qml
+        qml/chat/ThinkingCard.qml
         qml/chat/MessageBody.qml
+        qml/chat/ChatTable.qml
         qml/chat/ComposerInput.qml
         qml/chat/ComposerSuggest.qml
         qml/chat/ChatThreadsSheet.qml

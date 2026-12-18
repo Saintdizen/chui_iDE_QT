@@ -105,13 +105,18 @@ QHash<QString, QString> read(const QString &root)
 
     QProcess git;
     git.setWorkingDirectory(root);
+    // Открытый репозиторий — данные, а не код: .git/config приезжает вместе с
+    // архивом, и core.fsmonitor/core.pager из него — это команда, которую git
+    // запустит в этом каталоге. Свои значения передаём явно: -c сильнее файла.
     // --porcelain=v1 -z: машинный формат, пути не экранируются (пробелы,
     // кириллица и кавычки доезжают как есть). --untracked-files=all: без него
     // git сворачивает неотслеживаемый каталог в одну строку «dir/», и в дереве
     // не подсветился бы ни один файл внутри.
     git.start(QStringLiteral("git"),
-              {QStringLiteral("status"), QStringLiteral("--porcelain=v1"),
-               QStringLiteral("-z"), QStringLiteral("--untracked-files=all")});
+              {QStringLiteral("-c"), QStringLiteral("core.fsmonitor=false"), QStringLiteral("-c"),
+               QStringLiteral("core.pager=cat"), QStringLiteral("status"),
+               QStringLiteral("--porcelain=v1"), QStringLiteral("-z"),
+               QStringLiteral("--untracked-files=all")});
     if (!git.waitForStarted(1000))
         return {};
     if (!git.waitForFinished(8000)) {

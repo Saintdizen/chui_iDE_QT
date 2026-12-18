@@ -60,9 +60,14 @@ ChatController::ChatController(QObject *parent)
         if (QFile::exists(AiSettings::filePath()))
             m_settings.save();
     }
-    if (const QString insecure = plainHttpNote(m_settings); !insecure.isEmpty())
+    // Базу из старого ai.ini или окружения, которая теперь не принимается
+    // (http на чужую машину), load уже выбросил — молчать об этом нельзя:
+    // иначе человек не понимает, куда делся его сервер.
+    if (!m_settings.refusedBaseUrl.isEmpty()) {
+        const QString refused = baseRefusedNote(m_settings.refusedBaseUrl);
         m_settingsNote =
-            m_settingsNote.isEmpty() ? insecure : m_settingsNote + QLatin1Char('\n') + insecure;
+            m_settingsNote.isEmpty() ? refused : m_settingsNote + QLatin1Char('\n') + refused;
+    }
     // Окно контекста — из таблицы провайдеров (ContextBudget) до первого
     // ответа /models: по нему считается и процент в окне «Информация о сессии»,
     // и порог автосжатия. Серверное окно перекроет таблицу, когда придёт.
@@ -212,8 +217,11 @@ QVariantList ChatController::attachmentChips(const Message &message) const
             {QStringLiteral("type"), type},
             {QStringLiteral("image"), image},
             // Пустая строка у не-картинки: такой чип показывает имя файла.
+            // Путь в треде относительный (к корню проекта): QUrl::fromLocalFile
+            // с ним дал бы file: с относительным путём, и Image его не откроет.
             {QStringLiteral("previewUrl"),
-             image ? QUrl::fromLocalFile(path).toString() : QString()},
+             image ? QUrl::fromLocalFile(QDir(m_projectRoot).absoluteFilePath(path)).toString()
+                   : QString()},
         });
     }
     return chips;
@@ -356,36 +364,51 @@ int ChatController::appendPrompt(const QString &question, const QStringList &opt
 // Текст и его блоки markdown не должны разъезжаться: пишем их только здесь.
 // Параметры — по значению, чтобы вызов вида setMessageText(row, msg.text, …)
 // не присваивал строке её же саму.
-void ChatController::setMessageText(int row, const QString &text, const QString &thinking,
-                                    bool pending, int thinkingMs)
+void ChatController::setMessageText(int row, const QString &text, bool pending)
 {
     if (row < 0 || row >= m_messages.size())
         return;
 
     Message &message = m_messages[row];
     message.text = text;
-    message.thinking = thinking;
     message.pending = pending;
     // Текст строки мог смениться на такой же длины (правка вопроса, финальный
     // ответ вместо стрима) — опись кэша такое не видит, видит версия.
     touchContextState();
-    // 0 — «неизвестно»: при отмене и правках текста длительность не сбрасываем.
-    if (thinkingMs > 0)
-        message.thinkingMs = thinkingMs;
-    // В «Подробной» плотности размышления раскрыты сразу — как и вывод
-    // инструментов (см. appendToolCard). Состояние всё равно в модели.
-    if (m_settings.density == QLatin1String("detailed") && !thinking.isEmpty())
-        message.thinkingExpanded = true;
 
     // Блоки — через updateBlocks: короткий текст разбирается здесь же,
     // длинный — в пуле агента (сигнал придёт отдельно, см. updateBlocks).
     updateBlocks(row, text);
 
     const QModelIndex changed = index(row);
-    emit dataChanged(
-        changed, changed,
-        {TextRole, ThinkingRole, PendingRole, BlocksRole, ThinkingMsRole, ThinkingExpandedRole});
+    emit dataChanged(changed, changed, {TextRole, PendingRole, BlocksRole});
     scheduleThreadSave();
+}
+
+// Размышления шага живут своей строкой (kind "thinking"): у них своя ступень
+// лестницы (см. FeedStepRow) и свой срок жизни. Приходят они раньше ответа,
+// поэтому строка стоит над ним и над карточками вызовов, а пустую заглушку
+// убирает конец шага (см. finishThinkingRow) — не середина: иначе размышления
+// исчезали бы из ленты вместе с шагом без текста.
+void ChatController::setThinkingText(int row, const QString &thinking, bool pending, int thinkingMs)
+{
+    if (row < 0 || row >= m_messages.size())
+        return;
+
+    Message &message = m_messages[row];
+    message.thinking = thinking;
+    message.pending = pending;
+    touchContextState();
+    // 0 — «неизвестно»: при отмене и правках текста длительность не сбрасываем.
+    if (thinkingMs > 0)
+        message.thinkingMs = thinkingMs;
+
+    const QModelIndex changed = index(row);
+    emit dataChanged(changed, changed, {ThinkingRole, PendingRole, ThinkingMsRole});
+    // Пока шаг идёт, мысли дописываются десятками кусков: тред пишем один раз
+    // в конце шага, как и текст ответа (см. flushStreamText).
+    if (!pending)
+        scheduleThreadSave();
 }
 
 // Markdown::blocks с подсветкой кода пробегает текст посимвольно. Для длинного
@@ -405,10 +428,14 @@ void ChatController::updateBlocks(int row, const QString &text)
         return;
     }
 
-    // Старые блоки чужого текста не показываем: пусть делегат возьмёт сырой текст.
-    m_messages[row].blocks.clear();
-    const QModelIndex changed = index(row);
-    emit dataChanged(changed, changed, {BlocksRole});
+    // Старые блоки чужого текста не показываем: пусть делегат возьмёт сырой
+    // текст. Если блоков и так нет (идёт стрим), лишнего dataChanged не шлём:
+    // о смене строки уже сообщил вызывающий (см. setMessageText).
+    if (!m_messages[row].blocks.isEmpty()) {
+        m_messages[row].blocks.clear();
+        const QModelIndex changed = index(row);
+        emit dataChanged(changed, changed, {BlocksRole});
+    }
 
     auto *watcher = new QFutureWatcher<QVariantList>(this);
     connect(watcher, &QFutureWatcher<QVariantList>::finished, this, [this, watcher, row, text] {
@@ -429,8 +456,7 @@ void ChatController::updateBlocks(int row, const QString &text)
 // пробегает по нему посимвольно. Для длинного ответа это заметный кусок работы,
 // и делать его в UI-потоке значит морозить ленту и редактор. Считаем в потоке
 // агента, а в модель пишем уже готовые блоки: одно dataChanged, без разбора.
-void ChatController::applyAnswer(int row, const QString &text, const QString &thinking,
-                                 int thinkingMs)
+void ChatController::applyAnswer(int row, const QString &text)
 {
     if (row < 0 || row >= m_messages.size())
         return;
@@ -438,7 +464,7 @@ void ChatController::applyAnswer(int row, const QString &text, const QString &th
     const quint64 seq = m_toolSeq;
     auto *watcher = new QFutureWatcher<QVariantList>(this);
     connect(watcher, &QFutureWatcher<QVariantList>::finished, this,
-            [this, watcher, seq, row, text, thinking, thinkingMs] {
+            [this, watcher, seq, row, text] {
                 const QVariantList blocks = watcher->result();
                 watcher->deleteLater();
                 // Ход отменён или начался новый — строка уже закрыта (cancel()
@@ -451,19 +477,12 @@ void ChatController::applyAnswer(int row, const QString &text, const QString &th
 
                 Message &message = m_messages[row];
                 message.text = text;
-                message.thinking = thinking;
                 message.pending = false;
                 message.blocks = blocks;
                 touchContextState();
-                if (thinkingMs > 0)
-                    message.thinkingMs = thinkingMs;
-                if (m_settings.density == QLatin1String("detailed") && !thinking.isEmpty())
-                    message.thinkingExpanded = true;
 
                 const QModelIndex changed = index(row);
-                emit dataChanged(changed, changed,
-                                 {TextRole, ThinkingRole, PendingRole, BlocksRole, ThinkingMsRole,
-                                  ThinkingExpandedRole});
+                emit dataChanged(changed, changed, {TextRole, PendingRole, BlocksRole});
                 scheduleThreadSave();
             });
     watcher->setFuture(QtConcurrent::run(m_agentPool, [text] { return Markdown::blocks(text); }));
@@ -477,12 +496,130 @@ void ChatController::applyAnswer(int row, const QString &text, const QString &th
 int ChatController::beginAnswerRow()
 {
     removeEmptyAnswerRow();
+    // Прошлый шаг мог не закрыть свои размышления (обрыв, отмена) — закрываем:
+    // ступень лестницы не должна достаться чужому шагу.
+    finishThinkingRow();
+    // Строки размышлений здесь ещё нет: она откроется по первому куску
+    // reasoning_content (см. flushStreamText и handleReply) и встанет над этой.
     m_answerRow = appendMessage(QStringLiteral("assistant"), QString(), true);
     return m_answerRow;
 }
 
-// Незавершённая пустая заглушка («думает…» без текста) в ленте не нужна:
-// следующий шаг открывает свою. Непустую не трогаем — в ней уже ответ.
+// Строка размышлений шага открывается лениво — по первому куску
+// reasoning_content: у модели без размышлений её нет вовсе, и пустой карточки
+// в лестнице шага тоже. Встаёт НАД строкой ответа: мысли приходят раньше него.
+int ChatController::beginThinkingRow(int beforeRow)
+{
+    removeEmptyThinkingRow();
+    m_thinkingRow = insertMessageRow(beforeRow, QStringLiteral("thinking"), QString(), true);
+    return m_thinkingRow;
+}
+
+void ChatController::removeEmptyThinkingRow()
+{
+    const int row = m_thinkingRow;
+    m_thinkingRow = -1;
+    if (row < 0 || row >= m_messages.size())
+        return;
+    const Message &message = m_messages.at(row);
+    if (message.kind != QLatin1String("thinking") || !message.pending ||
+        !message.thinking.isEmpty())
+        return;
+    removeMessageRow(row);
+}
+
+// Конец шага: размышления остаются в ленте (их просят не терять), а пустая
+// заглушка уходит. Строку с мыслями закрываем — «идёт» на ней больше не горит.
+void ChatController::finishThinkingRow()
+{
+    const int row = m_thinkingRow;
+    m_thinkingRow = -1;
+    if (row < 0 || row >= m_messages.size())
+        return;
+    const Message message = m_messages.at(row); // копия: запись меняет ту же строку
+    if (message.kind != QLatin1String("thinking"))
+        return;
+    if (message.thinking.trimmed().isEmpty()) {
+        removeMessageRow(row);
+        return;
+    }
+    if (message.pending)
+        setThinkingText(row, message.thinking, false);
+}
+
+// Вставка строки ПЕРЕД уже открытой: строка размышлений встаёт над строкой
+// ответа, которую шаг открыл заранее. Номера, что на неё завязаны, съезжают.
+int ChatController::insertMessageRow(int row, const QString &kind, const QString &text,
+                                     bool pending)
+{
+    if (row < 0 || row > m_messages.size())
+        return appendMessage(kind, text, pending);
+
+    beginInsertRows(QModelIndex(), row, row);
+    Message message;
+    message.kind = kind;
+    message.text = text;
+    message.pending = pending;
+    m_messages.insert(row, message);
+    endInsertRows();
+
+    auto shift = [row](int &index) {
+        if (index >= row)
+            ++index;
+    };
+    shift(m_answerRow);
+    shift(m_thinkingRow);
+    shift(m_streamRow);
+    shift(m_promptRow);
+    shift(m_resumeRow);
+    shift(m_turnRow);
+    if (row <= m_historyStart)
+        ++m_historyStart;
+    for (int &stopRow : m_stopRows) {
+        if (stopRow >= row)
+            ++stopRow;
+    }
+    return row;
+}
+
+// Удаление строки ленты с поправкой всех номеров, что на неё завязаны:
+// строка размышлений стоит выше ответа, и его номер после удаления съезжает.
+void ChatController::removeMessageRow(int row)
+{
+    if (row < 0 || row >= m_messages.size())
+        return;
+    beginRemoveRows(QModelIndex(), row, row);
+    m_messages.remove(row);
+    endRemoveRows();
+
+    auto shift = [row](int &index) {
+        if (index > row)
+            --index;
+        else if (index == row)
+            index = -1;
+    };
+    shift(m_answerRow);
+    shift(m_thinkingRow);
+    shift(m_streamRow);
+    shift(m_promptRow);
+    shift(m_resumeRow);
+    shift(m_turnRow);
+    // Сжатие запомнило начало истории индексом — после удаления строки перед
+    // ним оно съехало бы на сообщение назад.
+    if (row < m_historyStart)
+        --m_historyStart;
+    // Отметка стопа живёт номерами строк: удалённая строка из неё выпадает,
+    // остальные съезжают.
+    for (int i = m_stopRows.size() - 1; i >= 0; --i) {
+        if (m_stopRows.at(i) == row)
+            m_stopRows.remove(i);
+        else if (m_stopRows.at(i) > row)
+            --m_stopRows[i];
+    }
+}
+
+// Незавершённая пустая заглушка ответа в ленте не нужна: следующий шаг
+// открывает свою. Непустую не трогаем — в ней уже ответ.
 void ChatController::removeEmptyAnswerRow()
 {
     const int row = m_answerRow;
@@ -492,19 +629,15 @@ void ChatController::removeEmptyAnswerRow()
     const Message &message = m_messages.at(row);
     if (message.kind != QLatin1String("assistant") || !message.pending || !message.text.isEmpty())
         return;
-    beginRemoveRows(QModelIndex(), row, row);
-    m_messages.remove(row);
-    endRemoveRows();
-    // Сжатие запомнило начало истории индексом — после удаления строки перед
-    // ним оно съехало бы на сообщение назад.
-    if (row < m_historyStart)
-        --m_historyStart;
+    removeMessageRow(row);
 }
 
-// Закрыть шаг без нового текста (ошибка запроса, отмена): индикатор «…»
-// не должен крутиться вечно, а пустая строка — остаться в ленте.
+// Закрыть шаг без нового текста (ошибка запроса, отмена): строка не должна
+// остаться незакрытой, а пустая — остаться в ленте. Размышления шага при этом
+// не трогаем: они уже ступень лестницы (см. finishThinkingRow).
 void ChatController::finishAnswerRow()
 {
+    finishThinkingRow();
     const int row = m_answerRow;
     if (row < 0 || row >= m_messages.size()) {
         m_answerRow = -1;
@@ -519,7 +652,7 @@ void ChatController::finishAnswerRow()
         removeEmptyAnswerRow();
         return;
     }
-    setMessageText(row, message.text, message.thinking, false);
+    setMessageText(row, message.text, false);
     m_answerRow = -1;
 }
 
@@ -579,7 +712,6 @@ QVariantList ChatController::toolTargetsFor(const QString &text) const
     // Строка вывода: «путь/файл.cpp:12: текст» или «файл.cpp:12:5» — колонка
     // в переходе не участвует, её только надо не съесть как строку.
     static const QRegularExpression hit(QStringLiteral(R"(([\w./+-]+\.[A-Za-z0-9_+-]+):(\d+))"));
-    const QDir root(m_projectRoot);
     QSet<QString> seen;
     const QStringList lines = text.split(QLatin1Char('\n'));
     for (const QString &line : lines) {
@@ -609,8 +741,11 @@ QVariantList ChatController::toolTargetsFor(const QString &text) const
         targets.append(QVariantMap{
             {QStringLiteral("path"), absolute},
             {QStringLiteral("line"), lineNumber},
+            // В шапке карточки — только имя файла: полный путь в узкой ленте
+            // всё равно обрезался до «…:42» и переставал что-либо говорить.
             {QStringLiteral("label"),
-             root.relativeFilePath(absolute) + QLatin1Char(':') + QString::number(lineNumber)}});
+             absolute.section(QLatin1Char('/'), -1) + QLatin1Char(':') +
+                 QString::number(lineNumber)}});
         // Три цели — уже выбор; больше в шапку карточки не влезает.
         if (targets.size() >= 3)
             break;

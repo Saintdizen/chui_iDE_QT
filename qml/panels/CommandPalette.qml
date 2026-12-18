@@ -93,7 +93,7 @@ Popup {
     contentItem: Column {
         spacing: 0
 
-        TextField {
+        AppTextField {
             id: field
             objectName: "commandPaletteField"
             width: parent.width

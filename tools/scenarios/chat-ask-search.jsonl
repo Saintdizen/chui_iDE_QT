@@ -151,7 +151,7 @@
 {"cmd":"expect","name":"toolDiffToggle","prop":"visible","value":true}
 {"cmd":"click","name":"toolDiffToggle"}
 {"cmd":"wait","ms":400}
-{"cmd":"expect","name":"toolDiffToggle","prop":"text","value":"скрыть дифф"}
+{"cmd":"expect","name":"toolDiffToggleLabel","prop":"text","value":"скрыть дифф"}
 {"cmd":"expect","name":"toolDiffCard","prop":"visible","value":true}
 {"cmd":"expect","name":"toolDiffAccept","prop":"visible","value":true}
 {"cmd":"expect","name":"toolDiffRevert","prop":"visible","value":true}
@@ -172,10 +172,11 @@
 # «Оставить» закрывает карточку диффа и не трогает файл: правка остаётся.
 {"cmd":"click","name":"toolDiffAccept"}
 {"cmd":"wait","ms":600}
-{"cmd":"expect","name":"toolDiffToggle","prop":"text","value":"дифф"}
+{"cmd":"expect","name":"toolDiffToggleLabel","prop":"text","value":"дифф"}
 {"cmd":"file","path":"/tmp/chui-drive-ask/project/calc.cpp","contains":"int limit = 30;"}
 {"cmd":"expect","name":"toolDiffCard","prop":"visible","value":false}
 {"cmd":"shot","path":"/tmp/chui-drive-ask-diff-accepted.png"}
-# Зелёных строк диффа в ленте больше нет (остались только 12 пикселей
-# зелени от метки правки у вкладки).
-{"cmd":"pixels","path":"/tmp/chui-drive-ask-diff-accepted.png","color":"#30d158","tolerance":30,"max":40}
+# Зелёных строк диффа в ленте больше нет. Остаётся только зелень не про
+# дифф: шина исхода и светодиод карточки вызова (Theme.chatLedOk, 2×28 + 6×6
+# = 76 px) — им и дан запас.
+{"cmd":"pixels","path":"/tmp/chui-drive-ask-diff-accepted.png","color":"#30d158","tolerance":30,"max":90}

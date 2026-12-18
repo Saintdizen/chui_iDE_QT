@@ -1249,7 +1249,7 @@ int main(int argc, char *argv[])
                 }
                 inspect("UI-TOOLS",
                         {QStringLiteral("toolCardHeader"), QStringLiteral("toolCardName"),
-                         QStringLiteral("toolCardSummary"), QStringLiteral("toolCardBody")});
+                         QStringLiteral("toolCardBody")});
             };
 
             // Палитра команд: поле поиска и строки с заголовком, разделом и
@@ -2059,9 +2059,9 @@ int main(int argc, char *argv[])
             for (int row = 0; row < log->property("count").toInt(); ++row)
                 chat->toggleTool(row);
             QTest::qWait(400);
-
-            const qreal mid =
-                qMax<qreal>(0, (log->property("contentHeight").toReal() - logItem->height()) / 2);
+            // Лента перевёрнута (BottomToTop): допустимый contentY идёт от
+            // -contentHeight (старое) до -height (свежее), середина — их полусумма.
+            const qreal mid = -(log->property("contentHeight").toReal() + logItem->height()) / 2;
             int dead = 0;
             int probed = 0;
             for (qreal y = 8; y < logItem->height() - 8; y += 24) {
@@ -2103,16 +2103,27 @@ int main(int argc, char *argv[])
                 app.quit();
                 return;
             }
+            // Лента перевёрнута (BottomToTop): contentY идёт от -height (низ,
+            // свежее) до -contentHeight (верх, старое). stock — запас контента
+            // выше окна, dist — насколько лента ушла от низа (0 — приклеена к
+            // свежему, <0 — читает историю).
+            auto stock = [log, logItem]() {
+                return log->property("contentHeight").toReal() - logItem->height();
+            };
             auto dist = [log, logItem]() {
-                return log->property("contentHeight").toReal() - logItem->height() -
-                       log->property("contentY").toReal();
+                return log->property("contentY").toReal() + logItem->height();
             };
             auto report = [log, logItem, dist](const char *what) {
-                qInfo("STICK %-24s y=%.0f h=%.0f H=%.0f dist=%.0f atYEnd=%d auto=%d", what,
-                      log->property("contentY").toReal(), logItem->height(),
+                // anchor — строка у верхней кромки и её место в окне: по ним
+                // видно, что читаемая строка стоит на месте, пока идут шаги.
+                qInfo("STICK %-24s y=%.0f h=%.0f H=%.0f dist=%.0f atYEnd=%d auto=%d "
+                      "anchor=%d/%.0f",
+                      what, log->property("contentY").toReal(), logItem->height(),
                       log->property("contentHeight").toReal(), dist(),
                       int(log->property("atYEnd").toBool()),
-                      int(log->property("autoScroll").toBool()));
+                      int(log->property("autoScroll").toBool()),
+                      log->property("readAnchorRow").toInt(),
+                      log->property("readAnchorY").toReal());
             };
             auto wheelBy = [logItem, win](int dy) {
                 QTest::wheelEvent(
@@ -2141,8 +2152,8 @@ int main(int argc, char *argv[])
             auto *probe = new QTimer(&app);
             probe->setInterval(120);
             QObject::connect(
-                probe, &QTimer::timeout, &app, [&app, probe, dist, report, wheelBy, log]() {
-                    if (dist() <= 100)
+                probe, &QTimer::timeout, &app, [&app, probe, stock, dist, report, wheelBy, log]() {
+                    if (stock() <= 100)
                         return;
                     probe->stop();
                     report("контент дорос");

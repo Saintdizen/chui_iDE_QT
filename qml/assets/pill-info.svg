@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
+  <!-- pill-info: «ⓘ» — информация о сессии. Толщина штриха как у phase-*.svg,
+       чтобы в статусбаре он читался наравне со значками стадий хода. -->
+  <circle cx="12" cy="12" r="8.6" fill="none" stroke="#ffffff" stroke-width="2.6"/>
+  <path d="M12 10.6V17" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round"/>
+  <circle cx="12" cy="7.2" r="1.6" fill="#ffffff"/>
+</svg>

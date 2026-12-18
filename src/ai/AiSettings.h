@@ -54,6 +54,10 @@ struct AiSettings
 
     QString apiKey;
     QString baseUrl;
+    // Адрес, который не принят (http на чужую машину), — сырым текстом, чтобы
+    // окно сказало человеку, почему базы нет. В файл не пишется и в запросы не
+    // идёт: baseUrl в этом случае пуст.
+    QString refusedBaseUrl;
     QString model;
     // Заголовок авторизации: имя и префикс перед ключом. Пустое имя —
     // «Authorization», поэтому старые файлы и профили читаются как раньше.
@@ -117,6 +121,9 @@ struct AiSettings
     const Profile *profileByName(const QString &name) const;
     // Адрес базы без хвостовых пробелов и косой черты: «…/v1/» и «…/v1» —
     // один сервер, а «//models» из второго — уже нет (эта же правка в load).
+    // Схема — только https: ключ API уходит в каждом запросе. Исключение —
+    // http на localhost/127.0.0.1/::1 (Ollama и подобные, наружу не уходит).
+    // Неподходящий адрес — пустая строка: запрос с таким baseUrl не уйдёт.
     static QString normalizeBaseUrl(const QString &value);
 
     static QString normalizeMode(const QString &value);

@@ -92,7 +92,7 @@ Popup {
     contentItem: Column {
         spacing: 0
 
-        TextField {
+        AppTextField {
             id: field
             objectName: paletteRoot.namePrefix + "Field"
             width: parent.width

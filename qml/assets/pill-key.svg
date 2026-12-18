@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
+  <!-- pill-key: ключ — доступ выдаётся по одному вызову. -->
+  <circle cx="8" cy="12" r="4.8" fill="none" stroke="#ffffff" stroke-width="2.6"/>
+  <circle cx="8" cy="12" r="1.8" fill="none" stroke="#ffffff" stroke-width="2.6"/>
+  <path d="M12.8 12H20.8M17.4 12V16M20.8 12V14.8" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

@@ -416,7 +416,7 @@ Island {
         border.width: 1
         z: 10
 
-        TextField {
+        AppTextField {
             id: findField
             anchors.left: parent.left
             anchors.leftMargin: 8

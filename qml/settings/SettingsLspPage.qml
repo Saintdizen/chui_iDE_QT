@@ -133,8 +133,7 @@ Item {
                         Layout.fillWidth: true
                         spacing: 8
 
-                        CheckBox {
-                            text: ""
+                        AppCheckBox {
                             checked: card.modelData.enabled
                             onToggled: page.update(card.index, "enabled", checked)
                         }

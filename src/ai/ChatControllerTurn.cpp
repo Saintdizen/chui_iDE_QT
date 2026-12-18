@@ -44,7 +44,7 @@ void ChatController::sendRequest(const QVariantMap &payload)
             setStatus(QStringLiteral("правка вопроса не отправилась: лента уже другая"));
             return;
         }
-        setMessageText(rewind, prompt, QString(), false);
+        setMessageText(rewind, prompt, false);
     }
 
     m_commandHint = normalizeCommand(payload.value(QStringLiteral("command")).toString());
@@ -135,9 +135,9 @@ void ChatController::beginTurn(const QString &prompt, bool appendUser)
 
     if (!isConfigured()) {
         appendMessage(QStringLiteral("notice"),
-                      QStringLiteral("Чат не подключён. Нажмите шестерёнку в заголовке панели и "
+                      QStringLiteral("Чат не подключён. Откройте «Настройки → AI» (Ctrl+,) и "
                                      "задайте ключ с platform.deepseek.com — или свою базу "
-                                     "(Ollama, llama.cpp, прокси) и модель в той же шторке."));
+                                     "(Ollama, llama.cpp, прокси) и модель в том же разделе."));
         setStatus(defaultStatus());
         return;
     }
@@ -194,7 +194,7 @@ void ChatController::beginTurn(const QString &prompt, bool appendUser)
 
 // Разбор ответа: handleStep отдаёт уже разобранный JSON, чтобы тело ответа
 // (оно бывает в сотни килобайт) не парсилось второй раз.
-void ChatController::handleReply(const QJsonObject &root, QNetworkReply *reply, int row)
+int ChatController::handleReply(const QJsonObject &root, QNetworkReply *reply, int row)
 {
     QString answer;
     QString thinking;
@@ -248,9 +248,22 @@ void ChatController::handleReply(const QJsonObject &root, QNetworkReply *reply, 
     // потом пишет.
     const int thinkingMs =
         thinking.trimmed().isEmpty() || !m_stepClock.isValid() ? 0 : int(m_stepClock.elapsed());
+    // Размышления — в свою строку (см. beginThinkingRow): она ступень лестницы
+    // и остаётся в ленте. Пустая заглушка уходит здесь же, а не в пуле: иначе
+    // она дожила бы до следующего шага и заняла чужое место в лестнице.
+    if (m_thinkingRow < 0 && !thinking.trimmed().isEmpty())
+        beginThinkingRow(m_answerRow >= 0 ? m_answerRow : row);
+    if (m_thinkingRow >= 0) {
+        setThinkingText(m_thinkingRow, thinking.trimmed(), false, thinkingMs);
+        finishThinkingRow();
+    }
+    // Строка мыслей стоит выше ответа: её удаление (мыслей не случилось)
+    // сдвигает номер ответа — берём актуальный, а не тот, что пришёл в row.
+    const int answerRow = m_answerRow >= 0 ? m_answerRow : row;
     // Блоки markdown для длинного ответа считаются в потоке агента: UI-поток
     // в это время продолжает рисовать ленту и редактор.
-    applyAnswer(row, answer.trimmed(), thinking.trimmed(), thinkingMs);
+    applyAnswer(answerRow, answer.trimmed());
+    return answerRow;
 }
 
 // Один завершённый вызов: карточка в ленте + дословный ответ инструмента в
@@ -978,21 +991,32 @@ void ChatController::flushStreamText(bool force)
         m_streamPaintTimer->start();
         return;
     }
-    Message &message = m_messages[m_streamRow];
-    if (message.text == m_streamText && message.thinking == m_streamThinking)
+    // Размышления и текст шага — разные строки ленты (см. beginThinkingRow):
+    // мысли это ступень лестницы, и пустая преамбула их больше не уносит.
+    // Строка мыслей открывается по первому куску reasoning_content и встаёт
+    // над строкой ответа (она открыта заранее, см. beginAnswerRow).
+    if (!m_streamThinking.isEmpty() && m_thinkingRow < 0)
+        beginThinkingRow(m_answerRow < 0 ? m_streamRow : m_answerRow);
+    const bool textChanged = m_messages.at(m_streamRow).text != m_streamText;
+    const bool hasThinkingRow = m_thinkingRow >= 0 && m_thinkingRow < m_messages.size() &&
+                                m_messages.at(m_thinkingRow).kind == QLatin1String("thinking");
+    const bool thinkingChanged =
+        hasThinkingRow && m_messages.at(m_thinkingRow).thinking != m_streamThinking;
+    if (!textChanged && !thinkingChanged)
         return;
     if (!m_streamPaint.isValid())
         m_streamPaint.start();
     else
         m_streamPaint.restart();
-    message.text = m_streamText;
-    message.thinking = m_streamThinking;
-    // Дельта дописана в строку ответа — оценка запроса изменилась.
-    touchContextState();
-    if (m_settings.density == QLatin1String("detailed") && !m_streamThinking.isEmpty())
-        message.thinkingExpanded = true;
-    const QModelIndex changed = index(m_streamRow);
-    emit dataChanged(changed, changed, {TextRole, ThinkingRole, ThinkingExpandedRole});
+    if (textChanged) {
+        m_messages[m_streamRow].text = m_streamText;
+        // Дельта дописана в строку ответа — оценка запроса изменилась.
+        touchContextState();
+        const QModelIndex changed = index(m_streamRow);
+        emit dataChanged(changed, changed, {TextRole});
+    }
+    if (thinkingChanged)
+        setThinkingText(m_thinkingRow, m_streamThinking, true);
 }
 
 // Собранный из дельт ответ — в том же виде, в каком он приходит без stream:
@@ -1156,12 +1180,14 @@ void ChatController::handleStep(QNetworkReply *reply)
         if (m_answerRow < 0)
             beginAnswerRow();
         const int row = m_answerRow;
-        handleReply(root, reply, row);
+        // Номер строки ответа возвращает сам разбор: строку мыслей он мог
+        // убрать (их не случилось), и тогда ответ съехал на строку выше.
+        const int answerRow = handleReply(root, reply, row);
         // Потолок ответа режет текст посередине (живой deepseek-v4-pro
         // обрывался на 2000 токенах): говорим об этом и предлагаем «продолжить».
-        if (finish == QLatin1String("length") && row >= 0 && row < m_messages.size()) {
-            m_messages[row].truncated = true;
-            const QModelIndex changed = index(row);
+        if (finish == QLatin1String("length") && answerRow >= 0 && answerRow < m_messages.size()) {
+            m_messages[answerRow].truncated = true;
+            const QModelIndex changed = index(answerRow);
             emit dataChanged(changed, changed, {TruncatedRole});
             appendMessage(QStringLiteral("notice"),
                           QStringLiteral("ответ оборван по потолку ответа (finish_reason=length): "
@@ -1193,14 +1219,25 @@ void ChatController::handleStep(QNetworkReply *reply)
     // Показываем его над карточками, а не выбрасываем; пустую заглушку
     // прошлого шага при этом убираем из ленты.
     const QString preamble = message.value(QStringLiteral("content")).toString().trimmed();
+    // Размышления закрываем ДО строки ответа: строка мыслей стоит выше, и её
+    // удаление (мыслей не случилось) сдвинуло бы номер строки ответа.
+    const QString thinking =
+        message.value(QStringLiteral("reasoning_content")).toString().trimmed();
+    const int thinkingMs =
+        thinking.isEmpty() || !m_stepClock.isValid() ? 0 : int(m_stepClock.elapsed());
+    if (m_thinkingRow < 0 && !thinking.isEmpty())
+        beginThinkingRow(m_answerRow >= 0 ? m_answerRow : m_messages.size());
+    if (m_thinkingRow >= 0 && m_thinkingRow < m_messages.size() &&
+        m_messages.at(m_thinkingRow).kind == QLatin1String("thinking")) {
+        // Пустые размышления в ленте не оставляем, непустые — остаются
+        // ступенью лестницы (просят не терять их при переходах шага).
+        setThinkingText(m_thinkingRow, thinking, false, thinkingMs);
+        finishThinkingRow();
+    }
     if (preamble.isEmpty()) {
         removeEmptyAnswerRow();
     } else {
-        const QString thinking =
-            message.value(QStringLiteral("reasoning_content")).toString().trimmed();
-        const int thinkingMs =
-            thinking.isEmpty() || !m_stepClock.isValid() ? 0 : int(m_stepClock.elapsed());
-        setMessageText(m_answerRow, preamble, thinking, false, thinkingMs);
+        setMessageText(m_answerRow, preamble, false);
         if (m_answerRow >= 0) {
             m_messages[m_answerRow].preamble = true;
             // Преамбула шага в запрос не едет (см. modelVisibleRow): строка только
@@ -1217,4 +1254,4 @@ void ChatController::handleStep(QNetworkReply *reply)
     m_calls = calls;
     m_callIndex = 0;
     runNextCall();
-}
+    }

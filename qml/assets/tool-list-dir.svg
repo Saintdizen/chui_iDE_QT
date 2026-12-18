@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
+  <!-- list_dir: три строки с маркерами — «список содержимого». -->
+  <g fill="#ffffff">
+    <circle cx="4.8" cy="6" r="1.5"/>
+    <circle cx="4.8" cy="12" r="1.5"/>
+    <circle cx="4.8" cy="18" r="1.5"/>
+  </g>
+  <path d="M9.3 6h10.2M9.3 12h10.2M9.3 18h10.2" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round"/>
+</svg>

@@ -306,6 +306,60 @@ void TestFileIcons::everyIconIsInResources()
                  qPrintable(QStringLiteral("нет в :/icons: %1").arg(name)));
 }
 
+// Значок инструмента в шапке карточки вызова: имя → файл значка живёт в
+// ToolIcon.qml (как у FileIcon) и проверяется экземпляром того же компонента.
+// Имена берём из схемы: новый инструмент без своего значка — красный тест.
+class TestToolIcons : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void everyToolHasItsOwnIcon();
+    void unknownIsGeneric();
+};
+
+// Экземпляр ToolIcon из того же QML-модуля, что поднимает приложение:
+// свойство iconFile — ровно то, что уходит в Image.source.
+static QString iconFileForTool(const QString &tool)
+{
+    QQmlEngine engine;
+    QQmlComponent component(&engine);
+    component.setData(QByteArrayLiteral("import QtQuick\n"
+                                        "import ChuiIde\n"
+                                        "ToolIcon { }\n"),
+                      QUrl());
+    QScopedPointer<QObject> icon(component.create());
+    if (!icon)
+        return QStringLiteral("<не собрался: %1>").arg(component.errorString());
+    icon->setProperty("tool", tool);
+    return icon->property("iconFile").toString();
+}
+
+void TestToolIcons::everyToolHasItsOwnIcon()
+{
+    const QJsonArray tools = ToolSchema::definitions(QStringLiteral("full"));
+    QVERIFY2(tools.size() > 15, "схема инструментов пуста — список имён не проверить");
+
+    for (const QJsonValue &value : tools) {
+        const QString name = value.toObject().value(QStringLiteral("function"))
+                                 .toObject().value(QStringLiteral("name")).toString();
+        QVERIFY2(!name.isEmpty(), "в схеме инструмент без имени");
+        const QString file = iconFileForTool(name);
+        QVERIFY2(file != QStringLiteral("tool-generic.svg"),
+                 qPrintable(QStringLiteral("%1 остался без своего значка").arg(name)));
+        QVERIFY2(QFile::exists(QStringLiteral(":/icons/") + file),
+                 qPrintable(QStringLiteral("нет в :/icons: %1 (для %2)").arg(file, name)));
+    }
+}
+
+void TestToolIcons::unknownIsGeneric()
+{
+    QCOMPARE(iconFileForTool(QStringLiteral("не_инструмент")),
+             QStringLiteral("tool-generic.svg"));
+    QVERIFY2(QFile::exists(QStringLiteral(":/icons/tool-generic.svg")),
+             "нет в :/icons: tool-generic.svg");
+}
+
 // Python-инструменты: откуда берётся интерпретатор и что в выводе pytest
 // считается упавшим тестом. Оба — без запуска pytest и без окна.
 class TestPython : public QObject
@@ -623,6 +677,7 @@ class TestCommandRegistry : public QObject
 
 private slots:
     void menuSectionsFollowCommands();
+    void projectSectionHasOpenAndRecents();
     void filterNarrowsAndScores();
     void triggerEmitsId();
     void registerCommandAddsRow();
@@ -699,6 +754,66 @@ void TestCommandRegistry::menuSectionsFollowCommands()
              QStringLiteral("Ctrl+Shift+P"));
 }
 
+// Раздел «Проект»: корень открывается из меню, история недавних приходит из
+// контроллера и встаёт сразу под «Открыть проект…», проводник — ниже черты.
+void TestCommandRegistry::projectSectionHasOpenAndRecents()
+{
+    CommandRegistry registry;
+
+    auto projectItems = [&registry]() {
+        const QVariantList sections = registry.menuSections();
+        for (const QVariant &entry : sections) {
+            const QVariantMap section = entry.toMap();
+            if (section.value(QStringLiteral("t")).toString() == QStringLiteral("Проект"))
+                return section.value(QStringLiteral("items")).toList();
+        }
+        return QVariantList{};
+    };
+
+    // История пуста — в разделе только сами команды: открыть проект, закрыть
+    // проект, черта, обновить дерево, терминал в проекте, файловый менеджер и
+    // копирование пути, черта, проводник.
+    QVariantList items = projectItems();
+    QCOMPARE(items.size(), 12);
+    QCOMPARE(items.at(0).toMap().value(QStringLiteral("a")).toString(),
+             QStringLiteral("projectOpen"));
+    QCOMPARE(items.at(1).toMap().value(QStringLiteral("a")).toString(),
+             QStringLiteral("projectClose"));
+    QVERIFY(items.at(2).toMap().value(QStringLiteral("sep")).toBool());
+    QCOMPARE(items.at(3).toMap().value(QStringLiteral("a")).toString(),
+             QStringLiteral("projectRefresh"));
+    QCOMPARE(items.at(4).toMap().value(QStringLiteral("a")).toString(),
+             QStringLiteral("projectTerminal"));
+    QCOMPARE(items.at(5).toMap().value(QStringLiteral("a")).toString(),
+             QStringLiteral("projectReveal"));
+    QCOMPARE(items.at(6).toMap().value(QStringLiteral("a")).toString(),
+             QStringLiteral("projectCopyPath"));
+    QVERIFY(items.at(7).toMap().value(QStringLiteral("sep")).toBool());
+    QCOMPARE(items.at(8).toMap().value(QStringLiteral("a")).toString(),
+             QStringLiteral("treeNewFile"));
+
+    // С историей строки встают между «Открыть проект…» и чертой: путь — цель
+    // пункта, текущий проект отмечен галочкой.
+    registry.setRecentProjects({QStringLiteral("/work/one"), QStringLiteral("/work/two")},
+                               QStringLiteral("/work/two"));
+    items = projectItems();
+    QCOMPARE(items.size(), 15);
+    QVERIFY(items.at(1).toMap().value(QStringLiteral("sep")).toBool());
+    const QVariantMap firstRecent = items.at(2).toMap();
+    QCOMPARE(firstRecent.value(QStringLiteral("t")).toString(), QStringLiteral("/work/one"));
+    QCOMPARE(firstRecent.value(QStringLiteral("a")).toString(),
+             QStringLiteral("projectRecent:/work/one"));
+    QVERIFY(!firstRecent.value(QStringLiteral("checked")).toBool());
+    QVERIFY(items.at(3).toMap().value(QStringLiteral("checked")).toBool());
+    QCOMPARE(items.at(4).toMap().value(QStringLiteral("a")).toString(),
+             QStringLiteral("projectClose"));
+    QVERIFY(items.at(5).toMap().value(QStringLiteral("sep")).toBool());
+    QCOMPARE(items.at(6).toMap().value(QStringLiteral("a")).toString(),
+             QStringLiteral("projectRefresh"));
+    QCOMPARE(items.at(11).toMap().value(QStringLiteral("a")).toString(),
+             QStringLiteral("treeNewFile"));
+}
+
 void TestCommandRegistry::filterNarrowsAndScores()
 {
     CommandRegistry registry;
@@ -727,11 +842,11 @@ void TestCommandRegistry::filterNarrowsAndScores()
     // Совпадение по разделу — ниже совпадения по заголовку: «файл» приносит
     // команды с этим словом (первыми), а потом весь раздел «Файл».
     registry.setQuery(QStringLiteral("файл"));
-    // Восемь строк с «файл» в заголовке (в порядке объявления: новый, недавние,
-    // история файла, символ в файле, формат, запуск, запуск через node, новый
-    // в проводнике), потом раздел «Файл» целиком, кроме тех, что уже выше;
-    // перечитывание и вид записи — из него.
-    QCOMPARE(registry.count(), 16);
+    // Девять строк с «файл» в заголовке (в порядке объявления: новый, недавние,
+    // история файла, символ в файле, формат, запуск, запуск через node,
+    // «Показать в файловом менеджере», новый в проводнике), потом раздел «Файл»
+    // целиком, кроме тех, что уже выше; перечитывание и вид записи — из него.
+    QCOMPARE(registry.count(), 17);
     QCOMPARE(registry.commandAt(0).value(QStringLiteral("id")).toString(), QStringLiteral("new"));
     QCOMPARE(registry.commandAt(1).value(QStringLiteral("id")).toString(),
              QStringLiteral("recent"));
@@ -740,8 +855,10 @@ void TestCommandRegistry::filterNarrowsAndScores()
     QCOMPARE(registry.commandAt(3).value(QStringLiteral("id")).toString(),
              QStringLiteral("outline"));
     QCOMPARE(registry.commandAt(7).value(QStringLiteral("id")).toString(),
+             QStringLiteral("projectReveal"));
+    QCOMPARE(registry.commandAt(8).value(QStringLiteral("id")).toString(),
              QStringLiteral("treeNewFile"));
-    QCOMPARE(registry.commandAt(8).value(QStringLiteral("id")).toString(), QStringLiteral("save"));
+    QCOMPARE(registry.commandAt(9).value(QStringLiteral("id")).toString(), QStringLiteral("save"));
 
     // Запрос по разделу целиком: «вид» — весь раздел, 11 команд («показать в
     // дереве» стоит рядом с поиском по проекту, «ссылки» — рядом с проблемами).
@@ -843,15 +960,18 @@ void TestCommandRegistry::paletteFiltersAndChooses()
     registry.setQuery(QStringLiteral("сохр"));
     QVERIFY(QMetaObject::invokeMethod(palette, "open"));
     QCOMPARE(registry.query(), QString());
-    // 49 строк: к «Файлу» — история файла (Local History), к «Правке» — три
+    // 53 строки: к «Файлу» — история файла (Local History), к «Правке» — три
     // формы копирования пути и имени,
     // карта файла (Ctrl+Shift+O), просмотр определения (Alt+F12), переход к
     // реализации (Ctrl+F12), переход к типу (Ctrl+Alt+F12), подсветка
     // вхождений (Ctrl+Shift+F7) и три команды сворачивания (Ctrl+Shift+[,
     // Ctrl+Alt+[ и ]), к «Виду» — «Ссылки» (Shift+F12), к «Файлу» —
     // перечитать с диска, перевод строки и BOM, а к «Проекту» — четыре
-    // команды проводника, к «AI» — правила подтверждений (TASKS.md, P6).
-    QCOMPARE(registry.count(), 50);
+    // команды проводника (плюс «Открыть проект…», «Обновить дерево» и
+    // «Показать в файловом менеджере» — теперь их семь), к «AI» — правила
+    // подтверждений (TASKS.md, P6). Ещё три в «Проекте»: закрыть проект,
+    // терминал в корне и копирование пути проекта.
+    QCOMPARE(registry.count(), 56);
 
     // Поле поиска — единственное с подсказкой в палитре.
     QObject *field = nullptr;
@@ -1626,6 +1746,212 @@ void TestSettingsFile::commitReportsRefusal()
     QVERIFY(error.contains(path));
 }
 
+// Раскладка окна (layout.ini): какие панели спрятаны флажками в шапке.
+// Проверяется без окна — здесь только файл и три bool.
+class TestLayoutState : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void missingFileMeansAllPanelsVisible();
+    void roundTripKeepsHiddenPanels();
+    void brokenFileReadsAsAllVisible();
+};
+
+// Первый запуск: файла ещё нет — проводник, редактор и чат на месте.
+void TestLayoutState::missingFileMeansAllPanelsVisible()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("layout.ini"));
+    qputenv("CHUI_LAYOUT_INI", path.toUtf8());
+    QVERIFY(!QFile::exists(path));
+
+    const LayoutState::Panels panels = LayoutState::load();
+    QVERIFY(panels.explorer);
+    QVERIFY(panels.editor);
+    QVERIFY(panels.chat);
+
+    qunsetenv("CHUI_LAYOUT_INI");
+}
+
+// Спрятанный проводник и чат остаются спрятанными после перезапуска:
+// ровно это обещают флажки в шапке.
+void TestLayoutState::roundTripKeepsHiddenPanels()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("layout.ini"));
+    qputenv("CHUI_LAYOUT_INI", path.toUtf8());
+
+    LayoutState::Panels hidden;
+    hidden.explorer = false;
+    hidden.editor = true;
+    hidden.chat = false;
+    QString error;
+    QVERIFY2(LayoutState::save(hidden, &error), qPrintable(error));
+    QVERIFY(QFile::exists(path));
+
+    const LayoutState::Panels read = LayoutState::load();
+    QCOMPARE(read.explorer, false);
+    QCOMPARE(read.editor, true);
+    QCOMPARE(read.chat, false);
+
+    // Обратная запись «всё видно» снимает спрятанное: ключи не залипают.
+    LayoutState::Panels shown;
+    QVERIFY(LayoutState::save(shown));
+    const LayoutState::Panels again = LayoutState::load();
+    QVERIFY(again.explorer);
+    QVERIFY(again.editor);
+    QVERIFY(again.chat);
+
+    qunsetenv("CHUI_LAYOUT_INI");
+}
+
+// Битый файл — «всё на месте», а не «всё спрятано»: пустое окно вместо
+// рабочей области человек не поймёт, а перепутанный ключ — поправит.
+void TestLayoutState::brokenFileReadsAsAllVisible()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("layout.ini"));
+    qputenv("CHUI_LAYOUT_INI", path.toUtf8());
+
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    file.write("[panels]\nexplorer=может быть\neditor\nchat=???\n");
+    file.close();
+
+    const LayoutState::Panels panels = LayoutState::load();
+    QVERIFY(panels.explorer);
+    QVERIFY(panels.editor);
+    QVERIFY(panels.chat);
+
+    qunsetenv("CHUI_LAYOUT_INI");
+}
+
+// Недавние проекты: строки подменю «Проект». Правило MRU и файл
+// recent-projects.json проверяются без окна — контроллер только держит список
+// в памяти и зовёт touch.
+class TestRecentProjects : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void touchMovesToFrontWithoutRepeats();
+    void touchCapsEntries();
+    void touchIgnoresEmptyRoot();
+    void writesAndReadsFile();
+    void loadDropsMissingFolders();
+    void brokenAndForeignFileIsEmptyList();
+};
+
+void TestRecentProjects::touchMovesToFrontWithoutRepeats()
+{
+    const QStringList before{QStringLiteral("/work/beta"), QStringLiteral("/work/alpha")};
+    // Повтор не делает из одного проекта двух: хвостовой «/» и лишняя «/»
+    // в пути разбираются до сравнения.
+    QCOMPARE(RecentProjects::touch(before, QStringLiteral("/work/beta/")),
+             (QStringList{QStringLiteral("/work/beta"), QStringLiteral("/work/alpha")}));
+    // Новый путь встаёт первым, прежние сдвигаются, порядок их не меняется.
+    QCOMPARE(RecentProjects::touch(before, QStringLiteral("/work/gamma")),
+             (QStringList{QStringLiteral("/work/gamma"), QStringLiteral("/work/beta"),
+                          QStringLiteral("/work/alpha")}));
+}
+
+void TestRecentProjects::touchCapsEntries()
+{
+    QStringList paths;
+    for (int i = 0; i < RecentProjects::kMaxEntries + 3; ++i)
+        paths.append(QStringLiteral("/work/p%1").arg(i));
+
+    const QStringList capped = RecentProjects::touch(paths, QStringLiteral("/work/fresh"));
+    QCOMPARE(capped.size(), RecentProjects::kMaxEntries);
+    QCOMPARE(capped.first(), QStringLiteral("/work/fresh"));
+    // Отрезан хвост, а не середина: в списке самые свежие из прежних.
+    QCOMPARE(capped.last(), QStringLiteral("/work/p8"));
+}
+
+void TestRecentProjects::touchIgnoresEmptyRoot()
+{
+    const QStringList paths{QStringLiteral("/work/one")};
+    QCOMPARE(RecentProjects::touch(paths, QString()), paths);
+}
+
+void TestRecentProjects::writesAndReadsFile()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    qputenv("CHUI_RECENT_PROJECTS_JSON",
+            dir.filePath(QStringLiteral("recent-projects.json")).toUtf8());
+
+    // Файла ещё нет — истории нет, а не ошибка чтения.
+    QVERIFY(RecentProjects::load().isEmpty());
+
+    const QString first = dir.filePath(QStringLiteral("one"));
+    const QString second = dir.filePath(QStringLiteral("two"));
+    QVERIFY(QDir().mkpath(first));
+    QVERIFY(QDir().mkpath(second));
+
+    const QStringList written = RecentProjects::touch({second}, first);
+    QVERIFY(RecentProjects::save(written));
+    QCOMPARE(RecentProjects::load(), written);
+
+    // История перезаписывается целиком: это список недавних, а не журнал.
+    QVERIFY(RecentProjects::save({first}));
+    QCOMPARE(RecentProjects::load(), QStringList{first});
+
+    qunsetenv("CHUI_RECENT_PROJECTS_JSON");
+}
+
+void TestRecentProjects::loadDropsMissingFolders()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    qputenv("CHUI_RECENT_PROJECTS_JSON",
+            dir.filePath(QStringLiteral("recent-projects.json")).toUtf8());
+
+    const QString alive = dir.filePath(QStringLiteral("alive"));
+    QVERIFY(QDir().mkpath(alive));
+    const QString gone = dir.filePath(QStringLiteral("gone"));
+
+    // Запись об удалённой папке в файле остаётся, а в списке её нет: в меню
+    // это была бы строка, которая всё равно откажет «папки нет».
+    QVERIFY(RecentProjects::save(QStringList{gone, alive}));
+    QCOMPARE(RecentProjects::load(), QStringList{alive});
+
+    qunsetenv("CHUI_RECENT_PROJECTS_JSON");
+}
+
+void TestRecentProjects::brokenAndForeignFileIsEmptyList()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("recent-projects.json"));
+    qputenv("CHUI_RECENT_PROJECTS_JSON", path.toUtf8());
+
+    auto writeFile = [&path](const QByteArray &bytes) {
+        QFile out(path);
+        QVERIFY(out.open(QIODevice::WriteOnly));
+        out.write(bytes);
+        out.close();
+    };
+
+    writeFile("{не json");
+    QString error;
+    QVERIFY(RecentProjects::load(&error).isEmpty());
+    QVERIFY(!error.isEmpty());
+
+    // Чужая версия формата — не наша история: показать в меню неизвестно что
+    // хуже, чем не показать ничего.
+    writeFile(R"({"version": 99, "projects": ["/work/a"]})");
+    error.clear();
+    QVERIFY(RecentProjects::load(&error).isEmpty());
+    QVERIFY(error.contains(QStringLiteral("99")));
+
+    qunsetenv("CHUI_RECENT_PROJECTS_JSON");
+}
+
 // Запуск проверок этого файла: по функции на класс, чтобы порядок
 // прогонов в main остался прежним. Класс объявлен в этом файле, поэтому moc
 // видит его целиком, а имя функции видно main через TestRegistry.h.
@@ -1641,6 +1967,12 @@ int runTestFindHistory(int argc, char **argv)
 int runTestFileIcons(int argc, char **argv)
 {
     TestFileIcons test;
+    return QTest::qExec(&test, argc, argv);
+}
+
+int runTestToolIcons(int argc, char **argv)
+{
+    TestToolIcons test;
     return QTest::qExec(&test, argc, argv);
 }
 
@@ -1674,9 +2006,21 @@ int runTestRecentFiles(int argc, char **argv)
     return QTest::qExec(&test, argc, argv);
 }
 
+int runTestRecentProjects(int argc, char **argv)
+{
+    TestRecentProjects test;
+    return QTest::qExec(&test, argc, argv);
+}
+
 int runTestSettingsFile(int argc, char **argv)
 {
     TestSettingsFile test;
+    return QTest::qExec(&test, argc, argv);
+}
+
+int runTestLayoutState(int argc, char **argv)
+{
+    TestLayoutState test;
     return QTest::qExec(&test, argc, argv);
 }
 

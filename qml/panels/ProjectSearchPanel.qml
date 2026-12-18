@@ -225,7 +225,7 @@ Rectangle {
             Layout.rightMargin: 6
             spacing: 4
 
-            TextField {
+            AppTextField {
                 id: queryField
                 Layout.fillWidth: true
                 Layout.alignment: Qt.AlignVCenter
@@ -486,7 +486,7 @@ Rectangle {
                 Layout.fillWidth: true
                 spacing: 4
 
-                TextField {
+                AppTextField {
                     id: replaceField
                     objectName: "projectReplaceField"
                     Layout.fillWidth: true
@@ -598,7 +598,7 @@ Rectangle {
                 // «Только в этом файле»: пачка правок в один файл — самый частый
                 // случай после «поправить здесь». Без открытого файла тумблер
                 // неактивен: сужать не до чего.
-                CheckBox {
+                AppCheckBox {
                     id: onlyFileBox
                     implicitHeight: 24
                     padding: 0

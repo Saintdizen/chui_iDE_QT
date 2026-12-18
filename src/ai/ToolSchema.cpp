@@ -390,6 +390,13 @@ QString rules(const QString &access, const QString &scope, const QStringList &di
                 "перенести файл — delete_file/move_file (не rm/mv через run_command), откат — "
                 "обратный mv. ");
         }
+        if (!dropped.contains(QStringLiteral("run_command"))) {
+            // Одно правило выбора: shell умеет всё, и именно поэтому им
+            // подменяют поиск — а ls/grep/cat в проекте стоят и процесса, и
+            // вывода в контексте там, где хватает search_text и list_dir.
+            text += QStringLiteral("run_command — сборка, тесты, запуск, не поиск: ls, grep "
+                                   "и cat заменяют list_dir, search_text и read_file. ");
+        }
         if (!dropped.contains(QStringLiteral("web_fetch"))) {
             text += QStringLiteral("web_fetch — только по известному адресу (поиска нет), "
                                    "web_answer — факт, не ссылки; страница — "

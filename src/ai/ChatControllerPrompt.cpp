@@ -56,6 +56,13 @@ QString ChatController::rewindToQuestion(int row)
     touchContextState();
     m_turnRow = row;
     m_answerRow = -1;
+    m_thinkingRow = -1;
+    // Отметка стопа живёт номерами строк, а строки после вопроса удалены:
+    // оставленная метка указывала бы в никуда (баннер с пустой подписью).
+    if (!m_stopRows.isEmpty()) {
+        m_stopRows.clear();
+        emit stopMarkChanged();
+    }
     emit contextChanged();
     emit turnUsageChanged();
     return question.text;
@@ -361,8 +368,10 @@ ChatController::ApprovalScope ChatController::approvalDecision(const QString &an
 // перезапуск окна, а сессионное — нет.
 bool ChatController::approvalGranted(const QString &name, const QJsonObject &arguments) const
 {
-    return ApprovalRules::allows(m_sessionApprovals, name, arguments) ||
-           ApprovalRules::allows(m_alwaysApprovals, name, arguments);
+    // Корень проекта — чтобы правило path сверялось по канону на диске:
+    // симлинк наружу из одобренной папки не выводит (P1.11).
+    return ApprovalRules::allows(m_sessionApprovals, name, arguments, m_projectRoot) ||
+           ApprovalRules::allows(m_alwaysApprovals, name, arguments, m_projectRoot);
 }
 
 // Запомнить одобрение вызова правилом. «В этой сессии» — в память, «всегда» —

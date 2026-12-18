@@ -206,8 +206,6 @@ Island {
         revealSearchHit();
     }
 
-    // Переход к совпадению: лента перестаёт липнуть к низу (иначе следующая
-    // запись агента утащила бы её вниз от найденного) и встаёт на строку.
     function revealSearchHit() {
         if (searchIndex < 0 || searchIndex >= searchHits.length) {
             searchHitRow = -1;
@@ -216,7 +214,15 @@ Island {
         const row = searchHits[searchIndex].row;
         searchHitRow = row;
         log.autoScroll = log.atYEnd;
-        log.positionViewAtIndex(row, ListView.Beginning);
+        // Номер строки — от контроллера (0 — самый старый вопрос), а лента
+        // перевёрнута и сшита в шаги: строку k модели отдаёт feed по её
+        // номеру (одна запись — одна строка, кроме пачки вызовов: они одной
+        // строкой-лестницей). Contain, а не Beginning: в BottomToTop
+        // Beginning прижимает строку к низу окна, и прочитанное сверху
+        // оставалось за кадром.
+        const target = feed.rowOfSourceRow(row)
+        if (target >= 0)
+            log.positionViewAtIndex(target, ListView.Contain)
     }
 
     function stepSearch(delta) {
@@ -228,11 +234,14 @@ Island {
 
     // Переход к строке ленты снаружи — поиск по разговорам открыл найденное:
     // та же прокрутка, что у поиска по переписке, только без подсветки.
-    function revealRow(row) {
-        if (row < 0 || row >= log.count)
+    // Не путать с log.freshRow — это разные вещи: здесь переход к строке,
+    // там — какая строка только что въехала.
+    function revealSearchRow(row) {
+        const target = feed.rowOfSourceRow(row)
+        if (target < 0)
             return
         log.autoScroll = false
-        log.positionViewAtIndex(row, ListView.Beginning)
+        log.positionViewAtIndex(target, ListView.Contain)
     }
 
     // Отложенный вопрос (набран в занятом ходе): строка композера, а не статус —
@@ -580,93 +589,6 @@ Island {
         panel.submitted();
     }
 
-    // Вложение в ленте: тот же чип, но без крестика — отправленный файл из
-    // вопроса не убрать. Картинка — миниатюрой (клик открывает превью), файл —
-    // именем. Данные — из строки (Message::attachments), поэтому чипы есть и у
-    // перечитанного разговора.
-    component FeedAttachmentChip: Rectangle {
-        id: feedChip
-        property string label: ""
-        property string previewUrl: ""
-        readonly property bool image: previewUrl.length > 0
-        signal previewed()
-
-        implicitWidth: feedChip.image ? 40 : Math.min(feedLabel.implicitWidth + 14, 194)
-        implicitHeight: feedChip.image ? 40 : 20
-        radius: Theme.radiusLarge
-        color: Theme.control
-        border.width: feedChip.image ? 1 : 0
-        border.color: Theme.border
-
-        Image {
-            anchors.fill: parent
-            anchors.margins: 1
-            source: feedChip.previewUrl
-            fillMode: Image.PreserveAspectCrop
-            // Миниатюра, а не полноразмер: 40 px в вёрстке — 40 px в памяти.
-            sourceSize.width: 40
-            sourceSize.height: 40
-            asynchronous: true
-            cache: false
-            visible: feedChip.image
-        }
-
-        TapHandler {
-            enabled: feedChip.image
-            onTapped: feedChip.previewed()
-        }
-
-        Label {
-            id: feedLabel
-            anchors.centerIn: parent
-            width: Math.min(implicitWidth, 180)
-            visible: !feedChip.image
-            text: feedChip.label
-            elide: Text.ElideMiddle
-            color: Theme.textSecondary
-            font.family: Theme.uiFont
-            font.pixelSize: 10
-        }
-    }
-
-    // Кнопка-пилюля в ленте (действия под ответом). Фон — только на
-    // наведении: в ленте много ответов, и ряд кнопок не должен спорить с
-    // текстом. Подпись остаётся Label: драйвер окна читает её text по
-    // objectName (labelName), а не у прямоугольника.
-    component FeedActionButton: Rectangle {
-        id: actionButton
-        property string label: ""
-        property string labelName: ""
-        signal clicked()
-
-        implicitWidth: actionLabel.implicitWidth + 16
-        implicitHeight: 22
-        radius: Theme.radiusLarge
-        color: actionMouse.containsMouse ? Theme.chatActionFill : "transparent"
-
-        Label {
-            id: actionLabel
-            objectName: actionButton.labelName
-            anchors.centerIn: parent
-            text: actionButton.label
-            color: actionMouse.containsMouse ? Theme.text : Theme.textTertiary
-            font.family: Theme.uiFont
-            font.pixelSize: 10
-
-            Behavior on color {
-                ColorAnimation { duration: 120 }
-            }
-        }
-
-        MouseArea {
-            id: actionMouse
-            anchors.fill: parent
-            hoverEnabled: true
-            cursorShape: Qt.PointingHandCursor
-            onClicked: actionButton.clicked()
-        }
-    }
-
     // Чип файла в композере: вложение или упоминание. Крестик убирает файл
     // из запроса, текст вопроса при этом не трогается. У картинки чип —
     // миниатюра 64×64 с тем же крестиком и кликом на превью.
@@ -755,6 +677,46 @@ Island {
         }
     }
 
+    // Кромка композера с бегущим бликом: прозрачный → акцент → прозрачный.
+    // progress — доля пройденной кромки; вне [0..1] блик целиком за краем
+    // (и срезан clip), поэтому кромки сменяют друг друга без вспышек.
+    component GlintEdge: Item {
+        id: edge
+
+        // 0..1 — где блик на этой кромке.
+        property real progress: 0
+        // Горизонтальная кромка бежит по x, вертикальная — по y.
+        property bool horizontal: true
+        // Обратный ход: снизу вверх и справа налево — чтобы обход шёл
+        // по кругу, а не возвращался углом.
+        property bool reverse: false
+
+        readonly property real edgeLength: edge.horizontal ? edge.width : edge.height
+        readonly property real glintLength: Math.max(36, edge.edgeLength * 0.32)
+        // Длина пути: блик входит из-за угла и уходит за противоположный.
+        readonly property real span: edge.edgeLength + edge.glintLength
+        readonly property real travel: {
+            const u = edge.reverse ? 1 - edge.progress : edge.progress;
+            return u * edge.span - edge.glintLength;
+        }
+
+        clip: true
+
+        Rectangle {
+            width: edge.horizontal ? edge.glintLength : edge.width
+            height: edge.horizontal ? edge.height : edge.glintLength
+            x: edge.horizontal ? edge.travel : 0
+            y: edge.horizontal ? 0 : edge.travel
+            gradient: Gradient {
+                orientation: edge.horizontal ? Gradient.Horizontal
+                                            : Gradient.Vertical
+                GradientStop { position: 0.0; color: "transparent" }
+                GradientStop { position: 0.5; color: Theme.accent }
+                GradientStop { position: 1.0; color: "transparent" }
+            }
+        }
+    }
+
     // Пункт меню композера: 24 px, подпись слева, подсказка справа.
     // Недоступный пункт гаснет, но остаётся на месте — меню не прыгает.
     component ComposerMenuItem: Rectangle {
@@ -803,11 +765,12 @@ Island {
     }
 
     // Ctrl+Shift+V — вложить файлы из буфера, не трогая поле ввода: обычный
-    // Ctrl+V остаётся за полем, он вставляет текст. В редакторе это сочетание
-    // ничего не делает, поэтому конфликта нет.
+    // Ctrl+V остаётся за полем, он вставляет текст. В других панелях то же
+    // сочетание значит «вставить без форматирования», поэтому хоткей живёт
+    // только пока фокус в поле чата.
     Shortcut {
         sequences: ["Ctrl+Shift+V"]
-        enabled: panel.visible
+        enabled: panel.visible && composerInput.inputActiveFocus
         onActivated: panel.attachFromClipboard()
     }
 
@@ -855,6 +818,13 @@ Island {
         clipper.text = text;
         clipper.selectAll();
         clipper.copy();
+    }
+
+    // Превью вложения: сам диалог живёт в панели, а строка ленты — в своём
+    // файле и до её id не достаёт.
+    function previewImage(url) {
+        imagePreview.source = url;
+        imagePreview.open();
     }
 
     // Длительности в шапках карточек: до секунды — миллисекунды, дальше —
@@ -1051,48 +1021,83 @@ Island {
             Layout.fillWidth: true
             Layout.fillHeight: true
 
+            // Лента снизу вверх: строки контроллера перевёрнуты (ChatFeedModel),
+            // потому что BottomToTop кладёт строку 0 к нижней кромке.
+            ChatFeedModel {
+                id: feed
+                source: ChatController
+            }
+
             ListView {
                 id: log
                 objectName: "chatLog"
                 anchors.fill: parent
                 clip: true
+                // Низ чата — начало ленты: свежая запись лежит нулевой строкой
+                // у нижней кромки. Поэтому и прилипание, и «к новым» ходят в
+                // Beginning, а не в End (проверено на живом ListView: в
+                // BottomToTop positionViewAtEnd уводит к самому старому).
+                verticalLayoutDirection: ListView.BottomToTop
+                // Панель чата для делегатов: у строки ленты свой файл, а id
+                // панели в чужую область видимости не переезжает.
+                property var host: panel
                 // Поля от краёв панели: без них текст липнет к рамке островка.
-                // Слева — Theme.chatPadding (8, как внутренние поля композера),
-                // справа плюс 6 под полосу прокрутки: она лежит внутри ленты,
-                // и без запаса ложится на правый край карточек и на шеврон раскрытия.
+                // Одно число на обе стороны (Theme.chatPadding, 6): правый край
+                // карточек на той же линии, что и левый. Полоса прокрутки
+                // живёт внутри этого же поля — своя, узкая (см. ниже).
                 anchors.leftMargin: Theme.chatPadding
-                anchors.rightMargin: Theme.chatPadding + 6
+                anchors.rightMargin: Theme.chatPadding
                 anchors.topMargin: 4
                 // Плотность меняет ритм ленты и сами делегаты. База — 12 px:
                 // 16 между репликами добавляет topGap делегата.
-                spacing: panel.density === "compact" ? 8 : Theme.chatSpacing
+                // Сам ListView промежутка не держит: свёрнутая в «Плотной»
+                // строка имеет нулевую высоту, а spacing он отсчитывал бы и
+                // вокруг неё — между видимыми карточками вышел бы двойной зазор.
+                // Поэтому шаг ленты — в строке (см. rowSpacing и FeedRow).
+                spacing: 0
+                readonly property real rowSpacing: panel.density === "compact" ? 8
+                                                                               : Theme.chatSpacing
                 // reuseItems: шаг агента дописывает сообщения пачками, и без
                 // переиспользования каждый шаг создавал и убивал все делегаты
                 // ленты. Состояние разворотов из-за этого живёт в модели.
                 reuseItems: true
                 cacheBuffer: 2000
                 boundsBehavior: Flickable.StopAtBounds
-                model: ChatController
+                model: feed
                 onCountChanged: {
                     requestStick()
-                    // Последняя дописанная строка — свежая: её делегат
-                    // въезжает снизу (см. reveal в делегате). reuseItems
-                    // переиспользует делегаты, поэтому «новизна» — это индекс,
-                    // а не создание элемента.
-                    if (count > 0)
-                        revealRow = count - 1
-                    revealTimer.restart()
+                    // Свежая строка — нулевая: лента перевёрнута, последняя
+                    // запись лежит у нижней кромки. Её делегат въезжает снизу
+                    // (см. reveal в FeedRow). reuseItems переиспользует
+                    // делегаты, поэтому «новизна» — это индекс, а не создание
+                    // элемента. Только на прибавление: при удалении строк
+                    // (ответ на вопрос агента срезает хвост ленты) вспыхивала
+                    // бы нулевая строка, которая никуда не приезжала.
+                    if (count > lastCount)
+                        freshRow = 0
+                    if (count !== lastCount)
+                        revealTimer.restart()
+                    lastCount = count
                 }
+                // Сколько строк было на прошлом изменении: по разнице видно,
+                // вставка это или удаление.
+                property int lastCount: 0
                 // Строка, которая ещё считается свежей. Гаснет по таймеру:
                 // делегат, отданный этому индексу при прокрутке через
                 // полсекунды, уже не должен вспыхивать заново.
-                property int revealRow: -1
+                property int freshRow: -1
                 Timer {
                     id: revealTimer
                     interval: 220
-                    onTriggered: log.revealRow = -1
+                    onTriggered: log.freshRow = -1
                 }
-                ScrollBar.vertical: AppScrollBar { }
+                // Полоса внутри правого поля ленты: наведение во всю его ширину
+                // (6), бегунок тоже 6 — без внутренних отступов, иначе он
+                // вылезал бы на карточки и на шеврон раскрытия.
+                ScrollBar.vertical: AppScrollBar {
+                    implicitWidth: Theme.chatPadding
+                    padding: 0
+                }
 
                 // Автоскролл: держимся за низ, пока пользователь сам не отлистал
                 // вверх. Отлистал — лента стоит, иначе читать невозможно.
@@ -1126,18 +1131,86 @@ Island {
                     onTriggered: {
                         if (!log.autoScroll)
                             return
-                        log.positionViewAtEnd()
+                        // Низ чата в BottomToTop — это начало ленты: свежая
+                        // запись лежит нулевой строкой у нижней кромки.
+                        log.positionViewAtBeginning()
                         // Высота делегатов доезжает поэтапно (шрифты, развороты,
                         // подсветка) — догоняем низ вторым проходом, но только если
                         // первый не довёл: без этой проверки крутилась бы карусель.
                         Qt.callLater(function() {
                             if (log.autoScroll && !log.atYEnd)
-                                log.positionViewAtEnd()
+                                log.positionViewAtBeginning()
                         })
                     }
                 }
 
-                onContentHeightChanged: requestStick()
+                // Позиция чтения. В BottomToTop новая запись приезжает снизу и
+                // поднимает весь контент над собой: пока лента отлипла (человек
+                // читает историю), каждая запись агента уводила бы читаемую
+                // строку вверх. Поэтому якорем держим строку у верхней кромки —
+                // её место в окне должно остаться прежним.
+                property int readAnchorRow: -1
+                // Номер записи у контроллера (роль sourceRow). Он не едет при
+                // вставке свежей карточки, а номер строки ленты — едет: лента
+                // перевёрнута, и каждая новая строка нулевая. По сдвинутому
+                // номеру якорь цеплялся за соседнюю запись, и читаемая строка
+                // уезжала вверх на высоту новой карточки.
+                property int readAnchorSource: -1
+                property real readAnchorY: 0
+
+                function captureReadAnchor() {
+                    // По самой кромке (y=1) indexAt часто угождает в зазор
+                    // между строками (spacing) и отдаёт -1 — якорь тогда мёртв,
+                    // и новая запись уводит читаемую строку. Спускаемся, пока
+                    // не найдём настоящую строку.
+                    // indexAt живёт в координатах контента, а в BottomToTop
+                    // contentY отрицателен: верх окна — это contentY.
+                    let row = -1
+                    let y = contentY + 1
+                    const bottom = contentY + 40
+                    while (row < 0 && y < bottom) {
+                        row = indexAt(Math.round(width / 2), y)
+                        y += 3
+                    }
+                    const item = row >= 0 ? itemAtIndex(row) : null
+                    // Делегата ещё нет (ленивая материализация) — прежний якорь
+                    // честнее выдуманного.
+                    if (!item)
+                        return
+                    readAnchorRow = row
+                    readAnchorSource = item.sourceRow
+                    readAnchorY = item.y - contentY
+                }
+
+                function restoreReadAnchor() {
+                    if (autoScroll || readAnchorSource < 0)
+                        return
+                    // Строку ищем по номеру записи; прежний номер — запасной
+                    // путь: у пачки вызовов sourceRow — самая свежая её
+                    // строка, и с прибавлением вызова он меняется.
+                    let row = feed.rowOfSourceRow(readAnchorSource)
+                    if (row < 0)
+                        row = readAnchorRow
+                    const item = row >= 0 ? itemAtIndex(row) : null
+                    if (!item)
+                        return
+                    // Якорь не должен уводить ленту ниже свежей строки: в
+                    // BottomToTop рост контента прибавляет contentY, и без упора
+                    // лента уезжала за низ (contentY положительный, atYEnd при
+                    // этом уже взведён — лента застревала не на месте).
+                    const newest = itemAtIndex(0)
+                    const limit = newest ? newest.y + newest.height - height : 1e9
+                    const want = Math.min(item.y - readAnchorY, limit)
+                    if (Math.abs(want - contentY) > 0.5)
+                        contentY = want
+                }
+
+                onContentHeightChanged: {
+                    requestStick()
+                    restoreReadAnchor()
+                    // Позиции делегатов доезжают после раскладки — второй проход.
+                    Qt.callLater(restoreReadAnchor)
+                }
 
                 // Отлипание считаем по самой ленте, а не по таймеру «тишины».
                 // Пока идёт шаг агента, записи прибывают каждые 100–200 мс: прилипание
@@ -1148,13 +1221,28 @@ Island {
                 // у самого низа не считается: так подтягивается лента, когда карточка
                 // над окном свернулась и контент стал ниже.
                 onContentYChanged: {
+                    // Якорь обновляем на каждом движении ленты, а не только в миг
+                    // отлипания: иначе после первого же колеса читатель уходил
+                    // выше, а якорь оставался на прежней строке — и первая же
+                    // запись агента швыряла ленту назад к ней. Своя же правка
+                    // contentY (restoreReadAnchor) даёт тот же самый якорь, так
+                    // что лишнего круга нет.
+                    captureReadAnchor()
                     if (contentY < lastContentY - 1 && !atYEnd)
                         autoScroll = false
                     lastContentY = contentY
                 }
 
                 // Вернулся к низу — снова следим за новыми записями.
-                onAtYEndChanged: if (atYEnd) autoScroll = true
+                // Через callLater: от autoScroll зависит высота распорки
+                // (header), она меняет contentHeight, а тот — atYEnd.
+                // Прямое присваивание пересчитало бы привязку высоты посреди
+                // её же оценки, и QML ловит это как binding loop.
+                function reattach() {
+                    if (log.atYEnd)
+                        log.autoScroll = true
+                }
+                onAtYEndChanged: if (atYEnd) Qt.callLater(reattach)
 
                 // Вопрос агента — пауза хода: прокручиваем к карточке даже
                 // если пользователь листал ленту. Иначе карточка появляется
@@ -1165,688 +1253,44 @@ Island {
                         if (!ChatController.promptPending)
                             return;
                         log.autoScroll = true;
-                        log.positionViewAtEnd();
+                        log.positionViewAtBeginning();
                         // Высота карточки доезжает после вёрстки — догоняем.
                         Qt.callLater(function() {
-                            log.positionViewAtEnd();
+                            log.positionViewAtBeginning();
                         });
                     }
                 }
 
-                // Внизу — только «воздух», чтобы плавающая кнопка «к новым»
-                // не закрывала последнее сообщение. Сама кнопка лежит поверх
-                // ленты: footer уезжает вместе с контентом и был бы виден
-                // только у самого низа, то есть ровно тогда, когда не нужен.
-                footer: Item {
+                // Воздух — в начале ленты (в BottomToTop это низ). Он нужен
+                // только под плавающей кнопкой «к новым» (28 + отступ 6): пока
+                // лента прилипла к низу, полосы нет — последняя строка лежит
+                // вплотную к композеру. Сама кнопка лежит поверх ленты:
+                // распорка уезжает вместе с контентом и видна только у самого низа.
+                header: Item {
                     width: log.width
-                    height: log.autoScroll ? 0 : 30
                 }
 
-                delegate: Item {
-                    id: messageRow
-                    required property string kind
-                    required property string text
-                    required property string thinking
-                    required property bool pending
-                    required property var blocks
-                    // Роли карточки инструмента и её разворота. Состояние —
-                    // в модели: делегаты переиспользуются (reuseItems), и
-                    // локальный bool переехал бы на соседнее сообщение.
-                    required property string toolName
-                    required property string toolSummary
-                    // Путь файла, если вызов сохранил прежнюю версию (снимок
-                    // FileHistory): в шапке появляется «вернуть как было».
-                    required property string toolUndo
-                    // Текст открытого диффа этой правки: пусто — блока нет
-                    // (считает контроллер, см. toggleToolDiff).
-                    required property string toolDiff
-                    required property int toolMs
-                    required property bool toolOk
-                    required property bool toolExpanded
-                    required property bool thinkingExpanded
-                    required property int thinkingMs
-                    // Карточка вопроса ask_user: варианты ответа, признак
-                    // закрытия и сам ответ — тоже в модели (reuseItems).
-                    required property var promptOptions
-                    required property bool promptAnswered
-                    required property string promptAnswer
-                    // Остаток времени на ответ («осталось 14:59») — тоже роль
-                    // модели: тикает она, а не QML-таймер в делегате.
-                    required property string promptCountdown
-                    // Карточка подтверждения вызова: та же форма, другая шапка.
-                    required property bool promptApproval
-                    // Ответ оборван потолком (finish_reason=length): у строки
-                    // появляется «продолжить» — досыл без повтора вопроса.
-                    required property bool truncated
-                    // Куда ведёт вывод карточки: [{ path, line, label }]. Разбор
-                    // «путь:строка» живёт в контроллере (toolTargetsFor): делегат
-                    // не должен разбирать текст на каждой пересборке вёрстки.
-                    required property var toolTargets
-                    // Вложения вопроса: [{ name, path, type, image, previewUrl }].
-                    // Строка их хранит (Message::attachments), поэтому чипы есть
-                    // и у вопроса, отправленного до перезапуска.
-                    required property var attachments
-                    required property int index
+                // Вид записи выбирает DelegateChooser (роль kind): у каждого
+                // вида свой файл, а оболочка у всех общая — FeedRow. Раньше
+                // это был один делегат с ветками по kind внутри: он разросся
+                // до восьмисот строк, и каждая строка строила в себе всё, что
+                // нужно хоть какому-то виду (карточку вызова, карточку
+                // вопроса, карточку размышлений).
+                delegate: DelegateChooser {
+                    role: "kind"
 
-                    readonly property bool mine: kind === "user"
-                    readonly property bool notice: kind === "notice"
-                    // Ошибка сети/API — отдельная карточка с красной рамкой:
-                    // иначе она неотличима от обычного текста ответа.
-                    readonly property bool isError: kind === "error"
-                    // Вывод инструмента — служебная запись: свёрнута по умолчанию,
-                    // разворачивается кликом по шапке.
-                    readonly property bool isTool: kind === "tool"
-                    // Вопрос пользователю — не инструмент: своя карточка
-                    // с кнопками вариантов и полем своего ответа.
-                    readonly property bool isPrompt: kind === "prompt"
-                    // Цена шага агентского хода — служебная строка: одна
-                    // серая строка, без пузыря и без markdown.
-                    readonly property bool isUsage: kind === "usage"
-                    // Ответ модели: единственная строка с «копировать» и (после
-                    // обрыва по потолку) с «продолжить».
-                    readonly property bool answer: kind === "assistant"
-
-                    // «Плотная» прячет удачные вызовы инструментов: остаются
-                    // ошибки и сам ответ. Ошибки не прячем никогда.
-                    readonly property bool folded: (isTool && panel.density === "compact" && toolOk)
-                    // В «Плотной» прячем и цену шага:
-                    // остаются ошибки и сам ответ.
-                                                   || (isUsage && panel.density === "compact")
-                    // Гибридная вёрстка: пузырь — только у реплики пользователя,
-                    // ответ агента — плоское полотно во всю ширину ленты.
-                    readonly property bool plain: !mine && !notice && !isError && !isPrompt
-                                                  && !isUsage
-                    readonly property bool showThinking: thinking.length > 0
-                                                         && panel.density !== "compact"
-
-                    width: log.width
-                    // Появление строки: свежая (её только что дописали в конец)
-                    // въезжает на 6 px снизу и проявляется. Свойство
-                    // анимирует NumberAnimation ниже, а раскладку двигает
-                    // Translate: список считает по height и прыжков не видит.
-                    property real reveal: 1
-                    readonly property bool fresh: log.revealRow === index && index >= 0
-                    // Момент у делегата разный: старый ловит смену индекса
-                    // (reuseItems), новый — своё создание. Поэтому и
-                    // обработчик, и onCompleted: какой из двух сработает
-                    // раньше, тот и запустит въезд.
-                    function playReveal() {
-                        if (!fresh)
-                            return
-                        reveal = 0
-                        revealAnim.restart()
-                    }
-                    onFreshChanged: playReveal()
-                    Component.onCompleted: playReveal()
-                    opacity: reveal
-                    transform: Translate { y: (1 - messageRow.reveal) * 6 }
-                    NumberAnimation {
-                        id: revealAnim
-                        target: messageRow
-                        property: "reveal"
-                        from: 0
-                        to: 1
-                        duration: 180
-                        easing.type: Easing.OutCubic
-                    }
-
-                    // Ритм ленты: 12 px даёт spacing самого ListView, ещё 4
-                    // добавляем в начале новой «смысловой» реплики — итого 16
-                    // между вопросом и ответом, но 12 внутри одной реплики.
-                    readonly property int topGap: index === 0 ? 0
-                                                              : (mine || notice || isError || isPrompt) ? 4 : 0
-                    height: visible ? topGap + bubble.height : 0
-                    visible: !folded
-
-                    // Натуральная ширина реплики для «обнимающих» карточек
-                    // (свой пузырь и notice). implicitWidth Column для этого не
-                    // годится: ширина детей задаётся от родителя, поэтому
-                    // колонка мерила нули (Rect → Column → Item → Label
-                    // сходились в 0, пузырь сжимался до 16 px, текст
-                    // пользователя не рисовался вовсе). Отдельный невидимый
-                    // Label считает implicitWidth от строки, от раскладки не
-                    // зависит — цикла нет.
-                    readonly property real hugWidth: measurer.implicitWidth
-
-                    Label {
-                        id: measurer
-                        visible: false
-                        // Меряем только «обнимающие» карточки: плоскому тексту
-                        // мерить нечего (он и так во всю ленту), а его строка
-                        // бывает огромной (вывод инструмента).
-                        text: messageRow.mine || messageRow.notice ? messageRow.text : ""
-                        textFormat: Text.PlainText
-                        wrapMode: Text.NoWrap
-                        font.family: Theme.uiFont
-                        font.pixelSize: messageRow.mine ? Theme.chatFontSize
-                                                        : Theme.chatSecondaryFontSize
-                    }
-
-                    // Найденная строка обведена акцентом: после перехода
-                    // непонятно, какое из двух одинаковых сообщений нашли.
-                    // Лежит поверх пузыря (z) и повторяет его форму.
-                    Rectangle {
-                        objectName: "searchHitFrame"
-                        visible: panel.searchHitRow === messageRow.index
-                        anchors.fill: bubble
-                        radius: bubble.topLeftRadius
-                        color: "transparent"
-                        border.width: 1
-                        border.color: Theme.accent
-                        z: 3
-                    }
-
-                    Rectangle {
-                        id: bubble
-                        // Ширина у всех веток — ОДНА привязка (см. width ниже).
-                        // Анкоры только по вертикали и по стороне выравнивания.
-                        anchors.top: parent.top
-                        anchors.topMargin: messageRow.topGap
-                        anchors.right: messageRow.mine ? parent.right : undefined
-                        anchors.left: messageRow.mine ? undefined : parent.left
-
-                        // Внутренние поля пузыря: 12 по горизонтали и 10 по
-                        // вертикали — под мелкий шрифт ленты (12 px). У плоского
-                        // полотна полей нет — воздух даёт отступ самого ListView.
-                        // Служебные строки (ответ, карточка вопроса, цена шага)
-                        // живут без полей: воздух даёт отступ самого ListView.
-                        readonly property bool flat: messageRow.plain || messageRow.isPrompt
-                                                     || messageRow.isUsage
-                        readonly property int padH: flat ? 0 : 12
-                        readonly property int padV: flat ? 0 : 10
-
-                        // Плоское полотно и карточка ошибки — во всю ленту,
-                        // «обнимающие» — по измеренному тексту, но не шире
-                        // 82% (иначе пузырь съедает воздух и лента читается
-                        // как простыня).
-                        width: messageRow.plain || messageRow.isError || messageRow.isPrompt
-                               || messageRow.isUsage
-                               ? messageRow.width
-                               : Math.min(Math.ceil(messageRow.hugWidth) + 2 + 2 * padH,
-                                          Math.round(messageRow.width * 0.82))
-                        height: bubbleColumn.implicitHeight + 2 * padV
-                        // Радиусы: у пузыря пользователя три угла крупных,
-                        // а нижний со стороны ленты поджат — читается как
-                        // «хвост» и задаёт сторону реплики.
-                        topLeftRadius: messageRow.mine ? Theme.chatBubbleRadius : Theme.chatCardRadius
-                        topRightRadius: messageRow.mine ? Theme.chatBubbleRadius : Theme.chatCardRadius
-                        bottomLeftRadius: messageRow.mine ? Theme.chatBubbleRadius : Theme.chatCardRadius
-                        bottomRightRadius: messageRow.mine ? Theme.chatBubbleTailRadius
-                                                           : Theme.chatCardRadius
-                        color: messageRow.mine ? Theme.chatBubble
-                                               : messageRow.notice ? Theme.surfacePopup
-                                                                   : messageRow.isError ? Theme.chatErrorFill
-                                                                                        : "transparent"
-                        // Кромка есть у всех «цветных» веток: свой пузырь
-                        // (#171717) без неё растворяется в полотне ленты, а
-                        // notice и ошибка без цвета друг от друга не
-                        // отличаются. Градиент — только у своего пузыря: на
-                        // цветных подложках красить нечем.
-                        border.width: messageRow.mine || messageRow.notice || messageRow.isError ? 1 : 0
-                        border.color: messageRow.isError ? Theme.red
-                                                         : messageRow.notice ? Theme.warning
-                                                                             : Theme.chatBubbleBorder
-                        gradient: messageRow.mine ? mineGradient : null
-                        Gradient {
-                            id: mineGradient
-                            GradientStop { position: 0.0; color: Theme.chatBubbleTop }
-                            GradientStop { position: 1.0; color: Theme.chatBubble }
-                        }
-
-                        Column {
-                            id: bubbleColumn
-                            anchors.top: parent.top
-                            anchors.topMargin: bubble.padV
-                            anchors.left: parent.left
-                            anchors.leftMargin: bubble.padH
-                            // Ширина ОДИН раз и только здесь, и только от
-                            // пузыря: дети считают ширину от Column, Column от
-                            // детей, и такой цикл уходил в 0 (текст не рисовался).
-                            width: Math.max(0, bubble.width - 2 * bubble.padH)
-                            topPadding: 0
-                            bottomPadding: 0
-                            leftPadding: 0
-                            rightPadding: 0
-                            spacing: 6
-
-                            // Правка своего вопроса и «ещё раз» — отдельным
-                            // компонентом (QuestionActions): список кнопок не
-                            // знает ни модели, ни строки ленты, а решения уходят
-                            // сигналами.
-                            QuestionActions {
-                                visible: messageRow.mine
-                                onEdited: panel.beginEditQuestion(messageRow.index)
-                                onRetried: ChatController.retryQuestion(messageRow.index)
-                            }
-
-                            // Размышления модели: карточка с акцентной полосой слева и
-                            // пилюлей-лампочкой в шапке — [💡] Размышления · 4.2 с …
-                            // показать [▸]. Разворот плавный: высота тела едет от нуля,
-                            // текст — серый курсив 12 px. Состояние разворота живёт
-                            // в модели (reuseItems), текст в API не возвращается.
-                            Rectangle {
-                                id: thinkingCard
-                                anchors.left: parent.left
-                                anchors.right: parent.right
-                                visible: messageRow.showThinking
-                                height: thinkingColumn.implicitHeight
-                                color: Theme.chatCard
-                                topLeftRadius: Theme.chatCardRadius
-                                topRightRadius: Theme.chatCardRadius
-                                bottomLeftRadius: Theme.chatCardRadius
-                                bottomRightRadius: Theme.chatCardRadius
-                                // Тело разворачивается из нулевой высоты — без
-                                // обрезки оно вылезало бы за скруглённые углы.
-                                clip: true
-
-                                // Полоса у левого края: приглушена в свёрнутом виде
-                                // и загорается на наведении и в развороте — по ней
-                                // видно, что карточка живая и её можно ткнуть.
-                                Rectangle {
-                                    anchors.left: parent.left
-                                    anchors.top: parent.top
-                                    anchors.bottom: parent.bottom
-                                    width: 2
-                                    color: Theme.accent
-                                    opacity: messageRow.thinkingExpanded || thinkingMouse.containsMouse
-                                             ? 1 : 0.35
-                                    Behavior on opacity {
-                                        NumberAnimation { duration: 150 }
-                                    }
-                                }
-
-                                Column {
-                                    id: thinkingColumn
-                                    anchors.left: parent.left
-                                    anchors.right: parent.right
-                                    anchors.top: parent.top
-                                    // Те же поля, что у шапки инструмента и блока
-                                    // кода: карточки ленты не должны гулять. Слева
-                                    // ещё 4 px — зазор до акцентной полосы.
-                                    topPadding: Theme.chatCardPadding
-                                    bottomPadding: Theme.chatCardPadding
-                                    leftPadding: Theme.chatCardPadding + 4
-                                    rightPadding: Theme.chatCardPadding
-                                    // Зазор до тела живёт внутри тела (y: 4), иначе
-                                    // Column оставлял бы щель под свёрнутой шапкой.
-                                    spacing: 0
-
-                                    // Шапка-хитбокс: клик по пустому месту
-                                    // RowLayout не ловит, поэтому MouseArea —
-                                    // в обёртке, а не в самой раскладке.
-                                    Item {
-                                        width: parent.width
-                                        height: thinkingPill.height
-
-                                        // Пилюля та же, что у композера: control,
-                                        // radiusLarge, высота 22 — ряд управления и
-                                        // карточка выглядят одной породой.
-                                        Rectangle {
-                                            id: thinkingPill
-                                            anchors.left: parent.left
-                                            anchors.right: parent.right
-                                            height: 22
-                                            radius: Theme.radiusLarge
-                                            color: thinkingMouse.containsMouse
-                                                   ? Theme.controlHover : Theme.control
-                                            Behavior on color {
-                                                ColorAnimation { duration: 120 }
-                                            }
-
-                                            RowLayout {
-                                                id: thinkingRow
-                                                anchors.fill: parent
-                                                anchors.leftMargin: 7
-                                                anchors.rightMargin: 7
-                                                spacing: 5
-
-                                                PillIcon {
-                                                    Layout.alignment: Qt.AlignVCenter
-                                                    kind: "bulb"
-                                                    tint: messageRow.thinkingExpanded
-                                                          || thinkingMouse.containsMouse
-                                                          ? Theme.accentText
-                                                          : Theme.textSecondary
-                                                    Behavior on tint {
-                                                        ColorAnimation { duration: 120 }
-                                                    }
-                                                }
-
-                                                Label {
-                                                    text: "Размышления"
-                                                    color: messageRow.thinkingExpanded
-                                                           || thinkingMouse.containsMouse
-                                                           ? Theme.text : Theme.textSecondary
-                                                    font.family: Theme.uiFont
-                                                    font.pixelSize: 11
-                                                }
-
-                                                Label {
-                                                    visible: messageRow.thinkingMs > 0
-                                                    text: "· " + panel.formatMs(messageRow.thinkingMs)
-                                                    color: Theme.textTertiary
-                                                    font.family: Theme.uiFont
-                                                    font.pixelSize: 11
-                                                }
-
-                                                Item { Layout.fillWidth: true }
-
-                                                Label {
-                                                    text: messageRow.thinkingExpanded ? "свернуть"
-                                                                                      : "показать"
-                                                    color: thinkingMouse.containsMouse
-                                                           ? Theme.accent : Theme.textTertiary
-                                                    font.family: Theme.uiFont
-                                                    font.pixelSize: 11
-                                                }
-
-                                                // Шеврон справа, а не слева: слева теперь
-                                                // лампа. В развороте он доворачивается
-                                                // на 90° — та же анимация, что у высоты.
-                                                Label {
-                                                    Layout.alignment: Qt.AlignVCenter
-                                                    text: "▸"
-                                                    rotation: messageRow.thinkingExpanded ? 90 : 0
-                                                    color: messageRow.thinkingExpanded
-                                                           || thinkingMouse.containsMouse
-                                                           ? Theme.accent : Theme.textTertiary
-                                                    font.family: Theme.uiFont
-                                                    font.pixelSize: 10
-                                                    Behavior on rotation {
-                                                        NumberAnimation {
-                                                            duration: 150
-                                                            easing.type: Easing.OutCubic
-                                                        }
-                                                    }
-                                                    Behavior on color {
-                                                        ColorAnimation { duration: 120 }
-                                                    }
-                                                }
-                                            }
-                                        }
-
-                                        MouseArea {
-                                            id: thinkingMouse
-                                            anchors.fill: parent
-                                            hoverEnabled: true
-                                            cursorShape: Qt.PointingHandCursor
-                                            onClicked: ChatController.toggleThinking(messageRow.index)
-                                        }
-                                    }
-
-                                    // Тело едет по высоте (0 ↔ текст + 4), поэтому
-                                    // разворот и сворачивание — плавные, а не рывком.
-                                    Item {
-                                        width: parent.width
-                                        height: messageRow.thinkingExpanded
-                                                ? thinkingBody.implicitHeight + 4 : 0
-                                        clip: true
-                                        Behavior on height {
-                                            NumberAnimation {
-                                                duration: 150
-                                                easing.type: Easing.OutCubic
-                                            }
-                                        }
-
-                                        Label {
-                                            id: thinkingBody
-                                            y: 4
-                                            width: parent.width
-                                            text: messageRow.thinking
-                                            textFormat: Text.PlainText
-                                            wrapMode: Text.Wrap
-                                            color: Theme.textTertiary
-                                            font.family: Theme.uiFont
-                                            font.pixelSize: Theme.chatSecondaryFontSize
-                                            font.italic: true
-                                            lineHeight: 1.6
-                                            opacity: messageRow.thinkingExpanded ? 1 : 0
-                                            Behavior on opacity {
-                                                NumberAnimation { duration: 150 }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            // Цена шага: одна серая строка над карточками вызовов,
-                            // которые этот запрос попросил (ChatUsage::formatStep).
-                            // Владелец формата — C++: QML только выводит строку.
-                            // По бокам — тонкие черты: строка читается как пауза
-                            // между репликами, а не как ещё одна карточка, и не
-                            // висит в воздухе посреди полотна.
-                            RowLayout {
-                                anchors.left: parent.left
-                                anchors.right: parent.right
-                                visible: messageRow.isUsage
-                                spacing: 8
-
-                                Rectangle {
-                                    Layout.fillWidth: true
-                                    Layout.preferredHeight: 1
-                                    Layout.alignment: Qt.AlignVCenter
-                                    color: Theme.chatDivider
-                                }
-
-                                Label {
-                                    text: messageRow.text
-                                    elide: Text.ElideRight
-                                    color: Theme.textTertiary
-                                    font.family: Theme.uiFont
-                                    font.pixelSize: Theme.chatMetaFontSize
-                                }
-
-                                Rectangle {
-                                    Layout.fillWidth: true
-                                    Layout.preferredHeight: 1
-                                    Layout.alignment: Qt.AlignVCenter
-                                    color: Theme.chatDivider
-                                }
-                            }
-
-                            // Карточка вызова инструмента: шапка вызова и дифф
-                            // правки. Вёрстка — в ToolCallCard: она не знает ни
-                            // строки ленты, ни контроллера, поэтому её поднимает
-                            // тест без модели (TestToolCallCard).
-                            ToolCallCard {
-                                anchors.left: parent.left
-                                anchors.right: parent.right
-                                visible: messageRow.isTool
-                                name: messageRow.toolName
-                                summary: messageRow.toolSummary
-                                ok: messageRow.toolOk
-                                // Формат длительности — один на всю ленту.
-                                msText: panel.formatMs(messageRow.toolMs)
-                                undo: messageRow.toolUndo
-                                diff: messageRow.toolDiff
-                                expanded: messageRow.toolExpanded
-                                targets: messageRow.toolTargets
-                                onToggled: ChatController.toggleTool(messageRow.index)
-                                onDiffToggled: ChatController.toggleToolDiff(messageRow.index)
-                                onReverted: ChatController.revertToolWrite(messageRow.index)
-                                onAccepted: ChatController.acceptToolWrite(messageRow.index)
-                                // Переход делает Main: у контроллера нет ни
-                                // вкладок, ни редактора (см. EditorPane.gotoLine).
-                                onGotoRequested: function (path, line) {
-                                    panel.gotoRequested(path, line)
-                                }
-                            }
-
-                            // Карточка вопроса ask_user: агент остановил шаг
-                            // и ждёт решения. Сама вёрстка — отдельный
-                            // компонент (PromptCard): состояние приходит
-                            // ролью строки, решение уходит сигналом, поэтому
-                            // карточку проверяет тест без модели и без сети.
-                            PromptCard {
-                                anchors.left: parent.left
-                                anchors.right: parent.right
-                                visible: messageRow.isPrompt
-                                question: messageRow.text
-                                options: messageRow.promptOptions
-                                answered: messageRow.promptAnswered
-                                answer: messageRow.promptAnswer
-                                countdown: messageRow.promptCountdown
-                                // Та же карточка служит подтверждением вызова:
-                                // меняется только шапка (см. startApproval).
-                                kindText: messageRow.promptApproval
-                                          ? "подтверждение вызова" : "вопрос агента"
-                                onChosen: function (text) {
-                                    ChatController.answerPrompt(messageRow.index, text)
-                                }
-                                onSkipped: ChatController.answerPrompt(messageRow.index, "")
-                            }
-
-                            // Тело вывода инструмента: свёрнутое — прячем
-                            // целиком (в списке файлов шапка и есть весь
-                            // ответ), развёрнутое — показываем блоки как есть,
-                            // без обрезки по строкам. Сама вёрстка блоков —
-                            // в MessageBody: она не знает ни строки ленты, ни
-                            // контроллера, поэтому её поднимает тест без модели
-                            // и без сети (TestMessageBody).
-                            // Тело строки в обёртке: у вывода инструмента оно
-                            // разворачивается по клику, и высота должна ехать,
-                            // а не прыгать. Свёрнутое — высота 0 и обрезка:
-                            // в списке файлов шапка и есть весь ответ, а
-                            // вылезающее за неё тело ломало бы ритм ленты.
-                            Item {
-                                id: bodyBox
-                                anchors.left: parent.left
-                                anchors.right: parent.right
-                                // Карточка вопроса и цена шага рисуют текст
-                                // сами: второй раз (блоками markdown) он не
-                                // нужен.
-                                readonly property bool shown: (!messageRow.isTool || messageRow.toolExpanded)
-                                                              && !messageRow.isPrompt && !messageRow.isUsage
-                                // Видимость — от `shown`, а не от `height > 0`:
-                                // Column-позиционер внутри невидимого элемента
-                                // implicitHeight не пересчитывает, высота
-                                // оставалась нулевой и текст в пузыре не
-                                // рисовался вовсе. Таймер держит тело видимым,
-                                // пока едет высота сворачивания (см. ниже).
-                                visible: shown || bodyHide.running
-                                height: shown ? messageBody.implicitHeight : 0
-                                clip: true
-
-                                // Свёрнутое тело отпускает блоки не сразу, а когда
-                                // доедет высота: иначе при сворачивании текст
-                                // пропадал бы рывком, а пустота ещё 160 мс
-                                // сокращалась. Как таймер отзвенел — Content
-                                // (Repeater) отпускает делегаты.
-                                onShownChanged: if (!shown)
-                                                    bodyHide.restart()
-
-                                Timer {
-                                    id: bodyHide
-                                    interval: 180
-                                }
-
-                                // Едет только разворот карточки инструмента.
-                                // У остальных строк смена содержимого — это
-                                // переиспользованный делегат (reuseItems), и
-                                // анимация высоты там была бы дрожью при
-                                // прокрутке.
-                                Behavior on height {
-                                    enabled: messageRow.isTool
-                                    NumberAnimation {
-                                        duration: 160
-                                        easing.type: Easing.OutCubic
-                                    }
-                                }
-
-                                MessageBody {
-                                    id: messageBody
-                                    // Анкоры, а не `parent.width`: у плоского
-                                    // полотна ширина колонки не задана, и тело
-                                    // схлопывалось в нулевую ширину — текст ответа
-                                    // агента просто не рисовался.
-                                    anchors.left: parent.left
-                                    anchors.right: parent.right
-                                    // Видимость — та же, что была у строки до
-                                    // обёртки: по ней Repeater внутри держит
-                                    // или не держит блоки (свёрнутый вывод
-                                    // инструмента — самый дорогой markdown в
-                                    // ленте). Таймер держит её ещё мгновение
-                                    // после сворачивания, пока едет высота.
-                                    visible: bodyBox.shown || bodyHide.running
-                                    blocks: messageRow.blocks
-                                    text: messageRow.text
-                                    pending: messageRow.pending
-                                    isError: messageRow.isError
-                                    notice: messageRow.notice
-                                    isTool: messageRow.isTool
-                                    toolExpanded: messageRow.toolExpanded
-                                    // Буфер обмена и подпись «скопировано» —
-                                    // панели: у тела ответа их нет.
-                                    onCopyRequested: function (code) {
-                                        panel.copyToClipboard(code)
-                                    }
-                                }
-                            }
-
-                            // Что приложено к вопросу: после отправки от вложений
-                            // оставался только текст, и человек не видел, ушли ли
-                            // файлы с запросом. Ряд под текстом, как в композере.
-                            Flow {
-                                objectName: "questionAttachments"
-                                anchors.left: parent.left
-                                anchors.right: parent.right
-                                visible: messageRow.mine && messageRow.attachments.length > 0
-                                spacing: 4
-
-                                Repeater {
-                                    model: messageRow.attachments
-
-                                    delegate: FeedAttachmentChip {
-                                        required property var modelData
-
-                                        // Имя для драйвера окна: по нему сценарий проверяет
-                                        // чипы вложения (размер 40 px у картинки, без наездов).
-                                        objectName: "questionAttachmentChip"
-
-                                        label: modelData.name || ""
-                                        previewUrl: modelData.image ? modelData.previewUrl : ""
-                                        onPreviewed: {
-                                            imagePreview.source = modelData.previewUrl;
-                                            imagePreview.open();
-                                        }
-                                    }
-                                }
-                            }
-
-                            // Действия у самого ответа: абзацы рисуются Label
-                            // с RichText и мышью не выделяются, поэтому копируем
-                            // ответ целиком (TASKS.md, «Чат»). «Продолжить» —
-                            // только у строки, оборванной по потолку ответа.
-                            Row {
-                                id: answerActions
-                                objectName: "answerActions"
-                                visible: messageRow.answer && messageRow.text.length > 0
-                                height: visible ? implicitHeight : 0
-                                spacing: 2
-
-                                FeedActionButton {
-                                    labelName: "answerCopy"
-                                    label: answerCopyTimer.running ? "скопировано" : "копировать"
-                                    onClicked: {
-                                        panel.copyToClipboard(messageRow.text)
-                                        answerCopyTimer.restart()
-                                    }
-
-                                    Timer {
-                                        id: answerCopyTimer
-                                        interval: 1200
-                                    }
-                                }
-
-                                FeedActionButton {
-                                    labelName: "answerContinue"
-                                    visible: messageRow.truncated
-                                    label: "продолжить"
-                                    onClicked: ChatController.continueAnswer(messageRow.index)
-                                }
-                            }
-                        }
-                    }
+                    DelegateChoice { roleValue: "user"; FeedUserRow { } }
+                    DelegateChoice { roleValue: "assistant"; FeedAnswerRow { } }
+                    // Вызовы инструмента идут не по строке на вызов, а шагами:
+                    // подряд идущие вызовы — одна строка-«лестница» (FeedStepRow).
+                    DelegateChoice { roleValue: "tool"; FeedStepRow { } }
+                    // Размышления шага — тоже ступень лестницы: одна строка
+                    // ленты на шаг, внутри — карточка мыслей и карточки вызовов.
+                    DelegateChoice { roleValue: "thinking"; FeedStepRow { } }
+                    DelegateChoice { roleValue: "prompt"; FeedPromptRow { } }
+                    DelegateChoice { roleValue: "usage"; FeedUsageRow { } }
+                    DelegateChoice { roleValue: "notice"; FeedNoticeRow { } }
+                    DelegateChoice { roleValue: "error"; FeedErrorRow { } }
                 }
             }
 
@@ -1895,8 +1339,12 @@ Island {
                     cursorShape: Qt.PointingHandCursor
                     onClicked: {
                         log.autoScroll = true
-                        log.positionViewAtEnd()
-                        Qt.callLater(function() { log.positionViewAtEnd() })
+                        // Низ чата в BottomToTop — начало ленты, а не конец.
+                        log.positionViewAtBeginning()
+                        Qt.callLater(function() {
+                            if (log.autoScroll)
+                                log.positionViewAtBeginning()
+                        })
                     }
                 }
             }
@@ -1933,7 +1381,7 @@ Island {
                     width: parent.width
                     text: ChatController.configured
                           ? "Модель: " + ChatController.modelName
-                          : "Ключ не задан — откройте ⚙ в шапке чата"
+                          : "Ключ не задан — откройте Настройки → AI (Ctrl+,)"
                     color: ChatController.configured ? Theme.textDim : Theme.warning
                     font.pixelSize: 11
                     wrapMode: Text.Wrap
@@ -1951,14 +1399,112 @@ Island {
         Rectangle {
             id: composerCard
             Layout.fillWidth: true
+            // Лента не наезжает на композер: между последней репликой и
+            // карточкой ввода — полная полоса spacing плюс этот отступ.
+            Layout.topMargin: 6
             Layout.preferredHeight: composerColumn.implicitHeight + 16
             radius: Theme.popupRadius
             // Фон — как у окна, а не попап-ступень: карточка не «выступает»
             // светлым пятном на панели чата.
             color: Theme.background
-            // Обводка как у Island: 1 px по Theme.border.
+            // Обводка как у Island: 1 px по Theme.border. Акцент поверх неё
+            // живёт отдельным слоем ниже — он дышит, пока идёт ход.
             border.width: 1
             border.color: Theme.border
+
+            // Ход идёт: по всему периметру карточки бежит блик, а обводка
+            // мягко пульсирует акцентом — замена строке «Думает…», которая
+            // раньше висела в ленте и занимала место над композером.
+            // Обе анимации спят, когда ход стоит: кадров в покое нет.
+            Item {
+                id: composerShimmer
+                objectName: "composerShimmer"
+                anchors.fill: parent
+                visible: ChatController.busy
+
+                // Периметр обходится одним тактом: 0 — верх, 0.25 — право,
+                // 0.5 — низ, 0.75 — лево. Кромки читают свою долю такта,
+                // поэтому блик на стыках углов не мигает и не разворачивается.
+                property real phase: 0
+                readonly property real tick: composerShimmer.phase * 4
+                NumberAnimation on phase {
+                    running: composerShimmer.visible
+                    loops: Animation.Infinite
+                    from: 0
+                    to: 1
+                    duration: 2400
+                    easing.type: Easing.Linear
+                }
+
+                // «Дыхание» обводки: акцентный слой ровно по 1 px Theme.border.
+                Rectangle {
+                    objectName: "composerPulse"
+                    anchors.fill: parent
+                    radius: composerCard.radius
+                    color: "transparent"
+                    border.width: 1
+                    border.color: Theme.accent
+                    opacity: 0.35
+
+                    SequentialAnimation on opacity {
+                        running: composerShimmer.visible
+                        loops: Animation.Infinite
+                        NumberAnimation {
+                            from: 0.35
+                            to: 1.0
+                            duration: 800
+                            easing.type: Easing.InOutQuad
+                        }
+                        NumberAnimation {
+                            from: 1.0
+                            to: 0.35
+                            duration: 800
+                            easing.type: Easing.InOutQuad
+                        }
+                    }
+                }
+
+                GlintEdge {
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.leftMargin: composerCard.radius
+                    anchors.rightMargin: composerCard.radius
+                    height: 1
+                    progress: composerShimmer.tick
+                }
+                GlintEdge {
+                    horizontal: false
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.bottom: parent.bottom
+                    anchors.topMargin: composerCard.radius
+                    anchors.bottomMargin: composerCard.radius
+                    width: 1
+                    progress: composerShimmer.tick - 1
+                }
+                GlintEdge {
+                    reverse: true
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.bottom: parent.bottom
+                    anchors.leftMargin: composerCard.radius
+                    anchors.rightMargin: composerCard.radius
+                    height: 1
+                    progress: composerShimmer.tick - 2
+                }
+                GlintEdge {
+                    horizontal: false
+                    reverse: true
+                    anchors.left: parent.left
+                    anchors.top: parent.top
+                    anchors.bottom: parent.bottom
+                    anchors.topMargin: composerCard.radius
+                    anchors.bottomMargin: composerCard.radius
+                    width: 1
+                    progress: composerShimmer.tick - 3
+                }
+            }
 
             // Тень: тёмный ореол на 2 px шире карточки. Отдельный слой, а не
             // MultiEffect: тот держит сцену в FBO на каждый кадр.
@@ -1968,7 +1514,7 @@ Island {
                 anchors.margins: -2
                 anchors.topMargin: 0
                 radius: composerCard.radius + 2
-                color: "#33000000"
+                color: Theme.shadow
             }
 
             ColumnLayout {

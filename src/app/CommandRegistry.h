@@ -87,6 +87,12 @@ public:
     // ждёт MenuList: меню остаётся данными.
     Q_INVOKABLE QVariantList menuSections() const;
 
+    // Недавние проекты для подменю «Проект»: пути (свежий сверху) и текущий
+    // корень — он в списке отмечен галочкой. Список ведёт
+    // ApplicationController (recent-projects.json): история переживает
+    // перезапуск, а реестр команд — нет, поэтому он её только показывает.
+    Q_INVOKABLE void setRecentProjects(const QStringList &paths, const QString &current);
+
 signals:
     void queryChanged();
     void countChanged();
@@ -102,4 +108,7 @@ private:
     // состав команд лежит в m_commands и от запроса не меняется.
     QVector<int> m_visible;
     QString m_query;
+    // Строки «Недавние» в подменю «Проект»: пусто — строк нет вовсе.
+    QStringList m_recentProjects;
+    QString m_currentProject;
 };

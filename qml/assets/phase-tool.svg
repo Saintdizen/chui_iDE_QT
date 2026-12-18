@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
+  <!-- phase-tool: шестерня — ход занят вызовом, а не разговором. -->
+  <circle cx="12" cy="12" r="4" fill="none" stroke="#ffffff" stroke-width="2.6"/>
+  <path d="M18.6 12H21.8M16.7 16.7L18.9 18.9M12 18.6V21.8M7.3 16.7L5.1 18.9M5.4 12H2.2M7.3 7.3L5.1 5.1M12 5.4V2.2M16.7 7.3L18.9 5.1" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round"/>
+</svg>

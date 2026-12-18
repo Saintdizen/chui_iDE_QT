@@ -30,7 +30,8 @@ AppDialog {
     // о сессии»: так окно открывается и в отладочной сцене с подменой.
     property var chat: ChatController
     // Лента чата: поиск по разговорам открывает найденное сразу на строке
-    // совпадения, а прокрутка и подсветка — дело ленты (ChatPanel::revealRow).
+    // совпадения, а прокрутка и подсветка — дело ленты
+    // (ChatPanel::revealSearchRow).
     property var chatPanel: null
     property var rows: []
     // Запрос поиска: пусто — просто список, иначе только совпавшие разговоры.
@@ -73,7 +74,7 @@ AppDialog {
         if (row >= 0) {
             Qt.callLater(function() {
                 if (sheet.chatPanel)
-                    sheet.chatPanel.revealRow(row);
+                    sheet.chatPanel.revealSearchRow(row);
             });
         }
     }

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
+  <!-- pill-robot: голова с антенной и двумя глазами — агент сам берётся за дело. -->
+  <rect x="4.4" y="6.8" width="15.2" height="13.2" rx="3.6" fill="none" stroke="#ffffff" stroke-width="2.6"/>
+  <path d="M12 6.8V3.8" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round"/>
+  <circle cx="12" cy="3.2" r="1.4" fill="#ffffff"/>
+  <circle cx="9" cy="12.8" r="1.5" fill="#ffffff"/>
+  <circle cx="15" cy="12.8" r="1.5" fill="#ffffff"/>
+</svg>

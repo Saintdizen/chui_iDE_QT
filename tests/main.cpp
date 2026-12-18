@@ -31,6 +31,12 @@ int main(int argc, char **argv)
     Q_ASSERT(editorIniDir.isValid());
     qputenv("CHUI_EDITOR_INI",
             QFile::encodeName(editorIniDir.filePath(QStringLiteral("editor.ini"))));
+    // Раскладка окна (layout.ini): тест Main.qml не должен оставлять
+    // спрятанные панели в боевом файле разработчика.
+    QTemporaryDir layoutIniDir;
+    Q_ASSERT(layoutIniDir.isValid());
+    qputenv("CHUI_LAYOUT_INI",
+            QFile::encodeName(layoutIniDir.filePath(QStringLiteral("layout.ini"))));
 
     int failed = 0;
     failed += test_support::runTestClipboard(argc, argv);
@@ -59,11 +65,14 @@ int main(int argc, char **argv)
     failed += test_support::runTestChatController(argc, argv);
     failed += test_support::runTestPromptCard(argc, argv);
     failed += test_support::runTestFileIcons(argc, argv);
+    failed += test_support::runTestToolIcons(argc, argv);
     failed += test_support::runTestMarkdown(argc, argv);
     failed += test_support::runTestChatTable(argc, argv);
     failed += test_support::runTestToolCallCard(argc, argv);
     failed += test_support::runTestQuestionActions(argc, argv);
     failed += test_support::runTestMessageBody(argc, argv);
+    failed += test_support::runTestChatFeedModel(argc, argv);
+    failed += test_support::runTestFeedLook(argc, argv);
     failed += test_support::runTestComposerInput(argc, argv);
     failed += test_support::runTestComposerSuggest(argc, argv);
     failed += test_support::runTestVtScreen(argc, argv);
@@ -78,6 +87,7 @@ int main(int argc, char **argv)
     failed += test_support::runTestSettingsDialog(argc, argv);
     failed += test_support::runTestProjectPath(argc, argv);
     failed += test_support::runTestSettingsFile(argc, argv);
+    failed += test_support::runTestLayoutState(argc, argv);
     failed += test_support::runTestIgnoreRules(argc, argv);
     failed += test_support::runTestDocumentIO(argc, argv);
     failed += test_support::runTestSessionSnapshot(argc, argv);
@@ -99,6 +109,7 @@ int main(int argc, char **argv)
     failed += test_support::runTestCommandRegistry(argc, argv);
     failed += test_support::runTestFilePalette(argc, argv);
     failed += test_support::runTestRecentFiles(argc, argv);
+    failed += test_support::runTestRecentProjects(argc, argv);
     failed += test_support::runTestDiskDiff(argc, argv);
     failed += test_support::runTestEditReview(argc, argv);
     failed += test_support::runTestMultiBuffer(argc, argv);

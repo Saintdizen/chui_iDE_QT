@@ -33,6 +33,11 @@ Rectangle {
     // Фокус в поле ответа при появлении карточки: ответ пишется с клавиатуры.
     // В тесте без окна выключается — фокус там ставить некуда.
     property bool autoFocus: true
+    // Предел ширины варианта ответа — колонка карточки. Своё имя нужно
+    // потому, что Flow из делегата Repeater не виден: прагма Bound не даёт
+    // делегату чужих id, и ссылка на flow молча оставляла кнопку во всю
+    // строку (длинная фраза уезжала за край карточки).
+    readonly property real optionMaxWidth: promptColumn.width
 
     // Решение пользователя: текст (кнопка варианта или «Ответить») либо
     // «пропустить» (пустой ответ уходит модели как «пользователь не ответил»).
@@ -58,19 +63,24 @@ Rectangle {
 
     // Высота колонки плюс поля карточки сверху и снизу (2 × 8).
     implicitHeight: promptColumn.implicitHeight + 16
-    color: Theme.chatCard
-    topLeftRadius: Theme.chatCardRadius
-    topRightRadius: Theme.chatCardRadius
-    bottomLeftRadius: Theme.chatCardRadius
-    bottomRightRadius: Theme.chatCardRadius
+    // Карточка вопроса — та же плавающая форма, что композер под лентой:
+    // фон окна, радиус попапа, тонкая обводка Theme.border и мягкая тень.
+    // Отдельной подсветки ожидания нет: «ход стоит» видно по шапке и по
+    // вариантам ответа, а форма карточки одна и до, и после ответа.
+    color: Theme.background
+    radius: Theme.popupRadius
     border.width: 1
-    // Порог ожидания — акцентом: вопрос агента стоит в ленте, пока ход
-    // стоит, и это единственное, что просит человека. Ответили — кромка
-    // гаснет до обычной; переход цвета, а не щелчок.
-    border.color: card.answered ? Theme.chatCardBorder : Theme.accent
+    border.color: Theme.border
 
-    Behavior on border.color {
-        ColorAnimation { duration: 180 }
+    // Тень: тёмный ореол на 2 px шире карточки — как у композера. Сверху
+    // не добавляем: карточка стоит в ленте, а не парит над панелью.
+    Rectangle {
+        z: -1
+        anchors.fill: parent
+        anchors.margins: -2
+        anchors.topMargin: 0
+        radius: card.radius + 2
+        color: Theme.shadow
     }
     // Карточка появилась (или делегат достался новому вопросу из reuseItems) —
     // фокус в поле.
@@ -130,6 +140,11 @@ Rectangle {
                     id: optionButton
                     required property int index
                     required property var modelData
+                    // Вариант — не форма: без обводки, а длинная фраза
+                    // переносится по строкам, а не уезжает за край карточки.
+                    outlined: false
+                    wrapText: true
+                    width: Math.min(implicitWidth, card.optionMaxWidth)
                     // Номер на кнопке — подсказка к Alt+1…6: ответ с клавиатуры,
                     // не целясь мышью в карточку.
                     text: (optionButton.index + 1) + ". " + String(optionButton.modelData)

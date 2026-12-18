@@ -128,8 +128,12 @@ Image {
     }
 
     source: "qrc:/icons/" + iconFile
-    sourceSize.width: 16
-    sourceSize.height: 16
+    // Размер растеризации берём у самого элемента, а не «16 как в файле»
+    // (тот же приём, что в ToolIcon): значки нарисованы на сетке 24×24, и
+    // жёсткие 16 при элементе 14 px мылили контур. Пока размер не задан
+    // (width = 0), sourceSize = 0 — это «в натуральную величину».
+    sourceSize.width: width
+    sourceSize.height: height
     // Размер задаёт вызывающий (Layout.preferredWidth в дереве): у Image
     // implicitWidth/implicitHeight — свойство только для чтения, оно
     // считается от содержимого картинки.

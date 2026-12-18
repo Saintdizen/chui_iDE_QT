@@ -22,6 +22,7 @@ private slots:
     void pendingShowsQuestionOptionsAndCountdown();
     void answeredHidesControlsAndShowsAnswer();
     void answerAndSkipGoBySignals();
+    void optionsStayInsideCard();
 };
 
 namespace {
@@ -192,6 +193,34 @@ void TestPromptCard::answerAndSkipGoBySignals()
     QCOMPARE(chosen.count(), 2); // пропуск — не ответ
 }
 
+void TestPromptCard::optionsStayInsideCard()
+{
+    Card card;
+    QVERIFY(card.open(
+        {{QStringLiteral("question"), QStringLiteral("Править файл?")},
+         {QStringLiteral("options"),
+          QStringList{
+              QStringLiteral("Первый вариант, довольно длинная фраза про правку файла целиком"),
+              QStringLiteral("да"),
+              QStringLiteral(
+                  "Третий тоже длинный вариант ответа, чтобы переносился по строкам")}}}));
+
+    // Вариант не шире колонки карточки: длинная фраза переносится по строкам,
+    // а не уезжает за край. Ширину даёт колонка карточки, а не подпись кнопки.
+    const qreal maxWidth = card.item->width() - 16;
+    for (int i = 0; i < card.optionCount(); ++i) {
+        QQuickItem *option = qobject_cast<QQuickItem *>(card.optionAt(i));
+        QVERIFY(option);
+        QVERIFY2(option->width() <= maxWidth,
+                 qPrintable(QStringLiteral("вариант %1: ширина %2 при карточке %3")
+                                .arg(i)
+                                .arg(option->width())
+                                .arg(maxWidth)));
+        // Длинная подпись перенеслась: кнопка выше одной строки (28).
+        if (option->implicitWidth() > maxWidth)
+            QVERIFY(option->height() > 28);
+    }
+}
 // ── пилюля композера: подпись, placeholder и доступность выбора ──────────────
 // Пилюля — единственный контрол, который показывает состояние и раскрывает
 // меню вариантов. Проверяем то, чего не видно на снимке: подпись
@@ -608,9 +637,9 @@ class TestToolCallCard : public QObject
     Q_OBJECT
 
 private slots:
-    void headerShowsNameSummaryDurationAndTarget();
-    void failureIsMarkedAndLongSummaryKeepsItsWidth();
-    void summaryKeepsWholeLineNextToUndoLinks();
+    void headerShowsNameDurationAndTarget();
+    void failureKeepsCardWidthAndTogglesFromHeader();
+    void undoLinksKeepTheirHitboxes();
     void diffToggleAndActionsGoBySignals();
 };
 
@@ -770,9 +799,11 @@ struct PartHarness
 };
 } // namespace
 
-// Шапка: имя, сводка, длительность, признак успеха и ссылка «перейти» — всё из
-// свойств. Переход уходит сигналом: путь и строку знает Main, а не вёрстка.
-void TestToolCallCard::headerShowsNameSummaryDurationAndTarget()
+// Шапка: имя, длительность и ссылка «перейти» — всё из свойств. Переход уходит
+// сигналом: путь и строку знает Main, а не вёрстка. Галочки статуса и второй
+// строки со сводкой в карточке нет: исход показывает цветная шина слева, а
+// сводка дублировала вывод.
+void TestToolCallCard::headerShowsNameDurationAndTarget()
 {
     PartHarness card;
     QVERIFY(card.open(
@@ -785,11 +816,13 @@ void TestToolCallCard::headerShowsNameSummaryDurationAndTarget()
                                    {QStringLiteral("line"), 42},
                                    {QStringLiteral("label"), QStringLiteral("main.cpp:42")}}}}}));
 
-    QCOMPARE(card.text("toolCardStatus"), QStringLiteral("✓"));
     QCOMPARE(card.text("toolCardName"), QStringLiteral("read_file"));
-    QCOMPARE(card.text("toolCardSummary"), QStringLiteral("src/main.cpp"));
     QCOMPARE(card.text("toolCardDuration"), QStringLiteral("12 мс"));
-    QCOMPARE(card.text("toolGoto"), QStringLiteral("перейти · main.cpp:42"));
+    // Ни галочки, ни второй строки: их имена не должны находиться вовсе.
+    QVERIFY(!card.child("toolCardStatus"));
+    QVERIFY(!card.child("toolCardSummary"));
+    // В шапке — только имя файла: полный путь в узкой ленте не читался.
+    QCOMPARE(card.text("toolGoto"), QStringLiteral("main.cpp:42"));
     QVERIFY(card.visibleOf("toolGoto"));
     // Пусто — значит, ссылок и кнопок отката нет: шапка показывает только то,
     // что есть у этой строки.
@@ -799,17 +832,17 @@ void TestToolCallCard::headerShowsNameSummaryDurationAndTarget()
 
     QSignalSpy gotoSpy(card.object.get(), SIGNAL(gotoRequested(QString, int)));
     QVERIFY(gotoSpy.isValid());
-    card.click(card.child("toolGoto"));
+    card.click(card.child("toolGotoButton"));
     QCOMPARE(gotoSpy.count(), 1);
     const QList<QVariant> args = gotoSpy.at(0);
     QCOMPARE(args.at(0).toString(), QStringLiteral("src/main.cpp"));
     QCOMPARE(args.at(1).toInt(), 42);
 }
 
-// Ошибка инструмента видна значком, а длинная сводка обрезается многоточием,
-// а не исчезает: однажды она получала нулевую ширину в узкой карточке
-// (сценарий CHUI_DEBUG_UI=chat-tools, 401 px текста).
-void TestToolCallCard::failureIsMarkedAndLongSummaryKeepsItsWidth()
+// Галочки статуса нет — значит, шапка обязана оставаться кликабельной сама:
+// раскрытие идёт щелчком по имени. Узкая карточка при этом не растягивается
+// длинной сводкой (сценарий CHUI_DEBUG_UI=chat-tools, 401 px текста).
+void TestToolCallCard::failureKeepsCardWidthAndTogglesFromHeader()
 {
     PartHarness card;
     QVERIFY(
@@ -822,30 +855,28 @@ void TestToolCallCard::failureIsMarkedAndLongSummaryKeepsItsWidth()
                    {QStringLiteral("msText"), QStringLiteral("1,2 с")}},
                   300));
 
-    QCOMPARE(card.text("toolCardStatus"), QStringLiteral("✗"));
-
-    QQuickItem *summary = qobject_cast<QQuickItem *>(card.child("toolCardSummary"));
-    QVERIFY(summary);
-    QVERIFY2(summary->width() > 40,
-             qPrintable(QStringLiteral("сводка сжалась до %1 px").arg(summary->width())));
-    // Обрезка, а не перенос: текст шире своего места, но карточку не растянул.
-    QCOMPARE(summary->property("elide").toInt(), int(Qt::ElideRight));
-    QVERIFY(summary->property("width").toDouble() >= card.item->width() - 200);
+    // Исход виден цветом шины, а не значком: галочки в шапке нет вовсе.
+    QVERIFY(!card.child("toolCardStatus"));
+    QVERIFY(card.item->property("ok").toBool() == false);
+    QQuickItem *led = qobject_cast<QQuickItem *>(card.child("toolCardLed"));
+    QVERIFY(led);
+    QCOMPARE(led->property("color").value<QColor>(), QColor(QStringLiteral("#ff453a")));
 
     // Карточка не вышла за ленту: её ширина — ширина делегата.
     QCOMPARE(card.item->width(), 300.0);
 
+    // Щелчок по имени раскрывает карточку: хитбокс лежит поверх всей шапки.
     QSignalSpy toggled(card.object.get(), SIGNAL(toggled()));
     QVERIFY(toggled.isValid());
-    card.click(card.child("toolCardStatus"));
+    card.click(card.child("toolCardName"));
     QCOMPARE(toggled.count(), 1);
 }
 
-// Сводка не делит рядок со ссылками: при «дифф»/«вернуть как было» ей
-// оставалось 39 px в ленте 304 px, и подпись «s.txt · возвращено как было ·
-// есть ещё шаг назад» читалась как «s.txt-…» (видно сценарием
-// undo-step-back). Своя строка — во всю ширину карточки.
-void TestToolCallCard::summaryKeepsWholeLineNextToUndoLinks()
+// Сводки в карточке больше нет: шапка — одна строка, и текст отступает от
+// цветной шины, а не липнет к ней (шина занимает x = 1…3). Ссылки «дифф» и
+// «вернуть как было» при этом живы: клик уходит сигналом, а не в хитбокс
+// раскрытия (он лежит поверх карточки).
+void TestToolCallCard::undoLinksKeepTheirHitboxes()
 {
     PartHarness card;
     QVERIFY(card.open(
@@ -861,22 +892,17 @@ void TestToolCallCard::summaryKeepsWholeLineNextToUndoLinks()
                                    {QStringLiteral("label"), QStringLiteral("s.txt:1")}}}}},
         304));
 
-    QQuickItem *summary = qobject_cast<QQuickItem *>(card.child("toolCardSummary"));
-    QVERIFY(summary);
-    // Сводка получила всю карточку (за вычетом полей), а не остаток рядка.
-    QVERIFY2(summary->width() >= card.item->width() - 32,
-             qPrintable(QStringLiteral("сводка шириной %1 px в карточке %2")
-                            .arg(summary->width())
-                            .arg(card.item->width())));
-    // И лежит ниже шапки: рядок ссылок — отдельной строкой выше.
-    QQuickItem *header = qobject_cast<QQuickItem *>(card.child("toolCardHeader"));
-    QVERIFY(header);
-    QVERIFY(summary->y() > header->y());
-    QCOMPARE(card.text("toolCardSummary"),
-             QStringLiteral("s.txt · возвращено как было · есть ещё шаг назад"));
+    // Второй строки с текстом нет: сводка из модели не рисуется вовсе.
+    QVERIFY(!card.child("toolCardSummary"));
 
-    // Ссылки в шапке при этом живы: клик уходит сигналом, а не в хитбокс
-    // раскрытия (он лежит поверх карточки).
+    // Текст отстоит от левого края карточки заметно дальше поля в 4 px:
+    // иначе буквы наезжают на шину статуса.
+    QQuickItem *name = qobject_cast<QQuickItem *>(card.child("toolCardName"));
+    QVERIFY(name);
+    const qreal nameLeft = name->mapToItem(card.item, QPointF(0, 0)).x();
+    QVERIFY2(nameLeft >= 10,
+             qPrintable(QStringLiteral("имя начинается в %1 px от края").arg(nameLeft)));
+
     QSignalSpy toggled(card.object.get(), SIGNAL(toggled()));
     QSignalSpy reverted(card.object.get(), SIGNAL(reverted()));
     QSignalSpy diffToggled(card.object.get(), SIGNAL(diffToggled()));
@@ -904,8 +930,8 @@ void TestToolCallCard::diffToggleAndActionsGoBySignals()
          {QStringLiteral("diff"), QStringLiteral("@@ -1,2 +1,2 @@\n-было\n+стало\n контекст")}}));
 
     // Дифф уже открыт (текст есть) — переключатель предлагает его скрыть.
-    QCOMPARE(card.text("toolDiffToggle"), QStringLiteral("скрыть дифф"));
-    QCOMPARE(card.text("toolUndo"), QStringLiteral("вернуть как было"));
+    QCOMPARE(card.text("toolDiffToggleLabel"), QStringLiteral("скрыть дифф"));
+    QCOMPARE(card.text("toolUndoLabel"), QStringLiteral("вернуть как было"));
     QVERIFY(card.visibleOf("toolDiffCard"));
 
     QObject *lines = card.child("toolDiffLines");
@@ -933,21 +959,40 @@ void TestToolCallCard::diffToggleAndActionsGoBySignals()
     QCOMPARE(reverted.count(), 2);
 }
 
-// Строка вопроса: две подписи, и каждая уходит своим сигналом. Скрытая строка
-// не держит высоту — у реплик агента её нет.
+// Строка вопроса: копировать, править и ещё раз — и каждый уходит своим
+// сигналом. Скрытая строка не держит высоту — у реплик агента её нет.
 void TestQuestionActions::editsAndRetriesGoBySignals()
 {
     PartHarness row;
     QVERIFY(row.open("QuestionActions", QVariantMap(), 240));
 
+    QCOMPARE(row.text("questionCopy"), QStringLiteral("копировать"));
     QCOMPARE(row.text("questionEdit"), QStringLiteral("править"));
     QCOMPARE(row.text("questionRetry"), QStringLiteral("ещё раз"));
     QVERIFY(row.item->height() > 0);
 
+    // «Копировать» — иконка: подпись есть (по ней кнопку находит драйвер), но
+    // она прозрачная. Слева направо: копировать → править → ещё раз.
+    QObject *copyLabel = row.child("questionCopy");
+    QQuickItem *copyItem = qobject_cast<QQuickItem *>(copyLabel);
+    QQuickItem *editItem = qobject_cast<QQuickItem *>(row.child("questionEdit"));
+    QQuickItem *retryItem = qobject_cast<QQuickItem *>(row.child("questionRetry"));
+    QVERIFY(copyItem && editItem && retryItem);
+    QCOMPARE(copyLabel->property("opacity").toReal(), 0.0);
+    QVERIFY2(copyItem->mapToItem(row.item, QPointF(0, 0)).x() <
+                 editItem->mapToItem(row.item, QPointF(0, 0)).x(),
+             "«копировать» уехало из головы строки");
+    QVERIFY(editItem->mapToItem(row.item, QPointF(0, 0)).x() <
+            retryItem->mapToItem(row.item, QPointF(0, 0)).x());
+
+    QSignalSpy copied(row.object.get(), SIGNAL(copied()));
     QSignalSpy edited(row.object.get(), SIGNAL(edited()));
     QSignalSpy retried(row.object.get(), SIGNAL(retried()));
-    QVERIFY(edited.isValid() && retried.isValid());
+    QVERIFY(copied.isValid() && edited.isValid() && retried.isValid());
 
+    row.click(copyLabel);
+    QCOMPARE(copied.count(), 1);
+    QCOMPARE(edited.count(), 0);
     row.click(row.child("questionEdit"));
     QCOMPARE(edited.count(), 1);
     QCOMPARE(retried.count(), 0);
@@ -1061,7 +1106,8 @@ void TestMessageBody::codeBlockClipsInFoldedToolAndCopyGoesBySignal()
 }
 
 // Пока парсер не выдал ни одного видимого блока, единственное, что есть, —
-// сырой текст. «…» — только когда текста нет вовсе (ответ ещё идёт).
+// сырой текст. Пустой текст не рисует ничего: «думает» теперь живёт анимацией
+// на композере (composerShimmer в ChatPanel), а не строкой в ленте.
 void TestMessageBody::rawTextIsTheFallbackWhileThereAreNoBlocks()
 {
     PartHarness body;
@@ -1069,12 +1115,13 @@ void TestMessageBody::rawTextIsTheFallbackWhileThereAreNoBlocks()
                                       {QStringLiteral("blocks"), QVariantList{}}}));
     QVERIFY(body.visibleOf("mdRaw"));
     QCOMPARE(body.text("mdRaw"), QStringLiteral("сырой ответ"));
+    QVERIFY2(!body.child("mdPending"), "строки «Думает» в теле быть не должно");
 
     body.object->setProperty("text", QString());
     body.object->setProperty("pending", true);
     QTest::qWait(20);
-    QVERIFY(body.visibleOf("mdRaw"));
-    QCOMPARE(body.text("mdRaw"), QStringLiteral("…"));
+    QVERIFY2(!body.visibleOf("mdRaw"), "в mdRaw осталось старое «…»");
+    QVERIFY2(!body.child("mdPending"), "строка «Думает» вернулась в тело");
 
     body.object->setProperty("pending", false);
     QTest::qWait(20);
@@ -1404,6 +1451,209 @@ void TestChatFind::diagnosticsPanelAsksAboutRow()
     QCOMPARE(args.at(2).toString(), QStringLiteral("ошибка (clangd): expected ';'"));
 }
 
+// ── отпечаток вида ленты ─────────────────────────────────────────────────────
+// Снимки ленты (tools/scenarios/chat-feed*.jsonl и эталоны в
+// tools/baselines/offscreen) ловят пиксели, а этот набор — устройство вида:
+// кегль и интерлиньяж, холодный тон своего пузыря, шину и светодиод карточек,
+// форму пилюль. Числа тут — контракт, а не вкус: 12 px с интерлиньяжем 1.0
+// уже проигрывали читаемости, и вернуть их молча нельзя.
+namespace {
+
+// Токены темы читаются тем же движком, что и вёрстка: сверять константу в
+// тесте с константой в QML бессмысленно, а так проверяется то, что видит
+// компонент.
+class ThemeProbe
+{
+public:
+    ThemeProbe()
+    {
+        m_component.setData(
+            QByteArrayLiteral("import QtQuick\n"
+                              "import ChuiIde\n"
+                              "QtObject {\n"
+                              "    readonly property int fontSize: Theme.chatFontSize\n"
+                              "    readonly property real lineHeight: Theme.chatLineHeight\n"
+                              "    readonly property real paragraphGap: Theme.chatParagraphGap\n"
+                              "    readonly property color bubble: Theme.chatBubble\n"
+                              "    readonly property color canvas: Theme.surfaceContent\n"
+                              "    readonly property color rail: Theme.chatCodeRail\n"
+                              "    readonly property color ledOk: Theme.chatLedOk\n"
+                              "    readonly property color ledFail: Theme.chatLedFail\n"
+                              "    readonly property string monoFont: Theme.monoFont\n"
+                              "}\n"),
+            QUrl());
+        m_object.reset(m_component.create());
+    }
+
+    bool ok() const { return m_object != nullptr; }
+    QString errorString() const { return m_component.errorString(); }
+    QObject *object() const { return m_object.get(); }
+
+private:
+    QQmlEngine m_engine;
+    QQmlComponent m_component{&m_engine};
+    std::unique_ptr<QObject> m_object;
+};
+
+bool isMono(const QObject *item)
+{
+    if (!item)
+        return false;
+    return item->property("font").value<QFont>().family().contains(QStringLiteral("Mono"),
+                                                                   Qt::CaseInsensitive);
+}
+
+} // namespace
+
+class TestFeedLook : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void tokensStayReadable();
+    void toolCardShowsOutcomeByRailAndLed();
+    void codeBlockIsConsoleInline();
+    void questionActionsArePills();
+};
+
+void TestFeedLook::tokensStayReadable()
+{
+    ThemeProbe probe;
+    QVERIFY2(probe.ok(), qUtf8Printable(probe.errorString()));
+    QObject *t = probe.object();
+
+    // Кегль: 12 — плотная лента (кегль уменьшен владельцем с 13), но ниже
+    // 12 px текст ответа уже не читается. Интерлиньяж 1.0 — тоже осознанно:
+    // ниже единицы строки наезжают друг на друга.
+    const int fontSize = t->property("fontSize").toInt();
+    QVERIFY2(fontSize >= 12,
+             qPrintable(QStringLiteral("кегль ленты снова мелкий: %1").arg(fontSize)));
+    const qreal lineHeight = t->property("lineHeight").toReal();
+    QVERIFY2(lineHeight >= 1.0, qPrintable(QStringLiteral("интерлиньяж: %1").arg(lineHeight)));
+    QVERIFY2(t->property("paragraphGap").toReal() > 0, "абзацы снова липнут друг к другу");
+
+    // Свой пузырь — ровный серый: холодный тон с него снят (акцентная заливка
+    // перетягивала глаз с ответа), но полотну он не равен и светлее его —
+    // иначе край пузыря держит одна кромка.
+    const QColor bubble = t->property("bubble").value<QColor>();
+    const QColor canvas = t->property("canvas").value<QColor>();
+    QVERIFY2(bubble != canvas, "пузырь слился с полотном ленты");
+    QVERIFY2(bubble.blue() - bubble.red() <= 12 && bubble.red() - bubble.blue() <= 12,
+             "пузырь снова красится в акцент");
+    QVERIFY2(bubble.lightness() > canvas.lightness(), "пузырь темнее полотна ленты");
+
+    // Шина блока кода и светодиоды — цветные, а не серые: этим лента и
+    // читается как пульт. Шину ответа из ленты убрали (в ленте осталась шина
+    // исхода у карточки вызова), поэтому синий волосок проверяем по коду.
+    const QColor rail = t->property("rail").value<QColor>();
+    QVERIFY(rail.alpha() > 0 && rail.blue() > rail.red());
+    const QColor ok = t->property("ledOk").value<QColor>();
+    const QColor fail = t->property("ledFail").value<QColor>();
+    QVERIFY2(ok.green() > ok.red(), "светодиод успеха не зелёный");
+    QVERIFY2(fail.red() > fail.green(), "светодиод сбоя не красный");
+    QVERIFY(!t->property("monoFont").toString().isEmpty());
+}
+
+void TestFeedLook::toolCardShowsOutcomeByRailAndLed()
+{
+    PartHarness card;
+    QVERIFY(card.open("ToolCallCard", {{QStringLiteral("name"), QStringLiteral("read_file")},
+                                       {QStringLiteral("summary"), QStringLiteral("src/main.cpp")},
+                                       {QStringLiteral("msText"), QStringLiteral("12 мс")}}));
+
+    QQuickItem *rail = qobject_cast<QQuickItem *>(card.child("toolCardRail"));
+    QQuickItem *led = qobject_cast<QQuickItem *>(card.child("toolCardLed"));
+    QVERIFY2(rail && led, "у карточки вызова нет шины исхода или светодиода");
+    QVERIFY2(rail->height() > 0 && rail->width() > 0, "шина схлопнулась в ноль");
+
+    const QColor okLed = led->property("color").value<QColor>();
+    QVERIFY2(okLed.green() > okLed.red(), "успех не зелёный");
+    QCOMPARE(rail->property("color").value<QColor>(), okLed);
+
+    // Шина держит левую ось и не наезжает на шапку: она левее столбца.
+    QQuickItem *header = qobject_cast<QQuickItem *>(card.child("toolCardHeader"));
+    QVERIFY(header);
+    const qreal railRight = rail->mapToItem(card.item, QPointF(rail->width(), 0)).x();
+    const qreal headerLeft = header->mapToItem(card.item, QPointF(0, 0)).x();
+    QVERIFY2(railRight <= headerLeft,
+             qPrintable(
+                 QStringLiteral("шина (%1) залезла на шапку (%2)").arg(railRight).arg(headerLeft)));
+
+    // Имя инструмента и время — моноширинные: это строка пульта, а не прозы.
+    QVERIFY2(isMono(card.child("toolCardName")), "имя инструмента не моноширинное");
+
+    // Сбой — тот же знак, но красный: исход видно до чтения шапки.
+    PartHarness failed;
+    QVERIFY(failed.open("ToolCallCard", {{QStringLiteral("name"), QStringLiteral("run_command")},
+                                         {QStringLiteral("summary"), QStringLiteral("exit 1")},
+                                         {QStringLiteral("msText"), QStringLiteral("40 мс")},
+                                         {QStringLiteral("ok"), false}}));
+    QQuickItem *failLed = qobject_cast<QQuickItem *>(failed.child("toolCardLed"));
+    QQuickItem *failRail = qobject_cast<QQuickItem *>(failed.child("toolCardRail"));
+    QVERIFY(failLed && failRail);
+    const QColor failColor = failLed->property("color").value<QColor>();
+    QVERIFY2(failColor.red() > failColor.green(), "сбой не красный");
+    QCOMPARE(failRail->property("color").value<QColor>(), failColor);
+}
+
+void TestFeedLook::codeBlockIsConsoleInline()
+{
+    PartHarness body;
+    QVERIFY(body.open("MessageBody",
+                      {{QStringLiteral("blocks"),
+                        QVariantList{QVariantMap{{QStringLiteral("kind"), QStringLiteral("code")},
+                                                 {QStringLiteral("lang"), QStringLiteral("cpp")},
+                                                 {QStringLiteral("text"),
+                                                  QStringLiteral("int a = 1;\nint b = 2;\n")}}}}},
+                      480));
+
+    QQuickItem *card = qobject_cast<QQuickItem *>(body.child("mdCode"));
+    QQuickItem *rail = qobject_cast<QQuickItem *>(body.child("mdCodeRail"));
+    QVERIFY2(card && rail, "блок кода потерял шину языка");
+
+    // Радиус — как у карточек ленты: код и карточка вызова читаются одним
+    // семейством, а не разными ступенями скругления.
+    QVERIFY2(
+        card->property("radius").toReal() >= 8,
+        qPrintable(QStringLiteral("радиус блока кода: %1").arg(card->property("radius").toReal())));
+
+    // Шина левее текста, а не под ним.
+    QQuickItem *code = qobject_cast<QQuickItem *>(body.child("mdCodeText"));
+    QVERIFY(code);
+    const qreal railRight = rail->mapToItem(card, QPointF(rail->width(), 0)).x();
+    const qreal codeLeft = code->mapToItem(card, QPointF(0, 0)).x();
+    QVERIFY2(
+        railRight <= codeLeft,
+        qPrintable(QStringLiteral("шина (%1) налезла на код (%2)").arg(railRight).arg(codeLeft)));
+
+    // Язык блока — моноширинный: это ярлык консоли, а не абзац.
+    QVERIFY2(isMono(body.child("mdCodeLang")), "язык блока не моноширинный");
+}
+
+void TestFeedLook::questionActionsArePills()
+{
+    PartHarness actions;
+    QVERIFY(actions.open("QuestionActions"));
+
+    QQuickItem *edit = qobject_cast<QQuickItem *>(actions.child("questionEdit"));
+    QVERIFY(edit);
+    QQuickItem *pill = edit->parentItem();
+    QVERIFY(pill);
+
+    // «Править» — иконка, как «копировать» и «ещё раз»: подпись осталась в
+    // дереве только для драйвера и тестов, поэтому кнопка — кружок 22×22, а
+    // не пилюля по ширине слова.
+    QCOMPARE(edit->opacity(), 0.0);
+    QVERIFY2(qAbs(pill->width() - 22) < 0.51 && qAbs(pill->height() - 22) < 0.51,
+             qPrintable(QStringLiteral("кнопка «править» %1×%2 вместо 22×22")
+                            .arg(pill->width())
+                            .arg(pill->height())));
+
+    // Подпись — моноширинная с разрядкой: как метка пульта.
+    QVERIFY2(isMono(edit), "подпись кнопки не моноширинная");
+    QVERIFY2(edit->property("font").value<QFont>().letterSpacing() > 0,
+             "у подписи кнопки нет разрядки");
+}
 
 // Запуск проверок этого файла: по функции на класс, чтобы порядок
 // прогонов в main остался прежним. Класс объявлен в этом файле, поэтому moc
@@ -1470,6 +1720,11 @@ int runTestChatFind(int argc, char **argv)
     return QTest::qExec(&test, argc, argv);
 }
 
+int runTestFeedLook(int argc, char **argv)
+{
+    TestFeedLook test;
+    return QTest::qExec(&test, argc, argv);
+}
 } // namespace test_support
 
 #include "ChatUiTests.moc"

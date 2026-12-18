@@ -29,6 +29,10 @@
 #include <functional>
 #include <memory>
 
+#ifdef Q_OS_UNIX
+#include <unistd.h>
+#endif
+
 namespace ProjectIndex {
 namespace {
 
@@ -135,6 +139,20 @@ QString segmentPath(const QString &key)
 DiskSegment mapSegment(const QString &path, quint64 signature)
 {
     DiskSegment seg;
+    // Кэш индекса может лежать в каталоге, открытом для всей машины
+    // (CHUI_INDEX_CACHE, общий /tmp): чужой файл с тем же именем или симлинк на
+    // чужой — это чужой текст в поиске по проекту и чужие байты в map(). Берём
+    // только свой обычный файл без групповой и общей записи (TASKS.md, P1.8); не
+    // сошлось — сегмента просто нет, поиск идёт по тексту файлов.
+    const QFileInfo info(path);
+    if (!info.exists() || info.isSymLink() || !info.isFile())
+        return seg;
+#ifdef Q_OS_UNIX
+    if (info.ownerId() != ::geteuid())
+        return seg;
+    if (info.permissions() & (QFileDevice::WriteGroup | QFileDevice::WriteOther))
+        return seg;
+#endif
     auto file = std::make_shared<QFile>(path);
     if (!file->open(QIODevice::ReadOnly))
         return seg;
@@ -696,8 +714,20 @@ DiskSegment buildSegment(const QString &key, const Cached &entry)
 
     const QString path = segmentPath(key);
     QDir().mkpath(QFileInfo(path).absolutePath());
+    // Подложенную ссылку (и всё, что не обычный файл) снимаем: QSaveFile
+    // пишет сквозь симлинк, а чужой файл по ту сторону трогать нельзя.
+    // Снимаем саму ссылку и пишем свой файл с нуля (P1.8).
+    const QFileInfo target(path);
+    if (target.isSymLink() || (target.exists() && !target.isFile()))
+        QFile::remove(path);
     QSaveFile out(path);
-    if (!out.open(QIODevice::WriteOnly) || out.write(body) != body.size() || !out.commit()) {
+    // Свой кэш — только для себя: 0600, без групповой записи (umask 002 на
+    // рабочем столе даёт 0664). По этим же правам сегмент принимается обратно
+    // (mapSegment, P1.8), так что чужой файл с тем же именем не пройдёт.
+    const bool opened = out.open(QIODevice::WriteOnly);
+    if (opened)
+        out.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+    if (!opened || out.write(body) != body.size() || !out.commit()) {
         qInfo("[INFO] INDEX segment write failed path=%s", qUtf8Printable(path));
         return DiskSegment();
     }

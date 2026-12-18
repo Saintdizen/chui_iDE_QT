@@ -9,6 +9,7 @@ add_executable(chui_tests
     ClipboardTests.cpp
     FileToolsTests.cpp
     AiTests.cpp
+    ChatFeedTests.cpp
     ChatAgentTests.cpp
     ChatUiTests.cpp
     ProjectTests.cpp
@@ -67,6 +68,9 @@ add_executable(chui_tests
     # История сессии: недавние файлы и стек закрытых вкладок с местом каретки.
     # Проверяется без окна — как и палитры.
     ${CMAKE_SOURCE_DIR}/src/app/RecentFilesModel.cpp
+    # Недавние проекты: правило MRU, потолок и чтение-запись
+    # recent-projects.json — CHUI_RECENT_PROJECTS_JSON уводит файл в /tmp.
+    ${CMAKE_SOURCE_DIR}/src/app/RecentProjects.cpp
     # Снимок сессии (hot exit): формат JSON, потолки, запись и чтение файла —
     # CHUI_SESSION_JSON уводит запись во временный каталог.
     ${CMAKE_SOURCE_DIR}/src/app/SessionSnapshot.cpp
@@ -76,6 +80,9 @@ add_executable(chui_tests
     # История поиска по файлу: порядок, потолки и чтение-запись find.json —
     # CHUI_FIND_JSON уводит файл во временный каталог.
     ${CMAKE_SOURCE_DIR}/src/app/FindHistory.cpp
+    # Раскладка окна (проводник, редактор, чат) в layout.ini — CHUI_LAYOUT_INI
+    # уводит файл во временный каталог.
+    ${CMAKE_SOURCE_DIR}/src/app/LayoutState.cpp
     # «Вкладка против диска»: состояния (нет файла, одно и то же, отличия) и
     # строки диффа — сравнение и чтение диска без окна и без контроллера.
     ${CMAKE_SOURCE_DIR}/src/app/DiskDiffModel.cpp
@@ -105,6 +112,9 @@ add_executable(chui_tests
     ${CMAKE_SOURCE_DIR}/src/ai/ChatControllerPrompt.cpp
     ${CMAKE_SOURCE_DIR}/src/ai/ChatControllerDebug.cpp
     ${CMAKE_SOURCE_DIR}/src/ai/AiSettings.cpp
+    # Перевёрнутая лента чата: строки модели контроллера снизу вверх
+    # (BottomToTop) и роль sourceRow — настоящий номер записи.
+    ${CMAKE_SOURCE_DIR}/src/ai/ChatFeedModel.cpp
     ${CMAKE_SOURCE_DIR}/src/ai/Markdown.cpp
     ${CMAKE_SOURCE_DIR}/src/ai/ChatImages.cpp
     ${CMAKE_SOURCE_DIR}/src/ai/ChatUsage.cpp
@@ -275,8 +285,22 @@ set(CHUI_TEST_QML_FILES
     # TestQuestionActions, TestMessageBody) — без них ChatPanel в тестовом
     # модуле не соберётся.
     ${CMAKE_SOURCE_DIR}/qml/chat/ToolCallCard.qml
+    ${CMAKE_SOURCE_DIR}/qml/chat/ThinkingCard.qml
     ${CMAKE_SOURCE_DIR}/qml/chat/QuestionActions.qml
     ${CMAKE_SOURCE_DIR}/qml/chat/MessageBody.qml
+    # Лента снизу вверх: строки-делегаты (DelegateChooser по роли kind), их
+    # оболочка, тело и мелкие части — без них ChatPanel не соберётся.
+    ${CMAKE_SOURCE_DIR}/qml/chat/FeedRow.qml
+    ${CMAKE_SOURCE_DIR}/qml/chat/FeedBody.qml
+    ${CMAKE_SOURCE_DIR}/qml/chat/FeedActionButton.qml
+    ${CMAKE_SOURCE_DIR}/qml/chat/FeedAttachmentChip.qml
+    ${CMAKE_SOURCE_DIR}/qml/chat/FeedUserRow.qml
+    ${CMAKE_SOURCE_DIR}/qml/chat/FeedAnswerRow.qml
+    ${CMAKE_SOURCE_DIR}/qml/chat/FeedStepRow.qml
+    ${CMAKE_SOURCE_DIR}/qml/chat/FeedPromptRow.qml
+    ${CMAKE_SOURCE_DIR}/qml/chat/FeedUsageRow.qml
+    ${CMAKE_SOURCE_DIR}/qml/chat/FeedNoticeRow.qml
+    ${CMAKE_SOURCE_DIR}/qml/chat/FeedErrorRow.qml
     # Поле ввода композера и список подсказок «/» и «@» (TestComposerInput,
     # TestComposerSuggest): тоже части панели чата.
     ${CMAKE_SOURCE_DIR}/qml/chat/ComposerInput.qml
@@ -296,6 +320,9 @@ set(CHUI_TEST_QML_FILES
     # глазами по снимкам.
     ${CMAKE_SOURCE_DIR}/qml/ui/AppDialog.qml
     ${CMAKE_SOURCE_DIR}/qml/ui/AppTextField.qml
+    ${CMAKE_SOURCE_DIR}/qml/ui/AppComboBox.qml
+    ${CMAKE_SOURCE_DIR}/qml/ui/AppSwitch.qml
+    ${CMAKE_SOURCE_DIR}/qml/ui/AppCheckBox.qml
     ${CMAKE_SOURCE_DIR}/qml/settings/SettingsDialog.qml
     ${CMAKE_SOURCE_DIR}/qml/settings/SettingsLspPage.qml
     ${CMAKE_SOURCE_DIR}/qml/settings/SettingsPythonPage.qml
@@ -355,6 +382,11 @@ set(CHUI_TEST_QML_FILES
     # Иконки стадии хода (PhaseIcon) — его второй ряд; без них модуль не соберётся.
     ${CMAKE_SOURCE_DIR}/qml/panels/StatusBar.qml
     ${CMAKE_SOURCE_DIR}/qml/ui/PhaseIcon.qml
+    # Значок инструмента в шапке карточки вызова (ToolCallCard → ToolIcon);
+    # карта «имя → файл» проверяется тестом (TestToolIcons).
+    ${CMAKE_SOURCE_DIR}/qml/ui/ToolIcon.qml
+    ${CMAKE_SOURCE_DIR}/qml/ui/StepList.qml
+    ${CMAKE_SOURCE_DIR}/qml/ui/StepRail.qml
 )
 foreach(_chui_qml IN LISTS CHUI_TEST_QML_FILES)
     get_filename_component(_chui_qml_name ${_chui_qml} NAME)
@@ -398,6 +430,32 @@ if(TARGET chui_smoke AND CHUI_PYTHON3)
                 --log ${CMAKE_BINARY_DIR}/drive-ctest.log
                 --compare smoke)
     set_tests_properties(chui_drive_smoke PROPERTIES TIMEOUT 240)
+
+    # Отпечатки ленты чата: снимок против эталона. Это «глаза» вёрстки —
+    # пиксельный дифф покажет, что именно поехало, если лента сдвинулась.
+    # Эталоны снимаются тем же drive-run.py --update-baseline (см. run.sh).
+    foreach(_feed_case chat-feed chat-feed-short)
+        add_test(NAME chui_drive_${_feed_case}
+            COMMAND ${CHUI_PYTHON3} ${CMAKE_SOURCE_DIR}/tools/drive-run.py
+                    --app $<TARGET_FILE:chui_smoke>
+                    --root ${CMAKE_SOURCE_DIR}
+                    --scenario ${CMAKE_SOURCE_DIR}/tools/scenarios/${_feed_case}.jsonl
+                    --mode offscreen
+                    --log ${CMAKE_BINARY_DIR}/drive-ctest.log
+                    --compare ${_feed_case})
+        set_tests_properties(chui_drive_${_feed_case} PROPERTIES TIMEOUT 240)
+    endforeach()
+
+    # Флажки панелей в шапке: список, скрытие проводника и чата, возврат на
+    # место. Эталона кадра нет — проверяется поведение (островки и их ширина).
+    add_test(NAME chui_drive_panels
+        COMMAND ${CHUI_PYTHON3} ${CMAKE_SOURCE_DIR}/tools/drive-run.py
+                --app $<TARGET_FILE:chui_smoke>
+                --root ${CMAKE_SOURCE_DIR}
+                --scenario ${CMAKE_SOURCE_DIR}/tools/scenarios/panels.jsonl
+                --mode offscreen
+                --log ${CMAKE_BINARY_DIR}/drive-ctest.log)
+    set_tests_properties(chui_drive_panels PROPERTIES TIMEOUT 240)
     endif()
 
     # «Глаза» и клиент драйвера без окна и без X: разбор сценария, эталоны по

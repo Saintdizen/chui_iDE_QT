@@ -75,81 +75,15 @@ AppDialog {
         sheet.syncBoxes()
     }
 
-    // Выпадающий список в стиле окна: у всех трёх один вид.
-    component ChoiceBox: ComboBox {
+    // Выпадающий список в стиле окна: у всех трёх один вид. Вид — общий
+    // AppComboBox, здесь остаётся только форма списка: пункты {key, title}.
+    component ChoiceBox: AppComboBox {
         id: box
 
         property var options: []
         model: box.options
         textRole: "title"
         valueRole: "key"
-        implicitHeight: 24
-        font.pixelSize: 12
-
-        background: Rectangle {
-            radius: Theme.radius
-            color: Theme.surface
-            border.width: 1
-            border.color: box.activeFocus ? Theme.accent
-                                          : box.hovered ? Theme.borderHover : Theme.border
-        }
-
-        contentItem: Label {
-            leftPadding: 10
-            text: box.displayText
-            color: Theme.text
-            font.pixelSize: 12
-            verticalAlignment: Text.AlignVCenter
-            elide: Text.ElideRight
-        }
-
-        indicator: Label {
-            x: box.width - 22
-            y: (box.height - height) / 2
-            text: "⌄"
-            color: Theme.textTertiary
-            font.pixelSize: 12
-        }
-
-        popup: Popup {
-            y: box.height + 2
-            width: box.width
-            padding: 1
-            contentItem: ListView {
-                clip: true
-                implicitHeight: contentHeight
-                model: box.popup.visible ? box.delegateModel : null
-                currentIndex: box.highlightedIndex
-            }
-            background: Rectangle {
-                radius: Theme.radius
-                color: Theme.panel
-                border.color: Theme.border
-            }
-        }
-
-        delegate: ItemDelegate {
-            id: choiceRow
-            required property var modelData
-            required property int index
-
-            width: box.width
-            height: 26
-            contentItem: Label {
-                leftPadding: 8
-                text: choiceRow.modelData.title
-                color: Theme.text
-                font.pixelSize: 12
-                verticalAlignment: Text.AlignVCenter
-            }
-            background: Rectangle {
-                color: choiceRow.highlighted ? Theme.controlHover : "transparent"
-            }
-            onClicked: {
-                box.currentIndex = choiceRow.index
-                box.popup.close()
-            }
-        }
     }
 
     ColumnLayout {

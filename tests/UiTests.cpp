@@ -155,6 +155,8 @@ class TestMenuList : public QObject
 
 private slots:
     void rowsComeFromItems();
+    void checkableRowsCarryTheirFlag();
+    void pathRowsElideFromLeft();
 };
 
 void TestMenuList::rowsComeFromItems()
@@ -214,6 +216,120 @@ void TestMenuList::rowsComeFromItems()
     // (root.runMenuAction в Main.qml), подменю раскрывает тоже он.
     QVERIFY(object->metaObject()->indexOfSignal("activated(QString)") >= 0);
     QVERIFY(object->metaObject()->indexOfSignal("submenuRequested(QVariant,QQuickItem*)") >= 0);
+}
+
+// Флажки панелей в шапке — те же строки MenuList, только с квадратиком: пункт с
+// check: true несёт своё состояние, а подпись сдвигается вправо, чтобы галочка
+// не легла на текст.
+void TestMenuList::checkableRowsCarryTheirFlag()
+{
+    QQmlEngine engine;
+    QQmlComponent component(&engine);
+    component.setData(
+        QByteArrayLiteral("import QtQuick\n"
+                          "import ChuiIde\n"
+                          "MenuList {\n"
+                          "    width: 240\n"
+                          "    items: [\n"
+                          "        { t: 'Проводник', a: 'explorer', check: true, checked: true },\n"
+                          "        { t: 'Редактор', a: 'editor', check: true, checked: false }\n"
+                          "    ]\n"
+                          "}\n"),
+        QUrl());
+    QScopedPointer<QObject> object(component.create());
+    QVERIFY2(object, qPrintable(component.errorString()));
+
+    auto *item = qobject_cast<QQuickItem *>(object.data());
+    QVERIFY(item);
+    QQuickWindow window;
+    window.resize(320, 240);
+    item->setParentItem(window.contentItem());
+    window.show();
+    QCoreApplication::processEvents();
+
+    QList<QQuickItem *> rows;
+    for (QQuickItem *child : item->childItems()) {
+        if (child->property("isSeparator").isValid())
+            rows.append(child);
+    }
+    QCOMPARE(rows.size(), 2);
+
+    QVERIFY(rows.at(0)->property("checkable").toBool());
+    QVERIFY(rows.at(0)->property("checked").toBool());
+    QVERIFY(!rows.at(1)->property("checked").toBool());
+
+    // Квадратик занимает левый край строки: подпись начинается правее него,
+    // иначе «Проводник» наехал бы на галочку. Текст лежит внутри строки не
+    // первым уровнем (подсветка и флажок — там же), поэтому обход в глубину.
+    QQuickItem *label = nullptr;
+    std::function<void(QQuickItem *)> walk = [&](QQuickItem *parent) {
+        for (QQuickItem *child : parent->childItems()) {
+            if (child->inherits("QQuickText") &&
+                child->property("text").toString() == QStringLiteral("Проводник"))
+                label = child;
+            walk(child);
+        }
+    };
+    walk(rows.at(0));
+    QVERIFY(label);
+    QVERIFY2(label->x() >= 20.0, qPrintable(QString::number(label->x())));
+}
+
+// Недавние проекты в подменю — пути: общий префикс у них один (/home/…), а
+// различается хвост, поэтому строка с el: "left" обрезается слева, а обычная
+// подпись — справа.
+void TestMenuList::pathRowsElideFromLeft()
+{
+    QQmlEngine engine;
+    QQmlComponent component(&engine);
+    component.setData(QByteArrayLiteral("import QtQuick\n"
+                                        "import ChuiIde\n"
+                                        "MenuList {\n"
+                                        "    width: 200\n"
+                                        "    items: [\n"
+                                        "        { t: '/home/user/projects/one', el: 'left',\n"
+                                        "          a: 'projectRecent:/home/user/projects/one',\n"
+                                        "          check: true, checked: true },\n"
+                                        "        { t: 'Обновить дерево', a: 'projectRefresh' }\n"
+                                        "    ]\n"
+                                        "}\n"),
+                      QUrl());
+    QScopedPointer<QObject> object(component.create());
+    QVERIFY2(object, qPrintable(component.errorString()));
+
+    auto *item = qobject_cast<QQuickItem *>(object.data());
+    QVERIFY(item);
+    QQuickWindow window;
+    window.resize(320, 240);
+    item->setParentItem(window.contentItem());
+    window.show();
+    QCoreApplication::processEvents();
+
+    QList<QQuickItem *> rows;
+    for (QQuickItem *child : item->childItems()) {
+        if (child->property("isSeparator").isValid())
+            rows.append(child);
+    }
+    QCOMPARE(rows.size(), 2);
+    QVERIFY(rows.at(0)->property("elideLeft").toBool());
+    QVERIFY(!rows.at(1)->property("elideLeft").toBool());
+
+    // Сторону обрезки видно по самой подписи. Значения TextElideMode из Qt:
+    // ElideLeft = 0, ElideRight = 1, ElideNone = 3 (порядок enum, не наш).
+    auto elide = [](QQuickItem *row, const QString &text) {
+        int found = -1;
+        std::function<void(QQuickItem *)> walk = [&](QQuickItem *parent) {
+            for (QQuickItem *child : parent->childItems()) {
+                if (child->inherits("QQuickText") && child->property("text").toString() == text)
+                    found = child->property("elide").toInt();
+                walk(child);
+            }
+        };
+        walk(row);
+        return found;
+    };
+    QCOMPARE(elide(rows.at(0), QStringLiteral("/home/user/projects/one")), 0);
+    QCOMPARE(elide(rows.at(1), QStringLiteral("Обновить дерево")), 1);
 }
 
 // ── «Копировать путь/имя» ──────────────────────────────────────────────

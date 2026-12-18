@@ -220,13 +220,17 @@ int UiProbe::inspect(QQuickWindow *window, const QStringList &names, const char 
               count.isValid() ? qUtf8Printable(QStringLiteral(" строк=%1").arg(count.toInt())) : "",
               qUtf8Printable(text.isValid() ? clipped(text.toString()) : QStringLiteral("-")));
 
-        // Делегаты за пределами вьюпорта Qt скрывает сам — это не вёрстка.
-        // Для них пропускаем и размер, и «вылез»: они лежат в кэше ленты.
+        // Скрытое по замыслу (свёрнутые подписи действий, меши пилюль,
+        // репитеры до наполнения, строка-распорка нулевой высоты) вёрсткой
+        // не проверяется: у невидимого элемента и размеры, и «вылез» ничего
+        // не значат. Дефект — только у того, что видно.
+        if (!visible)
+            continue;
+
+        // Делегаты за пределами вьюпорта Qt скрывает сам — это не вёрстка:
+        // они лежат в кэше ленты.
         const bool inScroll = scrollsInside(item, sceneRoot);
-        const bool offscreenInScroll = !visible && inScroll;
-        if (!visible && !inScroll)
-            report(item, QStringLiteral("не виден"));
-        if (empty && !offscreenInScroll)
+        if (empty && !inScroll)
             report(item,
                    QStringLiteral("нулевой размер %1x%2").arg(item->width()).arg(item->height()));
         // Внутри прокрутки элемент вправе быть выше/ниже окна — это скролл,

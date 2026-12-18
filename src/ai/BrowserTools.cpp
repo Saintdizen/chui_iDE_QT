@@ -2,10 +2,15 @@
 
 #include "ai/WebTools.h"
 
+#include <QDebug>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonValue>
 #include <QStandardPaths>
+
+#ifndef Q_OS_WIN
+#include <unistd.h>
+#endif
 
 namespace {
 QString clip(QString text, int limit)
@@ -15,21 +20,52 @@ QString clip(QString text, int limit)
         return text;
     return text.left(limit - 1) + QChar(0x2026);
 }
+
+// Программа, заданная окружением, — обычный исполняемый файл человека или
+// системный (root). Ссылка на чужой файл тоже отказ: запуск идёт от нашего uid
+// и с нашим профилем, а ссылку можно подложить в каталог пошире.
+bool isRunnableProgram(const QString &path)
+{
+    const QFileInfo info(path);
+    if (!info.exists() || !info.isFile() || !info.isExecutable())
+        return false;
+#ifndef Q_OS_WIN
+    if (info.isSymLink())
+        return false;
+    const uint owner = info.ownerId();
+    return owner == ::geteuid() || owner == 0;
+#else
+    return true;
+#endif
+}
 } // namespace
 
 namespace BrowserTools {
 
+int startupMs()
+{
+    // CHUI_BROWSER_START_MS: холодный старт Chrome под санитайзерами и на
+    // медленной машине дольше штатных 25 с. Число меньше секунды и мусор —
+    // не «быстрее», а опечатка: остаётся штатный таймаут.
+    bool ok = false;
+    const int value = qEnvironmentVariable("CHUI_BROWSER_START_MS").trimmed().toInt(&ok);
+    if (!ok || value < 1000)
+        return kStartupMs;
+    return qMin(value, 600000);
+}
+
 QStringList actions()
 {
     return {QStringLiteral("open"), QStringLiteral("snapshot"), QStringLiteral("click"),
-            QStringLiteral("type"), QStringLiteral("read"), QStringLiteral("close")};
+            QStringLiteral("type"), QStringLiteral("read"),     QStringLiteral("close")};
 }
 
 QString checkAction(const QString &action)
 {
     const QString value = action.trimmed().toLower();
     if (value.isEmpty())
-        return QStringLiteral("пустой action: нужен один из %1").arg(actions().join(QLatin1String(", ")));
+        return QStringLiteral("пустой action: нужен один из %1")
+            .arg(actions().join(QLatin1String(", ")));
     if (!actions().contains(value)) {
         return QStringLiteral("неизвестный action «%1»: нужен один из %2")
             .arg(value, actions().join(QLatin1String(", ")));
@@ -64,8 +100,14 @@ QString checkSessionUrl(const QString &url, QString *normalized)
 QString chromeProgram()
 {
     const QString configured = qEnvironmentVariable("CHUI_BROWSER_BIN").trimmed();
-    if (!configured.isEmpty())
-        return QFileInfo::exists(configured) ? configured : QString();
+    if (!configured.isEmpty()) {
+        if (!isRunnableProgram(configured)) {
+            qWarning("CHUI_BROWSER_BIN %s: нужен обычный исполняемый файл владельца",
+                     qUtf8Printable(configured));
+            return QString();
+        }
+        return configured;
+    }
     // Порядок — от обычного к запасному: в большинстве дистрибутивов это
     // google-chrome или chromium, на macOS — Chrome.app, на Windows — chrome.exe.
     const QStringList candidates{

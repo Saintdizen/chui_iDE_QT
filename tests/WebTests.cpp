@@ -173,6 +173,7 @@ private slots:
     void elementFormatReadsFieldValue();
     void approvalCoversBrowser();
     void schemaHasBrowserOnlyWithFullAccess();
+    void startupTimeoutFromEnv();
 };
 
 void TestBrowserTools::actionListIsClosed()
@@ -359,6 +360,24 @@ void TestBrowserTools::schemaHasBrowserOnlyWithFullAccess()
                  .contains(QStringLiteral("browser")));
 }
 
+// Таймаут старта браузера: штатные 25 с двигаются окружением, а не заменяются
+// «мгновенным отказом» от опечатки (TASKS.md, P1.7).
+void TestBrowserTools::startupTimeoutFromEnv()
+{
+    QCOMPARE(BrowserTools::startupMs(), BrowserTools::kStartupMs);
+    qputenv("CHUI_BROWSER_START_MS", "90000");
+    QCOMPARE(BrowserTools::startupMs(), 90000);
+    for (const char *bad : {"abc", "0", "-5", "999", "  "}) {
+        qputenv("CHUI_BROWSER_START_MS", bad);
+        QCOMPARE(BrowserTools::startupMs(), BrowserTools::kStartupMs);
+    }
+    // Верхняя граница: «подольше» — не «навсегда».
+    qputenv("CHUI_BROWSER_START_MS", "99999999");
+    QCOMPARE(BrowserTools::startupMs(), 600000);
+    qunsetenv("CHUI_BROWSER_START_MS");
+    QCOMPARE(BrowserTools::startupMs(), BrowserTools::kStartupMs);
+}
+
 // Живой браузер: тест запускает настоящий Chrome. Без Chrome в PATH он
 // пропускается — как живой тест сетевых инструментов без сети.
 class TestBrowserSession : public QObject
@@ -367,6 +386,8 @@ class TestBrowserSession : public QObject
 
 private slots:
     void livePageSnapshotClickTypeRead();
+    void profileGuardRefusesSymlink();
+    void chromeProgramRefusesUntrustedBin();
 };
 
 void TestBrowserSession::livePageSnapshotClickTypeRead()
@@ -379,6 +400,9 @@ void TestBrowserSession::livePageSnapshotClickTypeRead()
     // Свой профиль и свой флаг: страницу открываем с диска, сети в тесте нет.
     qputenv("CHUI_BROWSER_PROFILE", profile.path().toUtf8());
     qputenv("CHUI_BROWSER_TEST_URLS", "1");
+    // Живой Chrome под санитайзерами поднимается дольше штатных 25 с: тесту
+    // нужен запас, а не чужой секундомер (P1.7).
+    qputenv("CHUI_BROWSER_START_MS", "60000");
 
     QTemporaryDir pages;
     QVERIFY(pages.isValid());
@@ -415,7 +439,7 @@ void TestBrowserSession::livePageSnapshotClickTypeRead()
         QStringLiteral("open"),
         QJsonObject{{QStringLiteral("url"),
                      QUrl::fromLocalFile(pages.path() + QStringLiteral("/page.html")).toString()}});
-    QTRY_VERIFY_WITH_TIMEOUT(done, BrowserTools::kStartupMs + BrowserTools::kCommandMs);
+    QTRY_VERIFY_WITH_TIMEOUT(done, BrowserTools::startupMs() + BrowserTools::kCommandMs);
     QVERIFY2(ok, qPrintable(output));
     QVERIFY2(output.contains(QStringLiteral("Страница: Тест браузера")), qPrintable(output));
     QVERIFY2(output.contains(QStringLiteral("Счёт: 0")), qPrintable(output));
@@ -426,7 +450,7 @@ void TestBrowserSession::livePageSnapshotClickTypeRead()
     // Клик по кнопке: ответ — новый снимок, а не «нажато». Текст на странице
     // меняется скриптом, поэтому проверяем именно его.
     startAction(QStringLiteral("click"), QJsonObject{{QStringLiteral("element"), 0}});
-    QTRY_VERIFY_WITH_TIMEOUT(done, BrowserTools::kStartupMs + BrowserTools::kCommandMs);
+    QTRY_VERIFY_WITH_TIMEOUT(done, BrowserTools::startupMs() + BrowserTools::kCommandMs);
     QVERIFY2(ok, qPrintable(output));
     QVERIFY2(output.contains(QStringLiteral("Клик по «Прибавить»")), qPrintable(output));
     QVERIFY2(output.contains(QStringLiteral("Счёт: 42")), qPrintable(output));
@@ -435,24 +459,91 @@ void TestBrowserSession::livePageSnapshotClickTypeRead()
     startAction(QStringLiteral("type"),
                 QJsonObject{{QStringLiteral("element"), 1},
                             {QStringLiteral("text"), QStringLiteral("qt")}});
-    QTRY_VERIFY_WITH_TIMEOUT(done, BrowserTools::kStartupMs + BrowserTools::kCommandMs);
+    QTRY_VERIFY_WITH_TIMEOUT(done, BrowserTools::startupMs() + BrowserTools::kCommandMs);
     QVERIFY2(ok, qPrintable(output));
     QVERIFY2(output.contains(QStringLiteral("значение: qt")), qPrintable(output));
 
     // Чтение элемента в контекст: текст того самого поля.
     startAction(QStringLiteral("read"), QJsonObject{{QStringLiteral("element"), 1}});
-    QTRY_VERIFY_WITH_TIMEOUT(done, BrowserTools::kStartupMs + BrowserTools::kCommandMs);
+    QTRY_VERIFY_WITH_TIMEOUT(done, BrowserTools::startupMs() + BrowserTools::kCommandMs);
     QVERIFY2(ok, qPrintable(output));
     QVERIFY2(output.contains(QStringLiteral("[1] input")), qPrintable(output));
 
     // Закрытие гасит процесс: после него сессия не «жива».
     startAction(QStringLiteral("close"), QJsonObject());
-    QTRY_VERIFY_WITH_TIMEOUT(done, BrowserTools::kStartupMs + BrowserTools::kCommandMs);
+    QTRY_VERIFY_WITH_TIMEOUT(done, BrowserTools::startupMs() + BrowserTools::kCommandMs);
     QVERIFY2(ok, qPrintable(output));
     QVERIFY(!session.running());
 
     qunsetenv("CHUI_BROWSER_TEST_URLS");
     qunsetenv("CHUI_BROWSER_PROFILE");
+    qunsetenv("CHUI_BROWSER_START_MS");
+}
+
+void TestBrowserSession::profileGuardRefusesSymlink()
+{
+    // CHUI_BROWSER_PROFILE — каталог человека: ссылку на чужой каталог (или на
+    // файл) не берём, иначе браузер агента писал бы куки в чужое место.
+    // Отказ случается до запуска Chrome, поэтому тест не живой.
+    QTemporaryDir base;
+    QVERIFY(base.isValid());
+    const QString real = base.path() + QStringLiteral("/real");
+    QVERIFY(QDir().mkpath(real));
+    const QString link = base.path() + QStringLiteral("/link");
+    QVERIFY(QFile::link(real, link));
+
+    qputenv("CHUI_BROWSER_PROFILE", link.toUtf8());
+    BrowserSession session;
+    QString output;
+    bool ok = true;
+    bool done = false;
+    connect(&session, &BrowserSession::finished, this,
+            [&output, &ok, &done](const QString &text, bool success) {
+                output = text;
+                ok = success;
+                done = true;
+            });
+    session.run(QStringLiteral("open"),
+                QJsonObject{{QStringLiteral("url"), QStringLiteral("https://example.com/")}});
+    QTRY_VERIFY_WITH_TIMEOUT(done, BrowserTools::kStartupMs);
+    qunsetenv("CHUI_BROWSER_PROFILE");
+    QVERIFY(!ok);
+    QVERIFY2(output.contains(QStringLiteral("CHUI_BROWSER_PROFILE")), qPrintable(output));
+}
+
+// CHUI_BROWSER_BIN — путь из окружения: несуществующий файл, файл без бита
+// выполнения и ссылка на чужой файл не запускаются.
+void TestBrowserSession::chromeProgramRefusesUntrustedBin()
+{
+#ifdef Q_OS_WIN
+    QSKIP("на Windows права и ссылки проверяет сам профиль пользователя");
+#else
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+
+    qputenv("CHUI_BROWSER_BIN", (dir.path() + QStringLiteral("/no-such-chrome")).toUtf8());
+    QVERIFY(BrowserTools::chromeProgram().isEmpty());
+
+    const QString plain = dir.filePath(QStringLiteral("chrome.sh"));
+    {
+        QFile file(plain);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write("#!/bin/sh\n");
+    }
+    qputenv("CHUI_BROWSER_BIN", plain.toUtf8());
+    QVERIFY(BrowserTools::chromeProgram().isEmpty()); // без бита выполнения
+
+    QVERIFY(QFile::setPermissions(plain, QFileDevice::ReadOwner | QFileDevice::WriteOwner |
+                                             QFileDevice::ExeOwner));
+    QCOMPARE(BrowserTools::chromeProgram(), plain);
+
+    const QString link = dir.filePath(QStringLiteral("chrome-link"));
+    QVERIFY(QFile::link(plain, link));
+    qputenv("CHUI_BROWSER_BIN", link.toUtf8());
+    QVERIFY(BrowserTools::chromeProgram().isEmpty()); // ссылка не запускается
+
+    qunsetenv("CHUI_BROWSER_BIN");
+#endif
 }
 
 // Запуск проверок этого файла: по функции на класс, чтобы порядок

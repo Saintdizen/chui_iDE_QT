@@ -51,7 +51,9 @@ QString target(const QString &tool, const QJsonObject &arguments);
 
 // Хост адреса (пусто — не адрес).
 QString hostOf(const QString &url);
-// Путь к одному виду: «./src//a.cpp» и «src\a.cpp» — один путь.
+// Путь к одному виду: «./src//a.cpp», «src\a.cpp» и «src/../a.cpp» — один
+// путь: «..» сворачиваются лексически, чтобы правило «src» не покрывало
+// «src/../.env» (P1.11).
 QString normalizePath(const QString &path);
 
 // Подпись правила для списка: «run_command · префикс «ctest»».
@@ -71,8 +73,15 @@ Rule fromCall(const QString &tool, const QJsonObject &arguments);
 // Проходит ли вызов по правилу (одному) и по списку правил. Неизвестный вид
 // правила и негодная регулярка — «нет»: правило с опечаткой не разрешает
 // ничего молча, а спрашивает как раньше.
-bool matches(const Rule &rule, const QString &tool, const QJsonObject &arguments);
-bool allows(const QVector<Rule> &rules, const QString &tool, const QJsonObject &arguments);
+//
+// root — корень проекта: по нему раскрываются пути правила path (симлинк
+// наружу из одобренной папки не выводит); пусто — сверка только лексическая.
+// run_command сверяется без метасимволов shell: «ctest» не покрывает
+// «ctest; rm -rf» и «ctest $(id)» (P1.10).
+bool matches(const Rule &rule, const QString &tool, const QJsonObject &arguments,
+             const QString &root = QString());
+bool allows(const QVector<Rule> &rules, const QString &tool, const QJsonObject &arguments,
+            const QString &root = QString());
 
 // Совпадение двух правил с точностью до канонического вида: по нему дубли в
 // списке не плодятся.

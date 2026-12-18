@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
+  <!-- pill-edit: карандаш контуром — «править» в строке вопроса. -->
+  <path d="M4.6 19.4L6.6 13.6L16.6 3.6L20.4 7.4L10.4 17.4Z" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

@@ -449,9 +449,19 @@ void ChatController::setProfile(const QString &name)
         return;
     }
 
+    // База профиля проверяется тем же normalizeBaseUrl: старый ai.ini мог
+    // хранить http на удалённый хост, а такой адрес больше не принимается.
+    // Отказ — всему переключению: иначе ключ этого профиля ушёл бы на
+    // прежнюю базу, а это ровно та утечка, от которой защищаемся.
+    const QString profileBase = AiSettings::normalizeBaseUrl(profile->baseUrl);
+    if (!profile->baseUrl.trimmed().isEmpty() && profileBase.isEmpty()) {
+        setSettingsNote(baseRefusedNote(profile->baseUrl));
+        return;
+    }
+
     const QString previousModel = m_settings.model;
     m_settings.apiKey = profile->apiKey;
-    m_settings.baseUrl = AiSettings::normalizeBaseUrl(profile->baseUrl);
+    m_settings.baseUrl = profileBase;
     m_settings.model = profile->model;
     // Заголовок авторизации — часть того же «куда идти»: у шлюза и у прямого
     // сервера он разный, и переключение профиля должно менять его вместе с ключом.
@@ -494,8 +504,6 @@ void ChatController::setProfile(const QString &name)
     QString note = QStringLiteral("профиль «%1»: %2").arg(profile->name, profile->summary());
     if (effortReset)
         note += QLatin1Char('\n') + effortResetNote();
-    if (const QString insecure = plainHttpNote(m_settings); !insecure.isEmpty())
-        note += QLatin1Char('\n') + insecure;
     setSettingsNote(note);
 }
 
@@ -596,11 +604,22 @@ void ChatController::toggleThinking(int row)
 void ChatController::applySettings(const QString &apiKey, const QString &baseUrl,
                                    const QString &model, int maxTokens, double temperature)
 {
+    // Адрес из шторки: http на удалённый хост не принимается — ключ уходит в
+    // каждом запросе, а в чужой сети его видно. Отказ — всей кучке: применить
+    // ключ и модель, оставив старую базу, значит отправить новый ключ на
+    // старый сервер. Ничего не меняем, объясняем словами.
+    const QString requestedBase = baseUrl.trimmed();
+    const QString base = AiSettings::normalizeBaseUrl(requestedBase);
+    if (!requestedBase.isEmpty() && base.isEmpty()) {
+        setSettingsNote(baseRefusedNote(requestedBase));
+        return;
+    }
+
     // Модель из шторки могла разойтись с сохранённым набором — тогда пресет
     // больше не про эти настройки: имя снимается, значения остаются.
     const bool otherModel = model.trimmed() != m_settings.model;
     m_settings.apiKey = apiKey.trimmed();
-    m_settings.baseUrl = AiSettings::normalizeBaseUrl(baseUrl);
+    m_settings.baseUrl = base;
     m_settings.model = model.trimmed();
     // Правка ключа, базы или модели руками — уже не выбранный профиль.
     syncProfileName();
@@ -623,8 +642,6 @@ void ChatController::applySettings(const QString &apiKey, const QString &baseUrl
                                : (m_settings.isCustomBase() || !m_settings.apiKey.isEmpty()
                                       ? QStringLiteral("сохранено в %1").arg(AiSettings::filePath())
                                       : QStringLiteral("ключ пуст: чат будет просить настройки"));
-    if (const QString insecure = plainHttpNote(m_settings); !insecure.isEmpty())
-        note = note.isEmpty() ? insecure : note + QLatin1Char('\n') + insecure;
     setSettingsNote(note);
 }
 

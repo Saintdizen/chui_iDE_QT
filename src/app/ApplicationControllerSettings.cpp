@@ -8,6 +8,7 @@
 #include "ai/FileTools.h"
 #include "ai/ProjectIndex.h"
 #include "ai/Skeleton.h"
+#include "app/LayoutState.h"
 #include "app/OutputLinks.h"
 #include "document/CodeDocument.h"
 #include "editor/CppHighlighter.h"
@@ -197,4 +198,33 @@ int ApplicationController::zoomEditorFont(int delta)
     void ApplicationController::cancelGhostText()
     {
     m_ghostText->cancel();
+    }
+
+    // Раскладка окна: три флажка в шапке («Проводник», «Редактор», «Чат»).
+    // Ключи совпадают с именами панелей в Main.qml; ключа нет в файле — панель
+    // видна (LayoutState читает так же: пустой файл — всё на месте).
+    QVariantMap ApplicationController::panelVisibility() const
+    {
+    const LayoutState::Panels panels = LayoutState::load();
+    QVariantMap map;
+    map.insert(QStringLiteral("explorer"), panels.explorer);
+    map.insert(QStringLiteral("editor"), panels.editor);
+    map.insert(QStringLiteral("chat"), panels.chat);
+    return map;
+    }
+
+    void ApplicationController::savePanelVisibility(const QVariantMap &values)
+    {
+    // Загрузка-правка-запись, как у прочих настроек: пришёл один ключ —
+    // остальные два остаются какими были.
+    LayoutState::Panels panels = LayoutState::load();
+    if (values.contains(QStringLiteral("explorer")))
+        panels.explorer = values.value(QStringLiteral("explorer")).toBool();
+    if (values.contains(QStringLiteral("editor")))
+        panels.editor = values.value(QStringLiteral("editor")).toBool();
+    if (values.contains(QStringLiteral("chat")))
+        panels.chat = values.value(QStringLiteral("chat")).toBool();
+    QString error;
+    if (!LayoutState::save(panels, &error))
+        qWarning("%s", qUtf8Printable(error));
     }

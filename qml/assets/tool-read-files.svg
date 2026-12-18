@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">
+  <!-- read_files: второй лист из-под переднего — «читать пачкой». -->
+  <path d="M9.6 2.4h6.4l4.4 4.5v9.6" fill="none" stroke="#ffffff" stroke-width="2" stroke-linejoin="round"/>
+  <path d="M6.3 6.6h6.9l3.9 3.9v9a1.5 1.5 0 0 1-1.5 1.5H6.3a1.5 1.5 0 0 1-1.5-1.5V8.1a1.5 1.5 0 0 1 1.5-1.5z" fill="none" stroke="#ffffff" stroke-width="2" stroke-linejoin="round"/>
+  <path d="M13 6.6v3.9a1.35 1.35 0 0 0 1.35 1.35h2.75" fill="none" stroke="#ffffff" stroke-width="2" stroke-linejoin="round"/>
+  <path d="M8.4 14.4h5.7M8.4 17.7h3.6" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round"/>
+</svg>
