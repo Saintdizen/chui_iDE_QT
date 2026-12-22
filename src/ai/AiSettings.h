@@ -45,6 +45,15 @@ struct AiSettings
         // ключ без префикса; умолчания те же, что у основных настроек.
         QString authHeader;
         QString authPrefix = QStringLiteral("Bearer ");
+        // Признаки модели, которые объявляет профиль (TASKS.md, P6): понимает ли
+        // картинки, умеет ли звать инструменты, потолки входа и выхода. По ним
+        // палитра решает, что предлагать, а бюджет — сколько просить. Потолок
+        // 0 — «не объявлено»: тогда решают ответ /models и таблица моделей.
+        bool vision = false;
+        bool visionManual = false;
+        bool tools = true;
+        int maxInput = 0;
+        int maxOutput = 0;
         // Хост для подписи: по полному адресу профили не отличить друг от
         // друга, а ключ в подпись не идёт никогда — её видно на скриншоте.
         QString host() const;
@@ -73,7 +82,7 @@ struct AiSettings
     double temperature = -1; // <0 — не отправлять (размышляющая модель параметр игнорирует)
 
     // Пилюли композера. Канонические значения, всё прочее подменяется дефолтом.
-    QString mode = QStringLiteral("ask");    // ask | agent | plan
+    QString mode = QStringLiteral("ask"); // ask | agent | plan
     // ask | confirm | full. ask — правки, команды и сеть недоступны вовсе;
     // confirm — те же инструменты объявлены, но каждый вызов, который пишет
     // файл, запускает команду или идёт в сеть, ждёт разрешения человека;
@@ -83,6 +92,11 @@ struct AiSettings
     // Плотность ленты чата: compact | balanced | detailed. Живёт в модели,
     // а не в QML: от неё зависят и делегаты, и то, как раскрываются карточки.
     QString density = QStringLiteral("balanced");
+    // Группировка карточек вызовов в шаге (TASKS.md, P6): off — каждая
+    // карточка отдельно, withThinking — сворачивать только в шагах с
+    // размышлениями, always — сворачивать всегда. Рассуждения при этом
+    // остаются своим разделом: группа их не глотает.
+    QString stepGrouping = QStringLiteral("off");
     // Понимает ли модель картинки (vision). По id не угадывается: сервер без
     // поддержки изображений отвечает 400 на часть image_url, а локальная
     // llava — понимает. Флаг подставляется из ответа /models, если сервер
@@ -119,6 +133,13 @@ struct AiSettings
     // Профиль по имени (nullptr — нет такого). Сравнение без учёта регистра:
     // имя набирают руками, и «deepseek» вместо «DeepSeek» — не другой сервер.
     const Profile *profileByName(const QString &name) const;
+    // Признаки модели у активного профиля (TASKS.md, P6): потолок входа (окно
+    // контекста) и потолок выхода, 0 — не объявлено; разрешён ли вызов
+    // инструментов. Объявляет только профиль: у «своих настроек» признаков нет,
+    // и тогда всё решают ответ /models и таблица известных моделей.
+    int profileMaxInput() const;
+    int profileMaxOutput() const;
+    bool profileAllowsTools() const;
     // Адрес базы без хвостовых пробелов и косой черты: «…/v1/» и «…/v1» —
     // один сервер, а «//models» из второго — уже нет (эта же правка в load).
     // Схема — только https: ключ API уходит в каждом запросе. Исключение —
@@ -130,6 +151,8 @@ struct AiSettings
     static QString normalizeAccess(const QString &value);
     static QString normalizeEffort(const QString &value);
     static QString normalizeDensity(const QString &value);
+    // Группировка карточек вызовов шага: off | withThinking | always.
+    static QString normalizeStepGrouping(const QString &value);
     // Бюджет ответа под выбранную глубину; 0 — брать maxTokens из конфига.
     // Это потолок, а не глубина: глубина у части провайдеров — отдельный
     // параметр reasoning_effort (см. effortParam).

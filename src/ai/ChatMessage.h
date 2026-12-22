@@ -86,6 +86,9 @@ struct ChatMessage
     int toolMs = 0;
     bool toolOk = true;
     bool toolExpanded = false;
+    // Группа вызовов шага раскрыта (TASKS.md, P6). Флаг живёт на первом
+    // вызове группы: остальные строки группы читают его у неё, а не у себя.
+    bool groupExpanded = false;
     // Куда ведёт вывод: разобранные «путь:строка» (путь абсолютный,
     // строка с 1). Пусто — переходить некуда, кнопки в карточке нет.
     QVariantList toolTargets;

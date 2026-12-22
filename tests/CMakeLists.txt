@@ -73,6 +73,9 @@ add_executable(chui_tests
     ${CMAKE_SOURCE_DIR}/src/app/RecentProjects.cpp
     # Снимок сессии (hot exit): формат JSON, потолки, запись и чтение файла —
     # CHUI_SESSION_JSON уводит запись во временный каталог.
+    # Стартовое окно: адрес и имя папки, открытие и создание проекта, история —
+    # без окна, git и сети; CHUI_RECENT_PROJECTS_JSON уводит файл в /tmp.
+    ${CMAKE_SOURCE_DIR}/src/app/StartScreen.cpp
     ${CMAKE_SOURCE_DIR}/src/app/SessionSnapshot.cpp
     # Состояние дерева проводника: раскладка по проектам, потолки и чтение-запись
     # tree.json — CHUI_TREE_JSON уводит файл во временный каталог.
@@ -115,6 +118,9 @@ add_executable(chui_tests
     # Перевёрнутая лента чата: строки модели контроллера снизу вверх
     # (BottomToTop) и роль sourceRow — настоящий номер записи.
     ${CMAKE_SOURCE_DIR}/src/ai/ChatFeedModel.cpp
+    # Разметка ленты для WebEngine: тот же вход, что у делегатов, — модель
+    # ленты, поэтому и в тестовом модуле тип должен быть виден QML.
+    ${CMAKE_SOURCE_DIR}/src/ai/ChatFeedHtml.cpp
     ${CMAKE_SOURCE_DIR}/src/ai/Markdown.cpp
     ${CMAKE_SOURCE_DIR}/src/ai/ChatImages.cpp
     ${CMAKE_SOURCE_DIR}/src/ai/ChatUsage.cpp
@@ -286,10 +292,14 @@ set(CHUI_TEST_QML_FILES
     # модуле не соберётся.
     ${CMAKE_SOURCE_DIR}/qml/chat/ToolCallCard.qml
     ${CMAKE_SOURCE_DIR}/qml/chat/ThinkingCard.qml
+    ${CMAKE_SOURCE_DIR}/qml/chat/GroupCallCard.qml
     ${CMAKE_SOURCE_DIR}/qml/chat/QuestionActions.qml
     ${CMAKE_SOURCE_DIR}/qml/chat/MessageBody.qml
     # Лента снизу вверх: строки-делегаты (DelegateChooser по роли kind), их
     # оболочка, тело и мелкие части — без них ChatPanel не соберётся.
+    # Сама лента — HTML-страница в WebEngine: без неё панель чата в тестовом
+    # модуле не соберётся (ChatPanel ставит ChatWebFeed).
+    ${CMAKE_SOURCE_DIR}/qml/chat/ChatWebFeed.qml
     ${CMAKE_SOURCE_DIR}/qml/chat/FeedRow.qml
     ${CMAKE_SOURCE_DIR}/qml/chat/FeedBody.qml
     ${CMAKE_SOURCE_DIR}/qml/chat/FeedActionButton.qml

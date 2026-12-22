@@ -93,6 +93,14 @@ Item {
         { key: "detailed", title: "Подробная" }
     ]
 
+    // Группировка вызовов шага (TASKS.md, P6): сворачивать ли подряд идущие
+    // карточки вызовов в одну сводку. Тоже вид ленты, сохраняется сразу.
+    readonly property var groupingOptions: [
+        { key: "off", title: "По одной" },
+        { key: "withThinking", title: "С размышлениями" },
+        { key: "always", title: "Всегда" }
+    ]
+
     function reload() {
         draftKey = ChatController.apiKey;
         draftBase = ChatController.baseUrl;
@@ -566,6 +574,18 @@ Item {
                 }
             }
 
+            // Признаки модели (TASKS.md, P6): что сказал сервер и что объявил
+            // активный профиль — одной строкой. Пустой, когда сказать нечего.
+            Label {
+                objectName: "aiModelTraits"
+                Layout.fillWidth: true
+                visible: text.length > 0
+                text: ChatController.modelTraits
+                color: Theme.textTertiary
+                font.pixelSize: 11
+                wrapMode: Text.WordWrap
+            }
+
             // —— Изображения (vision) ——
             // По имени модели это не угадывается: OpenAI-совместимый сервер без
             // vision отвечает 400 на часть image_url, а локальная llava картинки
@@ -845,6 +865,33 @@ Item {
                     options: page.densityOptions
                     currentKey: ChatController.density
                     onPicked: function (key) { ChatController.density = key; }
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                ColumnLayout {
+                    spacing: 2
+                    Label {
+                        text: "Группировка вызовов"
+                        color: Theme.textTertiary
+                        font.pixelSize: 11
+                    }
+                    Label {
+                        text: "С размышлениями — сворачивать вызовы только в шагах с мыслями"
+                        color: Theme.textTertiary
+                        font.pixelSize: 10
+                    }
+                }
+
+                Item { Layout.fillWidth: true }
+
+                Pill {
+                    options: page.groupingOptions
+                    currentKey: ChatController.stepGrouping
+                    onPicked: function (key) { ChatController.stepGrouping = key; }
                 }
             }
 

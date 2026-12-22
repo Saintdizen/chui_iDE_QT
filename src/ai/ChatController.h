@@ -78,9 +78,18 @@ class ChatController : public QAbstractListModel
     // считаются в C++ по той же таблице AiSettings::effortTokens, что и запрос,
     // и с учётом окна модели: зашитые в QML цифры при правке таблицы соврут.
     Q_PROPERTY(QString effortBudgetText READ effortBudgetText NOTIFY settingsChanged)
+    // Признаки выбранной модели словами (TASKS.md, P6): что объявил профиль и что
+    // сказал сервер про картинки, инструменты, окно и потолок вывода. В подсказке
+    // пилюли модели и в настройках: по ним видно, что модель может, а что нет.
+    Q_PROPERTY(QString modelTraits READ modelTraits NOTIFY modelChanged)
     // Плотность ленты чата: compact | balanced | detailed. Живёт в модели,
     // а не в QML: от неё зависят и делегаты, и то, как раскрываются карточки.
     Q_PROPERTY(QString density READ density WRITE setDensity NOTIFY settingsChanged)
+    // Группировка карточек вызовов в шаге (TASKS.md, P6): off — каждая
+    // карточка отдельно, withThinking — сворачивать вызовы только в шагах
+    // с размышлениями, always — сворачивать всегда. Сами группы считает
+    // лента (ChatFeedModel): контроллер только хранит выбор и флаг раскрытия.
+    Q_PROPERTY(QString stepGrouping READ stepGrouping WRITE setStepGrouping NOTIFY settingsChanged)
     // Пресет хода (TASKS.md): именованный набор mode|access|model|effort|density.
     // В композере вместо четырёх пилюль — одна; пустое имя — набор собран руками.
     Q_PROPERTY(QString preset READ preset WRITE setPreset NOTIFY settingsChanged)
@@ -247,6 +256,10 @@ public:
         // композера: после отправки видно, что именно ушло модели. Файлов не
         // читают — только путь и тип, поэтому роль не дороже прочих.
         AttachmentsRole,
+        // Группа вызовов шага раскрыта (TASKS.md, P6). Флаг живёт на первом
+        // вызове группы; шаг читает его оттуда и раздаёт остальным строкам
+        // группы (см. ChatFeedStepModel).
+        GroupExpandedRole,
     };
 
     // Готовый вывод инструмента и снимок отката — отдельные типы
@@ -346,6 +359,7 @@ public:
     // «1024 / 4096 / 8192 ток.» — бюджеты уровней после клампа по окну модели
     // (см. ContextBudget::fitAnswerTokens).
     QString effortBudgetText() const;
+    QString modelTraits() const;
     // Правило «модель думает» для QML: шторка настроек и значки композера
     // спрашивают его, а не держат свои регулярки (расходились на o3-mini).
     // Главный источник — ответ /models, имя — только запасной путь.
@@ -373,6 +387,7 @@ public:
     QString access() const { return m_settings.access; }
     QString effort() const { return m_settings.effort; }
     QString density() const { return m_settings.density; }
+    QString stepGrouping() const { return m_settings.stepGrouping; }
     QString preset() const { return m_settings.preset; }
     QVariantList presetOptions() const;
     bool vision() const { return m_settings.vision; }
@@ -388,6 +403,7 @@ public:
     void setAccess(const QString &access);
     void setEffort(const QString &effort);
     void setDensity(const QString &density);
+    void setStepGrouping(const QString &grouping);
     // Применить пресет к ходу: режим, доступ, модель, уровень и плотность сразу.
     // Пустое имя — «свой набор»: состав остаётся как есть, имя только снимается.
     void setPreset(const QString &name);
@@ -414,6 +430,9 @@ public:
     void setNotify(bool on);
     // Разворот карточек — состояние модели, а не делегата (reuseItems).
     Q_INVOKABLE void toggleTool(int row);
+    // Свернуть/раскрыть группу вызовов шага: row — первый вызов группы
+    // (GroupKeyRole у ступени лестницы).
+    Q_INVOKABLE void toggleGroup(int row);
     Q_INVOKABLE void toggleThinking(int row);
     Q_INVOKABLE void setSettingsNote(const QString &note);
     QString statusText() const { return m_statusText; }
@@ -984,6 +1003,13 @@ private:
     void removeEmptyAnswerRow();
     void finishAnswerRow();
     void handleProbe(QNetworkReply *reply);
+    // Вторая половина громкой проверки: /models говорит только «ключ живой».
+    // Довольно ли этого для чата (модель на месте, тип API тот же, вызов
+    // инструментов разрешён) — говорит дешёвый запрос на один токен.
+    void probeChat();
+    void handleChatProbe(QNetworkReply *reply);
+    // Словами: код, причина от сервера и что это значит для человека.
+    QString failureText(int status, const QByteArray &payload, QNetworkReply *reply) const;
     void handleBalance(QNetworkReply *reply);
 
     // Вызовы инструментов одного шага идут по очереди: run_command асинхронный,
@@ -1194,6 +1220,11 @@ private:
     // Окно модели из /models: id -> context_window. Главнее таблицы
     // ContextBudget (живой DeepSeek: 1048576 против 128000 в таблице).
     QHash<QString, int> m_windowCaps;
+    // Вызов инструментов и потолок вывода из /models (TASKS.md, P6): id ->
+    // умеет ли модель звать инструменты, id -> сколько токенов ей можно
+    // ответить. Пусто — сервер молчал, и решает профиль или человек.
+    QHash<QString, bool> m_toolCaps;
+    QHash<QString, int> m_outputCaps;
 
     // Тихий запрос /models при старте: заметку в настройках он не трогает —
     // человек её не просил. Нужен ради того, что сервер говорит о модели сам
@@ -1201,6 +1232,10 @@ private:
     // а окно бралось бы из таблицы.
     void probeModels(bool silent);
     bool m_probeSilent = false;
+    // Ответ на однотокенный запрос чата и заметка от /models: при отказе
+    // к ней дописывается причина, чтобы строка проверки читалась целиком.
+    QNetworkReply *m_chatProbe = nullptr;
+    QString m_checkNote;
 
     // Живая команда: указатель нужен, чтобы таймаут и cancel() могли убить
     // процесс, а не только оборвать HTTP-ответ.

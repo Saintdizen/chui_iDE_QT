@@ -2018,6 +2018,122 @@ int runTestSettingsFile(int argc, char **argv)
     return QTest::qExec(&test, argc, argv);
 }
 
+// Стартовое окно: правила адреса и имени папки, открытие и создание проекта,
+// история. Клон зовёт git отдельным процессом — здесь только то, что решается
+// до него; окна и сети проверкам не нужно.
+class TestStartScreen : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void init()
+    {
+        // История — во временный файл: боевой recent-projects.json не трогаем.
+        m_dir.reset(new QTemporaryDir);
+        QVERIFY(m_dir->isValid());
+        qputenv("CHUI_RECENT_PROJECTS_JSON", (m_dir->path() + "/recent.json").toUtf8());
+    }
+
+    void cleanup()
+    {
+        qunsetenv("CHUI_RECENT_PROJECTS_JSON");
+        m_dir.reset();
+    }
+
+    void repoNameFromUrl()
+    {
+        QCOMPARE(StartScreen::repoNameFromUrl("https://github.com/user/repo.git"), QString("repo"));
+        QCOMPARE(StartScreen::repoNameFromUrl("https://github.com/user/repo/"), QString("repo"));
+        QCOMPARE(StartScreen::repoNameFromUrl("git@github.com:user/repo.git"), QString("repo"));
+        QCOMPARE(StartScreen::repoNameFromUrl("ssh://git@host/user/tools"), QString("tools"));
+        QCOMPARE(StartScreen::repoNameFromUrl(""), QString());
+    }
+
+    void checkRepoUrl()
+    {
+        QVERIFY(!StartScreen::checkRepoUrl("").isEmpty());
+        QVERIFY(!StartScreen::checkRepoUrl("   ").isEmpty());
+        QVERIFY(!StartScreen::checkRepoUrl("https://github.com/user/repo.git лишнее").isEmpty());
+        QVERIFY(!StartScreen::checkRepoUrl("просто слова").isEmpty());
+        QVERIFY(StartScreen::checkRepoUrl("https://github.com/user/repo.git").isEmpty());
+        QVERIFY(StartScreen::checkRepoUrl("git@github.com:user/repo.git").isEmpty());
+        QVERIFY(StartScreen::checkRepoUrl("/srv/git/repo.git").isEmpty());
+    }
+
+    void checkFolderName()
+    {
+        QVERIFY(!StartScreen::checkFolderName("").isEmpty());
+        QVERIFY(!StartScreen::checkFolderName(".").isEmpty());
+        QVERIFY(!StartScreen::checkFolderName("..").isEmpty());
+        QVERIFY(!StartScreen::checkFolderName("a/b").isEmpty());
+        QVERIFY(StartScreen::checkFolderName("мой-проект").isEmpty());
+    }
+
+    void chooseProjectOpensFolder()
+    {
+        StartScreen screen;
+        QSignalSpy spy(&screen, &StartScreen::projectChosen);
+        const QString root = QFileInfo(m_dir->path()).absoluteFilePath();
+        screen.chooseProject(root);
+        QCOMPARE(spy.count(), 1);
+        QCOMPARE(spy.at(0).at(0).toString(), root);
+        // Открытый проект — первой строкой истории, и она уже на диске.
+        QCOMPARE(screen.recentProjects(), QStringList{root});
+        QCOMPARE(RecentProjects::load(), QStringList{root});
+    }
+
+    void chooseProjectRejectsMissingFolder()
+    {
+        StartScreen screen;
+        QSignalSpy spy(&screen, &StartScreen::projectChosen);
+        screen.chooseProject(m_dir->path() + "/нет-такого");
+        QCOMPARE(spy.count(), 0);
+        QVERIFY(screen.messageIsError());
+        QVERIFY(!screen.message().isEmpty());
+    }
+
+    void createProjectMakesFolder()
+    {
+        StartScreen screen;
+        QSignalSpy spy(&screen, &StartScreen::projectChosen);
+        const QString parent = m_dir->path();
+        screen.createProject(parent, "новый");
+        QVERIFY(QFileInfo(parent + "/новый").isDir());
+        QCOMPARE(spy.count(), 1);
+
+        // Занятая непустая папка — не молча открыть, а сказать об этом.
+        QFile file(parent + "/новый/файл.txt");
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write("x");
+        file.close();
+        StartScreen second;
+        QSignalSpy again(&second, &StartScreen::projectChosen);
+        second.createProject(parent, "новый");
+        QCOMPARE(again.count(), 0);
+        QVERIFY(second.messageIsError());
+    }
+
+    void forgetRecentDropsRow()
+    {
+        StartScreen screen;
+        const QString root = QFileInfo(m_dir->path()).absoluteFilePath();
+        screen.chooseProject(root);
+        QCOMPARE(screen.recentProjects().count(), 1);
+        screen.forgetRecent(root);
+        QVERIFY(screen.recentProjects().isEmpty());
+        QVERIFY(RecentProjects::load().isEmpty());
+    }
+
+private:
+    QScopedPointer<QTemporaryDir> m_dir;
+};
+
+int runTestStartScreen(int argc, char **argv)
+{
+    TestStartScreen test;
+    return QTest::qExec(&test, argc, argv);
+}
+
 int runTestLayoutState(int argc, char **argv)
 {
     TestLayoutState test;

@@ -244,12 +244,22 @@ private slots:
     void notifierSignalsTurnEnd();
     // Пресет хода: именованный набор mode|access|model|effort|density.
     void presetSwitchesWholeTurn();
+    // Группировка вызовов шага: настройка вида плюс раскрытие группы.
+    void stepGroupingTogglesGroup();
     // Профиль провайдера: ключ, база и модель вместе — «DeepSeek ↔ Ollama»
     // одним пунктом, а ключ в подсказке меню не виден.
     void profileSwitchesProvider();
     // Свой заголовок авторизации у шлюза: имя и префикс едут в запросе,
     // хранятся в профиле и переключаются вместе с ним.
     void authHeaderFromProfile();
+    // Чек-лист проверки подключения (TASKS.md, P6): 401/403/404 с причиной
+    // словами сервера, а потом дешёвый запрос на один токен — жив ли чат
+    // и принимает ли сервер вызов инструментов.
+    void connectionCheckNamesTheReason();
+    // Признаки модели в профиле (TASKS.md, P6): профиль объявляет картинки,
+    // инструменты и потолки входа/выхода — и они видны в подписи, окне и
+    // бюджете ответа.
+    void profileTraitsCutBudgetAndTools();
     // Выключенный инструмент: галочка в настройках, имя уходит из схемы,
     // а вызов (если модель всё же назовёт) получает отказ словами.
     void disabledToolIsRefused();
@@ -689,6 +699,46 @@ void TestChatController::presetSwitchesWholeTurn()
     QVERIFY(!f.chat->removePreset(QStringLiteral("быстрый")));
 }
 
+// Группировка вызовов шага (TASKS.md, P6): настройка вида (off | withThinking |
+// always) пишется в ai.ini, а раскрытие группы живёт на первом вызове группы
+// и приходит ленте ролью toolGroupExpanded.
+void TestChatController::stepGroupingTogglesGroup()
+{
+    ChatFixture f;
+    QCOMPARE(f.chat->stepGrouping(), QStringLiteral("off"));
+    f.chat->setStepGrouping(QStringLiteral("ALWAYS"));
+    QCOMPARE(f.chat->stepGrouping(), QStringLiteral("always"));
+    QCOMPARE(AiSettings::load().stepGrouping, QStringLiteral("always"));
+    // Незнакомое значение — прежний вид, а не что попало.
+    f.chat->setStepGrouping(QStringLiteral("чепуха"));
+    QCOMPARE(f.chat->stepGrouping(), QStringLiteral("off"));
+
+    // Два вызова подряд в одном шаге — это группа.
+    f.chat->setMode(QStringLiteral("agent"));
+    f.chat->setAccess(QStringLiteral("full"));
+    f.network.replies = {
+        chatReply(QString(),
+                  {toolCall(QStringLiteral("call_a"), QStringLiteral("list_dir"),
+                            QJsonObject{{QStringLiteral("path"), QStringLiteral(".")}}),
+                   toolCall(QStringLiteral("call_b"), QStringLiteral("list_dir"),
+                            QJsonObject{{QStringLiteral("path"), QStringLiteral(".")}})}),
+        chatReply(QStringLiteral("готово"))};
+    f.chat->sendRequest(QVariantMap{{QStringLiteral("text"), QStringLiteral("посмотри")}});
+    QTRY_VERIFY_WITH_TIMEOUT(!f.chat->busy(), 30000);
+
+    const int fresh = lastToolRow(*f.chat);
+    const int head = fresh - 1; // первый вызов группы старше свежего
+    QCOMPARE(f.role(head, ChatController::KindRole).toString(), QStringLiteral("tool"));
+    QCOMPARE(f.role(fresh, ChatController::KindRole).toString(), QStringLiteral("tool"));
+    // По умолчанию группа свёрнута; переключает её первый вызов группы.
+    QVERIFY(!f.role(head, ChatController::GroupExpandedRole).toBool());
+    f.chat->toggleGroup(head);
+    QVERIFY(f.role(head, ChatController::GroupExpandedRole).toBool());
+    QVERIFY(!f.role(fresh, ChatController::GroupExpandedRole).toBool());
+    f.chat->toggleGroup(head);
+    QVERIFY(!f.role(head, ChatController::GroupExpandedRole).toBool());
+}
+
 // Профиль провайдера — ключ, база и модель вместе (TASKS.md, P2.6): пресет
 // хода помнит режим и глубину, но не сервер, поэтому «DeepSeek ↔ Ollama» был
 // правкой базы руками. Здесь: переключение одним пунктом, подсказка без ключа,
@@ -1025,6 +1075,142 @@ void TestChatController::authHeaderFromProfile()
     QCOMPARE(defaults.authHeaderValue(), QByteArray("k"));
 }
 
+// Проверка подключения (TASKS.md, P6): отказ называет причину, а не «ошибка
+// запроса». Код даёт подсказку (ключ, адрес и тип API, политика), тело —
+// слова сервера. /models говорит про ключ и список моделей, дешёвый запрос
+// в чат на один токен — про сам чат и вызов инструментов.
+// Признаки модели в профиле (TASKS.md, P6): объявленные в ai.ini
+// «без инструментов» и потолки входа/выхода урезают окно и бюджет ответа,
+// а подпись профиля говорит о них рядом с хостом и моделью.
+void TestChatController::profileTraitsCutBudgetAndTools()
+{
+    ChatFixture f;
+    f.chat->applySettings(QStringLiteral("local-key"), QStringLiteral("http://127.0.0.1:11434/v1"),
+                          QStringLiteral("qwen3:8b"), 0, -1);
+    f.chat->saveProfile(QStringLiteral("Local"));
+
+    // Объявления дописываются в профиль руками: в окне настроек правится
+    // только vision, остальное — поля ai.ini, как и прочие поля профиля.
+    {
+        QSettings ini(AiSettings::filePath(), QSettings::IniFormat);
+        ini.beginGroup(QStringLiteral("ai"));
+        ini.beginWriteArray(QStringLiteral("profiles"));
+        ini.setArrayIndex(0);
+        ini.setValue(QStringLiteral("tools"), false);
+        ini.setValue(QStringLiteral("maxInput"), 8192);
+        ini.setValue(QStringLiteral("maxOutput"), 2048);
+        ini.endArray();
+        ini.endGroup();
+    }
+
+    ChatController again;
+    again.setTransport(&f.network);
+    QCOMPARE(again.profile(), QStringLiteral("Local"));
+    // Потолок входа главнее таблицы и урезает окно модели.
+    QCOMPARE(again.contextWindow(), 8192);
+    // Потолок выхода урезает и уровни глубины: чисел больше потолка в подсказке нет.
+    QVERIFY2(!again.effortBudgetText().contains(QStringLiteral("8192")),
+             qPrintable(again.effortBudgetText()));
+    QVERIFY(again.effortBudgetText().contains(QStringLiteral("2048")));
+    QVERIFY(again.modelTraits().contains(QStringLiteral("без инструментов")));
+    QVERIFY(again.modelTraits().contains(QStringLiteral("выход до 2048 ток.")));
+
+    // Подпись профиля в меню — с объявленными признаками.
+    const QVariantList options = again.profileOptions();
+    QVERIFY(options.size() >= 2);
+    const QString hint = options.last().toMap().value(QStringLiteral("hint")).toString();
+    QVERIFY2(hint.contains(QStringLiteral("без инструментов")), qPrintable(hint));
+    QVERIFY2(hint.contains(QStringLiteral("вход 8K")), qPrintable(hint));
+    QVERIFY2(hint.contains(QStringLiteral("выход 2K")), qPrintable(hint));
+
+    // Переключение на такой профиль в режиме агента сказано словами: иначе
+    // человек ждал бы агента, а получил обычный чат.
+    again.applySettings(QStringLiteral("local-key"), QStringLiteral("http://127.0.0.1:9/v1"),
+                        QStringLiteral("other-model"), 0, -1);
+    again.setMode(QStringLiteral("agent"));
+    again.setProfile(QStringLiteral("Local"));
+    QVERIFY2(again.settingsNote().contains(QStringLiteral("без инструментов")),
+             qPrintable(again.settingsNote()));
+}
+
+void TestChatController::connectionCheckNamesTheReason()
+{
+    ChatFixture f;
+
+    // 401: ключ не принят, и видно, что именно ответил сервер.
+    FakeReplySpec denied(
+        QStringLiteral(R"({"error":{"message":"Authentication Fails, Your api key is invalid"}})"));
+    denied.status = 401;
+    denied.error = QNetworkReply::AuthenticationRequiredError;
+    f.network.replies = {denied};
+    f.chat->testConnection();
+    QTRY_VERIFY(f.chat->settingsNote().contains(QStringLiteral("401 — ключ не принят")));
+    QVERIFY2(f.chat->settingsNote().contains(QStringLiteral("Your api key is invalid")),
+             qPrintable(f.chat->settingsNote()));
+
+    // 404: адрес не тот — это URL и тип API, а не ключ.
+    FakeReplySpec missing(
+        QStringLiteral(R"({"error":{"message":"Not Found","type":"invalid_request_error"}})"));
+    missing.status = 404;
+    missing.error = QNetworkReply::ContentNotFoundError;
+    f.network.replies = {missing};
+    f.chat->testConnection();
+    QTRY_VERIFY(f.chat->settingsNote().contains(QStringLiteral("404 — адрес не найден")));
+    QVERIFY2(f.chat->settingsNote().contains(QStringLiteral("URL и тип API")),
+             qPrintable(f.chat->settingsNote()));
+
+    // 403: ключ верный, но доступ закрыт — политика организации или тип API.
+    FakeReplySpec forbidden(QStringLiteral(R"({"error":"Forbidden"})"));
+    forbidden.status = 403;
+    forbidden.error = QNetworkReply::ContentAccessDenied;
+    f.network.replies = {forbidden};
+    f.chat->testConnection();
+    QTRY_VERIFY(f.chat->settingsNote().contains(QStringLiteral("403 — доступ запрещён")));
+    QVERIFY2(f.chat->settingsNote().contains(QStringLiteral("Forbidden")),
+             qPrintable(f.chat->settingsNote()));
+
+    // /models прошёл, а чат — нет: список моделей ещё не значит рабочий чат.
+    const QString models = QStringLiteral(R"({"data":[{"id":"deepseek-chat"}]})");
+    FakeReplySpec badChat(QStringLiteral(R"({"error":{"message":"Model Not Exist"}})"));
+    badChat.status = 400;
+    badChat.error = QNetworkReply::ContentOperationNotPermittedError;
+    f.chat->setModelName(QStringLiteral("deepseek-chat"));
+    f.network.replies = {FakeReplySpec(models), badChat};
+    f.chat->testConnection();
+    QTRY_VERIFY(f.chat->settingsNote().contains(QStringLiteral("чат не отвечает")));
+    QVERIFY2(f.chat->settingsNote().contains(QStringLiteral("400")) &&
+                 f.chat->settingsNote().contains(QStringLiteral("Model Not Exist")),
+             qPrintable(f.chat->settingsNote()));
+    // Итог /models при этом не потерялся: в заметке оба шага.
+    QVERIFY2(f.chat->settingsNote().contains(QStringLiteral("связь есть")),
+             qPrintable(f.chat->settingsNote()));
+
+    // Запрос проверки дешёвый: один токен ответа и один инструмент-пустышка,
+    // без потока — только тогда он годится для кнопки.
+    const QJsonObject probe = f.lastRequest();
+    QCOMPARE(probe.value(QStringLiteral("max_tokens")).toInt(), 1);
+    QCOMPARE(probe.value(QStringLiteral("stream")).toBool(true), false);
+    QCOMPARE(probe.value(QStringLiteral("model")).toString(), QStringLiteral("deepseek-chat"));
+    QCOMPARE(probe.value(QStringLiteral("messages")).toArray().size(), 1);
+    const QJsonArray tools = probe.value(QStringLiteral("tools")).toArray();
+    QCOMPARE(tools.size(), 1);
+    QCOMPARE(tools.first()
+                 .toObject()
+                 .value(QStringLiteral("function"))
+                 .toObject()
+                 .value(QStringLiteral("name"))
+                 .toString(),
+             QStringLiteral("ping"));
+
+    // Чат ответил — чек-лист сходится, и первая половина заметки на месте.
+    f.network.replies = {FakeReplySpec(models), FakeReplySpec(chatReply(QStringLiteral("pong")))};
+    f.chat->testConnection();
+    QTRY_VERIFY(f.chat->settingsNote().contains(QStringLiteral("чат отвечает")));
+    QVERIFY2(f.chat->settingsNote().contains(QStringLiteral("инструменты принимаются")),
+             qPrintable(f.chat->settingsNote()));
+    QVERIFY2(f.chat->settingsNote().contains(QStringLiteral("связь есть")),
+             qPrintable(f.chat->settingsNote()));
+}
 // Включение и выключение инструментов (TASKS.md, волна 3): список в настройках
 // AI строится из самой схемы, снятая галочка убирает имя из запроса, живёт в
 // ai.ini, а вызов выключенного инструмента получает честный отказ.

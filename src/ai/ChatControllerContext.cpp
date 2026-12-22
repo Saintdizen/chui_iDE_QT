@@ -14,8 +14,13 @@ using namespace chui::ai::chatdetail;
 // max_tokens=8192 и получала отказ сервера — шаг падал молча (TASKS.md).
 int ChatController::responseBudget(int contextTokens) const
 {
-    const int asked =
-        m_settings.effortTokens() > 0 ? m_settings.effortTokens() : m_settings.maxTokens;
+    // Потолок выхода профиля (TASKS.md, P6) урезает и глубину, и maxTokens:
+    // объявленный профилем предел модели главнее ручных цифр — иначе
+    // «Высокая» на модели с потолком 4096 снова слала бы 8192 и получала 400.
+    int asked = m_settings.effortTokens() > 0 ? m_settings.effortTokens() : m_settings.maxTokens;
+    const int cap = m_settings.profileMaxOutput();
+    if (cap > 0)
+        asked = qMin(asked, cap);
     return ContextBudget::fitAnswerTokens(asked, m_contextWindow, contextTokens);
 }
 

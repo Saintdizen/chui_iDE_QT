@@ -71,7 +71,8 @@ ChatController::ChatController(QObject *parent)
     // Окно контекста — из таблицы провайдеров (ContextBudget) до первого
     // ответа /models: по нему считается и процент в окне «Информация о сессии»,
     // и порог автосжатия. Серверное окно перекроет таблицу, когда придёт.
-    m_contextWindow = resolveContextWindow(m_settings.model, m_windowCaps);
+    m_contextWindow =
+        resolveContextWindow(m_settings.model, m_windowCaps, m_settings.profileMaxInput());
 
     // Отдельный пул агента: файловые инструменты и подготовка ленты (обрезка,
     // разбор markdown, подсветка кода) считаются здесь, а не в UI-потоке и не
@@ -243,6 +244,7 @@ QVariant ChatController::data(const QModelIndex &index, int role) const
     case ToolMsRole: return message.toolMs;
     case ToolOkRole: return message.toolOk;
     case ToolExpandedRole: return message.toolExpanded;
+    case GroupExpandedRole: return message.groupExpanded;
     case ToolSummaryRole: return message.toolSummary;
     case ToolUndoRole: return message.toolUndo;
     case ToolDiffRole: return message.toolDiff;
@@ -290,6 +292,7 @@ QHash<int, QByteArray> ChatController::roleNames() const
         {TruncatedRole, QByteArrayLiteral("truncated")},
         {ToolTargetsRole, QByteArrayLiteral("toolTargets")},
         {AttachmentsRole, QByteArrayLiteral("attachments")},
+        {GroupExpandedRole, QByteArrayLiteral("toolGroupExpanded")},
     };
 }
 

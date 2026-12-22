@@ -20,6 +20,17 @@ class ChatFeedStepModel : public QAbstractListModel
 public:
     // Настоящий номер строки в модели контроллера (не в перевёрнутой ленте).
     static constexpr int SourceRowRole = Qt::UserRole + 400;
+    // Группа вызовов внутри шага (TASKS.md, P6): подряд идущие вызовы одной
+    // ступени сворачиваются в одну карточку-сводку. Роли — у каждой строки
+    // группы, чтобы делегат ступени решал по своим свойствам, а не по соседям.
+    static constexpr int GroupSizeRole =
+        Qt::UserRole + 406; // вызовов в группе, 0 — строка не в группе
+    static constexpr int GroupKeyRole = Qt::UserRole + 407; // sourceRow первого вызова группы
+    static constexpr int GroupFirstRole = Qt::UserRole + 408; // строка открывает группу
+    static constexpr int GroupExpandedRole = Qt::UserRole + 409; // группа раскрыта
+    static constexpr int GroupOkRole = Qt::UserRole + 410; // все вызовы группы удались
+    static constexpr int GroupMsRole = Qt::UserRole + 411; // сумма времени вызовов группы
+    static constexpr int GroupPendingRole = Qt::UserRole + 412; // в группе ещё идёт вызов
 
     explicit ChatFeedStepModel(QAbstractItemModel *source, QObject *parent = nullptr);
 
@@ -37,6 +48,11 @@ public:
     void syncTo(const QList<int> &rows);
     // Строка источника изменилась — вью должно перечитать её роли.
     void notify(int sourceRow, const QList<int> &roles);
+    // Группировка вызовов шага: off — каждая карточка отдельно,
+    // withThinking — сворачивать вызовы только в шагах с размышлениями,
+    // always — сворачивать всегда. Пусто — как off.
+    void setGrouping(const QString &mode);
+    QString grouping() const { return m_grouping; }
     // Номера строк сменились: вью держит в делегатах старые.
     void notifyRenumbered();
 
@@ -45,9 +61,35 @@ public:
     QHash<int, QByteArray> roleNames() const override;
 
 private:
+    // Что известно о группе каждой строке шага: считается по видам строк и
+    // пересчитывается, когда шаг меняется или источник шлёт dataChanged.
+    struct GroupRow
+    {
+        int head = -1; // sourceRow первого вызова группы (-1 — строка не в группе)
+        int size = 0; // вызовов в группе
+        bool ok = true;
+        bool pending = false;
+        int ms = 0;
+        bool expanded = false;
+        bool operator==(const GroupRow &other) const = default;
+    };
+
+    QString kindOf(int sourceRow) const;
+    QVariant sourceData(int sourceRow, int role) const;
+    // Пересчитывает группы; true — что-то изменилось и роли надо перечитать.
+    bool recomputeGroups();
+    void emitGroupsChanged();
+
     QAbstractItemModel *m_source = nullptr;
     QList<int> m_rows;
     QHash<int, QByteArray> m_roles;
+    QString m_grouping = QStringLiteral("off");
+    QList<GroupRow> m_groups;
+    int m_kindRole = -1;
+    int m_okRole = -1;
+    int m_msRole = -1;
+    int m_pendingRole = -1;
+    int m_groupExpandedRole = -1;
 };
 
 // Лента чата снизу вверх: строки модели-источника в обратном порядке и,
@@ -76,6 +118,10 @@ class ChatFeedModel : public QAbstractItemModel
     Q_OBJECT
     QML_ELEMENT
     Q_PROPERTY(QAbstractItemModel *source READ source WRITE setSource NOTIFY sourceChanged)
+    // Группировка вызовов в шаге (TASKS.md, P6): off | withThinking | always.
+    // Привязывается к ChatController.stepGrouping; ``off`` — прежний вид,
+    // каждая карточка отдельно.
+    Q_PROPERTY(QString grouping READ grouping WRITE setGrouping NOTIFY groupingChanged)
 
 public:
     static constexpr int SourceRowRole = ChatFeedStepModel::SourceRowRole;
@@ -97,6 +143,9 @@ public:
     QAbstractItemModel *source() const { return m_source; }
     void setSource(QAbstractItemModel *source);
 
+    QString grouping() const { return m_grouping; }
+    void setGrouping(const QString &mode);
+
     // Строка ленты, в которой лежит эта строка источника (-1 — нет такой):
     // по ней лента прокручивает к найденному совпадению и к вопросу из
     // списка нитей.
@@ -112,6 +161,7 @@ public:
 
 signals:
     void sourceChanged();
+    void groupingChanged();
 
 private:
     // Шаг ленты: строки источника [first - count + 1 .. first] и модель его
@@ -124,6 +174,8 @@ private:
     };
 
     QList<Step> buildSteps() const;
+    // Разнести режим группировки по собранным шагам (новый режим — сразу).
+    void applyGrouping();
     Step withModel(const Step &shape);
     QList<int> stepRows(const Step &step) const;
     bool isToolRow(int sourceRow) const;
@@ -165,4 +217,6 @@ private:
     // toolOk. -1 — такой роли у источника нет (тогда шагов нет вовсе).
     int m_kindRole = -1;
     int m_okRole = -1;
+    // Режим группировки вызовов в шаге: off | withThinking | always.
+    QString m_grouping = QStringLiteral("off");
 };

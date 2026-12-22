@@ -412,6 +412,9 @@ void ApplicationController::closeProject()
     // несохранённое терять нельзя. Файлы вне корня редактор и так открывает.
     // В историю недавних путь не добавляется — он там уже был.
     postStatus(QStringLiteral("Проект закрыт: %1").arg(previous));
+    // Закрыли проект — не «пустая IDE», а выбор проекта: окно показывает
+    // main.cpp, там же, где оно показывается на запуске.
+    emit startScreenRequested();
 }
 
 void ApplicationController::rememberProject(const QString &root)
@@ -457,7 +460,11 @@ void ApplicationController::quitApplication()
 
 void ApplicationController::loadStartingProject()
 {
-    // Путь проекта: первый позиционный аргумент, иначе текущий рабочий каталог.
+    // Путь проекта: первый позиционный аргумент. Текущий каталог подставлять
+    // больше нельзя: без аргумента проект выбирается в стартовом окне
+    // (StartWindow.qml), а подставленный cwd попадал бы в историю и открывал
+    // чужой корень. Путь из стартового окна ставит main.cpp своим
+    // setProjectPath — как и путь из аргумента.
     const QStringList args = QCoreApplication::arguments();
     QString dir;
     for (int i = 1; i < args.size(); ++i) {
@@ -466,9 +473,7 @@ void ApplicationController::loadStartingProject()
             break;
         }
     }
-    if (dir.isEmpty())
-        dir = QDir::currentPath();
 
-    if (QFileInfo(dir).isDir())
+    if (!dir.isEmpty() && QFileInfo(dir).isDir())
         setProjectPath(QFileInfo(dir).absoluteFilePath());
 }

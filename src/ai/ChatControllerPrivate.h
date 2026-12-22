@@ -347,15 +347,22 @@ constexpr qsizetype kMaxCommandBytes = 256 * 1024;
 // У локального сервера окно задаётся при запуске (`-c 8192`) — его не угадает
 // ни таблица, ни сервер; а живой DeepSeek в /models называет 1048576 там, где
 // в таблице провайдеров стояло 128000 (было в 8 раз меньше правды).
-inline int resolveContextWindow(const QString &model, const QHash<QString, int> &server)
+// cap — потолок входа из активного профиля (TASKS.md, P6): 0 — не объявлен.
+// Объявленный профилем потолок главнее и сервера, и таблицы: человек сказал,
+// что эта модель больше не примет, а сервер в /models мог назвать окно
+// с запасом (или наоборот — старое, пока прокси не обновили).
+inline int resolveContextWindow(const QString &model, const QHash<QString, int> &server,
+                                int cap = 0)
 {
+    int resolved = ContextBudget::windowForModel(model);
     if (!qEnvironmentVariableIsEmpty("CHUI_AI_CONTEXT_TOKENS"))
-        return qMax(ContextBudget::kMinWindow,
-                    qEnvironmentVariableIntValue("CHUI_AI_CONTEXT_TOKENS"));
-    const int told = server.value(model.trimmed());
-    if (told > 0)
-        return qMax(ContextBudget::kMinWindow, told);
-    return ContextBudget::windowForModel(model);
+        resolved = qEnvironmentVariableIntValue("CHUI_AI_CONTEXT_TOKENS");
+    else if (server.value(model.trimmed()) > 0)
+        resolved = server.value(model.trimmed());
+    resolved = qMax(ContextBudget::kMinWindow, resolved);
+    if (cap > 0)
+        resolved = qMax(ContextBudget::kMinWindow, qMin(resolved, cap));
+    return resolved;
 }
 
 // Вывод инструмента перед отправкой модели: у команд снимаем шум (прогресс,
@@ -560,13 +567,50 @@ inline QString statusHint(int status)
     case 400: return QStringLiteral("400 — неверный формат запроса");
     case 401: return QStringLiteral("401 — ключ не принят");
     case 402: return QStringLiteral("402 — кончился баланс");
+    // 403 у шлюзов и организаций — не про ключ, а про права: ключ верный,
+    // но политика организации или тип API запрещают этот вызов.
+    case 403: return QStringLiteral("403 — доступ запрещён (права ключа или политика организации)");
+    // 404 чаще всего не «сервер пропал», а не тот путь: 
+    // base URL без /v1 или тип API, у которого другой адрес чата.
+    case 404: return QStringLiteral("404 — адрес не найден (проверьте URL и тип API)");
     case 422: return QStringLiteral("422 — неверные параметры");
     case 429: return QStringLiteral("429 — лимит запросов");
     case 500: return QStringLiteral("500 — сбой сервиса");
     case 503: return QStringLiteral("503 — сервис перегружен");
     default: return QStringLiteral("ошибка запроса");
     }
-}
+    }
+
+    // Причина отказа словами самого сервера: {"error":{"message":"..."}} у
+    // OpenAI и совместимых, {"error":"..."} у части шлюзов, {"message"} и
+    // {"detail"} у остальных. Без неё «400 — неверный формат запроса» говорит
+    // человеку куда меньше, чем «model_not_found: no such model» из ответа.
+    // Строка одна, без переводов строк и не длиннее 200 знаков: заметка в
+    // настройках — не место для простыни трассировки.
+    inline QString serverErrorText(const QByteArray &payload)
+    {
+    const QJsonObject root = QJsonDocument::fromJson(payload).object();
+    QString text;
+    const QJsonValue error = root.value(QStringLiteral("error"));
+    if (error.isObject()) {
+        const QJsonObject object = error.toObject();
+        text = object.value(QStringLiteral("message")).toString();
+        if (text.isEmpty())
+            text = object.value(QStringLiteral("code")).toString();
+        if (text.isEmpty())
+            text = object.value(QStringLiteral("type")).toString();
+    } else if (error.isString()) {
+        text = error.toString();
+    }
+    if (text.isEmpty())
+        text = root.value(QStringLiteral("message")).toString();
+    if (text.isEmpty())
+        text = root.value(QStringLiteral("detail")).toString();
+    text = text.simplified();
+    if (text.size() > 200)
+        text = text.left(199) + QChar(0x2026);
+    return text;
+    }
 
 // Окружение дочернего процесса — без секретов IDE. Это гигиена, а не граница
 // безопасности: файловая система и сеть всё равно доступны команде целиком,

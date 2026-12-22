@@ -843,6 +843,28 @@ QJsonObject WindowDriver::dispatch(const QJsonObject &request)
         return finish(okReply(QJsonObject{{QStringLiteral("waited"), ms}}));
     }
 
+    // Нажатие на элемент HTML-ленты чата по действию разметки (data-act) и
+    // номеру строки контроллера. Строки ленты теперь живут в документе
+    // WebEngine (ChatWebFeed), и именем QML-объекта их не найти: сценарий
+    // называет действие — то же, что нажал бы человек мышью.
+    if (cmd == QLatin1String("feedact")) {
+        const QString act = request.value(QStringLiteral("act")).toString();
+        if (act.isEmpty())
+            return finish(failReply(QStringLiteral("нужен act")));
+        QObject *feed =
+            m_window ? m_window->findChild<QObject *>(QStringLiteral("chatLog")) : nullptr;
+        if (!feed)
+            return finish(failReply(QStringLiteral("лента чата (chatLog) не найдена")));
+        const QVariant row = request.value(QStringLiteral("row")).toVariant();
+        const QVariant value = request.value(QStringLiteral("value")).toString();
+        if (!QMetaObject::invokeMethod(feed, "activate", Qt::DirectConnection, Q_ARG(QVariant, act),
+                                       Q_ARG(QVariant, row), Q_ARG(QVariant, value)))
+            return finish(failReply(QStringLiteral("activate ленты не вызвался")));
+        // Клик уезжает в страницу, оттуда — в мост: даём кругу событий дойти.
+        QTest::qWait(80);
+        return finish(okReply(QJsonObject{{QStringLiteral("act"), act}}));
+    }
+
     if (cmd == QLatin1String("waitfor")) {
         const QString name = request.value(QStringLiteral("name")).toString();
         if (name.isEmpty())

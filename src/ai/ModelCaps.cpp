@@ -135,6 +135,61 @@ QHash<QString, bool> capsByModel(const QJsonObject &modelsReply, Check check)
     return result;
 }
 
+// Умеет ли модель звать инструменты. Ответом считается только явное слово
+// сервера: непустой список возможностей (supported_parameters у OpenRouter,
+// capabilities у Ollama и vLLM) или флаг. Пустой список — молчание: часть
+// локальных серверов инструменты исполняет, но о них не пишет.
+bool toolSupport(const QJsonObject &model, bool *known)
+{
+    const QJsonObject architecture = model.value(QStringLiteral("architecture")).toObject();
+    const QJsonArray lists[] = {
+        model.value(QStringLiteral("supported_parameters")).toArray(),
+        model.value(QStringLiteral("capabilities")).toArray(),
+        model.value(QStringLiteral("features")).toArray(),
+    };
+    for (const QJsonArray &list : lists) {
+        if (list.isEmpty())
+            continue;
+        *known = true;
+        if (listed(list, {"tools", "tool_choice", "tool_calling", "function_calling"}))
+            return true;
+    }
+    const QJsonObject boxes[] = {model, architecture,
+                                 model.value(QStringLiteral("capabilities")).toObject()};
+    for (const QJsonObject &box : boxes) {
+        for (const char *key : {"tools", "supports_tools", "tool_calling", "function_calling"}) {
+            const QJsonValue value = box.value(QLatin1String(key));
+            if (value.isBool()) {
+                *known = true;
+                return value.toBool();
+            }
+            if (value.isObject() && !value.toObject().isEmpty()) {
+                *known = true;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Потолок вывода модели. Имена поля разные: top_provider.max_completion_tokens
+// (OpenRouter), max_output_tokens/max_completion_tokens (обёртки), у части —
+// вложенный объект limits.
+int maxOutputOf(const QJsonObject &model)
+{
+    const QJsonObject top = model.value(QStringLiteral("top_provider")).toObject();
+    const QJsonObject limits = model.value(QStringLiteral("limits")).toObject();
+    const QJsonObject boxes[] = {top, model, limits};
+    for (const QJsonObject &box : boxes) {
+        for (const char *key : {"max_completion_tokens", "max_output_tokens"}) {
+            const int value = box.value(QLatin1String(key)).toInt();
+            if (value > 0)
+                return value;
+        }
+    }
+    return 0;
+}
+
 } // namespace
 
 namespace ModelCaps {
@@ -181,6 +236,27 @@ QHash<QString, int> contextWindows(const QJsonObject &modelsReply)
             window = model.value(QStringLiteral("context_length")).toInt();
         if (window > 0)
             result.insert(id, window);
+    }
+    return result;
+}
+
+QHash<QString, bool> toolModels(const QJsonObject &modelsReply)
+{
+    return capsByModel(modelsReply, toolSupport);
+}
+
+QHash<QString, int> maxOutputs(const QJsonObject &modelsReply)
+{
+    QHash<QString, int> result;
+    const QJsonArray models = modelsReply.value(QStringLiteral("data")).toArray();
+    for (const QJsonValue &value : models) {
+        const QJsonObject model = value.toObject();
+        const QString id = model.value(QStringLiteral("id")).toString().trimmed();
+        if (id.isEmpty())
+            continue;
+        const int limit = maxOutputOf(model);
+        if (limit > 0)
+            result.insert(id, limit);
     }
     return result;
 }

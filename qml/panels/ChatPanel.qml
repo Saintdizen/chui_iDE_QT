@@ -1026,272 +1026,25 @@ Island {
             ChatFeedModel {
                 id: feed
                 source: ChatController
+                // Группировка вызовов шага (TASKS.md, P6): настройка вида из
+                // ai.ini, лента только показывает сводки по ней.
+                grouping: ChatController.stepGrouping
             }
 
-            ListView {
+            // Лента — одна HTML-страница в WebEngine (qml/chat/ChatWebFeed.qml):
+            // разметку собирает ChatFeedHtml из этой же модели, а прокрутку,
+            // прилипание к низу и выделение текста держит сама страница.
+            // Имена снаружи прежние (count, atYEnd, autoScroll, contentY,
+            // positionViewAt…), поэтому «к новым», пустое состояние и отладочные
+            // хуки драйвера (main.cpp, chatLog) о подмене не знают.
+            ChatWebFeed {
                 id: log
                 objectName: "chatLog"
                 anchors.fill: parent
-                clip: true
-                // Низ чата — начало ленты: свежая запись лежит нулевой строкой
-                // у нижней кромки. Поэтому и прилипание, и «к новым» ходят в
-                // Beginning, а не в End (проверено на живом ListView: в
-                // BottomToTop positionViewAtEnd уводит к самому старому).
-                verticalLayoutDirection: ListView.BottomToTop
-                // Панель чата для делегатов: у строки ленты свой файл, а id
-                // панели в чужую область видимости не переезжает.
-                property var host: panel
-                // Поля от краёв панели: без них текст липнет к рамке островка.
-                // Одно число на обе стороны (Theme.chatPadding, 6): правый край
-                // карточек на той же линии, что и левый. Полоса прокрутки
-                // живёт внутри этого же поля — своя, узкая (см. ниже).
-                anchors.leftMargin: Theme.chatPadding
-                anchors.rightMargin: Theme.chatPadding
-                anchors.topMargin: 4
-                // Плотность меняет ритм ленты и сами делегаты. База — 12 px:
-                // 16 между репликами добавляет topGap делегата.
-                // Сам ListView промежутка не держит: свёрнутая в «Плотной»
-                // строка имеет нулевую высоту, а spacing он отсчитывал бы и
-                // вокруг неё — между видимыми карточками вышел бы двойной зазор.
-                // Поэтому шаг ленты — в строке (см. rowSpacing и FeedRow).
-                spacing: 0
-                readonly property real rowSpacing: panel.density === "compact" ? 8
-                                                                               : Theme.chatSpacing
-                // reuseItems: шаг агента дописывает сообщения пачками, и без
-                // переиспользования каждый шаг создавал и убивал все делегаты
-                // ленты. Состояние разворотов из-за этого живёт в модели.
-                reuseItems: true
-                cacheBuffer: 2000
-                boundsBehavior: Flickable.StopAtBounds
-                model: feed
-                onCountChanged: {
-                    requestStick()
-                    // Свежая строка — нулевая: лента перевёрнута, последняя
-                    // запись лежит у нижней кромки. Её делегат въезжает снизу
-                    // (см. reveal в FeedRow). reuseItems переиспользует
-                    // делегаты, поэтому «новизна» — это индекс, а не создание
-                    // элемента. Только на прибавление: при удалении строк
-                    // (ответ на вопрос агента срезает хвост ленты) вспыхивала
-                    // бы нулевая строка, которая никуда не приезжала.
-                    if (count > lastCount)
-                        freshRow = 0
-                    if (count !== lastCount)
-                        revealTimer.restart()
-                    lastCount = count
-                }
-                // Сколько строк было на прошлом изменении: по разнице видно,
-                // вставка это или удаление.
-                property int lastCount: 0
-                // Строка, которая ещё считается свежей. Гаснет по таймеру:
-                // делегат, отданный этому индексу при прокрутке через
-                // полсекунды, уже не должен вспыхивать заново.
-                property int freshRow: -1
-                Timer {
-                    id: revealTimer
-                    interval: 220
-                    onTriggered: log.freshRow = -1
-                }
-                // Полоса внутри правого поля ленты: наведение во всю его ширину
-                // (6), бегунок тоже 6 — без внутренних отступов, иначе он
-                // вылезал бы на карточки и на шеврон раскрытия.
-                ScrollBar.vertical: AppScrollBar {
-                    implicitWidth: Theme.chatPadding
-                    padding: 0
-                }
-
-                // Автоскролл: держимся за низ, пока пользователь сам не отлистал
-                // вверх. Отлистал — лента стоит, иначе читать невозможно.
-                property bool autoScroll: true
-                // Прилипаем, если до низа не больше этого — чтобы небольшой зазор
-                // от движения колеса не считался уходом вверх.
-                readonly property real stickSlack: 32
-                // Если контента меньше окна — прокрутки нет, прилипание не нужно.
-                readonly property bool contentFits: contentHeight <= height + stickSlack
-                // Позиция ленты на прошлом событии: по её движению видно, кто
-                // сдвинул ленту — пользователь или наше прилипание.
-                property real lastContentY: contentY
-
-                // Прилипание НЕ выполняется на каждое событие. Шаг агента — это
-                // пачка вставок: каждая карточка поднимает contentHeight, двигает
-                // contentY и создаёт делегаты. Раньше на каждое такое событие
-                // звался positionViewAtEnd(), а он тут же менял contentY и заводил
-                // следующий круг: десятки пересчётов вёрстки в секунду, и UI-поток
-                // целиком занят прокруткой. Теперь события только взводят таймер —
-                // не больше одной прокрутки на кадр.
-                function requestStick() {
-                    if (!autoScroll || contentFits || stickTimer.running)
-                        return
-                    stickTimer.start()
-                }
-
-                Timer {
-                    id: stickTimer
-                    interval: 16
-                    repeat: false
-                    onTriggered: {
-                        if (!log.autoScroll)
-                            return
-                        // Низ чата в BottomToTop — это начало ленты: свежая
-                        // запись лежит нулевой строкой у нижней кромки.
-                        log.positionViewAtBeginning()
-                        // Высота делегатов доезжает поэтапно (шрифты, развороты,
-                        // подсветка) — догоняем низ вторым проходом, но только если
-                        // первый не довёл: без этой проверки крутилась бы карусель.
-                        Qt.callLater(function() {
-                            if (log.autoScroll && !log.atYEnd)
-                                log.positionViewAtBeginning()
-                        })
-                    }
-                }
-
-                // Позиция чтения. В BottomToTop новая запись приезжает снизу и
-                // поднимает весь контент над собой: пока лента отлипла (человек
-                // читает историю), каждая запись агента уводила бы читаемую
-                // строку вверх. Поэтому якорем держим строку у верхней кромки —
-                // её место в окне должно остаться прежним.
-                property int readAnchorRow: -1
-                // Номер записи у контроллера (роль sourceRow). Он не едет при
-                // вставке свежей карточки, а номер строки ленты — едет: лента
-                // перевёрнута, и каждая новая строка нулевая. По сдвинутому
-                // номеру якорь цеплялся за соседнюю запись, и читаемая строка
-                // уезжала вверх на высоту новой карточки.
-                property int readAnchorSource: -1
-                property real readAnchorY: 0
-
-                function captureReadAnchor() {
-                    // По самой кромке (y=1) indexAt часто угождает в зазор
-                    // между строками (spacing) и отдаёт -1 — якорь тогда мёртв,
-                    // и новая запись уводит читаемую строку. Спускаемся, пока
-                    // не найдём настоящую строку.
-                    // indexAt живёт в координатах контента, а в BottomToTop
-                    // contentY отрицателен: верх окна — это contentY.
-                    let row = -1
-                    let y = contentY + 1
-                    const bottom = contentY + 40
-                    while (row < 0 && y < bottom) {
-                        row = indexAt(Math.round(width / 2), y)
-                        y += 3
-                    }
-                    const item = row >= 0 ? itemAtIndex(row) : null
-                    // Делегата ещё нет (ленивая материализация) — прежний якорь
-                    // честнее выдуманного.
-                    if (!item)
-                        return
-                    readAnchorRow = row
-                    readAnchorSource = item.sourceRow
-                    readAnchorY = item.y - contentY
-                }
-
-                function restoreReadAnchor() {
-                    if (autoScroll || readAnchorSource < 0)
-                        return
-                    // Строку ищем по номеру записи; прежний номер — запасной
-                    // путь: у пачки вызовов sourceRow — самая свежая её
-                    // строка, и с прибавлением вызова он меняется.
-                    let row = feed.rowOfSourceRow(readAnchorSource)
-                    if (row < 0)
-                        row = readAnchorRow
-                    const item = row >= 0 ? itemAtIndex(row) : null
-                    if (!item)
-                        return
-                    // Якорь не должен уводить ленту ниже свежей строки: в
-                    // BottomToTop рост контента прибавляет contentY, и без упора
-                    // лента уезжала за низ (contentY положительный, atYEnd при
-                    // этом уже взведён — лента застревала не на месте).
-                    const newest = itemAtIndex(0)
-                    const limit = newest ? newest.y + newest.height - height : 1e9
-                    const want = Math.min(item.y - readAnchorY, limit)
-                    if (Math.abs(want - contentY) > 0.5)
-                        contentY = want
-                }
-
-                onContentHeightChanged: {
-                    requestStick()
-                    restoreReadAnchor()
-                    // Позиции делегатов доезжают после раскладки — второй проход.
-                    Qt.callLater(restoreReadAnchor)
-                }
-
-                // Отлипание считаем по самой ленте, а не по таймеру «тишины».
-                // Пока идёт шаг агента, записи прибывают каждые 100–200 мс: прилипание
-                // срабатывает постоянно, сторож простоя не успевал взвестись, и колесо
-                // откатывалось назад — историю во время действий было не прочесть.
-                // Прилипание двигает ленту только к низу, поэтому уменьшение contentY —
-                // всегда действие пользователя (колесо или перетаскивание). Уменьшение
-                // у самого низа не считается: так подтягивается лента, когда карточка
-                // над окном свернулась и контент стал ниже.
-                onContentYChanged: {
-                    // Якорь обновляем на каждом движении ленты, а не только в миг
-                    // отлипания: иначе после первого же колеса читатель уходил
-                    // выше, а якорь оставался на прежней строке — и первая же
-                    // запись агента швыряла ленту назад к ней. Своя же правка
-                    // contentY (restoreReadAnchor) даёт тот же самый якорь, так
-                    // что лишнего круга нет.
-                    captureReadAnchor()
-                    if (contentY < lastContentY - 1 && !atYEnd)
-                        autoScroll = false
-                    lastContentY = contentY
-                }
-
-                // Вернулся к низу — снова следим за новыми записями.
-                // Через callLater: от autoScroll зависит высота распорки
-                // (header), она меняет contentHeight, а тот — atYEnd.
-                // Прямое присваивание пересчитало бы привязку высоты посреди
-                // её же оценки, и QML ловит это как binding loop.
-                function reattach() {
-                    if (log.atYEnd)
-                        log.autoScroll = true
-                }
-                onAtYEndChanged: if (atYEnd) Qt.callLater(reattach)
-
-                // Вопрос агента — пауза хода: прокручиваем к карточке даже
-                // если пользователь листал ленту. Иначе карточка появляется
-                // вне вида, а подсказка в композере одна — отвечать не на что.
-                Connections {
-                    target: ChatController
-                    function onPromptPendingChanged() {
-                        if (!ChatController.promptPending)
-                            return;
-                        log.autoScroll = true;
-                        log.positionViewAtBeginning();
-                        // Высота карточки доезжает после вёрстки — догоняем.
-                        Qt.callLater(function() {
-                            log.positionViewAtBeginning();
-                        });
-                    }
-                }
-
-                // Воздух — в начале ленты (в BottomToTop это низ). Он нужен
-                // только под плавающей кнопкой «к новым» (28 + отступ 6): пока
-                // лента прилипла к низу, полосы нет — последняя строка лежит
-                // вплотную к композеру. Сама кнопка лежит поверх ленты:
-                // распорка уезжает вместе с контентом и видна только у самого низа.
-                header: Item {
-                    width: log.width
-                }
-
-                // Вид записи выбирает DelegateChooser (роль kind): у каждого
-                // вида свой файл, а оболочка у всех общая — FeedRow. Раньше
-                // это был один делегат с ветками по kind внутри: он разросся
-                // до восьмисот строк, и каждая строка строила в себе всё, что
-                // нужно хоть какому-то виду (карточку вызова, карточку
-                // вопроса, карточку размышлений).
-                delegate: DelegateChooser {
-                    role: "kind"
-
-                    DelegateChoice { roleValue: "user"; FeedUserRow { } }
-                    DelegateChoice { roleValue: "assistant"; FeedAnswerRow { } }
-                    // Вызовы инструмента идут не по строке на вызов, а шагами:
-                    // подряд идущие вызовы — одна строка-«лестница» (FeedStepRow).
-                    DelegateChoice { roleValue: "tool"; FeedStepRow { } }
-                    // Размышления шага — тоже ступень лестницы: одна строка
-                    // ленты на шаг, внутри — карточка мыслей и карточки вызовов.
-                    DelegateChoice { roleValue: "thinking"; FeedStepRow { } }
-                    DelegateChoice { roleValue: "prompt"; FeedPromptRow { } }
-                    DelegateChoice { roleValue: "usage"; FeedUsageRow { } }
-                    DelegateChoice { roleValue: "notice"; FeedNoticeRow { } }
-                    DelegateChoice { roleValue: "error"; FeedErrorRow { } }
-                }
+                source: feed
+                host: panel
+                controller: ChatController
+                density: panel.density
             }
 
             // «К новым»: плавает над лентой, пока она отлипла от низа.
@@ -1338,12 +1091,13 @@ Island {
                     hoverEnabled: true
                     cursorShape: Qt.PointingHandCursor
                     onClicked: {
+                        // У страницы ленты низ — это конец прокрутки: свежие
+                        // записи лежат внизу документа, а не в его начале.
                         log.autoScroll = true
-                        // Низ чата в BottomToTop — начало ленты, а не конец.
-                        log.positionViewAtBeginning()
+                        log.positionViewAtEnd()
                         Qt.callLater(function() {
                             if (log.autoScroll)
-                                log.positionViewAtBeginning()
+                                log.positionViewAtEnd()
                         })
                     }
                 }
@@ -1762,9 +1516,11 @@ Island {
                             objectName: "pillModel"
                             options: panel.modelOptions
                             currentKey: ChatController.modelName
-                            hint: ChatController.availableModels.length > 0
-                                  ? "модель провайдера: список из GET /models"
-                                  : "список моделей придёт после «Проверить» в настройках AI"
+                            hint: (ChatController.availableModels.length > 0
+                                   ? "модель провайдера: список из GET /models"
+                                   : "список моделей придёт после «Проверить» в настройках AI")
+                                  + (ChatController.modelTraits.length > 0
+                                     ? "\n" + ChatController.modelTraits : "")
                             onPicked: function (key) { ChatController.modelName = key; }
                         }
                         Pill {

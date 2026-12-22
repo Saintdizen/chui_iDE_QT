@@ -16,17 +16,25 @@ namespace {
 class MiniFeedModel : public QAbstractListModel
 {
 public:
-    enum { KindRole = Qt::UserRole + 1, TextRole, PendingRole };
+    enum {
+        KindRole = Qt::UserRole + 1,
+        TextRole,
+        PendingRole,
+        ToolOkRole,
+        ToolMsRole,
+        ToolGroupExpandedRole
+    };
 
-    explicit MiniFeedModel(QObject *parent = nullptr)
-        : QAbstractListModel(parent)
+    explicit MiniFeedModel(QObject *parent = nullptr) : QAbstractListModel(parent) {}
+
+    struct Entry
     {
-    }
-
-    struct Entry {
         QString kind;
         QString text;
         bool pending = false;
+        bool toolOk = true;
+        int toolMs = 0;
+        bool groupExpanded = false;
     };
 
     int rowCount(const QModelIndex &parent = QModelIndex()) const override
@@ -40,14 +48,13 @@ public:
             return {};
         const Entry &entry = m_rows[index.row()];
         switch (role) {
-        case KindRole:
-            return entry.kind;
-        case TextRole:
-            return entry.text;
-        case PendingRole:
-            return entry.pending;
-        default:
-            return {};
+        case KindRole: return entry.kind;
+        case TextRole: return entry.text;
+        case PendingRole: return entry.pending;
+        case ToolOkRole: return entry.toolOk;
+        case ToolMsRole: return entry.toolMs;
+        case ToolGroupExpandedRole: return entry.groupExpanded;
+        default: return {};
         }
     }
 
@@ -57,6 +64,9 @@ public:
             {KindRole, QByteArrayLiteral("kind")},
             {TextRole, QByteArrayLiteral("text")},
             {PendingRole, QByteArrayLiteral("pending")},
+            {ToolOkRole, QByteArrayLiteral("toolOk")},
+            {ToolMsRole, QByteArrayLiteral("toolMs")},
+            {ToolGroupExpandedRole, QByteArrayLiteral("toolGroupExpanded")},
         };
     }
 
@@ -72,6 +82,22 @@ public:
         beginInsertRows({}, row, row);
         m_rows.insert(row, {kind, text, false});
         endInsertRows();
+    }
+
+    // Исход и время вызова: по ним свёрнутая группа шага считает свою шапку.
+    void setTool(int row, bool ok, int ms)
+    {
+        m_rows[row].toolOk = ok;
+        m_rows[row].toolMs = ms;
+        const QModelIndex index_ = index(row, 0);
+        emit dataChanged(index_, index_, {ToolOkRole, ToolMsRole});
+    }
+
+    void setGroupExpanded(int row, bool on)
+    {
+        m_rows[row].groupExpanded = on;
+        const QModelIndex index_ = index(row, 0);
+        emit dataChanged(index_, index_, {ToolGroupExpandedRole});
     }
 
     void removeAt(int row)
@@ -117,6 +143,8 @@ private slots:
     void textRowBreaksToolRun();
     void removingCallShrinksStep();
     void insertInsideToolRunSplitsStep();
+    void groupingFoldsToolRun();
+    void groupingNeedsThinking();
     void dataChangedReachesTheStep();
 };
 
@@ -418,6 +446,113 @@ void TestChatFeedModel::dataChangedReachesTheStep()
 
     source.setText(1, QStringLiteral("b.txt!"));
     QCOMPARE(feedChanged.count(), 1);
+}
+
+// Группировка вызовов шага (TASKS.md, P6): подряд идущие вызовы одной
+// ступени сворачиваются в одну сводку — сколько вызовов, все ли удались,
+// сколько времени ушло. Размышления в группу не входят: они отдельная
+// ступень, и это видно по нулевым ролям группы.
+void TestChatFeedModel::groupingFoldsToolRun()
+{
+    MiniFeedModel source;
+    source.append(QStringLiteral("tool"), QStringLiteral("a.txt"));
+    source.append(QStringLiteral("tool"), QStringLiteral("b.txt"));
+    source.append(QStringLiteral("tool"), QStringLiteral("c.txt"));
+    source.append(QStringLiteral("thinking"), QStringLiteral("мысли"));
+    source.append(QStringLiteral("tool"), QStringLiteral("d.txt"));
+    source.setTool(0, true, 100);
+    source.setTool(1, true, 50);
+    source.setTool(2, false, 30);
+
+    ChatFeedModel feed;
+    feed.setSource(&source);
+
+    auto *step = qobject_cast<ChatFeedStepModel *>(
+        feed.data(feed.index(0, 0), ChatFeedModel::StepModelRole).value<QObject *>());
+    QVERIFY(step);
+    QCOMPARE(step->rowCount(), 5);
+
+    // По умолчанию (off) группы нет: каждая карточка отдельно, как раньше.
+    QCOMPARE(step->data(step->index(0, 0), ChatFeedStepModel::GroupSizeRole).toInt(), 0);
+    QCOMPARE(step->data(step->index(0, 0), ChatFeedStepModel::GroupKeyRole).toInt(), -1);
+    QCOMPARE(step->data(step->index(0, 0), ChatFeedStepModel::GroupFirstRole).toBool(), false);
+
+    // always — вся подряд идущая тройка вызовов одна группа.
+    feed.setGrouping(QStringLiteral("always"));
+    QCOMPARE(step->data(step->index(0, 0), ChatFeedStepModel::GroupSizeRole).toInt(), 3);
+    QCOMPARE(step->data(step->index(0, 0), ChatFeedStepModel::GroupKeyRole).toInt(), 0);
+    QCOMPARE(step->data(step->index(0, 0), ChatFeedStepModel::GroupFirstRole).toBool(), true);
+    QCOMPARE(step->data(step->index(0, 0), ChatFeedStepModel::GroupOkRole).toBool(), false);
+    QCOMPARE(step->data(step->index(0, 0), ChatFeedStepModel::GroupMsRole).toInt(), 180);
+    QCOMPARE(step->data(step->index(0, 0), ChatFeedStepModel::GroupExpandedRole).toBool(), false);
+    // Остальные строки группы читают её шапку у первой: та же сводка, но не
+    // «первая» — делегат прячет их, пока группа свёрнута.
+    QCOMPARE(step->data(step->index(1, 0), ChatFeedStepModel::GroupSizeRole).toInt(), 3);
+    QCOMPARE(step->data(step->index(1, 0), ChatFeedStepModel::GroupKeyRole).toInt(), 0);
+    QCOMPARE(step->data(step->index(1, 0), ChatFeedStepModel::GroupFirstRole).toBool(), false);
+    QCOMPARE(step->data(step->index(2, 0), ChatFeedStepModel::GroupMsRole).toInt(), 180);
+    // Размышления — не вызов: в группу не попадают.
+    QCOMPARE(step->data(step->index(3, 0), ChatFeedStepModel::GroupSizeRole).toInt(), 0);
+    // Одинокий вызов сворачивать некуда — он и так одна карточка.
+    QCOMPARE(step->data(step->index(4, 0), ChatFeedStepModel::GroupSizeRole).toInt(), 0);
+
+    // Раскрытие группы живёт на первом вызове: флаг уехал в источник, оттуда
+    // же его читают все строки группы.
+    QSignalSpy stepChanged(step, &QAbstractItemModel::dataChanged);
+    source.setGroupExpanded(0, true);
+    QVERIFY(stepChanged.count() >= 1);
+    QCOMPARE(step->data(step->index(0, 0), ChatFeedStepModel::GroupExpandedRole).toBool(), true);
+    QCOMPARE(step->data(step->index(2, 0), ChatFeedStepModel::GroupExpandedRole).toBool(), true);
+    QCOMPARE(step->data(step->index(4, 0), ChatFeedStepModel::GroupExpandedRole).toBool(), false);
+
+    // Исход вызова меняет сводку группы: шаг обязан её пересчитать.
+    source.setTool(2, true, 30);
+    QCOMPARE(step->data(step->index(0, 0), ChatFeedStepModel::GroupOkRole).toBool(), true);
+
+    // off возвращает карточки как были.
+    feed.setGrouping(QStringLiteral("off"));
+    QCOMPARE(step->data(step->index(0, 0), ChatFeedStepModel::GroupSizeRole).toInt(), 0);
+}
+
+// withThinking сворачивает вызовы только в шагах, где есть размышления: шаг
+// без мыслей остаётся карточками.
+void TestChatFeedModel::groupingNeedsThinking()
+{
+    MiniFeedModel plain;
+    plain.append(QStringLiteral("tool"), QStringLiteral("a.txt"));
+    plain.append(QStringLiteral("tool"), QStringLiteral("b.txt"));
+
+    ChatFeedModel feed;
+    feed.setSource(&plain);
+    feed.setGrouping(QStringLiteral("withThinking"));
+    auto *step = qobject_cast<ChatFeedStepModel *>(
+        feed.data(feed.index(0, 0), ChatFeedModel::StepModelRole).value<QObject *>());
+    QVERIFY(step);
+    QCOMPARE(step->data(step->index(0, 0), ChatFeedStepModel::GroupSizeRole).toInt(), 0);
+
+    feed.setGrouping(QStringLiteral("always"));
+    QCOMPARE(step->data(step->index(0, 0), ChatFeedStepModel::GroupSizeRole).toInt(), 2);
+
+    // Тот же режим, но в шаге есть размышления — группа появляется.
+    MiniFeedModel thinking;
+    thinking.append(QStringLiteral("thinking"), QStringLiteral("мысли"));
+    thinking.append(QStringLiteral("tool"), QStringLiteral("a.txt"));
+    thinking.append(QStringLiteral("tool"), QStringLiteral("b.txt"));
+
+    ChatFeedModel second;
+    second.setSource(&thinking);
+    second.setGrouping(QStringLiteral("withThinking"));
+    auto *withThinking = qobject_cast<ChatFeedStepModel *>(
+        second.data(second.index(0, 0), ChatFeedModel::StepModelRole).value<QObject *>());
+    QVERIFY(withThinking);
+    // Размышления открывают шаг, группа — со второго ряда.
+    QCOMPARE(
+        withThinking->data(withThinking->index(0, 0), ChatFeedStepModel::GroupSizeRole).toInt(), 0);
+    QCOMPARE(
+        withThinking->data(withThinking->index(1, 0), ChatFeedStepModel::GroupSizeRole).toInt(), 2);
+    QCOMPARE(
+        withThinking->data(withThinking->index(1, 0), ChatFeedStepModel::GroupFirstRole).toBool(),
+        true);
 }
 
 namespace test_support {

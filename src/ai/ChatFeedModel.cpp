@@ -36,11 +36,26 @@ ChatFeedStepModel::ChatFeedStepModel(QAbstractItemModel *source, QObject *parent
 {
     m_roles = source ? source->roleNames() : QHash<int, QByteArray>();
     m_roles.insert(SourceRowRole, QByteArrayLiteral("sourceRow"));
+    m_roles.insert(GroupSizeRole, QByteArrayLiteral("groupSize"));
+    m_roles.insert(GroupKeyRole, QByteArrayLiteral("groupKey"));
+    m_roles.insert(GroupFirstRole, QByteArrayLiteral("groupFirst"));
+    m_roles.insert(GroupExpandedRole, QByteArrayLiteral("groupExpanded"));
+    m_roles.insert(GroupOkRole, QByteArrayLiteral("groupOk"));
+    m_roles.insert(GroupMsRole, QByteArrayLiteral("groupMs"));
+    m_roles.insert(GroupPendingRole, QByteArrayLiteral("groupPending"));
+    // Роли источника, по которым собирается группа. Чего у источника нет,
+    // того и не спрашиваем: id -1, значение по умолчанию.
+    m_kindRole = roleId(m_roles, "kind");
+    m_okRole = roleId(m_roles, "toolOk");
+    m_msRole = roleId(m_roles, "toolMs");
+    m_pendingRole = roleId(m_roles, "pending");
+    m_groupExpandedRole = roleId(m_roles, "toolGroupExpanded");
 }
 
 void ChatFeedStepModel::fill(const QList<int> &rows)
 {
     m_rows = rows;
+    recomputeGroups();
 }
 
 void ChatFeedStepModel::shift(const QVector<int> &oldToNew)
@@ -53,6 +68,7 @@ void ChatFeedStepModel::shift(const QVector<int> &oldToNew)
             rows.append(now);
     }
     m_rows = rows;
+    recomputeGroups();
 }
 
 void ChatFeedStepModel::syncTo(const QList<int> &rows)
@@ -79,6 +95,9 @@ void ChatFeedStepModel::syncTo(const QList<int> &rows)
             m_rows.insert(i, rows.at(i));
         endInsertRows();
     }
+    // Состав шага поменялся — группы вызовов считаем заново.
+    if (recomputeGroups())
+        emitGroupsChanged();
 }
 
 void ChatFeedStepModel::notify(int sourceRow, const QList<int> &roles)
@@ -87,6 +106,100 @@ void ChatFeedStepModel::notify(int sourceRow, const QList<int> &roles)
     if (row < 0)
         return;
     emit dataChanged(index(row, 0), index(row, 0), roles);
+    // Исход вызова, его время и флаг раскрытия группы меняют сводку всей
+    // группы: строки группы читают её у первой строки.
+    if (recomputeGroups())
+        emitGroupsChanged();
+}
+
+void ChatFeedStepModel::setGrouping(const QString &mode)
+{
+    const QString value = mode.trimmed().toLower();
+    const QString next = value == QLatin1String("withthinking") ? QStringLiteral("withThinking")
+                         : value == QLatin1String("always")     ? QStringLiteral("always")
+                                                                : QStringLiteral("off");
+    if (next == m_grouping)
+        return;
+    m_grouping = next;
+    if (recomputeGroups())
+        emitGroupsChanged();
+}
+
+// Вид строки источника: по нему и режется группа — подряд идущие вызовы.
+QString ChatFeedStepModel::kindOf(int sourceRow) const
+{
+    return sourceData(sourceRow, m_kindRole).toString();
+}
+
+QVariant ChatFeedStepModel::sourceData(int sourceRow, int role) const
+{
+    if (!m_source || role < 0 || sourceRow < 0)
+        return {};
+    return m_source->data(m_source->index(sourceRow, 0), role);
+}
+
+// Группа — подряд идущие вызовы шага (от двух), показываемые одной
+// карточкой-сводкой. «withThinking» сворачивает их только в шагах, где есть
+// размышления: мысли и вызовы тогда два разных раздела свёрнутого шага.
+bool ChatFeedStepModel::recomputeGroups()
+{
+    QList<GroupRow> next(m_rows.size());
+    bool group = m_grouping == QLatin1String("always");
+    if (m_grouping == QLatin1String("withThinking")) {
+        for (int row : std::as_const(m_rows)) {
+            if (kindOf(row) == QLatin1String("thinking")) {
+                group = true;
+                break;
+            }
+        }
+    }
+    if (group) {
+        int i = 0;
+        while (i < m_rows.size()) {
+            if (kindOf(m_rows.at(i)) != QLatin1String("tool")) {
+                ++i;
+                continue;
+            }
+            int end = i;
+            while (end + 1 < m_rows.size() && kindOf(m_rows.at(end + 1)) == QLatin1String("tool"))
+                ++end;
+            const int size = end - i + 1;
+            // Одинокий вызов сворачивать некуда: он и так одна карточка.
+            if (size >= 2) {
+                GroupRow info;
+                info.head = m_rows.at(i);
+                info.size = size;
+                for (int k = i; k <= end; ++k) {
+                    const int sourceRow = m_rows.at(k);
+                    if (m_okRole >= 0)
+                        info.ok = info.ok && sourceData(sourceRow, m_okRole).toBool();
+                    if (m_msRole >= 0)
+                        info.ms += sourceData(sourceRow, m_msRole).toInt();
+                    if (m_pendingRole >= 0)
+                        info.pending =
+                            info.pending || sourceData(sourceRow, m_pendingRole).toBool();
+                }
+                if (m_groupExpandedRole >= 0)
+                    info.expanded = sourceData(info.head, m_groupExpandedRole).toBool();
+                for (int k = i; k <= end; ++k)
+                    next[k] = info;
+            }
+            i = end + 1;
+        }
+    }
+    if (next == m_groups)
+        return false;
+    m_groups = next;
+    return true;
+}
+
+void ChatFeedStepModel::emitGroupsChanged()
+{
+    if (m_rows.isEmpty())
+        return;
+    emit dataChanged(index(0, 0), index(m_rows.size() - 1, 0),
+                     {GroupSizeRole, GroupKeyRole, GroupFirstRole, GroupExpandedRole, GroupOkRole,
+                      GroupMsRole, GroupPendingRole});
 }
 
 void ChatFeedStepModel::notifyRenumbered()
@@ -108,6 +221,17 @@ QVariant ChatFeedStepModel::data(const QModelIndex &index, int role) const
     const int sourceRow = m_rows.at(index.row());
     if (role == SourceRowRole)
         return sourceRow;
+    const GroupRow &group = m_groups.at(index.row());
+    switch (role) {
+    case GroupSizeRole: return group.size;
+    case GroupKeyRole: return group.head;
+    case GroupFirstRole: return group.size > 0 && sourceRow == group.head;
+    case GroupExpandedRole: return group.expanded;
+    case GroupOkRole: return group.ok;
+    case GroupMsRole: return group.ms;
+    case GroupPendingRole: return group.pending;
+    default: break;
+    }
     return m_source->data(m_source->index(sourceRow, 0), role);
 }
 
@@ -256,8 +380,27 @@ ChatFeedModel::Step ChatFeedModel::withModel(const Step &shape)
 {
     Step step{shape.first, shape.count, nullptr};
     step.model = new ChatFeedStepModel(m_source, this);
+    step.model->setGrouping(m_grouping);
     step.model->fill(stepRows(step));
     return step;
+}
+
+// Режим группировки меняется на лету: ступени пересобирают сводки своих
+// вызовов, строки ленты при этом те же самые.
+void ChatFeedModel::setGrouping(const QString &mode)
+{
+    const QString value = mode.trimmed().toLower();
+    const QString next = value == QLatin1String("withthinking") ? QStringLiteral("withThinking")
+                         : value == QLatin1String("always")     ? QStringLiteral("always")
+                                                                : QStringLiteral("off");
+    if (next == m_grouping)
+        return;
+    m_grouping = next;
+    for (const Step &step : std::as_const(m_steps)) {
+        if (step.model)
+            step.model->setGrouping(m_grouping);
+    }
+    emit groupingChanged();
 }
 
 void ChatFeedModel::resetFromSource()

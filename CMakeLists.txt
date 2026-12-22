@@ -297,6 +297,10 @@ set(CHUI_APP_SOURCES
     # файла — строки подменю «Проект», проверяются без окна.
     src/app/RecentProjects.h
     src/app/RecentProjects.cpp
+    # Стартовое окно (StartWindow.qml): история проектов, клон репозитория и
+    # новая папка проекта — до IDE, своим движком; логика проверяется без окна.
+    src/app/StartScreen.h
+    src/app/StartScreen.cpp
     # Снимок сессии (hot exit): вкладки, несохранённые буферы и вид записи
     # (BOM/CRLF) — формат, потолки и запись файла проверяются без окна.
     src/app/SessionSnapshot.h
@@ -481,6 +485,10 @@ set(CHUI_APP_SOURCES
     # verticalLayoutDirection: BottomToTop (строка 0 — у нижней кромки).
     src/ai/ChatFeedModel.h
     src/ai/ChatFeedModel.cpp
+    # Лента одной HTML-страницей для WebEngine (qml/chat/ChatWebFeed.qml):
+    # разметка записей собирается из тех же блоков, что рисовали делегаты.
+    src/ai/ChatFeedHtml.h
+    src/ai/ChatFeedHtml.cpp
     src/ai/ChatControllerPrivate.h
     src/ai/ChatController.cpp
     src/ai/ChatControllerFeed.cpp
@@ -585,7 +593,8 @@ set_source_files_properties(qml/ui/Theme.qml PROPERTIES QT_QML_SINGLETON_TYPE TR
 # qml/ui/Chevron.qml»), поэтому тип по-прежнему зовётся Chevron и import
 # ChuiIde в QML не меняется. Новый файл — в свой раздел, в конец его группы.
 set(CHUI_QML_FILES
-        # Точка входа окна.
+        # Точка входа окна: стартовое окно выбора проекта, затем IDE.
+        qml/StartWindow.qml
         qml/Main.qml
         # ui/ — примитивы и оформление: то, из чего собраны панели.
         qml/ui/Theme.qml
@@ -630,6 +639,7 @@ set(CHUI_QML_FILES
         # chat/ — лента чата: карточки хода, тело ответа, композер и его шиты.
         # Строки ленты: вид выбирает DelegateChooser по роли kind (см. ChatPanel),
         # оболочка у всех одна — FeedRow, тело — FeedBody.
+        qml/chat/ChatWebFeed.qml
         qml/chat/FeedRow.qml
         qml/chat/FeedBody.qml
         qml/chat/FeedActionButton.qml
@@ -645,6 +655,7 @@ set(CHUI_QML_FILES
         qml/chat/PromptCard.qml
         qml/chat/ToolCallCard.qml
         qml/chat/ThinkingCard.qml
+        qml/chat/GroupCallCard.qml
         qml/chat/MessageBody.qml
         qml/chat/ChatTable.qml
         qml/chat/ComposerInput.qml

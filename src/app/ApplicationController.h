@@ -442,6 +442,9 @@ signals:
     void pythonChecksChanged();
     void activeIndexChanged();
     void projectPathChanged();
+    // Проект закрыт из меню: IDE возвращается к стартовому окну. Кто его
+    // покажет, решает main.cpp — контроллер про окна ничего не знает.
+    void startScreenRequested();
     // Сменился список недавних проектов: меню «Проект» показывает его заново.
     void recentProjectsChanged();
     void tabsChanged();

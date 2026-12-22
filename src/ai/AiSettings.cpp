@@ -96,6 +96,8 @@ AiSettings AiSettings::load()
     settings.access = normalizeAccess(ini.value(QStringLiteral("access")).toString());
     settings.effort = normalizeEffort(ini.value(QStringLiteral("effort")).toString());
     settings.density = normalizeDensity(ini.value(QStringLiteral("density")).toString());
+    settings.stepGrouping =
+        normalizeStepGrouping(ini.value(QStringLiteral("stepGrouping")).toString());
     if (ini.contains(QStringLiteral("vision")))
         settings.vision = ini.value(QStringLiteral("vision")).toBool();
     // Ключа visionManual в старых файлах нет. Считать любое сохранённое
@@ -154,6 +156,16 @@ AiSettings AiSettings::load()
         item.authHeader = ini.value(QStringLiteral("authHeader")).toString().trimmed();
         if (ini.contains(QStringLiteral("authPrefix")))
             item.authPrefix = ini.value(QStringLiteral("authPrefix")).toString();
+        // Признаки модели (TASKS.md, P6). Старый файл их не знает — остаются
+        // умолчания: потолки не объявлены, инструменты разрешены.
+        if (ini.contains(QStringLiteral("vision"))) {
+            item.vision = ini.value(QStringLiteral("vision")).toBool();
+            item.visionManual = ini.value(QStringLiteral("visionManual")).toBool();
+        }
+        if (ini.contains(QStringLiteral("tools")))
+            item.tools = ini.value(QStringLiteral("tools")).toBool();
+        item.maxInput = qMax(0, ini.value(QStringLiteral("maxInput")).toInt());
+        item.maxOutput = qMax(0, ini.value(QStringLiteral("maxOutput")).toInt());
         settings.profiles.append(item);
     }
     ini.endArray();
@@ -175,7 +187,8 @@ AiSettings AiSettings::load()
         settings.profile = item->name;
         if (item->baseUrl != settings.baseUrl || item->apiKey != settings.apiKey ||
             item->model != settings.model || item->authHeader != settings.authHeader ||
-            item->authPrefix != settings.authPrefix)
+            item->authPrefix != settings.authPrefix ||
+            (item->visionManual && item->vision != settings.vision))
             settings.profile.clear();
     }
     return settings;
@@ -210,6 +223,7 @@ void AiSettings::save() const
     ini.setValue(QStringLiteral("access"), normalizeAccess(access));
     ini.setValue(QStringLiteral("effort"), normalizeEffort(effort));
     ini.setValue(QStringLiteral("density"), normalizeDensity(density));
+    ini.setValue(QStringLiteral("stepGrouping"), normalizeStepGrouping(stepGrouping));
     ini.setValue(QStringLiteral("vision"), vision);
     ini.setValue(QStringLiteral("visionManual"), visionManual);
     ini.setValue(QStringLiteral("prevModel"), prevModel);
@@ -248,6 +262,11 @@ void AiSettings::save() const
             ini.setValue(QStringLiteral("model"), profiles.at(i).model);
             ini.setValue(QStringLiteral("authHeader"), profiles.at(i).authHeader);
             ini.setValue(QStringLiteral("authPrefix"), profiles.at(i).authPrefix);
+            ini.setValue(QStringLiteral("vision"), profiles.at(i).vision);
+            ini.setValue(QStringLiteral("visionManual"), profiles.at(i).visionManual);
+            ini.setValue(QStringLiteral("tools"), profiles.at(i).tools);
+            ini.setValue(QStringLiteral("maxInput"), profiles.at(i).maxInput);
+            ini.setValue(QStringLiteral("maxOutput"), profiles.at(i).maxOutput);
         }
         ini.endArray();
     }
@@ -428,6 +447,15 @@ QString AiSettings::normalizeDensity(const QString &value)
     return QStringLiteral("balanced");
 }
 
+QString AiSettings::normalizeStepGrouping(const QString &value)
+{
+    const QString v = value.trimmed().toLower();
+    if (v == QStringLiteral("withthinking") || v == QStringLiteral("always"))
+        return v == QStringLiteral("always") ? QStringLiteral("always")
+                                             : QStringLiteral("withThinking");
+    return QStringLiteral("off");
+}
+
 // Уровень глубины в терминах сервера. Порядок уровней — тот, что живой
 // DeepSeek называет в ответе на неверное значение параметра:
 // none|minimal|low|medium|high|xhigh|ultra|max. Наш набор (low|medium|high)
@@ -559,7 +587,35 @@ QString AiSettings::Profile::summary() const
         parts.append(where);
     if (!model.isEmpty())
         parts.append(model);
+    // Объявленные признаки модели — коротко и только те, о которых профиль
+    // сказал: «не объявлено» в подписи было бы шумом.
+    if (vision)
+        parts.append(QStringLiteral("картинки"));
+    if (!tools)
+        parts.append(QStringLiteral("без инструментов"));
+    if (maxInput > 0)
+        parts.append(QStringLiteral("вход %1K").arg(maxInput / 1000));
+    if (maxOutput > 0)
+        parts.append(QStringLiteral("выход %1K").arg(maxOutput / 1000));
     return parts.join(QStringLiteral(" · "));
+}
+
+int AiSettings::profileMaxInput() const
+{
+    const Profile *item = profileByName(profile);
+    return item ? qMax(0, item->maxInput) : 0;
+}
+
+int AiSettings::profileMaxOutput() const
+{
+    const Profile *item = profileByName(profile);
+    return item ? qMax(0, item->maxOutput) : 0;
+}
+
+bool AiSettings::profileAllowsTools() const
+{
+    const Profile *item = profileByName(profile);
+    return item ? item->tools : true;
 }
 
 const AiSettings::Profile *AiSettings::profileByName(const QString &name) const

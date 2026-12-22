@@ -69,6 +69,7 @@ int main(int argc, char **argv)
     failed += test_support::runTestMarkdown(argc, argv);
     failed += test_support::runTestChatTable(argc, argv);
     failed += test_support::runTestToolCallCard(argc, argv);
+    failed += test_support::runTestGroupCallCard(argc, argv);
     failed += test_support::runTestQuestionActions(argc, argv);
     failed += test_support::runTestMessageBody(argc, argv);
     failed += test_support::runTestChatFeedModel(argc, argv);
@@ -110,6 +111,7 @@ int main(int argc, char **argv)
     failed += test_support::runTestFilePalette(argc, argv);
     failed += test_support::runTestRecentFiles(argc, argv);
     failed += test_support::runTestRecentProjects(argc, argv);
+    failed += test_support::runTestStartScreen(argc, argv);
     failed += test_support::runTestDiskDiff(argc, argv);
     failed += test_support::runTestEditReview(argc, argv);
     failed += test_support::runTestMultiBuffer(argc, argv);

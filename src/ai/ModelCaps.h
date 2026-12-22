@@ -36,4 +36,14 @@ QHash<QString, QStringList> effortLevels(const QJsonObject &modelsReply);
 // называет 1048576 там, где в таблице стояло 128000.
 QHash<QString, int> contextWindows(const QJsonObject &modelsReply);
 
+// id модели -> умеет ли она вызывать инструменты. Ответ — только явный:
+// supported_parameters с "tools" (OpenRouter), capabilities с "tools"/
+// "function_calling" (Ollama, vLLM) или флаг. Молчание сервера в карту не
+// попадает: там, где он не сказал, решает профиль или человек.
+QHash<QString, bool> toolModels(const QJsonObject &modelsReply);
+
+// id модели -> потолок вывода в токенах (top_provider.max_completion_tokens,
+// max_output_tokens). Пустая карта — сервер не сказал.
+QHash<QString, int> maxOutputs(const QJsonObject &modelsReply);
+
 } // namespace ModelCaps

@@ -60,6 +60,8 @@
 #include "app/RecentFilesModel.h"
 // Недавние проекты (recent-projects.json): история подменю «Проект».
 #include "app/RecentProjects.h"
+// Стартовое окно: история, клон репозитория и новая папка проекта.
+#include "app/StartScreen.h"
 // Снимок сессии (hot exit): формат JSON, потолки, запись и чтение файла.
 #include "app/SessionSnapshot.h"
 // Видимость панелей окна (проводник, редактор, чат) в layout.ini.

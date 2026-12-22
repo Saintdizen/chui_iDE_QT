@@ -266,6 +266,7 @@ private slots:
     void ollamaThinkingCapability();
     void thinkingFlagAndSilence();
     void deepseekEffortAndWindow();
+    void toolsAndOutputCaps();
     void settingsFileIsPrivate();
     void baseUrlRequiresHttps();
 };
@@ -419,6 +420,54 @@ void TestModelCaps::deepseekEffortAndWindow()
     const QHash<QString, bool> vision = ModelCaps::visionModels(reply);
     QCOMPARE(vision.value(QStringLiteral("deepseek-flash")), true);
     QCOMPARE(vision.value(QStringLiteral("deepseek-v4-pro")), false);
+
+    // Потолок вывода — тоже из ответа сервера, и только у той модели, про которую
+    // он его назвал (TASKS.md, P6): иначе профиль закрепил бы чужой потолок.
+    const QHash<QString, int> outputs = ModelCaps::maxOutputs(reply);
+    QCOMPARE(outputs.value(QStringLiteral("deepseek-flash")), 393216);
+    QVERIFY(!outputs.contains(QStringLiteral("deepseek-v4-pro")));
+    QVERIFY(!outputs.contains(QStringLiteral("mystery")));
+}
+
+// Вызов инструментов: слово сервера — либо явное перечисление, либо флаг.
+// Молчание в карту не попадает: у DeepSeek и Ollama инструменты есть, а
+// сказать о них они не умеют.
+void TestModelCaps::toolsAndOutputCaps()
+{
+    const QJsonObject reply = QJsonDocument::fromJson(R"({
+        "data": [
+            { "id": "openai/gpt-4o",
+              "supported_parameters": ["temperature", "tools", "tool_choice"] },
+            { "id": "no-tools", "supported_parameters": ["temperature", "max_tokens"] },
+            { "id": "ollama-tools", "capabilities": ["completion", "tools"] },
+            { "id": "flag-tools", "tools": true },
+            { "id": "flag-off", "supports_tools": false },
+            { "id": "mystery" }
+        ]
+    })")
+                                  .object();
+    const QHash<QString, bool> tools = ModelCaps::toolModels(reply);
+    QCOMPARE(tools.value(QStringLiteral("openai/gpt-4o")), true);
+    QCOMPARE(tools.value(QStringLiteral("no-tools")), false);
+    QCOMPARE(tools.value(QStringLiteral("ollama-tools")), true);
+    QCOMPARE(tools.value(QStringLiteral("flag-tools")), true);
+    QCOMPARE(tools.value(QStringLiteral("flag-off")), false);
+    QVERIFY(!tools.contains(QStringLiteral("mystery")));
+
+    // Потолок вывода: OpenRouter держит его в top_provider, часть обёрток —
+    // плоским полем; без них модель в карту не идёт.
+    const QJsonObject capped = QJsonDocument::fromJson(R"({
+        "data": [
+            { "id": "router", "top_provider": { "max_completion_tokens": 16384 } },
+            { "id": "flat", "max_output_tokens": 8192 },
+            { "id": "silent" }
+        ]
+    })")
+                                   .object();
+    const QHash<QString, int> outputs = ModelCaps::maxOutputs(capped);
+    QCOMPARE(outputs.value(QStringLiteral("router")), 16384);
+    QCOMPARE(outputs.value(QStringLiteral("flat")), 8192);
+    QVERIFY(!outputs.contains(QStringLiteral("silent")));
 }
 
 // В ai.ini лежит ключ API, а QSettings пишет файл по umask. Права — только

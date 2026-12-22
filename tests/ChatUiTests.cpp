@@ -643,6 +643,16 @@ private slots:
     void diffToggleAndActionsGoBySignals();
 };
 
+// Карточка-сводка группы вызовов шага (qml/chat/GroupCallCard.qml):
+// сколько вызовов, их общее время и переключение группы кликом по шапке.
+class TestGroupCallCard : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void summaryCountsCallsAndToggles();
+};
+
 class TestQuestionActions : public QObject
 {
     Q_OBJECT
@@ -957,6 +967,28 @@ void TestToolCallCard::diffToggleAndActionsGoBySignals()
     QCOMPARE(reverted.count(), 1);
     card.click(card.child("toolUndo"));
     QCOMPARE(reverted.count(), 2);
+}
+
+// Группа вызовов: сводка вместо трёх карточек подряд (TASKS.md, P6).
+void TestGroupCallCard::summaryCountsCallsAndToggles()
+{
+    PartHarness card;
+    QVERIFY(card.open("GroupCallCard", {{QStringLiteral("count"), 3},
+                                        {QStringLiteral("msText"), QStringLiteral("1,2 с")},
+                                        {QStringLiteral("ok"), true}}));
+
+    // Число вызовов и время — в шапке сводки, склонение русское.
+    QCOMPARE(card.text("groupCardTitle"), QStringLiteral("3 вызова"));
+    card.object->setProperty("count", 5);
+    QTRY_COMPARE(card.text("groupCardTitle"), QStringLiteral("5 вызовов"));
+    card.object->setProperty("count", 2);
+    QTRY_COMPARE(card.text("groupCardTitle"), QStringLiteral("2 вызова"));
+
+    // Клик по шапке — сигнал: раскрытость держит модель строки.
+    QSignalSpy toggled(card.object.get(), SIGNAL(toggled()));
+    QVERIFY(toggled.isValid());
+    card.click(card.child("groupCardTitle"));
+    QCOMPARE(toggled.count(), 1);
 }
 
 // Строка вопроса: копировать, править и ещё раз — и каждый уходит своим
@@ -1682,6 +1714,12 @@ int runTestChatTable(int argc, char **argv)
 int runTestToolCallCard(int argc, char **argv)
 {
     TestToolCallCard test;
+    return QTest::qExec(&test, argc, argv);
+}
+
+int runTestGroupCallCard(int argc, char **argv)
+{
+    TestGroupCallCard test;
     return QTest::qExec(&test, argc, argv);
 }
 

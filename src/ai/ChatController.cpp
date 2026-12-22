@@ -49,7 +49,8 @@ void ChatController::setModelName(const QString &model)
     normalizeEffortForModel();
     m_settings.save();
     // У другой модели другое окно — порог сжатия считается от него.
-    m_contextWindow = resolveContextWindow(m_settings.model, m_windowCaps);
+    m_contextWindow =
+        resolveContextWindow(m_settings.model, m_windowCaps, m_settings.profileMaxInput());
     emit contextChanged();
     // Модель сменилась — если про неё сервер уже сказал, понимает ли она
     // картинки, флаг подставляется сразу (если его не выставили руками).
@@ -136,13 +137,39 @@ QString ChatController::effortBudgetText() const
     // звался на каждый уровень, то есть три полные сборки запроса ради трёх
     // одинаковых чисел.
     const int used = contextTokens();
+    // Потолок выхода профиля режет и уровни глубины: подсказка должна называть
+    // те же числа, что уйдут в запрос (см. responseBudget).
+    const int cap = m_settings.profileMaxOutput();
     QStringList parts;
     for (const QString &level :
          {QStringLiteral("low"), QStringLiteral("medium"), QStringLiteral("high")}) {
+        const int asked = AiSettings::effortTokensFor(level);
         parts.append(QString::number(ContextBudget::fitAnswerTokens(
-            AiSettings::effortTokensFor(level), m_contextWindow, used)));
+            cap > 0 ? qMin(asked, cap) : asked, m_contextWindow, used)));
     }
     return QStringLiteral("%1 ток.").arg(parts.join(QStringLiteral(" / ")));
+}
+
+// Признаки выбранной модели словами (TASKS.md, P6): что сказал сервер и что
+// объявил профиль. В подсказке пилюли модели и в настройках — чтобы «почему
+// агенту не дали инструменты» и «почему картинка не ушла» было видно сразу.
+QString ChatController::modelTraits() const
+{
+    const QString model = m_settings.model.trimmed();
+    QStringList parts;
+    if (m_modelCaps.contains(model))
+        parts.append(m_modelCaps.value(model) ? QStringLiteral("картинки: да")
+                                              : QStringLiteral("картинки: нет"));
+    if (m_toolCaps.contains(model))
+        parts.append(m_toolCaps.value(model) ? QStringLiteral("инструменты: да")
+                                             : QStringLiteral("инструменты: нет"));
+    if (!m_settings.profileAllowsTools())
+        parts.append(QStringLiteral("профиль: без инструментов"));
+    if (m_settings.profileMaxOutput() > 0)
+        parts.append(QStringLiteral("выход до %1 ток.").arg(m_settings.profileMaxOutput()));
+    if (m_contextWindow > 0)
+        parts.append(QStringLiteral("окно %1 ток.").arg(m_contextWindow));
+    return parts.join(QStringLiteral(" · "));
 }
 
 void ChatController::setMode(const QString &mode)
@@ -187,7 +214,8 @@ void ChatController::setEffort(const QString &effort)
     // остаётся обещанием и пилюля в композере гаснет (см. reasoningAvailable).
     if (value != QLatin1String("auto") && !reasoning() &&
         m_settings.setReasoning(true, modelIds(), m_thinkingCaps)) {
-        m_contextWindow = resolveContextWindow(m_settings.model, m_windowCaps);
+        m_contextWindow =
+            resolveContextWindow(m_settings.model, m_windowCaps, m_settings.profileMaxInput());
         applyServerVision();
         emit modelChanged();
         emit contextChanged();
@@ -339,7 +367,8 @@ void ChatController::setPreset(const QString &name)
 
     if (otherModel) {
         // У другой модели другое окно — порог сжатия считается от него.
-        m_contextWindow = resolveContextWindow(m_settings.model, m_windowCaps);
+        m_contextWindow =
+            resolveContextWindow(m_settings.model, m_windowCaps, m_settings.profileMaxInput());
         applyServerVision();
         emit modelChanged();
     }
@@ -468,6 +497,11 @@ void ChatController::setProfile(const QString &name)
     m_settings.authHeader = profile->authHeader;
     m_settings.authPrefix = profile->authPrefix;
     m_settings.profile = profile->name;
+    // Признаки модели — тоже часть профиля (TASKS.md, P6): картинки переезжают
+    // вместе с ключом, иначе у новой модели остался бы флаг прежней. Ручной
+    // выбор человека в профиле лежит тем же полем visionManual.
+    m_settings.vision = profile->vision;
+    m_settings.visionManual = profile->visionManual;
     // Профиль сменил модель — пресет хода (он тоже про модель) больше не про
     // эти настройки: имя снимаем, значения остаются.
     if (m_settings.model != previousModel)
@@ -486,7 +520,10 @@ void ChatController::setProfile(const QString &name)
     m_thinkingCaps.clear();
     m_effortCaps.clear();
     m_windowCaps.clear();
-    m_contextWindow = resolveContextWindow(m_settings.model, m_windowCaps);
+    m_toolCaps.clear();
+    m_outputCaps.clear();
+    m_contextWindow =
+        resolveContextWindow(m_settings.model, m_windowCaps, m_settings.profileMaxInput());
 
     emit availableModelsChanged();
     applyServerVision();
@@ -504,6 +541,12 @@ void ChatController::setProfile(const QString &name)
     QString note = QStringLiteral("профиль «%1»: %2").arg(profile->name, profile->summary());
     if (effortReset)
         note += QLatin1Char('\n') + effortResetNote();
+    // Профиль объявил, что модель не умеет звать инструменты, — в режиме агента
+    // сказать это вслух: иначе человек ждал бы агента, а получал болтовню.
+    if (!profile->tools && m_settings.mode == QLatin1String("agent"))
+        note += QLatin1Char('\n') +
+                QStringLiteral("профиль объявил «без инструментов»: инструменты в запрос "
+                               "не пойдут, агент отвечает как обычный чат");
     setSettingsNote(note);
 }
 
@@ -521,10 +564,27 @@ void ChatController::saveProfile(const QString &name)
     profile.model = m_settings.model;
     profile.authHeader = m_settings.authHeader;
     profile.authPrefix = m_settings.authPrefix;
+    // Признаки модели (TASKS.md, P6): картинки — как сейчас в настройках,
+    // потолки и инструменты — что сервер сказал про эту модель, иначе
+    // наследуем прежние объявления того же профиля.
+    profile.vision = m_settings.vision;
+    profile.visionManual = m_settings.visionManual;
+    profile.tools = m_toolCaps.value(m_settings.model, true);
+    profile.maxOutput = m_outputCaps.value(m_settings.model, 0);
+    // Потолок входа — только слово сервера из /models: таблица провайдеров и
+    // CHUI_AI_CONTEXT_TOKENS — подсказки для бюджета, а не свойство профиля.
+    profile.maxInput = m_windowCaps.value(m_settings.model, 0);
 
     bool replaced = false;
     for (AiSettings::Profile &item : m_settings.profiles) {
         if (item.name.compare(trimmed, Qt::CaseInsensitive) == 0) {
+            // Молчание сервера — не повод затирать объявленное раньше.
+            if (!m_toolCaps.contains(m_settings.model))
+                profile.tools = item.tools;
+            if (profile.maxOutput <= 0)
+                profile.maxOutput = item.maxOutput;
+            if (!m_windowCaps.contains(m_settings.model))
+                profile.maxInput = item.maxInput;
             // Имя берём из первого сохранения: «DeepSeek» не должен стать
             // «deepseek» только потому, что его набрали с другой раскладкой.
             profile.name = item.name;
@@ -601,6 +661,33 @@ void ChatController::toggleThinking(int row)
     emit dataChanged(changed, changed, {ThinkingExpandedRole});
 }
 
+// Группа вызовов шага (TASKS.md, P6): раскрыт ли свёрнутый блок. Флаг живёт
+// на первом вызове группы — его номер и передаёт делегат.
+void ChatController::toggleGroup(int row)
+{
+    if (row < 0 || row >= m_messages.size())
+        return;
+    Message &message = m_messages[row];
+    if (message.kind != QLatin1String("tool"))
+        return;
+    message.groupExpanded = !message.groupExpanded;
+    const QModelIndex changed = index(row);
+    emit dataChanged(changed, changed, {GroupExpandedRole});
+}
+
+// Группировка вызовов в шаге: не состояние ленты, а настройка вида — пишется
+// в ai.ini сразу, как плотность. Шаг пересобирается сам: лента читает
+// настройку привязкой (ChatFeedModel::grouping).
+void ChatController::setStepGrouping(const QString &grouping)
+{
+    const QString value = AiSettings::normalizeStepGrouping(grouping);
+    if (value == m_settings.stepGrouping)
+        return;
+    m_settings.stepGrouping = value;
+    m_settings.save();
+    emit settingsChanged();
+}
+
 void ChatController::applySettings(const QString &apiKey, const QString &baseUrl,
                                    const QString &model, int maxTokens, double temperature)
 {
@@ -632,7 +719,8 @@ void ChatController::applySettings(const QString &apiKey, const QString &baseUrl
     // говорим словами, а не молчим (ниже — в settingsNote).
     const bool effortReset = normalizeEffortForModel();
     m_settings.save();
-    m_contextWindow = resolveContextWindow(m_settings.model, m_windowCaps);
+    m_contextWindow =
+        resolveContextWindow(m_settings.model, m_windowCaps, m_settings.profileMaxInput());
 
     emit modelChanged();
     emit settingsChanged();
@@ -706,8 +794,7 @@ void ChatController::handleProbe(QNetworkReply *reply)
         qInfo("[INFO] CAPS fail status=%d %s", status, qUtf8Printable(reply->errorString()));
         if (!m_probeSilent)
             setSettingsNote(
-                QStringLiteral("нет связи: %1%2")
-                    .arg(status > 0 ? statusHint(status) + ": " : QString(), reply->errorString()));
+                QStringLiteral("нет связи: %1").arg(failureText(status, payload, reply)));
         return;
     }
 
@@ -718,8 +805,14 @@ void ChatController::handleProbe(QNetworkReply *reply)
         ids.append(value.toObject().value(QStringLiteral("id")).toString());
 
     if (ids.isEmpty()) {
+        // 200 без списка — тоже отказ, только словом, а не кодом: причину
+        // сервер кладёт в тело, и без неё заметка звучит как загадка.
+        const QString reason = serverErrorText(payload);
         if (!m_probeSilent)
-            setSettingsNote(QStringLiteral("сервер ответил, но моделей в ответе нет"));
+            setSettingsNote(
+                reason.isEmpty()
+                    ? QStringLiteral("сервер ответил, но моделей в ответе нет")
+                    : QStringLiteral("сервер ответил без списка моделей: %1").arg(reason));
         return;
     }
 
@@ -748,7 +841,13 @@ void ChatController::handleProbe(QNetworkReply *reply)
     // 1048576 в ответе сервера).
     m_effortCaps = ModelCaps::effortLevels(root);
     m_windowCaps = ModelCaps::contextWindows(root);
-    const int window = resolveContextWindow(m_settings.model, m_windowCaps);
+    // Вызов инструментов и потолок вывода — из того же ответа (TASKS.md, P6):
+    // по ним профиль объявляет признаки модели, а бюджет ответа урезается по
+    // потолку вывода, если сервер его назвал.
+    m_toolCaps = ModelCaps::toolModels(root);
+    m_outputCaps = ModelCaps::maxOutputs(root);
+    const int window =
+        resolveContextWindow(m_settings.model, m_windowCaps, m_settings.profileMaxInput());
     if (window != m_contextWindow) {
         m_contextWindow = window;
         emit contextChanged();
@@ -790,7 +889,127 @@ void ChatController::handleProbe(QNetworkReply *reply)
                     .arg(m_effortCaps.value(m_settings.model).join(QLatin1Char('/')));
     if (m_windowCaps.contains(m_settings.model))
         note += QStringLiteral(" · окно: %1 ток.").arg(m_windowCaps.value(m_settings.model));
-    setSettingsNote(note);
+    // Вызов инструментов и потолок вывода — тоже словами (TASKS.md, P6): по ним
+    // видно, годится ли модель для агента и сколько ей можно ответить.
+    if (m_toolCaps.contains(m_settings.model))
+        note += m_toolCaps.value(m_settings.model) ? QStringLiteral(" · инструменты: да")
+                                                   : QStringLiteral(" · инструменты: нет");
+    if (m_outputCaps.value(m_settings.model) > 0)
+        note += QStringLiteral(" · вывод: до %1 ток.").arg(m_outputCaps.value(m_settings.model));
+    m_checkNote = note;
+    // Второго шага нет только у тихой проверки: там главное — возможности
+    // моделей, а разговор с чатом покажет первое же сообщение человека.
+    setSettingsNote(note + QStringLiteral(" · проверяю чат…"));
+    probeChat();
+}
+
+// Дешёвый запрос в чат: одно сообщение, один токен, один инструмент-пустышка.
+// Проверяет ровно то, что не видно по /models: тот ли адрес чата и тип API
+// (404/400), та ли модель (400), принимает ли сервер вызов инструментов и
+// не держит ли ключ политика организации (401/403). Расхода на копейки: один
+// токен ответа. Зовётся только из громкой проверки, из цикла хода — никогда.
+void ChatController::probeChat()
+{
+    if (m_chatProbe) {
+        m_chatProbe->abort();
+        m_chatProbe = nullptr;
+    }
+
+    QNetworkRequest request{QUrl(m_settings.baseUrl + QStringLiteral("/chat/completions"))};
+    if (!m_settings.apiKey.isEmpty())
+        request.setRawHeader(m_settings.authHeaderName(), m_settings.authHeaderValue());
+    request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    request.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("chui_iDE"));
+    // Мимо кэша: проверка должна говорить о сервере сейчас, а не о том,
+    // что когда-то легло в кэш ответов.
+    request.setAttribute(QNetworkRequest::CacheLoadControlAttribute,
+                         QNetworkRequest::AlwaysNetwork);
+
+    QJsonObject function;
+    function.insert(QStringLiteral("name"), QStringLiteral("ping"));
+    function.insert(QStringLiteral("description"), QStringLiteral("проверка вызова инструментов"));
+    function.insert(QStringLiteral("parameters"),
+                    QJsonObject{{QStringLiteral("type"), QStringLiteral("object")}});
+    QJsonObject tool;
+    tool.insert(QStringLiteral("type"), QStringLiteral("function"));
+    tool.insert(QStringLiteral("function"), function);
+
+    QJsonObject message;
+    message.insert(QStringLiteral("role"), QStringLiteral("user"));
+    message.insert(QStringLiteral("content"), QStringLiteral("ping"));
+
+    QJsonObject body;
+    body.insert(QStringLiteral("model"), m_settings.model);
+    body.insert(QStringLiteral("messages"), QJsonArray{message});
+    body.insert(QStringLiteral("max_tokens"), 1);
+    body.insert(QStringLiteral("stream"), false);
+    body.insert(QStringLiteral("tools"), QJsonArray{tool});
+
+    QNetworkReply *reply =
+        m_network->post(request, QJsonDocument(body).toJson(QJsonDocument::Compact));
+    m_chatProbe = reply;
+    connect(reply, &QNetworkReply::finished, this, [this, reply] {
+        if (reply != m_chatProbe) {
+            reply->deleteLater();
+            return;
+        }
+        handleChatProbe(reply);
+    });
+}
+
+void ChatController::handleChatProbe(QNetworkReply *reply)
+{
+    if (!reply)
+        return;
+    reply->deleteLater();
+    if (reply == m_chatProbe)
+        m_chatProbe = nullptr;
+    if (!reply->isReadable())
+        return;
+    const QByteArray payload = reply->readAll();
+    // Строка заметки одна на весь ответ и проверка: сначала итог /models,
+    // потом итог чата, иначе второй шаг затёр бы первый.
+    const QString prefix = m_checkNote.isEmpty() ? QString() : m_checkNote + QStringLiteral(" · ");
+
+    if (reply->error() != QNetworkReply::NoError) {
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        qInfo("[INFO] CHECK chat fail status=%d %s", status, qUtf8Printable(reply->errorString()));
+        m_checkNote.clear();
+        setSettingsNote(QStringLiteral("%1чат не отвечает: %2")
+                            .arg(prefix, failureText(status, payload, reply)));
+        return;
+    }
+
+    const QJsonObject root = QJsonDocument::fromJson(payload).object();
+    const QJsonArray choices = root.value(QStringLiteral("choices")).toArray();
+    if (choices.isEmpty()) {
+        const QString reason = serverErrorText(payload);
+        m_checkNote.clear();
+        setSettingsNote(reason.isEmpty()
+                            ? prefix + QStringLiteral("чат ответил без choices")
+                            : prefix + QStringLiteral("чат ответил без choices: %1").arg(reason));
+        return;
+    }
+    // Сервер ответил, но мог молча выкинуть tools: тогда «вызов инструментов»
+    // не подтверждён, а обещать его человеку нельзя.
+    // В ответе на один токен вызвать инструмент нельзя, поэтому судим по
+    // тому, что сервер вообще принял запрос с tools.
+    qInfo("[INFO] CHECK chat ok model=%s", qUtf8Printable(m_settings.model));
+    m_checkNote.clear();
+    setSettingsNote(prefix + QStringLiteral("чат отвечает, инструменты принимаются"));
+}
+
+// Одна строка отказа для заметки в настройках: код с подсказкой и причина от
+// сервера. Без тела отвечаем текстом ошибки сети — «Connection refused» тоже
+// полезен, но только когда сервер молчит.
+QString ChatController::failureText(int status, const QByteArray &payload,
+                                    QNetworkReply *reply) const
+{
+    QString text = status > 0 ? statusHint(status) : QStringLiteral("нет связи");
+    const QString reason = serverErrorText(payload);
+    if (reason.isEmpty())
+        return text + QStringLiteral(": ") + reply->errorString();
+    return text + QStringLiteral(": ") + reason;
 }
 
 void ChatController::setSettingsNote(const QString &note)
@@ -945,8 +1164,10 @@ void ChatController::setProjectRoot(const QString &root)
 
 bool ChatController::toolsEnabled() const
 {
-    return m_settings.mode == QLatin1String("agent") && !m_projectRoot.isEmpty() &&
-           QFileInfo(m_projectRoot).isDir();
+    // Профиль может объявить, что модель не умеет звать инструменты (TASKS.md,
+    // P6): тогда схема в запрос не идёт — сервер ответил бы 400 на tools.
+    return m_settings.mode == QLatin1String("agent") && m_settings.profileAllowsTools() &&
+           !m_projectRoot.isEmpty() && QFileInfo(m_projectRoot).isDir();
 }
 
 // Схема инструментов: имена, аргументы и правила живут в ToolSchema (там же

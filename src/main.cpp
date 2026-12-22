@@ -1,4 +1,5 @@
 #include <QApplication>
+#include <QByteArray>
 #include <QClipboard>
 #include <QQmlApplicationEngine>
 #include <QQuickItem>
@@ -31,14 +32,94 @@
 #include "app/Notifier.h"
 #include "app/RecentFilesModel.h"
 #include "app/SessionSnapshot.h"
+#include "app/StartScreen.h"
 #include "app/SystemIcons.h"
 #include "app/UiProbe.h"
 #if defined(CHUI_SMOKE)
 #include "app/WindowDriver.h"
 #endif
 
+#include <QEventLoop>
+
 #include <cstdio>
 #include <cstdlib>
+
+// Стартовое окно (StartWindow.qml): свой движок и свой цикл событий — до IDE,
+// пока проект не выбран. Возвращает корень проекта; пустая строка — окно
+// закрыли (тогда и приложение выходит, как от закрытого главного окна).
+static QString runStartWindow()
+{
+    QQmlApplicationEngine engine;
+    StartScreen startScreen;
+    // Как controller у Main.qml: начальным свойством, не context property —
+    // так qmllint видит тип, а не «неквалифицированный доступ» на каждом зове.
+    QVariantMap initial{{QStringLiteral("starter"), QVariant::fromValue(&startScreen)}};
+#if defined(CHUI_SMOKE)
+    // CHUI_DEBUG_START_MODE=clone|new — снимок формы, а не списка действий.
+    const QString startMode = qEnvironmentVariable("CHUI_DEBUG_START_MODE");
+    if (!startMode.isEmpty())
+        initial.insert(QStringLiteral("mode"), startMode);
+#endif
+    engine.setInitialProperties(initial);
+    // Рамку снимаем флагом, а не из QML: Qt.FramelessWindowHint оттуда
+    // теряется на композиторе (та же причина, что у Main.qml).
+    QObject::connect(
+        &engine, &QQmlApplicationEngine::objectCreated, &engine,
+        [](QObject *obj) {
+            if (auto *window = qobject_cast<QQuickWindow *>(obj)) {
+                window->setFlag(Qt::FramelessWindowHint, true);
+                window->setFlag(Qt::NoDropShadowWindowHint, true);
+            }
+        },
+        Qt::QueuedConnection);
+    engine.loadFromModule(QStringLiteral("ChuiIde"), QStringLiteral("StartWindow"));
+    if (engine.rootObjects().isEmpty())
+        return QString();
+
+    QEventLoop loop;
+    QString chosen;
+    QObject::connect(&startScreen, &StartScreen::projectChosen, &loop, [&](const QString &path) {
+        chosen = path;
+        loop.quit();
+    });
+    QObject::connect(&startScreen, &StartScreen::quitRequested, &loop, [&]() {
+        chosen.clear();
+        loop.quit();
+    });
+#if defined(CHUI_SMOKE)
+    // CHUI_DEBUG_START_SHOT=<файл> — снимок стартового окна и выход: остальные
+    // смоук-хуки живут уже на главном окне (см. ниже), а это окно своё.
+    // CHUI_DEBUG_START_PICK=<папка> — выбрать проект без мыши: проверяется вся
+    // цепочка «окно → projectChosen → main → Main.qml», а не только вид.
+    const QString startPick = qEnvironmentVariable("CHUI_DEBUG_START_PICK");
+    if (!startPick.isEmpty())
+        QTimer::singleShot(400, &loop, [&]() { startScreen.chooseProject(startPick); });
+    // CHUI_DEBUG_START_CLONE=<адрес>,<папка> — клон без мыши: локальный
+    // репозиторий клонируется в ту же временную папку, что и в проверке.
+    const QString startClone = qEnvironmentVariable("CHUI_DEBUG_START_CLONE");
+    if (!startClone.isEmpty()) {
+        const int sep = startClone.indexOf(QLatin1Char(','));
+        const QString url = sep > 0 ? startClone.left(sep) : startClone;
+        const QString parent = sep > 0 ? startClone.mid(sep + 1) : QString();
+        // По значению: url и parent живут до конца ветки, а таймер сработает
+        // уже в цикле событий.
+        QTimer::singleShot(300, &loop, [&startScreen, url, parent]() {
+            startScreen.cloneRepository(url, parent, QString());
+        });
+    }
+    const QString startShot = qEnvironmentVariable("CHUI_DEBUG_START_SHOT");
+    if (!startShot.isEmpty()) {
+        QTimer::singleShot(600, &loop, [&]() {
+            if (auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().value(0)))
+                window->grabWindow().save(startShot);
+            chosen.clear();
+            loop.quit();
+        });
+    }
+#endif
+    loop.exec();
+    return chosen;
+}
 
 int main(int argc, char *argv[])
 {
@@ -60,6 +141,28 @@ int main(int argc, char *argv[])
     QApplication::setApplicationName(QStringLiteral("chui_iDE"));
     QApplication::setOrganizationName(QStringLiteral("Saintdizen"));
     QApplication::setApplicationVersion(QStringLiteral("0.1.0"));
+
+    // WebEngine (лента чата, qml/chat/ChatWebFeed.qml) требует общего
+    // GL-контекста: без него Chromium не поднимается, а атрибут читается
+    // только при создании приложения — поэтому до QApplication.
+    QCoreApplication::setAttribute(Qt::AA_ShareOpenGLContexts);
+
+    // CHUI_SOFT_WEB=1 — софтверный композитинг WebEngine. Нужен там, где
+    // Chromium не успевает пересоздавать GPU-текстуру на каждом шаге ресайза
+    // панели чата и в кадр попадает прежняя, растянутая по новой ширине.
+    // По умолчанию выключено: на CPU тяжёлые CSS-анимации и видео дороже.
+    // Флаги дописываются к уже заданным в окружении, а не затирают их.
+    const QByteArray softWeb = qgetenv("CHUI_SOFT_WEB");
+    if (!softWeb.isEmpty() && softWeb != "0") {
+        QByteArray flags = qgetenv("QTWEBENGINE_CHROMIUM_FLAGS");
+        if (!flags.contains("--disable-gpu-compositing")) {
+            if (!flags.isEmpty())
+                flags += ' ';
+            flags += "--disable-gpu-compositing";
+            qputenv("QTWEBENGINE_CHROMIUM_FLAGS", flags);
+        }
+        qInfo("WEBENGINE софтверный композитинг: %s", flags.constData());
+    }
 
     QApplication app(argc, argv);
 
@@ -132,6 +235,23 @@ int main(int argc, char *argv[])
         } else if (startPath.isEmpty() && !arg.startsWith(QLatin1String("--"))) {
             startPath = arg;
         }
+    }
+// Без пути в аргументах сначала спрашиваем проект стартовым окном: IDE
+// поднимается уже под выбранный корень. Окно — до контроллера и его
+// движка, своим циклом событий, поэтому всё, что ниже, идёт как при
+// запуске с аргументом. Смоук стартовое окно не показывает (сценарии
+// ждут IDE с текущим каталогом) — только по заказу, CHUI_DEBUG_START=1.
+#if defined(CHUI_SMOKE)
+    const bool askStartWindow =
+        startPath.isEmpty() && qEnvironmentVariableIsSet("CHUI_DEBUG_START");
+#else
+    const bool askStartWindow = startPath.isEmpty();
+#endif
+    if (askStartWindow) {
+        const QString chosen = runStartWindow();
+        if (chosen.isEmpty())
+            return 0;
+        startPath = chosen;
     }
     const QFileInfo startInfo(startPath.isEmpty() ? QDir::currentPath() : startPath);
     const QString projectPath =
@@ -303,6 +423,54 @@ int main(int argc, char *argv[])
                                      setupWindow(window);
                              });
     }
+
+    // «Закрыть проект» — возврат к стартовому окну, а не пустая IDE: главное
+    // окно прячется, выбор проекта показывает то же runStartWindow, что и на
+    // запуске (свой движок и вложенный цикл событий), а выбранный корень
+    // открывается здесь же — окно, вкладки и контроллер уже готовы. Закрыли
+    // стартовое окно без выбора — приложение выходит, как и на запуске.
+    // Смоук — по заказу (CHUI_DEBUG_START=1), иначе сценарии окна не ждут.
+#if defined(CHUI_SMOKE)
+    const bool returnToStart = qEnvironmentVariableIsSet("CHUI_DEBUG_START");
+#else
+    const bool returnToStart = true;
+#endif
+    if (returnToStart && !engine.rootObjects().isEmpty()) {
+        if (auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst())) {
+            QObject::connect(&controller, &ApplicationController::startScreenRequested, window,
+                             [&controller, window]() {
+                                 qInfo("START возврат к стартовому окну");
+                                 window->hide();
+                                 QString chosen;
+                                 // Папку могли убрать, пока окно выбора было
+                                 // открыто: тогда спрашиваем снова, а не
+                                 // показываем IDE с пустым корнем.
+                                 do {
+                                     chosen = runStartWindow();
+                                     if (chosen.isEmpty()) {
+                                         QCoreApplication::quit();
+                                         return;
+                                     }
+                                 } while (!controller.openProject(chosen));
+                                 qInfo("START проект открыт заново: %s", qUtf8Printable(chosen));
+                                 window->show();
+                                 window->raise();
+                                 window->requestActivate();
+                             });
+        }
+    }
+#if defined(CHUI_SMOKE)
+    // CHUI_DEBUG_CLOSE_PROJECT=<мс> — «Закрыть проект» без мыши: гамбургер-меню
+    // в offscreen не кликнуть, а возврат к стартовому окну — то же, что у
+    // пункта меню (он зовёт ту же команду контроллера).
+    const QString closeAfter = qEnvironmentVariable("CHUI_DEBUG_CLOSE_PROJECT");
+    if (!closeAfter.isEmpty()) {
+        QTimer::singleShot(closeAfter.toInt(), &controller, [&controller]() {
+            qInfo("CLOSE проект закрыт из меню");
+            controller.closeProject();
+        });
+    }
+#endif
 
     // Уведомления о ходе агента: тихий сигнал, когда окно не в фокусе, клик по
     // уведомлению поднимает окно. Выключатель — в настройках AI (раздел AI),
