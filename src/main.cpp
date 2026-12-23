@@ -22,16 +22,11 @@
 #include <QTextDocument>
 #include <QTimer>
 
-#include "ai/AiSettings.h"
 #include "ai/ChatController.h"
-#include "ai/ChatThreads.h"
-#include "ai/FileHistory.h"
 #include "app/ApplicationController.h"
 #include "app/FontRendering.h"
 #include "app/KeyboardLayout.h"
 #include "app/Notifier.h"
-#include "app/RecentFilesModel.h"
-#include "app/SessionSnapshot.h"
 #include "app/StartScreen.h"
 #include "app/SystemIcons.h"
 #include "app/UiProbe.h"
@@ -1021,10 +1016,10 @@ int main(int argc, char *argv[])
             auto runChatEdit = [&]() {
                 chat->debugSeedFeed();
                 QTest::qWait(400);
-                // Вопрос — первая строка ленты, а лента прилипла к низу: без
-                // возврата наверх её делегат не создан, и кнопок не найти.
+                // Вопрос — первая строка ленты: прокручиваем наверх, чтобы
+                // кнопки под пузырём были в кадре.
                 if (QObject *log = root->findChild<QObject *>(QStringLiteral("chatLog"))) {
-                    log->setProperty("contentY", 0);
+                    log->setProperty("scrollY", 0);
                     QTest::qWait(400);
                 }
                 QObject *panel = root->findChild<QObject *>(QStringLiteral("chatPanel"));
@@ -1278,10 +1273,10 @@ int main(int argc, char *argv[])
                 if (!chat->openThread(id))
                     qWarning("UI разговор вложений не открылся");
                 QTest::qWait(300);
-                // Вопрос — первая строка: лента прилипла к низу, и без возврата
-                // наверх её делегата (с чипами) просто нет.
+                // Вопрос — первая строка: прокручиваем наверх, чтобы пузырь с
+                // чипами вложений был в кадре.
                 if (QObject *log = root->findChild<QObject *>(QStringLiteral("chatLog"))) {
-                    log->setProperty("contentY", 0);
+                    log->setProperty("scrollY", 0);
                     QTest::qWait(400);
                 }
                 inspect("UI-ATTACH",
@@ -1411,9 +1406,9 @@ int main(int argc, char *argv[])
                 chat->toggleTool(row);
                 QTest::qWait(300);
                 if (QObject *log = root->findChild<QObject *>(QStringLiteral("chatLog"))) {
-                    // Карточка — последняя строка: без низа ленты её делегат
-                    // останется в кэше и проверять будет нечего.
-                    QMetaObject::invokeMethod(log, "positionViewAtEnd");
+                    // Карточка — последняя строка: прокручиваем к низу ленты,
+                    // чтобы она была в кадре.
+                    QMetaObject::invokeMethod(log, "scrollToBottom");
                     QTest::qWait(400);
                 }
                 inspect("UI-TOOLS",
@@ -2222,35 +2217,36 @@ int main(int argc, char *argv[])
             chat->debugAppend(QStringLiteral("assistant"),
                               QStringLiteral("```cpp\n"
                                              "void ChatPanel::stickToBottom() {\n"
-                                             "    log->positionViewAtEnd();\n"
+                                             "    log.scrollToBottom();\n"
                                              "}\n"
                                              "```\n"));
-            for (int row = 0; row < log->property("count").toInt(); ++row)
+            for (int row = 0; row < log->property("rowCount").toInt(); ++row)
                 chat->toggleTool(row);
             QTest::qWait(400);
-            // Лента перевёрнута (BottomToTop): допустимый contentY идёт от
-            // -contentHeight (старое) до -height (свежее), середина — их полусумма.
-            const qreal mid = -(log->property("contentHeight").toReal() + logItem->height()) / 2;
+            // Страница листается сверху вниз: scrollY идёт от 0 (старое) до
+            // scrollHeight - height (свежее), середина — их полусумма.
+            const qreal mid = (log->property("scrollHeight").toReal() - logItem->height()) / 2;
             int dead = 0;
             int probed = 0;
             for (qreal y = 8; y < logItem->height() - 8; y += 24) {
-                log->setProperty("contentY", mid);
+                log->setProperty("scrollY", mid);
                 QTest::qWait(30);
-                const qreal before = log->property("contentY").toReal();
+                const qreal before = log->property("scrollY").toReal();
                 QTest::wheelEvent(win, logItem->mapToScene(QPointF(logItem->width() * 0.5, y)),
                                   QPoint(0, -120));
                 QTest::qWait(200);
-                const qreal after = log->property("contentY").toReal();
+                const qreal after = log->property("scrollY").toReal();
                 ++probed;
+                // Колесо вниз (отрицательная дельта) должно увеличивать прокрутку.
                 if (after - before < 1.0) {
                     ++dead;
                     qInfo("SCROLL колесо не двигает ленту: y=%.0f (%.0f -> %.0f)", y, before,
                           after);
                 }
             }
-            qInfo("SCROLL лента %dx%d count=%d contentH=%.0f: проверено %d точек, мёртвых %d",
-                  int(logItem->width()), int(logItem->height()), log->property("count").toInt(),
-                  log->property("contentHeight").toReal(), probed, dead);
+            qInfo("SCROLL лента %dx%d rows=%d scrollH=%.0f: проверено %d точек, мёртвых %d",
+                  int(logItem->width()), int(logItem->height()), log->property("rowCount").toInt(),
+                  log->property("scrollHeight").toReal(), probed, dead);
             app.quit();
         });
     }
@@ -2272,27 +2268,23 @@ int main(int argc, char *argv[])
                 app.quit();
                 return;
             }
-            // Лента перевёрнута (BottomToTop): contentY идёт от -height (низ,
-            // свежее) до -contentHeight (верх, старое). stock — запас контента
+            // Страница листается сверху вниз: scrollY идёт от 0 (верх, старое)
+            // до scrollHeight - height (низ, свежее). stock — запас контента
             // выше окна, dist — насколько лента ушла от низа (0 — приклеена к
-            // свежему, <0 — читает историю).
+            // свежему, >0 — читает историю).
             auto stock = [log, logItem]() {
-                return log->property("contentHeight").toReal() - logItem->height();
+                return log->property("scrollHeight").toReal() - logItem->height();
             };
             auto dist = [log, logItem]() {
-                return log->property("contentY").toReal() + logItem->height();
+                return log->property("scrollHeight").toReal() - log->property("scrollY").toReal() -
+                       logItem->height();
             };
             auto report = [log, logItem, dist](const char *what) {
-                // anchor — строка у верхней кромки и её место в окне: по ним
-                // видно, что читаемая строка стоит на месте, пока идут шаги.
-                qInfo("STICK %-24s y=%.0f h=%.0f H=%.0f dist=%.0f atYEnd=%d auto=%d "
-                      "anchor=%d/%.0f",
-                      what, log->property("contentY").toReal(), logItem->height(),
-                      log->property("contentHeight").toReal(), dist(),
-                      int(log->property("atYEnd").toBool()),
-                      int(log->property("autoScroll").toBool()),
-                      log->property("readAnchorRow").toInt(),
-                      log->property("readAnchorY").toReal());
+                qInfo("STICK %-24s y=%.0f h=%.0f H=%.0f dist=%.0f atBottom=%d auto=%d", what,
+                      log->property("scrollY").toReal(), logItem->height(),
+                      log->property("scrollHeight").toReal(), dist(),
+                      int(log->property("atBottom").toBool()),
+                      int(log->property("autoScroll").toBool()));
             };
             auto wheelBy = [logItem, win](int dy) {
                 QTest::wheelEvent(
@@ -2313,7 +2305,7 @@ int main(int argc, char *argv[])
                 chat->debugAppend(QStringLiteral("assistant"),
                                   QStringLiteral("Шаг %1: разобрал файл и поправил участок "
                                                  "кода, дальше проверяю соседние строки и "
-                                                 "сверяю разметку делегата ленты.")
+                                                 "сверяю разметку ленты.")
                                       .arg(n));
             });
             step->start();
@@ -2336,7 +2328,7 @@ int main(int argc, char *argv[])
                         QTest::qWait(200);
                         report("пауза при шагах");
                     }
-                    for (int i = 0; i < 150 && !log->property("atYEnd").toBool(); ++i) {
+                    for (int i = 0; i < 150 && !log->property("atBottom").toBool(); ++i) {
                         wheelBy(-120);
                         QTest::qWait(60);
                     }

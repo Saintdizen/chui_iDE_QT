@@ -3,6 +3,7 @@
 #include <QCryptographicHash>
 #include <QRandomGenerator>
 #include <QTcpSocket>
+#include <utility>
 
 namespace {
 // GUID из RFC 6455, §1.3: без него Accept не сойдётся ни с одним сервером.
@@ -14,7 +15,7 @@ bool isControl(WebSocketClient::Opcode opcode)
 }
 } // namespace
 
-WebSocketClient::WebSocketClient(QObject *parent) : QObject(parent) { }
+WebSocketClient::WebSocketClient(QObject *parent) : QObject(parent) {}
 
 WebSocketClient::~WebSocketClient()
 {
@@ -139,7 +140,8 @@ void WebSocketClient::onReadyRead()
     for (const Frame &frame : frames) {
         if (isControl(frame.opcode)) {
             if (frame.opcode == Opcode::Ping) {
-                sendRaw(encodeFrame(Opcode::Pong, frame.payload, QRandomGenerator::global()->generate()));
+                sendRaw(encodeFrame(Opcode::Pong, frame.payload,
+                                    QRandomGenerator::global()->generate()));
             } else if (frame.opcode == Opcode::Close) {
                 close();
             }
@@ -164,14 +166,17 @@ void WebSocketClient::onReadyRead()
         }
         m_message += frame.payload;
         if (m_message.size() > kMaxMessageBytes) {
-            emit failed(QStringLiteral("сообщение больше %1 МБ").arg(kMaxMessageBytes / (1024 * 1024)));
+            emit failed(
+                QStringLiteral("сообщение больше %1 МБ").arg(kMaxMessageBytes / (1024 * 1024)));
             close();
             return;
         }
         if (!frame.fin)
             continue;
-        const QByteArray complete = m_message;
-        m_message.clear();
+        // Готовое сообщение отдаём без копии: байты уезжают в сигнал
+        // перемещением, а m_message остаётся под следующее.
+        QByteArray complete = std::move(m_message);
+        m_message = QByteArray();
         m_inMessage = false;
         // Двоичные сообщения CDP не использует, но и терять их молча нельзя:
         // сигнал тот же, а разбирать их — дело того, кто позвал.
@@ -287,8 +292,15 @@ QByteArray WebSocketClient::encodeFrame(Opcode opcode, const QByteArray &payload
     const char maskBytes[4] = {char((mask >> 24) & 0xFF), char((mask >> 16) & 0xFF),
                                char((mask >> 8) & 0xFF), char(mask & 0xFF)};
     out.append(maskBytes, 4);
-    for (int i = 0; i < payload.size(); ++i)
-        out.append(char(payload.at(i) ^ maskBytes[i % 4]));
+    // Маскируем одним resize: append на каждый байт — это проверка размера и
+    // рост буфера на каждом байте полезной нагрузки.
+    const int offset = int(out.size());
+    const int length = int(payload.size());
+    out.resize(offset + length);
+    char *dst = out.data() + offset;
+    const char *src = payload.constData();
+    for (int i = 0; i < length; ++i)
+        dst[i] = char(src[i] ^ maskBytes[i & 3]);
     return out;
 }
 
@@ -313,7 +325,8 @@ bool WebSocketClient::decodeFrames(QByteArray *buffer, QVector<Frame> *frames, Q
         // RSV — это согласованные расширения (сжатие permessage-deflate и
         // прочее). Мы их не просили, значит кадр с ними разобрать нечем.
         if (rsv != 0)
-            return fail(QStringLiteral("кадр с зарезервированными битами: расширения не поддержаны"));
+            return fail(
+                QStringLiteral("кадр с зарезервированными битами: расширения не поддержаны"));
 
         if (length == 126) {
             if (buffer->size() - at < 4)
@@ -347,8 +360,13 @@ bool WebSocketClient::decodeFrames(QByteArray *buffer, QVector<Frame> *frames, Q
 
         QByteArray payload = buffer->mid(at + header, int(length));
         if (!mask.isEmpty()) {
-            for (int i = 0; i < payload.size(); ++i)
-                payload[i] = char(payload.at(i) ^ mask.at(i % 4));
+            // По указателям и без %: это один из горячих циклов приёма
+            // (кадр CDP бывает на сотни килобайт).
+            char *out = payload.data();
+            const char *key = mask.constData();
+            const int size = int(payload.size());
+            for (int i = 0; i < size; ++i)
+                out[i] = char(out[i] ^ key[i & 3]);
         }
         switch (opcode) {
         case Opcode::Text:

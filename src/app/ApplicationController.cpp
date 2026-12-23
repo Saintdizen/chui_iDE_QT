@@ -450,12 +450,6 @@ void ApplicationController::postStatus(const QString &text)
 {
     m_statusText = text;
     emit statusTextChanged();
-    emit statusMessage(text);
-}
-
-void ApplicationController::quitApplication()
-{
-    QCoreApplication::quit();
 }
 
 void ApplicationController::loadStartingProject()

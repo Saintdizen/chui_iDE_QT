@@ -226,7 +226,6 @@ public:
 
     // Для тестов и лога.
     int receivedCount() const { return m_received; }
-    int sentCount() const { return m_sent; }
 
 signals:
     void ready();
@@ -412,7 +411,6 @@ private:
     bool m_stopping = false;
     int m_nextId = 1;
     int m_received = 0;
-    int m_sent = 0;
     bool m_ready = false;
     QString m_status;
 

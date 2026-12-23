@@ -200,7 +200,6 @@ private slots:
 private:
     int transferPaths(const QStringList &paths, const QString &targetDir, bool move);
     QModelIndex sourceOf(const QModelIndex &proxyIndex) const;
-    QModelIndex proxyIndexAt(int row) const;
     bool rowMatchesRecursive(const QModelIndex &sourceIndex, int depth) const;
     void refreshDir(const QString &dir);
     // Пересобрать снимок .gitignore корня (смена проекта, «Обновить») и

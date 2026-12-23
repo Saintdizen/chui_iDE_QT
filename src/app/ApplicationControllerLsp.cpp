@@ -270,14 +270,6 @@ void ApplicationController::requestPeekDefinition(int position)
     m_lsp->requestDefinition(path, m_peekLine, m_peekCharacter);
 }
 
-void ApplicationController::clearPeek()
-{
-    m_peekPath.clear();
-    m_peekLine = -1;
-    m_peekCharacter = -1;
-    m_peek->clear();
-}
-
 void ApplicationController::requestReferencesAt(int position)
 {
     if (!m_activeDocument) {

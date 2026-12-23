@@ -135,7 +135,6 @@ private:
 
     void rebuild();
     void setHunks(QVector<Hunk> hunks);
-    void refreshMarks();
     // Заменить в буфере строки [newFirst..newLast] на oldLines. Пусто — нечего.
     QString revertHunk(const Hunk &hunk);
     void scheduleRebuild();

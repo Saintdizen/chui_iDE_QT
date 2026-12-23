@@ -293,7 +293,6 @@ void LspClient::sendMessage(const QJsonObject &message)
     frame += body;
     // QProcess копит запись и отдаёт её циклу событий сам: flush() у него нет.
     m_process->write(frame);
-    ++m_sent;
 }
 
 void LspClient::sendNotification(const QString &method, const QJsonObject &params)

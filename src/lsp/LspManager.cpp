@@ -34,13 +34,6 @@ QString applyChanges(const QString &text, const QVector<LspClient::TextChange> &
     return out;
 }
 
-// Подмена реестра тестами: язык → программа и аргументы.
-QHash<QString, QStringList> &registryOverride()
-{
-    static QHash<QString, QStringList> override;
-    return override;
-}
-
 } // namespace
 
 LspManager::LspManager(QObject *parent) : QObject(parent)
@@ -56,16 +49,6 @@ QString LspManager::languageForPath(const QString &path)
 {
     // Реестр расширений — в LspSettings: его же показывает лист настроек.
     return lspLanguageForPath(path);
-}
-
-void LspManager::setServerOverride(const QHash<QString, QStringList> &servers)
-{
-    registryOverride() = servers;
-}
-
-void LspManager::clearServerOverride()
-{
-    registryOverride().clear();
 }
 
 LspManager::ServerSpec LspManager::specForLanguage(const QString &language) const

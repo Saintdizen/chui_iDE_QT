@@ -979,7 +979,7 @@ void ChatController::consumeStreamLine(const QByteArray &line)
 
 // Текст в ленту — не чаще kStreamPaintMs: каждое дописывание пересобирает
 // вёрстку строки, а дельт за ответ бывают сотни. Блоки markdown здесь не
-// считаются вовсе: до конца ответа текст идёт как есть (делегат показывает
+// считаются вовсе: до конца ответа текст идёт как есть (лента показывает
 // сырой текст), а разбор один раз делает applyAnswer.
 void ChatController::flushStreamText(bool force)
 {

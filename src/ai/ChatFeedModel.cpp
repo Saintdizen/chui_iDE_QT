@@ -202,13 +202,6 @@ void ChatFeedStepModel::emitGroupsChanged()
                       GroupMsRole, GroupPendingRole});
 }
 
-void ChatFeedStepModel::notifyRenumbered()
-{
-    if (m_rows.isEmpty())
-        return;
-    emit dataChanged(index(0, 0), index(m_rows.size() - 1, 0), {SourceRowRole});
-}
-
 int ChatFeedStepModel::rowCount(const QModelIndex &parent) const
 {
     return parent.isValid() ? 0 : m_rows.size();
@@ -288,7 +281,7 @@ void ChatFeedModel::setSource(QAbstractItemModel *source)
 
 void ChatFeedModel::release(const QList<ChatFeedStepModel *> &models)
 {
-    // Модели шагов уходят вместе с делегатами: вью отпускает их уже после
+    // Модели шагов уходят вместе с шагами: лента держит их до конца
     // endRemoveRows, поэтому удаляем не сразу, а следующим ходом цикла.
     for (ChatFeedStepModel *model : models) {
         if (model)
@@ -474,14 +467,6 @@ QVariant ChatFeedModel::data(const QModelIndex &index, int role) const
         // источника нет: она и держит связь вёрстки с моделью. У шага это
         // самая свежая его строка.
         return step.first;
-    case StepCountRole: return step.count;
-    case StepRowsRole: {
-        QVariantList rows;
-        rows.reserve(step.count);
-        for (int i = step.count - 1; i >= 0; --i)
-            rows.append(step.first - i);
-        return rows;
-    }
     case StepModelRole: return QVariant::fromValue<QObject *>(step.model);
     case StepOkRole: return stepOk(step);
     case StepQuietRole: return stepQuiet(step);
@@ -495,8 +480,6 @@ QHash<int, QByteArray> ChatFeedModel::roleNames() const
     QHash<int, QByteArray> names = m_source ? m_source->roleNames() : QHash<int, QByteArray>();
     names.insert(SourceRowRole, QByteArrayLiteral("sourceRow"));
     names.insert(StepModelRole, QByteArrayLiteral("stepModel"));
-    names.insert(StepRowsRole, QByteArrayLiteral("stepRows"));
-    names.insert(StepCountRole, QByteArrayLiteral("stepCount"));
     names.insert(StepOkRole, QByteArrayLiteral("stepOk"));
     names.insert(StepQuietRole, QByteArrayLiteral("stepQuiet"));
     return names;
@@ -592,13 +575,11 @@ void ChatFeedModel::refresh(const QVector<int> &oldToNew)
             continue;
         step.model->shift(oldToNew);
         step.model->syncTo(stepRows(step));
-        step.model->notifyRenumbered();
         // Роли строки шага читаются с его самой свежей строки: она могла
         // смениться вместе с составом пачки. Роли перечислены точно: без них
-        // dataChanged помечает изменившимися все роли, и делегат шага (а с ним
-        // и вся лестница вызовов) перепривязывается целиком на каждой вставке.
-        emit dataChanged(index(row, 0), index(row, 0),
-                         {SourceRowRole, StepRowsRole, StepCountRole, StepOkRole, StepQuietRole});
+        // dataChanged помечает изменившимися все роли, и ChatFeedHtml
+        // пересобирает разметку шага целиком на каждой вставке.
+        emit dataChanged(index(row, 0), index(row, 0), {SourceRowRole, StepOkRole, StepQuietRole});
     }
 
     release(doomed);

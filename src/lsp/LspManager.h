@@ -175,11 +175,6 @@ public:
     // логу, чтобы объяснить, почему для .md ничего не запустилось.
     static QString languageForPath(const QString &path);
 
-    // Подмена реестра (тесты и отладка): languageId → «программа арг1 арг2».
-    // Пустой список программ означает «сервера для языка нет».
-    static void setServerOverride(const QHash<QString, QStringList> &servers);
-    static void clearServerOverride();
-
     // Сколько серверов поднято (тесты и статусбар).
     int runningCount() const;
 

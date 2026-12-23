@@ -4,6 +4,7 @@
 #include <QHash>
 #include <QtQml/qqmlregistration.h>
 #include <QObject>
+#include <QSet>
 #include <QString>
 #include <QTimer>
 #include <QVariantList>
@@ -11,14 +12,15 @@
 
 // Лента чата одной HTML-страницей (qml/chat/ChatWebFeed.qml, WebEngine).
 //
-// Строки берутся из ChatFeedModel — той же модели, что рисовали QML-делегаты:
+// Строки берутся из ChatFeedModel:
 // готовые блоки markdown (Markdown::blocks) уже несут html, поэтому разметка
 // записи собирается здесь, до QML, ровно как раньше собирались блоки.
 //
 // Страница грузится один раз полным документом (document()), дальше идут
 // только изменения (sync): перезагрузка документа на каждом токене сбрасывала
 // бы прокрутку и выделение.
-class ChatFeedHtml : public QObject {
+class ChatFeedHtml : public QObject
+{
     Q_OBJECT
     QML_ELEMENT
     // Модель ленты (экземпляр ChatFeedModel в QML). Своих данных не держит.
@@ -75,8 +77,15 @@ private:
     QString rowSignature(const QModelIndex &index, const QHash<QByteArray, int> &roles) const;
     QString blocksHtml(const QVariantList &blocks) const;
     QString attachmentsHtml(const QVariantList &chips) const;
+    // Миниатюра картинки-вложения data-URL-ом: страница живёт на chui:// и
+    // file:// не откроет, поэтому 40×40 превью едет в разметке. Результат
+    // кэшируется по url — миниатюра не пересобирается на каждой пересборке.
+    QString thumbUrl(const QString &fileUrl) const;
     static QString pageCss();
     static QString pageJs();
+    // Структура ленты поменялась (вставка, удаление, сброс): кэш строк больше
+    // не соответствует модели, нужен полный проход в следующем flush.
+    void invalidate();
 
     QAbstractItemModel *m_source = nullptr;
     QString m_density = QStringLiteral("compact");
@@ -86,5 +95,12 @@ private:
     QHash<QString, QString> m_sent;
     QHash<QString, QString> m_html;
     QHash<QString, QString> m_signature;
+    // Полный проход нужен после структурной правки модели: порядок строк и их
+    // id могли поменяться. Иначе flush разбирает только строки из
+    // m_dirtyRows — те, что пришли в dataChanged.
+    bool m_full = true;
+    QSet<int> m_dirtyRows;
     QVector<QString> m_order;
+    // url вложения → data-URL миниатюры (пустая строка — файл не читается).
+    mutable QHash<QString, QString> m_thumbs;
 };

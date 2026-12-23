@@ -211,6 +211,22 @@ QSharedPointer<const IgnoreRules> IgnoreRules::load(const QString &root)
     return rules;
 }
 
+// Скомпилированная маска живёт дольше одного вызова: поиск спрашивает её
+// на каждом файле, а масок — единицы. thread_local — поиск идёт и из
+// фонового потока, общий QHash без блокировки для этого не годится.
+const QRegularExpression &compiledGlob(const QString &source)
+{
+    thread_local QHash<QString, QRegularExpression> cache;
+    const auto it = cache.constFind(source);
+    if (it != cache.constEnd())
+        return it.value();
+    // Защита от роста: масок в одном поиске — единицы, а уникальных
+    // шаблонов за сеанс может накопиться сколько угодно.
+    if (cache.size() >= 512)
+        cache.clear();
+    return *cache.insert(source, QRegularExpression(source));
+}
+
 bool IgnoreRules::globMatches(const QString &glob, const QString &path)
 {
     QString pattern = glob.trimmed();
@@ -226,7 +242,7 @@ bool IgnoreRules::globMatches(const QString &glob, const QString &path)
         pattern.contains(QLatin1Char('/'))
             ? QStringLiteral("^") + globToRegex(pattern) + QStringLiteral("$")
             : QStringLiteral("(?:^|/)") + globToRegex(pattern) + QStringLiteral("$");
-    return QRegularExpression(source).match(path).hasMatch();
+    return compiledGlob(source).match(path).hasMatch();
 }
 
 bool IgnoreRules::ignores(const QString &absolutePath, bool isDir) const
@@ -243,25 +259,42 @@ bool IgnoreRules::ignores(const QString &absolutePath, bool isDir) const
         return false;
 
     const QStringList parts = relative.split(QLatin1Char('/'), Qt::SkipEmptyParts);
-    for (int i = 0; i < parts.size(); ++i) {
+    const int depth = parts.size();
+
+    // Владелец правил — каталог от корня до родителя префикса: правила
+    // вложенного .gitignore главнее корневых (так же у git). Пути владельцев
+    // нарастают один раз на весь путь, а не собираются в двойном цикле.
+    QVector<QString> owners;
+    owners.reserve(depth + 1);
+    owners.append(m_root);
+    for (int i = 0; i < depth; ++i)
+        owners.append(owners.at(i) + QLatin1Char('/') + parts.at(i));
+
+    // tails.at(level) — часть пути parts[level..i]: так её видят правила
+    // владельца. Хвосты считаются один раз на префикс: раньше на каждую пару
+    // (уровень × правило) шло выделение QStringList и join.
+    QVector<QString> tails(depth);
+    for (int i = 0; i < depth; ++i) {
         // Проверяем каждый префикс пути: скрытый каталог закрывает всё внутри
         // себя, и последняя часть — то, про что спросили (файл или каталог).
-        const bool prefixIsDir = (i + 1 < parts.size()) || isDir;
+        const bool prefixIsDir = (i + 1 < depth) || isDir;
+        QString tail = parts.at(i);
+        tails[i] = tail;
+        for (int level = i - 1; level >= 0; --level) {
+            tail = parts.at(level) + QLatin1Char('/') + tail;
+            tails[level] = tail;
+        }
+
         bool ignored = false;
-        // Владелец правил — каталог от корня до родителя префикса: правила
-        // вложенного .gitignore главнее корневых (так же у git).
-        QString owner;
         for (int level = 0; level <= i; ++level) {
-            owner = (level == 0) ? m_root : (owner + QLatin1Char('/') + parts.at(level - 1));
-            const auto entry = m_dirs.constFind(owner);
+            const auto entry = m_dirs.constFind(owners.at(level));
             if (entry == m_dirs.constEnd())
                 continue;
-            const QString tail =
-                QStringList(parts.mid(level, i - level + 1)).join(QLatin1Char('/'));
+            const QString &part = tails.at(level);
             for (const Pattern &pattern : *entry) {
                 if (pattern.dirOnly && !prefixIsDir)
                     continue;
-                if (pattern.regex.match(tail).hasMatch())
+                if (pattern.regex.match(part).hasMatch())
                     ignored = !pattern.negated;
             }
         }

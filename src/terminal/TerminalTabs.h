@@ -64,9 +64,6 @@ public:
     Q_INVOKABLE void forgetCommand(const QString &command);
     Q_INVOKABLE void clearHistory();
 
-    // C++-доступ для тестов: тот же объект, что читает QML.
-    const TerminalHistory &storedHistory() const { return m_history; }
-
 signals:
     void countChanged();
     void currentIndexChanged();

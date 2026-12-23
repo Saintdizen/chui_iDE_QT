@@ -89,13 +89,6 @@ void ApplicationController::activateTabNumber(int number)
     setActiveIndexInternal(row);
 }
 
-void ApplicationController::openFile(const QUrl &url)
-{
-    if (!url.isValid())
-        return;
-    openPath(url.isLocalFile() ? url.toLocalFile() : url.toString());
-}
-
 void ApplicationController::openPath(const QString &path)
 {
     // Путь из строки: абсолютный берётся как есть — файл вправе быть вне
@@ -321,8 +314,6 @@ void ApplicationController::closeTab(int index)
     unwatchDocument(doc);
     m_ownedDocuments.removeAll(doc);
     doc->deleteLater();
-
-    emit documentRemoved(index);
 
     if (wasActive) {
         m_activeDocument = nullptr;
@@ -586,18 +577,6 @@ void ApplicationController::setActiveIndex(int index)
 CodeDocument *ApplicationController::documentAt(int index) const
 {
     return m_documents->documentAt(index);
-}
-
-QString ApplicationController::fileNameAt(int index) const
-{
-    CodeDocument *doc = m_documents->documentAt(index);
-    return doc ? doc->fileName() : QString();
-}
-
-bool ApplicationController::isModifiedAt(int index) const
-{
-    CodeDocument *doc = m_documents->documentAt(index);
-    return doc && doc->isModified();
 }
 
 void ApplicationController::newUntitled()

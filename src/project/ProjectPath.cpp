@@ -2,6 +2,7 @@
 
 #include <QDir>
 #include <QFileInfo>
+#include <QHash>
 
 namespace ProjectPath {
 
@@ -84,17 +85,36 @@ bool insideCanonical(const QString &canonicalRoot, const QString &canonicalPath)
         return true;
     // Корень «/» уже кончается слэшем: склейка дала бы «//», и ни один файл
     // на машине не оказался бы внутри проекта.
-    const QString prefix = canonicalRoot.endsWith(QLatin1Char('/'))
-                               ? canonicalRoot
-                               : canonicalRoot + QLatin1Char('/');
+    const QString prefix =
+        canonicalRoot.endsWith(QLatin1Char('/')) ? canonicalRoot : canonicalRoot + QLatin1Char('/');
     return canonicalPath.startsWith(prefix);
 }
+
+namespace {
+
+// Корень проекта канонизируется на каждый вызов, а это stat/readlink по всем
+// компонентам пути; при обходе файлов inside() спрашивается тысячи раз с тем
+// же корнем. Кэш на поток: обход идёт и в фоновом потоке.
+QString canonicalRoot(const QString &root)
+{
+    thread_local QHash<QString, QString> cache;
+    const auto it = cache.constFind(root);
+    if (it != cache.constEnd())
+        return it.value();
+    const QString resolved = canonical(QDir(root).absolutePath());
+    if (cache.size() >= 64)
+        cache.clear();
+    cache.insert(root, resolved);
+    return resolved;
+}
+
+} // namespace
 
 bool inside(const QString &root, const QString &path)
 {
     if (root.isEmpty() || path.isEmpty())
         return false;
-    const QString base = canonical(QDir(root).absolutePath());
+    const QString base = canonicalRoot(root);
     if (base.isEmpty())
         return false;
     return insideCanonical(base, canonical(path));

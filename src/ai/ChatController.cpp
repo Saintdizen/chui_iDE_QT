@@ -662,7 +662,7 @@ void ChatController::toggleThinking(int row)
 }
 
 // Группа вызовов шага (TASKS.md, P6): раскрыт ли свёрнутый блок. Флаг живёт
-// на первом вызове группы — его номер и передаёт делегат.
+// на первом вызове группы — его номер и передаёт лента.
 void ChatController::toggleGroup(int row)
 {
     if (row < 0 || row >= m_messages.size())

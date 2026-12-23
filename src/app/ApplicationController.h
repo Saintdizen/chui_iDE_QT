@@ -160,7 +160,6 @@ public:
     QObject *activeRunner() const { return m_activeRunner; }
     bool nodeRunnerActive() const { return m_activeRunner == m_node; }
 
-    Q_INVOKABLE void openFile(const QUrl &url);
     Q_INVOKABLE void openPath(const QString &path);
     // Ссылка «файл:строка» в тексте вывода под позицией (панель «Вывод»):
     // {path, line, column, label} уже с абсолютным путём; пусто — ссылки нет.
@@ -230,8 +229,6 @@ public:
     // Ctrl+1..9: вкладка по номеру в полосе; 9 — последняя, если их меньше.
     Q_INVOKABLE void activateTabNumber(int number);
     Q_INVOKABLE CodeDocument *documentAt(int index) const;
-    Q_INVOKABLE QString fileNameAt(int index) const;
-    Q_INVOKABLE bool isModifiedAt(int index) const;
     Q_INVOKABLE void newUntitled();
 
     // --- Снимок сессии: восстановление после падения (hot exit) ---
@@ -255,7 +252,6 @@ public:
     // Записать состояние: {expanded: [...], selected: "...", scrollRow: n}.
     // false — записать не удалось (причина уходит в строку состояния).
     Q_INVOKABLE bool saveTreeState(const QString &root, const QVariantMap &state);
-    Q_INVOKABLE QString treeStatePath() const { return TreeState::filePath(); }
 
     // --- История поиска и замены по файлу (find.json) ---
     // Строки, которые искали, от свежих к давним: панель поиска (Ctrl+F)
@@ -282,7 +278,6 @@ public:
     // Возвращает число записанных файлов.
     Q_INVOKABLE int autosaveEvent(const QString &event);
     Q_INVOKABLE bool saveAs(const QUrl &url);
-    Q_INVOKABLE void quitApplication();
 
     // --- Python: интерпретатор, запуск, тесты, линт/формат ---
     // F5: активный файл. Сохранённость не требуется — запускается то, что на
@@ -301,7 +296,6 @@ public:
     // toPosition — смещения QTextDocument (порядок любой). Пустое выделение —
     // это команда без выделения, то есть formatActive().
     Q_INVOKABLE void formatSelection(int fromPosition, int toPosition);
-    Q_INVOKABLE void stopPython();
     // --- Node: запуск активного/указанного js-файла через node ---
     // Отдельная точка входа: F5 разбирается по расширению, а этой кнопкой
     // можно запустить .js, не переключая вкладку (и без автосохранения).
@@ -396,7 +390,6 @@ public:
     // просмотра (definitionPeek), а не открывает вкладку. Причина, по которой
     // ответа не будет, тоже уходит в модель — пустым отрывком молчать нельзя.
     Q_INVOKABLE void requestPeekDefinition(int position);
-    Q_INVOKABLE void clearPeek();
     // Карта активного файла для островка (Ctrl+Shift+O): своя сразу, ответ
     // сервера — когда придёт (он заменяет карту в fileSymbols). Тот же путь,
     // что у `@символ` в палитре: спрашивается один раз на файл, а не на
@@ -449,8 +442,6 @@ signals:
     void recentProjectsChanged();
     void tabsChanged();
     void documentAdded(int index);
-    void documentRemoved(int index);
-    void statusMessage(const QString &text);
     void statusTextChanged();
     // Подсказка наведения по активному документу. text пустой — сервер ничего
     // не сказал; line/character (с нуля) — место, о котором спрашивали, чтобы

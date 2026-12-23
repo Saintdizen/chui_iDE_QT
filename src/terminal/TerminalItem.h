@@ -140,7 +140,6 @@ private:
     QVariantMap linkMap(const OutputLinks::Link &link) const;
     bool selectionContains(int row, int column) const;
     QString selectedText() const;
-    void clearSelection();
     void restartBlink();
     QFont runFont(quint16 attrs) const;
     QColor colorFor(const VtScreen::Color &color, bool background) const;

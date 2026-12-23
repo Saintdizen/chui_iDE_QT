@@ -135,11 +135,6 @@ void ApplicationController::lintActive()
     m_python->lint(m_activeDocument->filePath());
 }
 
-void ApplicationController::stopPython()
-{
-    m_python->stop();
-}
-
 QVariantList ApplicationController::pythonInterpreters() const
 {
     QVariantList rows;

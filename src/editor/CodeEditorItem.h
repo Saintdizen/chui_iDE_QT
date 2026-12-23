@@ -285,9 +285,8 @@ signals:
     void contentHeightChanged();
     void indentChanged();
     void autoClosingBracketsChanged();
-    // Каретку подвинули правкой из C++: QML должен переставить её у TextEdit.
-    void cursorMoved();
-    // Список дополнительных кареток изменился — QML перерисовывает полоски.
+    // Позиции кареток (основной и дополнительных) изменились: QML переставляет
+    // каретку у TextEdit и перерисовывает полоски дополнительных.
     void caretsChanged();
     // Свернулось или развернулось что-то: QML перерисовывает строки и
     // направляющие, а высота текста едет за contentHeightChanged.

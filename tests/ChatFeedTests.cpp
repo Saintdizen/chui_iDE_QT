@@ -8,6 +8,10 @@
 #include "ai/ChatFeedHtml.h"
 #include "ai/ChatFeedModel.h"
 
+#include <QImage>
+#include <QTemporaryDir>
+#include <QUrl>
+
 using namespace test_support;
 
 namespace {
@@ -23,7 +27,8 @@ public:
         PendingRole,
         ToolOkRole,
         ToolMsRole,
-        ToolGroupExpandedRole
+        ToolGroupExpandedRole,
+        AttachmentsRole
     };
 
     explicit MiniFeedModel(QObject *parent = nullptr) : QAbstractListModel(parent) {}
@@ -36,6 +41,7 @@ public:
         bool toolOk = true;
         int toolMs = 0;
         bool groupExpanded = false;
+        QVariantList attachments{};
     };
 
     int rowCount(const QModelIndex &parent = QModelIndex()) const override
@@ -55,6 +61,7 @@ public:
         case ToolOkRole: return entry.toolOk;
         case ToolMsRole: return entry.toolMs;
         case ToolGroupExpandedRole: return entry.groupExpanded;
+        case AttachmentsRole: return entry.attachments;
         default: return {};
         }
     }
@@ -68,6 +75,7 @@ public:
             {ToolOkRole, QByteArrayLiteral("toolOk")},
             {ToolMsRole, QByteArrayLiteral("toolMs")},
             {ToolGroupExpandedRole, QByteArrayLiteral("toolGroupExpanded")},
+            {AttachmentsRole, QByteArrayLiteral("attachments")},
         };
     }
 
@@ -92,6 +100,26 @@ public:
         m_rows[row].toolMs = ms;
         const QModelIndex index_ = index(row, 0);
         emit dataChanged(index_, index_, {ToolOkRole, ToolMsRole});
+    }
+
+    // Вложения строки: [{ name, previewUrl }] — так их кладёт контроллер
+    // (ChatController::attachmentChips) в роль attachments.
+    void setAttachments(int row, const QVariantList &chips)
+    {
+        if (row < 0 || row >= m_rows.size())
+            return;
+        m_rows[row].attachments = chips;
+        emit dataChanged(index(row, 0), index(row, 0), {AttachmentsRole});
+    }
+
+    // Идущий ответ: по этой роли страница раньше рисовала бегущую каретку
+    // в конце текста, а теперь ничего не рисует.
+    void setPending(int row, bool on)
+    {
+        if (row < 0 || row >= m_rows.size())
+            return;
+        m_rows[row].pending = on;
+        emit dataChanged(index(row, 0), index(row, 0), {PendingRole});
     }
 
     void setGroupExpanded(int row, bool on)
@@ -185,8 +213,8 @@ void TestChatFeedModel::appendLandsAtTheBeginning()
     ChatFeedModel feed;
     feed.setSource(&source);
 
-    // Сигнал вставки приходит на начало ленты, а не в хвост: так ListView с
-    // BottomToTop видит новую запись у нижней кромки.
+    // Сигнал вставки приходит на начало ленты, а не в хвост: так свежая
+    // запись встаёт к нижней кромке.
     QSignalSpy aboutToInsert(&feed, &QAbstractItemModel::rowsAboutToBeInserted);
     source.append(QStringLiteral("user"), QStringLiteral("третий"));
 
@@ -281,9 +309,9 @@ void TestChatFeedModel::resetFollowsSource()
     QCOMPARE(feed.rowCount(), 0);
 }
 
-// Вызовы инструмента подряд — один шаг ленты: одной строкой в ListView
-// (иначе лестница состояла бы из отдельных карточек), а сами вызовы — в его
-// модели (роль stepModel).
+// Вызовы инструмента подряд — один шаг ленты: одной строкой (иначе лестница
+// состояла бы из отдельных карточек), а сами вызовы — в его модели (роль
+// stepModel).
 void TestChatFeedModel::toolRunBecomesOneStep()
 {
     MiniFeedModel source;
@@ -298,13 +326,13 @@ void TestChatFeedModel::toolRunBecomesOneStep()
     QCOMPARE(feed.rowCount(), 2);
     QCOMPARE(feed.data(feed.index(0, 0), MiniFeedModel::KindRole).toString(),
              QStringLiteral("tool"));
-    QCOMPARE(feed.data(feed.index(0, 0), ChatFeedModel::StepCountRole).toInt(), 3);
     // Номер строки у шага — его самая свежая запись, как у одиночной строки:
     // на sourceRow завязаны поиск и откат правок.
     QCOMPARE(feed.data(feed.index(0, 0), ChatFeedModel::SourceRowRole).toInt(), 3);
-    QCOMPARE(feed.data(feed.index(0, 0), ChatFeedModel::StepRowsRole).toList(),
-             QVariantList({1, 2, 3}));
-    QCOMPARE(feed.data(feed.index(1, 0), ChatFeedModel::StepCountRole).toInt(), 1);
+    auto *single = qobject_cast<ChatFeedStepModel *>(
+        feed.data(feed.index(1, 0), ChatFeedModel::StepModelRole).value<QObject *>());
+    QVERIFY(single);
+    QCOMPARE(single->rowCount(), 1);
 
     auto *step = qobject_cast<ChatFeedStepModel *>(
         feed.data(feed.index(0, 0), ChatFeedModel::StepModelRole).value<QObject *>());
@@ -346,7 +374,6 @@ void TestChatFeedModel::stepGrowsInPlace()
     QCOMPARE(removed.count(), 0);
     QCOMPARE(inserted.count(), 0);
     QCOMPARE(feed.rowCount(), 1);
-    QCOMPARE(feed.data(feed.index(0, 0), ChatFeedModel::StepCountRole).toInt(), 2);
     QCOMPARE(step->rowCount(), 2);
     QCOMPARE(childInserted.count(), 1);
     QCOMPARE(step->data(step->index(1, 0), MiniFeedModel::TextRole).toString(),
@@ -365,8 +392,12 @@ void TestChatFeedModel::textRowBreaksToolRun()
 
     // Между вызовами вклинилась реплика — это уже три строки, а не шаг.
     QCOMPARE(feed.rowCount(), 3);
-    for (int row = 0; row < feed.rowCount(); ++row)
-        QCOMPARE(feed.data(feed.index(row, 0), ChatFeedModel::StepCountRole).toInt(), 1);
+    for (int row = 0; row < feed.rowCount(); ++row) {
+        auto *step = qobject_cast<ChatFeedStepModel *>(
+            feed.data(feed.index(row, 0), ChatFeedModel::StepModelRole).value<QObject *>());
+        QVERIFY(step);
+        QCOMPARE(step->rowCount(), 1);
+    }
 }
 
 void TestChatFeedModel::removingCallShrinksStep()
@@ -393,7 +424,6 @@ void TestChatFeedModel::removingCallShrinksStep()
     QCOMPARE(inserted.count(), 0);
     QCOMPARE(removed.count(), 0);
     QCOMPARE(feed.rowCount(), 2);
-    QCOMPARE(feed.data(feed.index(0, 0), ChatFeedModel::StepCountRole).toInt(), 1);
     QCOMPARE(feed.data(feed.index(0, 0), ChatFeedModel::SourceRowRole).toInt(), 1);
     QCOMPARE(step->rowCount(), 1);
     QCOMPARE(step->data(step->index(0, 0), MiniFeedModel::TextRole).toString(),
@@ -420,7 +450,10 @@ void TestChatFeedModel::insertInsideToolRunSplitsStep()
              QStringLiteral("assistant"));
     QCOMPARE(feed.data(feed.index(2, 0), MiniFeedModel::TextRole).toString(),
              QStringLiteral("a.txt"));
-    QCOMPARE(feed.data(feed.index(0, 0), ChatFeedModel::StepCountRole).toInt(), 1);
+    auto *first = qobject_cast<ChatFeedStepModel *>(
+        feed.data(feed.index(0, 0), ChatFeedModel::StepModelRole).value<QObject *>());
+    QVERIFY(first);
+    QCOMPARE(first->rowCount(), 1);
 }
 
 void TestChatFeedModel::dataChangedReachesTheStep()
@@ -491,7 +524,7 @@ void TestChatFeedModel::groupingFoldsToolRun()
     QCOMPARE(step->data(step->index(0, 0), ChatFeedStepModel::GroupMsRole).toInt(), 180);
     QCOMPARE(step->data(step->index(0, 0), ChatFeedStepModel::GroupExpandedRole).toBool(), false);
     // Остальные строки группы читают её шапку у первой: та же сводка, но не
-    // «первая» — делегат прячет их, пока группа свёрнута.
+    // «первая» — разметка прячет их, пока группа свёрнута.
     QCOMPARE(step->data(step->index(1, 0), ChatFeedStepModel::GroupSizeRole).toInt(), 3);
     QCOMPARE(step->data(step->index(1, 0), ChatFeedStepModel::GroupKeyRole).toInt(), 0);
     QCOMPARE(step->data(step->index(1, 0), ChatFeedStepModel::GroupFirstRole).toBool(), false);
@@ -603,9 +636,8 @@ void TestChatFeedModel::expandedGroupShowsItsCards()
     QCOMPARE(open.count(QStringLiteral("data-act=\"tool\"")), 2);
 }
 
-// Значки ленты: имя инструмента → файл значка (это правило жило в
-// qml/ui/ToolIcon.qml, пока ленту рисовали QML-делегаты) и сами значки в
-// разметке страницы. Имена инструментов берём из схемы: новый инструмент без
+// Значки ленты: имя инструмента → файл значка и сами значки в разметке
+// страницы. Имена инструментов берём из схемы: новый инструмент без
 // своего значка — красный тест.
 class TestFeedIcons : public QObject
 {
@@ -666,6 +698,90 @@ void TestFeedIcons::rowsCarryIcons()
              "в CSS страницы нет масок значков");
 }
 
+// Вложения вопроса в разметке: снимок — миниатюрой 40×40, файл — пилюлей с
+// именем. Страница живёт на chui:// и file:// не откроет, поэтому превью
+// едет data-URL-ом, а оригинал панель открывает по data-url.
+class TestFeedAttachments : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void imageIsAThumbnail();
+    void fileChipKeepsItsName();
+    void pendingRowHasNoCaret();
+};
+
+void TestFeedAttachments::imageIsAThumbnail()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("снимок.png"));
+    QImage shot(160, 90, QImage::Format_RGB32);
+    shot.fill(QColor(30, 90, 200));
+    QVERIFY(shot.save(path));
+
+    const QString url = QUrl::fromLocalFile(path).toString();
+    MiniFeedModel source;
+    source.append(QStringLiteral("user"), QStringLiteral("вот снимок"));
+    source.setAttachments(0, {QVariantMap{{QStringLiteral("name"), QStringLiteral("снимок.png")},
+                                          {QStringLiteral("image"), true},
+                                          {QStringLiteral("previewUrl"), url}}});
+
+    ChatFeedModel feed;
+    feed.setSource(&source);
+
+    ChatFeedHtml page;
+    page.setSource(&feed);
+    const QString doc = page.document();
+
+    QVERIFY2(doc.contains(QStringLiteral("chip thumb")), "у снимка нет миниатюры");
+    QVERIFY2(doc.contains(QStringLiteral("src=\"data:image/png;base64,")),
+             "миниатюра не вшита в разметку");
+    QVERIFY2(doc.contains(QStringLiteral("data-act=\"preview\"")), "миниатюра не открывает превью");
+    QVERIFY2(doc.contains(QStringLiteral("data-url=\"file://")),
+             "у миниатюры нет ссылки на оригинал");
+    QVERIFY2(doc.contains(QStringLiteral("title=\"снимок.png\"")),
+             "у миниатюры нет подсказки с именем файла");
+}
+
+void TestFeedAttachments::fileChipKeepsItsName()
+{
+    MiniFeedModel source;
+    source.append(QStringLiteral("user"), QStringLiteral("вот файл"));
+    source.setAttachments(0, {QVariantMap{{QStringLiteral("name"), QStringLiteral("отчёт.txt")},
+                                          {QStringLiteral("image"), false},
+                                          {QStringLiteral("previewUrl"), QString()}}});
+
+    ChatFeedModel feed;
+    feed.setSource(&source);
+
+    ChatFeedHtml page;
+    page.setSource(&feed);
+    const QString doc = page.document();
+
+    QVERIFY2(doc.contains(QStringLiteral("<span class=\"chip\">отчёт.txt</span>")),
+             "у файла нет пилюли с именем");
+}
+
+// Каретки в конце идущего ответа нет: страница — только текст, а «печатает»
+// показывает сама панель (статус).
+void TestFeedAttachments::pendingRowHasNoCaret()
+{
+    MiniFeedModel source;
+    source.append(QStringLiteral("assistant"), QStringLiteral("ответ"));
+    source.setPending(0, true);
+
+    ChatFeedModel feed;
+    feed.setSource(&source);
+
+    ChatFeedHtml page;
+    page.setSource(&feed);
+    const QString doc = page.document();
+
+    QVERIFY2(!doc.contains(QStringLiteral("class=\"cursor\"")), "в ленте осталась каретка");
+    QVERIFY2(!doc.contains(QStringLiteral("@keyframes blink")), "в CSS осталась мигалка каретки");
+}
+
 namespace test_support {
 
 int runTestChatFeedModel(int argc, char **argv)
@@ -674,6 +790,8 @@ int runTestChatFeedModel(int argc, char **argv)
     int failed = QTest::qExec(&test, argc, argv);
     TestFeedIcons icons;
     failed += QTest::qExec(&icons, argc, argv);
+    TestFeedAttachments attachments;
+    failed += QTest::qExec(&attachments, argc, argv);
     return failed;
 }
 

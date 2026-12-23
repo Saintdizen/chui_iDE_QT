@@ -1,17 +1,18 @@
 pragma ComponentBehavior: Bound
 
 import QtQuick
+import QtQuick.Controls
 import QtWebEngine
 import QtWebChannel
 import ChuiIde
 
 // Лента чата одной HTML-страницей: WebEngine рисует документ, который собирает
-// ChatFeedHtml из той же модели, что рисовали QML-делегаты.
+// ChatFeedHtml из строк ChatFeedModel.
 //
 // Композер, «к новым», пустое состояние и диалоги остались в ChatPanel — здесь
-// только сама лента. Наружу компонент отдаёт те же имена, что были у ListView
-// (count, atYEnd, contentY, positionViewAtBeginning, positionViewAtIndex…):
-// панель и отладочные хуки драйвера (main.cpp, chatLog) о подмене не знают.
+// только сама лента. Наружу она отдаёт своё состояние (rowCount, scrollY,
+// scrollHeight, atBottom, autoScroll) и прокрутку (scrollToTop, scrollToBottom,
+// scrollToModelRow): ими пользуются панель и хуки драйвера (main.cpp, chatLog).
 //
 // Корень — не сам WebEngineView, а обёртка с обрезкой и фоном: размер
 // страницы (pageWidth/pageHeight) уходит в WebEngine сразу, вслед за ручкой
@@ -30,25 +31,38 @@ Item {
     // Вид ленты из ai.ini (compact | detailed): меняет только отступы.
     property string density: "normal"
 
-    // ── имена прежнего ListView ────────────────────────────────────────────
+    // ── состояние ленты ────────────────────────────────────────────────────
+    // autoScroll — лента приклеена к низу и едет за свежими строками.
     property bool autoScroll: true
-    property bool atYEnd: true
-    property int count: 0
+    // atBottom — страница у нижней кромки (по её же отчёту).
+    property bool atBottom: true
+    // rowCount — сколько строк в документе.
+    property int rowCount: 0
+    // freshRow — строка, которая только что въехала.
     property int freshRow: -1
-    property real contentY: 0
+    // scrollY — прокрутка страницы, scrollHeight — высота документа.
+    property real scrollY: 0
+    property real scrollHeight: 0
 
     // Страница уже загружена: до этого runJavaScript бил бы в пустоту.
     property bool pageReady: false
-    // contentY пишет страница: её отчёт не должен вернуться назад командой.
+    // scrollY пишет страница: её отчёт не должен вернуться назад командой.
     property bool reporting: false
     // Последняя прокрутка, о которой отчиталась страница: это значение-эхо,
     // возвращать его назад нельзя — пока команда ехала бы, страница уже успела
     // перекомпоноваться, и scrollTop прыгал бы на шаг назад.
     property real pageY: -1
 
+    // ── полоса прокрутки ───────────────────────────────────────────────────
+    // scrolling — ленту крутят (колесо, клавиши, отчёт страницы): бегунок
+    // показывается на время прокрутки, как у Flickable в остальном окне.
+    property bool scrolling: false
+    // barSyncing — размер и место бегунка сейчас пишет страница, а не человек.
+    property bool barSyncing: false
+
     objectName: "chatLog"
-    // Обрезка по краю ленты — как было у ListView: строка не вылезает за
-    // пределы островка при прокрутке и при ресайзе.
+    // Обрезка по краю ленты: строка не вылезает за пределы островка при
+    // прокрутке и при ресайзе.
     clip: true
 
     // Фон островка под страницей: пока документ не загружен, чужого цвета
@@ -76,6 +90,11 @@ Item {
 
         webChannel: channel
 
+        // Страница — это текст модели, а не наш код: файлы и сеть ей не нужны,
+        // а доступ к file:// из локального документа показал бы ей чужие файлы.
+        settings.localContentCanAccessFileUrls: false
+        settings.localContentCanAccessRemoteUrls: false
+
         onLoadingChanged: function (loadRequest) {
             if (loadRequest.status !== WebEngineView.LoadSucceededStatus) {
                 root.pageReady = false;
@@ -88,6 +107,67 @@ Item {
             // Плотность и обводка найденной строки — из состояния панели:
             // в свежем документе их ещё нет.
             root.applyDecor();
+        }
+
+        // Своё меню вместо штатного: у WebEngine оно английское, со светлым
+        // системным попапом и пунктами «Назад/Вперёд/Сохранить страницу»,
+        // которые на странице переписки не значат ничего. Точка щелчка приходит
+        // в координатах вьюпорта — попапу нужны координаты корня ленты.
+        onContextMenuRequested: function (request) {
+            request.accepted = true;
+            feedMenu.prepare(request);
+            var at = web.mapToItem(root, request.position.x, request.position.y);
+            feedMenu.popup(root, at.x, at.y);
+        }
+    }
+
+    // ── полоса прокрутки ───────────────────────────────────────────────────
+    // Своя AppScrollBar, как у списков и редактора: узкий бегунок в поле
+    // наведения 12 px, видный при наведении на правый край и во время
+    // прокрутки. Штатную полосу Chromium страница не рисует (pageCss),
+    // поэтому место бегунка ведёт отчёт страницы, а перетаскивание двигает
+    // саму страницу.
+    Item {
+        id: scrollBarField
+        anchors.top: parent.top
+        anchors.bottom: parent.bottom
+        anchors.right: parent.right
+        width: 12
+        visible: feedBar.size < 1.0
+
+        // Колесо над полем полосы: до WebEngineView под наложенным полем
+        // событие не доходит, поэтому его доводим странице сами.
+        WheelHandler {
+            onWheel: function (event) {
+                var steps = event.angleDelta.y / 120;
+                if (steps !== 0)
+                    // Шаг колеса — как у самой страницы: три строки по 27 px.
+                    root.callPage("window.chui && window.chui.scrollBy("
+                                  + (-steps * 80) + ")");
+                event.accepted = true;
+            }
+        }
+
+        AppScrollBar {
+            id: feedBar
+            anchors.fill: parent
+            orientation: Qt.Vertical
+            policy: ScrollBar.AsNeeded
+            active: root.scrolling
+
+            // Штатная арифметика Qt: position — доля всего содержимого
+            // (0..1-size), а не доля запаса прокрутки, поэтому страницу ведёт
+            // position * scrollHeight: на 1 - size бегунок уже у нижнего края.
+            onPositionChanged: {
+                if (root.barSyncing || !pressed)
+                    return;
+                var content = root.scrollHeight;
+                if (content <= root.pageHeight)
+                    return;
+                var y = feedBar.position * content;
+                root.callPage("window.chui && window.chui.scrollTo("
+                              + Math.min(content - root.pageHeight, y) + ")");
+            }
         }
     }
 
@@ -111,17 +191,27 @@ Item {
         // WebChannel не регистрирует объект.
         WebChannel.id: "bridge"
 
-        // Отчёт страницы: приклеена ли лента к низу, где прокрутка, сколько строк.
-        function report(stuck, y, rows) {
+        // Отчёт страницы: приклеена ли лента к низу, где прокрутка, сколько
+        // строк и какова высота документа.
+        function report(stuck, y, rows, height) {
             root.reporting = true;
-            root.atYEnd = !!stuck;
+            root.atBottom = !!stuck;
             // Отлипла лента от низа или нет — знает только страница (она
             // смотрит на расстояние до низа), а панели это нужно для плашки
             // «к новым» и её клика.
             root.autoScroll = !!stuck;
+            var moved = Number(y) !== root.pageY;
             root.pageY = Number(y);
-            root.contentY = Number(y);
-            root.count = Number(rows);
+            root.scrollY = Number(y);
+            root.rowCount = Number(rows);
+            root.scrollHeight = Number(height);
+            // Полоса поверх страницы: размер и место бегунка — из отчёта.
+            // Пока бегунок тянут, страницу ведёт он сам, и отчёт ему не указ.
+            if (!feedBar.pressed) {
+                root.syncScrollBar();
+                if (moved)
+                    root.revealBar();
+            }
             root.reporting = false;
         }
 
@@ -130,49 +220,70 @@ Item {
                 root.host.copyToClipboard(String(text));
         }
 
+        // Номер строки приходит из атрибута разметки, то есть со страницы, а
+        // она показывает текст модели: отрицательное, дробное и NaN дальше
+        // моста не идут (Number('abc') иначе превратилось бы в строку 0).
+        function rowArg(row) {
+            var n = Number(row);
+            return isFinite(n) && n >= 0 ? Math.floor(n) : -1;
+        }
+
         function toggleTool(row) {
-            if (root.controller)
-                root.controller.toggleTool(Number(row));
+            var r = rowArg(row);
+            if (root.controller && r >= 0)
+                root.controller.toggleTool(r);
         }
 
         function toggleThinking(row) {
-            if (root.controller)
-                root.controller.toggleThinking(Number(row));
+            var r = rowArg(row);
+            if (root.controller && r >= 0)
+                root.controller.toggleThinking(r);
         }
 
         function toggleGroup(row) {
-            if (root.controller)
-                root.controller.toggleGroup(Number(row));
+            var r = rowArg(row);
+            if (root.controller && r >= 0)
+                root.controller.toggleGroup(r);
         }
 
         function toggleDiff(row) {
-            if (root.controller)
-                root.controller.toggleToolDiff(Number(row));
+            var r = rowArg(row);
+            if (root.controller && r >= 0)
+                root.controller.toggleToolDiff(r);
         }
 
         function acceptWrite(row) {
-            if (root.controller)
-                root.controller.acceptToolWrite(Number(row));
+            var r = rowArg(row);
+            if (root.controller && r >= 0)
+                root.controller.acceptToolWrite(r);
         }
 
         function revertWrite(row) {
-            if (root.controller)
-                root.controller.revertToolWrite(Number(row));
+            var r = rowArg(row);
+            if (root.controller && r >= 0)
+                root.controller.revertToolWrite(r);
         }
 
         function continueAnswer(row) {
-            if (root.controller)
-                root.controller.continueAnswer(Number(row));
+            var r = rowArg(row);
+            if (root.controller && r >= 0)
+                root.controller.continueAnswer(r);
         }
 
         function answerPrompt(row, value) {
-            if (root.controller)
-                root.controller.answerPrompt(Number(row), String(value));
+            var r = rowArg(row);
+            if (root.controller && r >= 0)
+                root.controller.answerPrompt(r, String(value));
         }
 
         function openPath(path, line) {
-            if (root.host)
-                root.host.gotoRequested(String(path), Number(line));
+            // Путь и строка со страницы: пустой путь и нулевой байт — мимо,
+            // строка меньше первой считается отсутствующей (0).
+            var target = String(path || "").trim();
+            var n = Number(line);
+            if (!root.host || target.length === 0 || target.indexOf("\u0000") >= 0)
+                return;
+            root.host.gotoRequested(target, isFinite(n) && n > 0 ? Math.floor(n) : 0);
         }
 
         function previewImage(url) {
@@ -181,13 +292,15 @@ Item {
         }
 
         function editQuestion(row) {
-            if (root.host)
-                root.host.beginEditQuestion(Number(row));
+            var r = rowArg(row);
+            if (root.host && r >= 0)
+                root.host.beginEditQuestion(r);
         }
 
         function retryQuestion(row) {
-            if (root.controller)
-                root.controller.retryQuestion(Number(row));
+            var r = rowArg(row);
+            if (root.controller && r >= 0)
+                root.controller.retryQuestion(r);
         }
     }
 
@@ -197,6 +310,29 @@ Item {
     function reload() {
         pageReady = false;
         web.loadHtml(builder.document(), "chui://feed/");
+    }
+
+    // Полоса получает размер и место от страницы: отчёт идёт на каждый сдвиг
+    // прокрутки, поэтому бегунок едет вместе с текстом.
+    function syncScrollBar() {
+        var view = Math.max(1, pageHeight);
+        var content = Math.max(scrollHeight, view);
+        barSyncing = true;
+        feedBar.size = Math.min(1, view / content);
+        // position — доля всего содержимого: внизу она равна 1 - size,
+        // ровно тот предел, который держит сама полоса.
+        feedBar.position = Math.min(1, Math.max(0, scrollY / content));
+        barSyncing = false;
+    }
+
+    // Высота ленты меняется ручкой сплита и окном, а отчёт страницы по этому
+    // поводу молчит (его строка та же) — размер бегунка обновляем сами.
+    onPageHeightChanged: if (feedBar && !feedBar.pressed) syncScrollBar()
+    onScrollHeightChanged: if (feedBar && !feedBar.pressed) syncScrollBar()
+
+    function revealBar() {
+        scrolling = true;
+        barRevealTimer.restart();
     }
 
     function callPage(script) {
@@ -226,29 +362,30 @@ Item {
                  + r + ", " + JSON.stringify(v) + ")");
     }
 
-    // Имена прежнего ListView: через них панель и драйвер управляют лентой.
-    function positionViewAtBeginning() {
+    // Прокрутка ленты: панель и драйвер ходят только сюда.
+    function scrollToTop() {
         autoScroll = true;
         callPage("window.chui && window.chui.scrollToTop()");
     }
 
-    function positionViewAtEnd() {
+    function scrollToBottom() {
         autoScroll = true;
         callPage("window.chui && window.chui.scrollToBottom(true)");
     }
 
-    function positionViewAtIndex(row, mode) {
+    // row — номер строки модели ленты (ChatFeedModel), не строки контроллера.
+    function scrollToModelRow(row) {
         callPage("window.chui && window.chui.scrollToModelRow(" + Number(row) + ")");
     }
 
-    onContentYChanged: {
-        if (reporting || !pageReady || contentY === pageY)
+    onScrollYChanged: {
+        if (reporting || !pageReady || scrollY === pageY)
             return;
-        var y = contentY;
+        var y = scrollY;
         Qt.callLater(function () {
             // Пока вызов ждал, страница уже отчиталась своим значением или
             // панель уехала дальше: старое y вернуло бы ленту назад.
-            if (root.reporting || !root.pageReady || root.contentY !== y
+            if (root.reporting || !root.pageReady || root.scrollY !== y
                     || y === root.pageY)
                 return;
             root.callPage("window.chui && window.chui.scrollTo(" + Number(y) + ")");
@@ -262,22 +399,68 @@ Item {
                                + JSON.stringify(density) + ")")
 
     // Появление строки: свежая (её только что дописали в конец) въезжает на
-    // 6 px снизу и проявляется — как было у делегата. В перевёрнутой модели
-    // свежая запись — нулевая строка, а на странице она последняя.
-    property int lastCount: 0
-    onCountChanged: {
-        if (count > lastCount && pageReady) {
+    // 6 px снизу и проявляется. В перевёрнутой модели свежая запись — нулевая
+    // строка, а на странице она последняя.
+    property int lastRowCount: 0
+    onRowCountChanged: {
+        if (rowCount > lastRowCount && pageReady) {
             freshRow = 0;
             revealTimer.restart();
         }
-        lastCount = count;
+        lastRowCount = rowCount;
     }
     onFreshRowChanged: callPage("window.chui && window.chui.setFresh("
                                 + (freshRow >= 0 ? "true" : "false") + ")")
     Timer {
+        id: barRevealTimer
+        interval: 700
+        onTriggered: root.scrolling = false
+    }
+
+    Timer {
         id: revealTimer
         interval: 220
         onTriggered: root.freshRow = -1
+    }
+
+    // Контекстное меню ленты — тот же AppMenu, что и в остальном приложении:
+    // тёмная плашка темы, русские подписи. Состав под ленту: она только для
+    // чтения, поэтому буфер обмена, ссылка (если щёлкнули по ней) и выделение.
+    // Попап один на все щелчки, а запрос каждый раз новый — его состояние
+    // кладут в свойства перед открытием.
+    AppMenu {
+        id: feedMenu
+
+        property string selectedText: ""
+        property string linkUrl: ""
+
+        function prepare(request) {
+            selectedText = request.selectedText ? String(request.selectedText) : "";
+            linkUrl = request.linkUrl ? String(request.linkUrl) : "";
+        }
+
+        AppMenuItem {
+            text: qsTr("Копировать")
+            enabled: feedMenu.selectedText.length > 0
+            onTriggered: root.host.copyToClipboard(feedMenu.selectedText)
+        }
+
+        AppMenuItem {
+            text: qsTr("Копировать ссылку")
+            visible: feedMenu.linkUrl.length > 0
+            onTriggered: root.host.copyToClipboard(feedMenu.linkUrl)
+        }
+
+        AppMenuSeparator {
+            visible: feedMenu.linkUrl.length > 0
+        }
+
+        // Выделение живёт в DOM страницы — пункт меню зовёт страницу, а не QML.
+        AppMenuItem {
+            text: qsTr("Выделить всё")
+            enabled: root.pageReady
+            onTriggered: root.callPage("window.chui && window.chui.selectAll()")
+        }
     }
 
     // Поиск по переписке: строка, к которой прыгнули, обведена акцентом —
@@ -318,6 +501,9 @@ Item {
                         runsOnSubFrames: false
                     }
                 ];
-        Qt.callLater(root.reload);
+        // Первую загрузку заказывает onSourceChanged выше: source приезжает
+        // биндингом (null → модель) ещё при сборке компонента, и его
+        // отложенный reload — тот же единственный. Второй вызов здесь собирал
+        // документ и грузил страницу дважды.
     }
 }

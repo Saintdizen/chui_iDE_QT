@@ -7,6 +7,6 @@
 {"cmd":"waitFor","name":"chatInput","visible":true,"timeout":20000}
 {"cmd":"seed","what":"feed","mode":"short"}
 {"cmd":"wait","ms":400}
-{"cmd":"waitFor","name":"chatLog","prop":"count","min":1,"timeout":8000}
+{"cmd":"waitFor","name":"chatLog","prop":"rowCount","min":1,"timeout":8000}
 {"cmd":"expect","name":"chatLog","ocr":"Лента чата прыгает"}
 {"cmd":"shot","path":"/tmp/chui-drive-feed-short.png","allow":1500}

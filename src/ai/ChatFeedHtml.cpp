@@ -1,10 +1,15 @@
 #include "ai/ChatFeedHtml.h"
 
+#include <QBuffer>
 #include <QFile>
+#include <QImage>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QStringList>
+#include <QUrl>
 #include <QVariantMap>
+#include <utility>
 
 namespace {
 
@@ -50,7 +55,8 @@ QString attr(const QString &name, const QString &value)
 // метод контроллера. row — номер строки контроллера (sourceRow), не модели:
 // лента перевёрнута и группируется, а контроллер адресует записи по своим.
 QString actButton(const QString &act, int row, const QString &inner,
-                  const QString &extraClass = QString(), const QString &data = QString())
+                  const QString &extraClass = QString(), const QString &data = QString(),
+                  const QString &title = QString())
 {
     QString out = QStringLiteral("<button class=\"act");
     if (!extraClass.isEmpty())
@@ -59,6 +65,9 @@ QString actButton(const QString &act, int row, const QString &inner,
            QString::number(row) + QLatin1Char('"');
     if (!data.isEmpty())
         out += data;
+    // Подписи у кнопок нет — что она делает, говорит всплывающая подсказка.
+    if (!title.isEmpty())
+        out += attr(QStringLiteral("title"), title);
     out += QLatin1Char('>') + inner + QStringLiteral("</button>");
     return out;
 }
@@ -205,12 +214,26 @@ void ChatFeedHtml::setSource(QAbstractItemModel *source)
     if (m_source)
         m_source->disconnect(this);
     m_source = source;
+    m_full = true;
+    m_dirtyRows.clear();
     if (m_source) {
-        connect(m_source, &QAbstractItemModel::rowsInserted, this, [this] { schedule(); });
-        connect(m_source, &QAbstractItemModel::rowsRemoved, this, [this] { schedule(); });
-        connect(m_source, &QAbstractItemModel::modelReset, this, [this] { schedule(); });
-        connect(m_source, &QAbstractItemModel::dataChanged, this, [this] { schedule(); });
-        connect(m_source, &QAbstractItemModel::layoutChanged, this, [this] { schedule(); });
+        connect(m_source, &QAbstractItemModel::rowsInserted, this, &ChatFeedHtml::invalidate);
+        connect(m_source, &QAbstractItemModel::rowsRemoved, this, &ChatFeedHtml::invalidate);
+        connect(m_source, &QAbstractItemModel::rowsMoved, this, &ChatFeedHtml::invalidate);
+        connect(m_source, &QAbstractItemModel::modelReset, this, &ChatFeedHtml::invalidate);
+        connect(m_source, &QAbstractItemModel::layoutChanged, this, &ChatFeedHtml::invalidate);
+        // dataChanged приходит на каждую правку строки (во время ответа — на
+        // каждый токен), поэтому запоминаем только номер строки: пересоберём
+        // её одну, а не всю ленту.
+        connect(m_source, &QAbstractItemModel::dataChanged, this,
+                [this](const QModelIndex &topLeft, const QModelIndex &bottomRight) {
+                    if (topLeft.parent().isValid())
+                        return;
+                    const int last = qMin(bottomRight.row(), m_source->rowCount() - 1);
+                    for (int row = qMax(0, topLeft.row()); row <= last; ++row)
+                        m_dirtyRows.insert(row);
+                    schedule();
+                });
     }
     emit sourceChanged();
     schedule();
@@ -239,6 +262,7 @@ void ChatFeedHtml::pageReloaded()
     // Поэтому «показано ничего» — и следующий flush пришлёт всё разом.
     m_sent.clear();
     m_order.clear();
+    m_full = true;
     flush();
 }
 
@@ -270,7 +294,13 @@ QString ChatFeedHtml::rowSignature(const QModelIndex &index,
     sig += QLatin1Char('|') + QString::number(role(index, roles, "pending").toBool());
     sig += QLatin1Char('|') + QString::number(role(index, roles, "truncated").toBool());
     sig += QLatin1Char('|') + QString::number(role(index, roles, "blocks").toList().size());
-    sig += QLatin1Char('|') + QString::number(role(index, roles, "attachments").toList().size());
+    const QVariantList chips = role(index, roles, "attachments").toList();
+    sig += QLatin1Char('|') + QString::number(chips.size());
+    for (const QVariant &value : chips) {
+        const QVariantMap chip = value.toMap();
+        sig += QLatin1Char(';') + chip.value(QStringLiteral("name")).toString() + QLatin1Char('@') +
+               chip.value(QStringLiteral("previewUrl")).toString();
+    }
 
     if (kind == QLatin1String("prompt")) {
         sig += QLatin1Char('|') + role(index, roles, "promptAnswer").toString();
@@ -321,6 +351,35 @@ QString ChatFeedHtml::rowSignature(const QModelIndex &index,
     return sig;
 }
 
+// Миниатюра картинки-вложения data-URL-ом: страница живёт на chui:// и file:// не
+// откроет, поэтому 40×40 превью едет в самой разметке (в двойном размере —
+// чтобы на HiDPI не мылилась). Имя файла у чипа — "name": так его кладёт
+// ChatController::attachmentChips. Результат кэшируется по url: миниатюра
+// собирается один раз и не пересобирается на каждой правке вёрстки.
+QString ChatFeedHtml::thumbUrl(const QString &fileUrl) const
+{
+    const auto cached = m_thumbs.constFind(fileUrl);
+    if (cached != m_thumbs.constEnd())
+        return cached.value();
+    QString data;
+    const QUrl url(fileUrl);
+    const QString path = url.isLocalFile() ? url.toLocalFile() : fileUrl;
+    QImage image(path);
+    if (!image.isNull()) {
+        const int side = 80;
+        QImage thumb =
+            image.scaled(side, side, Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation);
+        // PreserveAspectCrop: лишнее срезаем по центру, чип квадратный.
+        thumb = thumb.copy((thumb.width() - side) / 2, (thumb.height() - side) / 2, side, side);
+        QByteArray bytes;
+        QBuffer buffer(&bytes);
+        if (buffer.open(QIODevice::WriteOnly) && thumb.save(&buffer, "PNG"))
+            data = QStringLiteral("data:image/png;base64,") + QString::fromLatin1(bytes.toBase64());
+    }
+    m_thumbs.insert(fileUrl, data);
+    return data;
+}
+
 QString ChatFeedHtml::attachmentsHtml(const QVariantList &chips) const
 {
     if (chips.isEmpty())
@@ -328,16 +387,21 @@ QString ChatFeedHtml::attachmentsHtml(const QVariantList &chips) const
     QString out = QStringLiteral("<div class=\"chips\">");
     for (const QVariant &value : chips) {
         const QVariantMap chip = value.toMap();
-        const QString label = chip.value(QStringLiteral("label")).toString();
+        const QString name = chip.value(QStringLiteral("name")).toString();
         const QString url = chip.value(QStringLiteral("previewUrl")).toString();
-        if (url.isEmpty()) {
-            out += QStringLiteral("<span class=\"chip\">") + esc(label) + QStringLiteral("</span>");
+        // Картинка — миниатюрой 40×40, как в QML-чипе вложения: файл — пилюлей
+        // с именем. Миниатюры нет (файл не читается) — показываем хотя бы имя.
+        const QString thumb = url.isEmpty() ? QString() : thumbUrl(url);
+        if (thumb.isEmpty()) {
+            out += QStringLiteral("<span class=\"chip\">") + esc(name) + QStringLiteral("</span>");
             continue;
         }
-        // Картинка открывается превью панели: сама страница файлов не читает,
-        // поэтому кнопка несёт готовый url, а не путь.
-        out += actButton(QStringLiteral("preview"), 0, esc(label), QStringLiteral("chip"),
-                         attr(QStringLiteral("data-url"), url));
+        // Клик открывает превью панели по оригиналу: страница файлов не читает,
+        // поэтому кнопка несёт готовый url, а сама миниатюра уже внутри.
+        out += actButton(QStringLiteral("preview"), 0,
+                         QStringLiteral("<img class=\"th\" src=\"") + thumb +
+                             QStringLiteral("\" alt=\"\">"),
+                         QStringLiteral("chip thumb"), attr(QStringLiteral("data-url"), url), name);
     }
     out += QStringLiteral("</div>");
     return out;
@@ -367,9 +431,9 @@ QString ChatFeedHtml::blocksHtml(const QVariantList &blocks) const
             if (!lang.isEmpty())
                 out +=
                     QStringLiteral("<span class=\"lang\">") + esc(lang) + QStringLiteral("</span>");
-            out += QStringLiteral("<button class=\"act copy\" data-act=\"copy\">") +
-                   iconHtml(QStringLiteral("pill-copy.svg")) +
-                   QStringLiteral("<span class=\"lbl\">копировать</span></button>");
+            out += QStringLiteral(
+                       "<button class=\"act copy\" data-act=\"copy\" title=\"копировать\">") +
+                   iconHtml(QStringLiteral("pill-copy.svg")) + QStringLiteral("</button>");
             out += QStringLiteral("<pre>") + html + QStringLiteral("</pre></div>");
         } else if (kind == QLatin1String("item")) {
             const int depth = block.value(QStringLiteral("depth")).toInt();
@@ -591,14 +655,12 @@ QString ChatFeedHtml::stepRowHtml(const QModelIndex &index, const QHash<QByteArr
         }
         if (!undo.isEmpty()) {
             out += QStringLiteral("<div class=\"actions\">");
-            out += actButton(QStringLiteral("accept"), row,
-                             iconHtml(QStringLiteral("pill-check.svg")) +
-                                 QStringLiteral("<span class=\"lbl\">Оставить</span>"),
-                             QStringLiteral("pill"));
-            out += actButton(QStringLiteral("revert"), row,
-                             iconHtml(QStringLiteral("pill-undo.svg")) +
-                                 QStringLiteral("<span class=\"lbl\">Вернуть как было</span>"),
-                             QStringLiteral("pill danger"));
+            out +=
+                actButton(QStringLiteral("accept"), row, iconHtml(QStringLiteral("pill-check.svg")),
+                          QStringLiteral("pill"), QString(), QStringLiteral("Оставить"));
+            out += actButton(
+                QStringLiteral("revert"), row, iconHtml(QStringLiteral("pill-undo.svg")),
+                QStringLiteral("pill danger"), QString(), QStringLiteral("Вернуть как было"));
             out += QStringLiteral("</div>");
         }
         out += QStringLiteral("</div>");
@@ -638,7 +700,6 @@ QString ChatFeedHtml::rowHtml(const QModelIndex &index, const QHash<QByteArray, 
     const QString text = role(index, roles, "text").toString();
     const QVariantList blocks = role(index, roles, "blocks").toList();
     const QVariantList chips = role(index, roles, "attachments").toList();
-    const bool pending = role(index, roles, "pending").toBool();
     const bool truncated = role(index, roles, "truncated").toBool();
 
     QString body;
@@ -654,17 +715,16 @@ QString ChatFeedHtml::rowHtml(const QModelIndex &index, const QHash<QByteArray, 
         QString out = QStringLiteral("<div class=\"wrap own\"><div class=\"bubble\">") + body +
                       attachmentsHtml(chips) + QStringLiteral("</div>");
         // Строка действий под пузырём: копировать, править, ещё раз — три
-        // кнопки-значка, как у прежних пилюль.
+        // кнопки-значка в размер пилюль композера. Подписи у них нет: про
+        // действие говорит всплывающая подсказка.
         out += QStringLiteral("<div class=\"actions\">");
         out += actButton(QStringLiteral("copyQuestion"), row,
-                         iconHtml(QStringLiteral("pill-copy.svg")) +
-                             QStringLiteral("<span class=\"lbl\">копировать</span>"));
-        out += actButton(QStringLiteral("edit"), row,
-                         iconHtml(QStringLiteral("pill-edit.svg")) +
-                             QStringLiteral("<span class=\"lbl\">править</span>"));
-        out += actButton(QStringLiteral("retry"), row,
-                         iconHtml(QStringLiteral("pill-retry.svg")) +
-                             QStringLiteral("<span class=\"lbl\">ещё раз</span>"));
+                         iconHtml(QStringLiteral("pill-copy.svg")), QString(), QString(),
+                         QStringLiteral("копировать"));
+        out += actButton(QStringLiteral("edit"), row, iconHtml(QStringLiteral("pill-edit.svg")),
+                         QString(), QString(), QStringLiteral("править"));
+        out += actButton(QStringLiteral("retry"), row, iconHtml(QStringLiteral("pill-retry.svg")),
+                         QString(), QString(), QStringLiteral("ещё раз"));
         out += QStringLiteral("</div></div>");
         return out;
     }
@@ -679,19 +739,17 @@ QString ChatFeedHtml::rowHtml(const QModelIndex &index, const QHash<QByteArray, 
 
     QString out = QStringLiteral("<div class=\"wrap\"><div class=\"body") + cls +
                   QStringLiteral("\">") + body + attachmentsHtml(chips);
-    if (kind == QLatin1String("assistant") && pending)
-        out += QStringLiteral("<span class=\"cursor\"></span>");
     if (kind == QLatin1String("assistant") && truncated)
         out += actButton(QStringLiteral("continue"), row, QStringLiteral("продолжить"),
                          QStringLiteral("more"));
     // Копирование готового ответа — тем же действием, что было в пилюле
     // действий под ответом: значок «копировать», он же «галочка» на отзыв.
     if (kind == QLatin1String("assistant") && !body.isEmpty())
-        out += QStringLiteral("<div class=\"actions\">") +
-               actButton(QStringLiteral("copyAnswer"), row,
-                         iconHtml(QStringLiteral("pill-copy.svg")) +
-                             QStringLiteral("<span class=\"lbl\">копировать</span>")) +
-               QStringLiteral("</div>");
+        out +=
+            QStringLiteral("<div class=\"actions\">") +
+            actButton(QStringLiteral("copyAnswer"), row, iconHtml(QStringLiteral("pill-copy.svg")),
+                      QString(), QString(), QStringLiteral("копировать")) +
+            QStringLiteral("</div>");
     out += QStringLiteral("</div></div>");
     return out;
 }
@@ -702,28 +760,37 @@ QString ChatFeedHtml::document()
     // (m_sent), ведёт flush: документ собирается по свежим данным, а после
     // загрузки страница просит всё заново через pageReloaded.
     const QHash<QByteArray, int> roles = invertedRoles(m_source);
-    QString rows;
+    // Страница показывает свежее снизу, хотя модель отдаёт свежее сверху: строки
+    // идут с конца модели, чтобы DOM совпадал с чтением глазами и прокрутка
+    // оставалась обычной. Накопление в список, а не prepend: prepend копировал бы
+    // всю уже собранную разметку на каждой строке.
+    QStringList parts;
 
     if (m_source) {
         const int count = m_source->rowCount();
-        for (int row = 0; row < count; ++row) {
+        parts.reserve(count);
+        for (int row = count - 1; row >= 0; --row) {
             const QModelIndex index = m_source->index(row, 0);
             const QString id = rowId(index, roles);
             const QString html = rowHtml(index, roles);
-            // Страница показывает свежее снизу, хотя модель отдаёт свежее
-            // сверху: порядок разворачивается здесь, чтобы DOM совпадал с
-            // чтением глазами и прокрутка оставалась обычной.
             QString cls = QStringLiteral("row row-") + role(index, roles, "kind").toString();
             if (role(index, roles, "stepQuiet").toBool())
                 cls += QStringLiteral(" quiet");
-            rows.prepend(QStringLiteral("<div class=\"") + cls + QStringLiteral("\" data-id=\"") +
+            parts.append(QStringLiteral("<div class=\"") + cls + QStringLiteral("\" data-id=\"") +
                          esc(id) + QStringLiteral("\">") + html + QStringLiteral("</div>"));
         }
     }
+    const QString rows = parts.join(QString());
 
     QString doc;
     doc += QStringLiteral("<!doctype html><html><head><meta charset=\"utf-8\">");
     doc += QStringLiteral("<meta name=\"color-scheme\" content=\"dark\">");
+    // Страница исполняет текст модели: без CSP она могла бы уйти в сеть или
+    // открыть чужой файл. Ей нужны только свои стили, скрипт ленты и картинки
+    // data-URL — всё остальное закрыто.
+    doc += QStringLiteral("<meta http-equiv=\"Content-Security-Policy\" "
+                          "content=\"default-src 'none'; img-src data:; "
+                          "style-src 'unsafe-inline'; script-src 'unsafe-inline'\">");
     doc += QStringLiteral("<style>") + pageCss() + QStringLiteral("</style></head>");
     doc += QStringLiteral("<body class=\"density-") + esc(m_density) + QStringLiteral("\">");
     doc += QStringLiteral("<div id=\"feed\">") + rows + QStringLiteral("</div>");
@@ -740,18 +807,82 @@ QString ChatFeedHtml::document()
     return doc;
 }
 
+void ChatFeedHtml::invalidate()
+{
+    m_full = true;
+    m_dirtyRows.clear();
+    schedule();
+}
+
 void ChatFeedHtml::flush()
 {
     if (!m_source)
         return;
 
     const QHash<QByteArray, int> roles = invertedRoles(m_source);
+    const int count = m_source->rowCount();
+
+    // Структура ленты не менялась (ни вставок, ни удалений, ни сброса) —
+    // порядок строк прежний, пересобирать надо только строки из dataChanged.
+    // Во время ответа это одна строка вместо всей ленты каждые 16 мс.
+    if (!m_full && m_order.size() == count) {
+        const QSet<int> dirty = std::exchange(m_dirtyRows, QSet<int>());
+        if (dirty.isEmpty())
+            return;
+
+        bool idsStable = true;
+        for (int row : dirty) {
+            if (row < 0 || row >= count ||
+                rowId(m_source->index(row, 0), roles) != m_order.at(row)) {
+                idsStable = false;
+                break;
+            }
+        }
+        if (idsStable) {
+            QVariantList changed;
+            for (int row : dirty) {
+                const QModelIndex index = m_source->index(row, 0);
+                const QString id = m_order.at(row);
+                const QString sig = rowSignature(index, roles);
+                QString built;
+                if (m_signature.value(id) == sig && m_html.contains(id)) {
+                    built = m_html.value(id);
+                } else {
+                    built = rowHtml(index, roles);
+                }
+                m_html.insert(id, built);
+                m_signature.insert(id, sig);
+                // На страницу уходит только то, чего она ещё не видела.
+                if (m_sent.value(id) != built) {
+                    QVariantMap item;
+                    item.insert(QStringLiteral("id"), id);
+                    item.insert(QStringLiteral("kind"), role(index, roles, "kind").toString());
+                    item.insert(QStringLiteral("quiet"), role(index, roles, "stepQuiet").toBool());
+                    item.insert(QStringLiteral("html"), built);
+                    changed.append(item);
+                    m_sent.insert(id, built);
+                }
+            }
+            if (changed.isEmpty())
+                return;
+            QVariantList ids;
+            ids.reserve(m_order.size());
+            for (const QString &id : m_order)
+                ids.append(id);
+            emit sync(ids, changed, QStringList());
+            return;
+        }
+        // id строки сменился (например, сдвинулся sourceRow) — надёжнее
+        // пересобрать всё, как при структурной правке.
+        m_full = true;
+    }
+
+    m_full = false;
+    m_dirtyRows.clear();
     QVector<QString> order;
     QHash<QString, QString> html;
     QHash<QString, QString> signature;
     QVariantList changed;
-
-    const int count = m_source->rowCount();
     order.reserve(count);
     for (int row = 0; row < count; ++row) {
         const QModelIndex index = m_source->index(row, 0);
@@ -825,16 +956,22 @@ QString ChatFeedHtml::pageCss()
 }
 * { box-sizing: border-box; }
 html, body { margin: 0; padding: 0; background: var(--bg); color: var(--fg); }
-/* Полоса прокрутки зарезервирована, прокруткой управляем сами: без этого
-   появление и исчезновение полосы на 10 px меняло ширину текста, строки
-   перекомпоновывались, а высота снова менялась — правый край ленты дрожал
-   на каждом шаге перетаскивания ручки панели. overflow-anchor: none снимает
-   попутную правку scrollTop самим браузером при перекомпоновке. */
+/* Полоса прокрутки только своя: AppScrollBar в ChatWebFeed.qml (та же, что
+   у списков и редактора). Штатную полосу Chromium прячем целиком — нулевой
+   шириной, а не прозрачностью: под неё не остаётся ни пикселя, текст идёт
+   до самого края (scrollbar-gutter снят по той же причине). Прокруткой
+   управляет страница (window.chui.scrollTo/scrollBy), поэтому место полосы
+   вёрстке не нужно; нулевая полоса у Chromium остаётся полноценным
+   скролл-контейнером: scrollTop, scrollHeight и колесо работают как прежде.
+   overflow-anchor: none снимает попутную правку scrollTop самим браузером
+   при перекомпоновке. */
 html {
     overflow-y: scroll;
-    scrollbar-gutter: stable;
     overflow-anchor: none;
 }
+html::-webkit-scrollbar { display: none; width: 0; height: 0; }
+html::-webkit-scrollbar-thumb,
+html::-webkit-scrollbar-track { background: transparent; }
 body { overflow-anchor: none; }
 body {
     font-family: "Inter", "Noto Sans", system-ui, sans-serif;
@@ -851,7 +988,7 @@ body.density-compact .row.quiet { display: none; }
 body.density-detailed { --gap: 12px; }
 /* Обводка строки, к которой прыгнул поиск по переписке. */
 .hit { outline: 1px solid var(--accent); outline-offset: 2px; border-radius: 8px; }
-/* Свежая строка въезжает снизу и проявляется — как у прежнего делегата.
+/* Свежая строка въезжает снизу и проявляется.
    Анимируются только opacity и transform: их ведёт композитор, вёрстка не
    пересчитывается (в софт-рендере это заметнее всего). */
 .row.fresh { animation: freshIn 260ms cubic-bezier(.22, .61, .36, 1) both; }
@@ -864,9 +1001,20 @@ body.density-detailed { --gap: 12px; }
     .row.fresh, .reveal { animation: none; }
     .chevron, .act.head { transition: none; }
 }
-::-webkit-scrollbar { width: 10px; height: 10px; }
-::-webkit-scrollbar-thumb { background: #4a4a4f; border-radius: 5px; }
-::-webkit-scrollbar-track { background: transparent; }
+/* Внутренние полосы (длинная строка кода, таблица) — свои, тёмные и узкие.
+   Ровно по тем местам, что и правда прокручиваются: общее правило
+   `::-webkit-scrollbar` доставало и до корневой полосы документа (её
+   `html::-webkit-scrollbar` не перебивал), и штатная полоса Chromium
+   вставала рядом с AppScrollBar во всю высоту ленты. */
+.code pre::-webkit-scrollbar, pre.diff::-webkit-scrollbar,
+pre.out::-webkit-scrollbar, pre.think::-webkit-scrollbar,
+.tableWrap::-webkit-scrollbar { width: 10px; height: 10px; }
+.code pre::-webkit-scrollbar-thumb, pre.diff::-webkit-scrollbar-thumb,
+pre.out::-webkit-scrollbar-thumb, pre.think::-webkit-scrollbar-thumb,
+.tableWrap::-webkit-scrollbar-thumb { background: #4a4a4f; border-radius: 5px; }
+.code pre::-webkit-scrollbar-track, pre.diff::-webkit-scrollbar-track,
+pre.out::-webkit-scrollbar-track, pre.think::-webkit-scrollbar-track,
+.tableWrap::-webkit-scrollbar-track { background: transparent; }
 
 /* Строка — самостоятельная единица вёрстки: правка в одной не заставляет
    пересчитывать соседние. */
@@ -978,6 +1126,13 @@ table.md th { background: var(--popup); font-weight: 600; }
     padding: 2px 8px; border-radius: 9px; background: var(--popup);
     border: 1px solid var(--border); color: var(--dim); font-size: 11px;
 }
+/* Снимок вложения — миниатюра 40×40, как в чипе композера: ни обводки, ни
+   полей, только картинка в скруглённой плашке. */
+.chip.thumb {
+    display: block; width: 40px; height: 40px; padding: 0; overflow: hidden;
+    border: none; border-radius: 6px; background: rgba(120, 120, 128, 0.32);
+}
+.chip.thumb .th { display: block; width: 100%; height: 100%; object-fit: cover; }
 .options { display: flex; flex-wrap: wrap; gap: 6px; }
 .option, .pill, .target, .act.more {
     padding: 3px 10px; border-radius: 9px; background: var(--popup);
@@ -985,15 +1140,14 @@ table.md th { background: var(--popup); font-weight: 600; }
 }
 .option:hover, .pill:hover, .target:hover, .act.more:hover { border-color: var(--accent); }
 .pill.danger { color: var(--err); }
+/* Подписи у этих кнопок нет — пилюля обжимает один значок, и он на шаг
+   крупнее обычного (12px — у значков карточек инструментов). */
+.pill { padding: 4px 8px; }
+.pill .ico, .actions .ico, .act.copy .ico { width: 14px; height: 14px; }
 .actions, .targets { display: flex; flex-wrap: wrap; gap: 6px; }
 .act.more { align-self: flex-start; margin-top: 6px; }
 .title { font-weight: 600; }
 .card.answered .options { display: none; }
-.cursor {
-    display: inline-block; width: 6px; height: 12px; margin-left: 2px;
-    background: var(--accent); animation: blink 900ms steps(2, start) infinite;
-}
-@keyframes blink { to { visibility: hidden; } }
 )CSS") + iconCss();
 }
 
@@ -1034,11 +1188,13 @@ QString ChatFeedHtml::pageJs()
             // каждое такое сообщение — переход через WebChannel и
             // пересчёт свойств панели.
             var now = (stuck ? '1' : '0') + '|'
-                + Math.round(scroller().scrollTop) + '|' + nodes.size;
+                + Math.round(scroller().scrollTop) + '|' + nodes.size + '|'
+                + Math.round(scroller().scrollHeight);
             if (now === lastReport)
                 return;
             lastReport = now;
-            bridge.report(stuck, Math.round(scroller().scrollTop), nodes.size);
+            bridge.report(stuck, Math.round(scroller().scrollTop), nodes.size,
+                          Math.round(scroller().scrollHeight));
         }, 0);
     }
     function stick() {
@@ -1256,6 +1412,17 @@ QString ChatFeedHtml::pageJs()
             box.classList.add('hit');
             report();
         },
+        // «Выделить всё» из контекстного меню ленты: выделение — это DOM
+        // страницы, снаружи его не поставить. Берём саму ленту, а не body:
+        // служебная разметка обёртки в буфер попадать не должна.
+        selectAll: function () {
+            var range = document.createRange();
+            range.selectNodeContents(feed);
+            var selection = window.getSelection();
+            selection.removeAllRanges();
+            selection.addRange(range);
+            return true;
+        },
         // Свежая строка (дописанная в конец) въезжает снизу и проявляется.
         // Запуск через Web Animations: без принудительного reflow (offsetWidth),
         // который на длинной ленте перекраивал вёрстку перед каждым кадром.
@@ -1302,8 +1469,8 @@ QString ChatFeedHtml::pageJs()
             report();
         },
         // Прокрутка к строке модели (0 — свежая, она же нижняя на странице):
-        // в DOM порядок обратный, поэтому индекс разворачивается. Это
-        // positionViewAtIndex панели — переход к найденному сообщению.
+        // в DOM порядок обратный, поэтому индекс разворачивается. Сюда
+        // приходит scrollToModelRow панели — переход к найденному сообщению.
         scrollToModelRow: function (row) {
             var node = nodes.get(order[order.length - 1 - Number(row)]);
             if (node)
@@ -1311,10 +1478,17 @@ QString ChatFeedHtml::pageJs()
             stuck = distToBottom() <= slack;
             report();
         },
-        // Прокрутка на место, которое помнит панель (ListView.contentY).
+        // Прокрутка на место, которое помнит панель (ChatWebFeed.scrollY).
         scrollTo: function (y) {
             stuck = false;
             scroller().scrollTop = Number(y) || 0;
+            report();
+        },
+        // Колесо над QML-полосой ленты: полоса — элемент поверх
+        // WebEngineView, и событие колеса до страницы не доходит, поэтому
+        // его доводят сюда. Привязку к низу пересчитает обработчик scroll.
+        scrollBy: function (dy) {
+            scroller().scrollTop += Number(dy) || 0;
             report();
         }
     };
@@ -1331,23 +1505,16 @@ QString ChatFeedHtml::pageJs()
         report();
     }, { passive: true });
 
-    // Отзыв на копирование — как у прежней пилюли: на мгновение «галочка»
-    // вместо «копировать» и подпись «скопировано». Меняем только подпись и
-    // класс значка: разметка кнопки (она же ключ строки) остаётся прежней.
+    // Отзыв на копирование: на мгновение «галочка» вместо «копировать».
+    // Подписи у кнопки нет, поэтому меняем только класс значка: разметка
+    // кнопки (она же ключ строки) остаётся прежней.
     function copied(el) {
-        var lbl = el.querySelector('.lbl');
         var ico = el.querySelector('.ico');
-        var was = lbl ? lbl.textContent : '';
-        var hadCopy = ico ? ico.classList.contains('ico-pill-copy') : false;
-        if (lbl)
-            lbl.textContent = 'скопировано';
-        if (hadCopy)
-            ico.classList.replace('ico-pill-copy', 'ico-pill-check');
+        if (!ico || !ico.classList.contains('ico-pill-copy'))
+            return;
+        ico.classList.replace('ico-pill-copy', 'ico-pill-check');
         setTimeout(function () {
-            if (lbl)
-                lbl.textContent = was;
-            if (hadCopy)
-                ico.classList.replace('ico-pill-check', 'ico-pill-copy');
+            ico.classList.replace('ico-pill-check', 'ico-pill-copy');
         }, 900);
     }
 

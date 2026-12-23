@@ -7,6 +7,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
 #include <QRegularExpression>
 #include <QSettings>
 #include <QUrl>
@@ -112,6 +113,24 @@ bool pathCovered(const QString &path, const QString &folder, const QString &root
 
 } // namespace
 
+namespace {
+
+// Разобранная регулярка правила: совпадение спрашивается на каждом вызове
+// инструмента, а правил-регулярок — единицы. thread_local — правила читаются
+// и не из потока окна.
+const QRegularExpression &compiledRule(const QString &pattern)
+{
+    thread_local QHash<QString, QRegularExpression> cache;
+    const auto it = cache.constFind(pattern);
+    if (it != cache.constEnd())
+        return it.value();
+    if (cache.size() >= 256)
+        cache.clear();
+    return *cache.insert(pattern, QRegularExpression(pattern));
+}
+
+} // namespace
+
 QStringList kinds()
 {
     return {QStringLiteral("exact"), QStringLiteral("prefix"), QStringLiteral("regex"),
@@ -207,7 +226,7 @@ QString validate(const Rule &rule)
         return QStringLiteral("значение не может быть пустым");
 
     if (rule.kind == QLatin1String("regex")) {
-        const QRegularExpression re(value);
+        const QRegularExpression &re = compiledRule(value);
         if (!re.isValid())
             return QStringLiteral("регулярка не разбирается: %1").arg(re.errorString());
         return QString();
@@ -256,8 +275,9 @@ Rule fromCall(const QString &tool, const QJsonObject &arguments)
     return canonical(rule);
 }
 
-bool matches(const Rule &rule, const QString &tool, const QJsonObject &arguments,
-             const QString &root)
+// Сверка правила с уже посчитанной целью вызова: allows() достаёт её один
+// раз на весь список правил, а не на каждое правило.
+bool matchesTarget(const Rule &rule, const QString &tool, const QString &value, const QString &root)
 {
     const Rule canonicalRule = canonical(rule);
     if (canonicalRule.tool != tool)
@@ -269,7 +289,6 @@ bool matches(const Rule &rule, const QString &tool, const QJsonObject &arguments
     if (canonicalRule.kind == QLatin1String("tool"))
         return true;
 
-    const QString value = target(tool, arguments);
     if (value.isEmpty())
         return false;
     // run_command уходит в «sh -c»: правило «ctest» одобрило бы «ctest; rm -rf»,
@@ -282,7 +301,7 @@ bool matches(const Rule &rule, const QString &tool, const QJsonObject &arguments
         return value == canonicalRule.value ||
                value.startsWith(canonicalRule.value + QLatin1Char(' '));
     if (canonicalRule.kind == QLatin1String("regex")) {
-        const QRegularExpression re(canonicalRule.value);
+        const QRegularExpression &re = compiledRule(canonicalRule.value);
         const QRegularExpressionMatch match = re.match(value);
         // Регулярка — по всей строке целиком: «^ctest$» означает «только без
         // аргументов», а не «где-то есть ctest».
@@ -296,11 +315,22 @@ bool matches(const Rule &rule, const QString &tool, const QJsonObject &arguments
     return false;
 }
 
+bool matches(const Rule &rule, const QString &tool, const QJsonObject &arguments,
+             const QString &root)
+{
+    return matchesTarget(rule, tool, target(tool, arguments), root);
+}
+
 bool allows(const QVector<Rule> &rules, const QString &tool, const QJsonObject &arguments,
             const QString &root)
 {
+    if (rules.isEmpty())
+        return false;
+    // Цель вызова одна на весь список правил: разбор аргументов не повторяем
+    // на каждом правиле.
+    const QString value = target(tool, arguments);
     for (const Rule &rule : rules) {
-        if (matches(rule, tool, arguments, root))
+        if (matchesTarget(rule, tool, value, root))
             return true;
     }
     return false;

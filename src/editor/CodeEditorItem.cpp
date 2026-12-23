@@ -401,7 +401,9 @@ void CodeEditorItem::pushCursor(const QTextCursor &cursor)
         return;
     m_selStart = cursor.position();
     m_selEnd = cursor.hasSelection() ? cursor.anchor() : m_selStart;
-    emit cursorMoved();
+    // caretsChanged, а не отдельный сигнал: по нему QML переставляет каретку
+    // TextEdit (takeCarets), другого слушателя у зеркала нет.
+    emit caretsChanged();
 }
 
 void CodeEditorItem::setSelection(int start, int end)

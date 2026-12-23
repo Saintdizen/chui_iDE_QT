@@ -802,14 +802,6 @@ QString TerminalItem::selectedText() const
     return result;
 }
 
-void TerminalItem::clearSelection()
-{
-    if (!m_hasSelection)
-        return;
-    m_hasSelection = false;
-    update();
-}
-
 void TerminalItem::copySelection()
 {
     const QString text = selectedText();

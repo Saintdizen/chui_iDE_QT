@@ -202,7 +202,6 @@ private:
 
     int param(int index, int fallback) const;
     int scrollTop() const { return m_scrollTop; }
-    int scrollBottom() const { return m_scrollBottom; }
 
     // --- состояние ---
     int m_columns = 80;

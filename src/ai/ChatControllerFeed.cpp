@@ -19,24 +19,46 @@ ChatController::ToolFeed ChatController::prepareToolFeed(const QString &output)
     if (body.trimmed().isEmpty())
         body = QStringLiteral("(пустой результат)");
 
-    const QStringList lines = body.split(QLatin1Char('\n'));
-    if (lines.size() > kToolFeedLines) {
-        body = QStringList(lines.mid(0, kToolFeedLines)).join(QLatin1Char('\n')) +
-               QStringLiteral("\n… лента показывает начало вывода");
+    // Вывод инструмента бывает на мегабайты, а из него нужны первая непустая
+    // строка и первые kToolFeedLines строк: идём по переводам строки через
+    // indexOf, а не режем весь текст split('\n') — тот выделял бы строку на
+    // каждый перевод, чтобы потом выбросить почти всё.
+    for (int from = 0; from <= body.size();) {
+        const int nl = body.indexOf(QLatin1Char('\n'), from);
+        const int end = (nl < 0) ? int(body.size()) : nl;
+        const QString flat = body.mid(from, end - from).simplified();
+        if (!flat.isEmpty()) {
+            feed.summary = flat.left(kToolSummaryLimit);
+            break;
+        }
+        if (nl < 0)
+            break;
+        from = nl + 1;
+    }
+
+    int linesEnd = -1;
+    int from = 0;
+    int found = 0;
+    for (; found < kToolFeedLines - 1; ++found) {
+        const int nl = body.indexOf(QLatin1Char('\n'), from);
+        if (nl < 0)
+            break;
+        from = nl + 1;
+    }
+    if (found == kToolFeedLines - 1) {
+        const int nl = body.indexOf(QLatin1Char('\n'), from);
+        if (nl >= 0)
+            linesEnd = nl;
+    }
+    if (linesEnd >= 0) {
+        body.truncate(linesEnd);
+        body += QStringLiteral("\n… лента показывает начало вывода");
     }
     if (body.size() > kToolFeedLimit)
         body = body.left(kToolFeedLimit) + QStringLiteral("\n… вывод обрезан");
 
     feed.text = QStringLiteral("```\n%1\n```").arg(body);
     feed.blocks = Markdown::blocks(feed.text);
-
-    for (const QString &line : lines) {
-        const QString flat = line.simplified();
-        if (flat.isEmpty())
-            continue;
-        feed.summary = flat.left(kToolSummaryLimit);
-        break;
-    }
     return feed;
 }
 
@@ -120,8 +142,8 @@ ChatController::ChatController(QObject *parent)
                             : qMax(0, browserSeconds) * 1000;
 
     // Тик остатка времени на карточке вопроса: раз в секунду, пока вопрос
-    // висит. Отдельный таймер, а не QML: карточка живёт в делегате с
-    // reuseItems, и её собственный счётчик переехал бы на чужой вопрос.
+    // висит. Отдельный таймер, а не QML: свой счётчик в строке ленты
+    // переехал бы на чужой вопрос при пересборке.
     m_promptTick = new QTimer(this);
     m_promptTick->setInterval(1000);
     connect(m_promptTick, &QTimer::timeout, this, &ChatController::tickPrompt);
@@ -345,8 +367,8 @@ int ChatController::appendMessage(const QString &kind, const QString &text, bool
 }
 
 // Карточка вопроса ask_user: вид "prompt" и варианты ответа кнопками.
-// Состояние живёт в модели, как и у карточки инструмента: ListView с
-// reuseItems иначе перетащил бы выбранный вариант на соседнее сообщение.
+// Состояние живёт в модели, как и у карточки инструмента: иначе
+// выбранный вариант уехал бы на соседнее сообщение.
 int ChatController::appendPrompt(const QString &question, const QStringList &options)
 {
     const int row = m_messages.size();
@@ -418,7 +440,7 @@ void ChatController::setThinkingText(int row, const QString &thinking, bool pend
 // текста это заметный кусок работы, и делать его в UI-потоке значит морозить
 // ленту и редактор. Поэтому длинный текст разбирается в пуле агента, а в модель
 // приезжает одно dataChanged(BlocksRole). Лента при этом не пустует: пока блоков
-// нет, делегат показывает сырой текст (см. ChatPanel).
+// нет, лента показывает сырой текст.
 void ChatController::updateBlocks(int row, const QString &text)
 {
     if (row < 0 || row >= m_messages.size())
@@ -431,7 +453,7 @@ void ChatController::updateBlocks(int row, const QString &text)
         return;
     }
 
-    // Старые блоки чужого текста не показываем: пусть делегат возьмёт сырой
+    // Старые блоки чужого текста не показываем: пусть лента возьмёт сырой
     // текст. Если блоков и так нет (идёт стрим), лишнего dataChanged не шлём:
     // о смене строки уже сообщил вызывающий (см. setMessageText).
     if (!m_messages[row].blocks.isEmpty()) {
@@ -677,13 +699,13 @@ int ChatController::appendToolCard(const QString &name, const ToolFeed &feed, in
     message.toolTargets = toolTargetsFor(feed.text);
     message.toolMs = elapsedMs;
     message.toolOk = ok;
-    // Откат живёт на строке, а не в карточке: reuseItems иначе перенёс бы
-    // кнопку на соседний вызов (та же причина, что у toolExpanded).
+    // Откат живёт на строке, а не в карточке: иначе кнопка уехала бы
+    // на соседний вызов (та же причина, что у toolExpanded).
     message.toolUndo = undo.path;
     message.toolUndoSnapshot = undo.snapshot;
     message.toolUndoStamp = undo.stamp;
     // В «Подробной» плотности карточки раскрыты сразу — состояние всё равно
-    // в модели, делегат его только читает (reuseItems).
+    // в модели, лента его только читает.
     message.toolExpanded = m_settings.density == QLatin1String("detailed");
     m_messages.append(message);
     endInsertRows();
@@ -702,8 +724,8 @@ int ChatController::appendToolResult(const QString &name, const QString &output,
 
 // Где в выводе карточки «путь:строка» — по ним в шапке появляется «перейти»
 // (TASKS.md, «Чат»). Разбор здесь, а не в QML: форматов два десятка
-// (search_text, diagnostics, git_diff, шапка read_file), а делегат не должен
-// разбирать текст на каждой пересборке вёрстки. Путь сразу абсолютный —
+// (search_text, diagnostics, git_diff, шапка read_file), а лента не должна
+// разбирать текст на каждой пересборке строки. Путь сразу абсолютный —
 // открывать его будет редактор.
 QVariantList ChatController::toolTargetsFor(const QString &text) const
 {

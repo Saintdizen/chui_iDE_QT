@@ -33,8 +33,6 @@ public:
     // Правил нет: спрашивать нечего, обход работает как раньше.
     bool isEmpty() const { return m_dirs.isEmpty(); }
     int patternCount() const { return m_patterns; }
-    // Сколько каталогов обошли при сборке (для лога и тестов).
-    int visitedDirs() const { return m_visited; }
 
     // Скрыт ли путь (абсолютный) — файл или каталог.
     bool ignores(const QString &absolutePath, bool isDir) const;

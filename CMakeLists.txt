@@ -481,12 +481,12 @@ set(CHUI_APP_SOURCES
     # чистые данные, вынесенные из заголовка контроллера — он один держал их
     # описания, хотя части контроллера видят их одинаково.
     src/ai/ChatMessage.h
-    # Лента снизу вверх: перевёрнутая модель контроллера для ListView с
-    # verticalLayoutDirection: BottomToTop (строка 0 — у нижней кромки).
+    # Лента снизу вверх: перевёрнутая модель контроллера (строка 0 — у нижней
+    # кромки), по ней ChatFeedHtml собирает разметку.
     src/ai/ChatFeedModel.h
     src/ai/ChatFeedModel.cpp
     # Лента одной HTML-страницей для WebEngine (qml/chat/ChatWebFeed.qml):
-    # разметка записей собирается из тех же блоков, что рисовали делегаты.
+    # разметка записей — из блоков модели.
     src/ai/ChatFeedHtml.h
     src/ai/ChatFeedHtml.cpp
     src/ai/ChatControllerPrivate.h

@@ -8,11 +8,13 @@ P1.1–P1.11 закрыты и из списка удалены; открыта 
 
 Лента переехала с QML-делегатов на одну HTML-страницу: `qml/chat/ChatWebFeed.qml`
 (`Item` с обрезкой и `WebEngineView` внутри) + разметка из `src/ai/ChatFeedHtml.{h,cpp}` (собирается из тех
-же блоков `Markdown::blocks`, что рисовали делегаты). Композер, «к новым»,
+же блоков `Markdown::blocks`). Композер, «к новым»,
 пустое состояние и диалоги остались в `qml/panels/ChatPanel.qml`; наружу
-`ChatWebFeed` отдаёт прежние имена (`count`, `atYEnd`, `contentY`, `autoScroll`,
-`positionViewAt…`), поэтому отладочные хуки драйвера в `src/main.cpp` не
-менялись. Клики со страницы идут через `QtWebChannel` в `panel`/`ChatController`
+`ChatWebFeed` отдаёт своё состояние (`rowCount`, `scrollY`, `scrollHeight`,
+`atBottom`, `autoScroll`) и управление прокруткой (`scrollToTop`,
+`scrollToBottom`, `scrollToModelRow`) — имена прежнего `ListView` и
+устаревшие роли модели (`stepRows`/`stepCount`, `notifyRenumbered`) удалены,
+панель и хуки драйвера в `src/main.cpp` переведены на новые. Клики со страницы идут через `QtWebChannel` в `panel`/`ChatController`
 (копировать код и ответ, править/повторить вопрос, раскрыть шаг/группу/дифф,
 оставить/вернуть правку, ответить на вопрос, «продолжить», перейти к файлу,
 превью вложения). `WebEngineScript` в Qt 6.11 — значимый тип, поэтому скрипт
@@ -33,10 +35,9 @@ P1.1–P1.11 закрыты и из списка удалены; открыта 
   `data-src` с номерами своих строк (у сводки группы — через пробел).
 - «Свежая строка»: страница въезжает на 6 px и проявляется (`freshIn`, 260 мс,
   `cubic-bezier(.22,.61,.36,1)`; запуск через WAAPI `el.animate`, без
-  принудительного reflow). `ChatWebFeed` держит `lastCount` и на росте `count`
-  заводит `freshRow = 0`.
-- Прокрутка: `scrollToModelRow(row)` (это `positionViewAtIndex` панели — переход
-  к найденной строке) и `scrollTo(y)` в странице появились; до этого QML звал
+  принудительного reflow). `ChatWebFeed` держит `lastRowCount` и на росте
+  `rowCount` заводит `freshRow = 0`.
+- Прокрутка: `scrollToModelRow(row)` (переход к найденной строке) и `scrollTo(y)` в странице появились; до этого QML звал
   их, а в `window.chui` их не было, и «перехода к совпадению» не происходило.
 - Размер страницы в ресайзе: `ChatWebFeed` отдаёт `WebEngineView`
   `pageWidth`/`pageHeight`, и они идут за геометрией обёртки сразу — таймера
@@ -62,6 +63,29 @@ P1.1–P1.11 закрыты и из списка удалены; открыта 
   `chatMetaFontSize`) и сценарии драйвера, которые искали строки ленты по
   именам QML-объектов. Проверки ленты теперь в `tests/ChatFeedTests.cpp`:
   разметка по модели и значки (`TestFeedIcons`).
+- Вложения вопроса: имя чипа берётся ролью `name` (как его кладёт
+  `ChatController::attachmentChips`, а не `label` — из-за этого чипы были
+  пустыми), снимок рисуется миниатюрой 40×40 в разметке: страница живёт на
+  `chui://` и `file://` не откроет, поэтому `ChatFeedHtml::thumbUrl` кладёт
+  превью data-URL-ом (80×80 PNG, кэш по url), а щелчок по-прежнему отдаёт
+  панели оригинал (`data-act="preview"` + `data-url`). Проверки —
+  `TestFeedAttachments`.
+- Каретка ожидания убрана: `.cursor` (бегущий акцентный брусок в конце
+  идущего ответа) из разметки и CSS удалён — в пустом теле строки он висел
+  отдельным синим прямоугольником у левого края.
+- Полоса прокрутки ленты своя: штатная полоса Chromium скрыта целиком
+  (`html::-webkit-scrollbar` нулевой ширины, `scrollbar-gutter` снят — текст идёт
+  до самого края), а поверх правого края лежит `AppScrollBar` из
+  `ChatWebFeed.qml` — тот же бегунок, что у списков и редактора: 6 px в поле
+  наведения 12 px, виден при наведении и во время прокрутки. Положение бегунка
+  ведёт отчёт страницы, перетаскивание двигает страницу (`window.chui.scrollTo`),
+  колесо над полем полосы доводится странице (`window.chui.scrollBy`).
+  Общее правило `::-webkit-scrollbar` (10 px, для длинных строк кода и таблиц)
+  доставало и до корневой полосы документа — `html::-webkit-scrollbar` его не
+  перебивал, и штатная полоса Chromium вставала рядом со своей. Теперь оно
+  повешено только на прокручиваемые места (`.code pre`, `pre.diff/out/think`,
+  `.tableWrap`), а корневой полосе добавлен `display: none`; эталоны
+  `chat-feed` и `chat-feed-short` обновлены.
 
 Осталось:
 
@@ -89,6 +113,34 @@ P1.1–P1.11 закрыты и из списка удалены; открыта 
 
 Дальше — прежний список без изменений: пункты не перепроверялись при этой
 ревизии.
+
+- [ ] (P2) Хвосты ревизии на мёртвый код и оптимизации.
+  Мёртвый код, двойная сборка ленты, `ChatFeedHtml::flush`, кэши регулярок
+  (`ApprovalRules`, `IgnoreRules::globMatches`), `IgnoreRules::ignores`,
+  `prepareToolFeed`, `ProjectPath::inside`, копия в `WebSocket`, CSP и
+  `QWebEngineSettings` ленты, валидация аргументов JS-моста и `previewImage`
+  закрыты (см. `git log`). Здесь — то, что сознательно оставлено на потом.
+  - Бинарные кадры WebSocket уходят в JSON-парсер: `src/ai/WebSocket.cpp:159`
+    пишет `m_messageOpcode`, но `:183` гасит его `Q_UNUSED`, и нагрузка
+    отдаётся в `textMessage`; `BrowserSession::onSocketText`
+    (`src/ai/BrowserSession.cpp:280`) разбирает её как JSON. Нужен отдельный
+    сигнал (`binaryMessage`) или явный отказ, а не общий поток.
+  - `shellQuote` в двух экземплярах: `src/ai/ChatControllerPrivate.h:549` и
+    `src/ai/FileTools.cpp:1425` — одно имя, разное тело, обе знают только
+    POSIX. На Windows `%1`-аргументы (`ctest`, `pytest`) уходят в `cmd` без
+    кавычек. Нужен один хелпер на проект и ветка по платформе.
+  - Эскейп по символу: `src/ai/Markdown.cpp:22` (`escape`, `codeEscape:144`) и
+    сборка разметки в `src/ai/ChatFeedHtml.cpp` идут по символам с `append` в
+    цикле. Заменить на `QString::replace` по пяти символам (или
+    `toHtmlEscaped`) с одним резервированием — поведение то же, проходов
+    меньше.
+  - Разбиение по файлам: `src/main.cpp` (2550 строк) и плоский `src/ai`
+    (24 тыс. строк: `FileTools.cpp` 2462, `ProjectIndex.cpp` 1670,
+    `ChatFeedHtml.cpp` 1597, `ChatControllerTurn.cpp` 1256,
+    `ChatControllerLsp.cpp` 1111). Разложить `src/ai` по подкаталогам
+    (`chat/`, `tools/`, `feed/`, `net/`, `index/`) и вынести отладочные хуки
+    драйвера из `main.cpp`; правки механические — пути в `CMakeLists.txt` и
+    `#include`, поведение не меняется.
 
 - [ ] (P2) Живой взгляд на браузер агента (Chrome без окна).
   - Осталось: глазами — строка статуса «браузер: запускается» → «браузер:

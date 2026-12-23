@@ -90,7 +90,7 @@ struct AiSettings
     QString access = QStringLiteral("ask");
     QString effort = QStringLiteral("auto"); // auto | low | medium | high
     // Плотность ленты чата: compact | balanced | detailed. Живёт в модели,
-    // а не в QML: от неё зависят и делегаты, и то, как раскрываются карточки.
+    // а не в QML: от неё зависит и вид строк ленты, и то, как раскрываются карточки.
     QString density = QStringLiteral("balanced");
     // Группировка карточек вызовов в шаге (TASKS.md, P6): off — каждая
     // карточка отдельно, withThinking — сворачивать только в шагах с

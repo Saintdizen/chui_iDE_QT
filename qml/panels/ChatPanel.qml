@@ -131,8 +131,8 @@ Island {
     // Разовая подсказка композера: «не больше 8 файлов», «файл великоват»…
     property string composerNotice: ""
     // Правка своего вопроса: строка ленты, которую правим (−1 — обычный ввод).
-    // Состояние панели, а не делегата: делегаты переиспользуются (reuseItems),
-    // и локальный флаг переехал бы на соседнее сообщение.
+    // Состояние панели, а не строки ленты: при пересборке HTML флаг строки
+    // переехал бы на соседнее сообщение.
     property int editRow: -1
 
     // Правка вопроса начинается с его текста в поле ввода: отправка заменит
@@ -163,7 +163,7 @@ Island {
     property bool searchOpen: false
     property var searchHits: []
     property int searchIndex: -1
-    // Строка, к которой прокрутили: в делегате она обведена акцентом, иначе
+    // Строка, к которой прокрутили: на странице она обведена акцентом, иначе
     // после перехода непонятно, какое из одинаковых сообщений нашлось.
     property int searchHitRow: -1
 
@@ -213,16 +213,14 @@ Island {
         }
         const row = searchHits[searchIndex].row;
         searchHitRow = row;
-        log.autoScroll = log.atYEnd;
+        log.autoScroll = log.atBottom;
         // Номер строки — от контроллера (0 — самый старый вопрос), а лента
         // перевёрнута и сшита в шаги: строку k модели отдаёт feed по её
         // номеру (одна запись — одна строка, кроме пачки вызовов: они одной
-        // строкой-лестницей). Contain, а не Beginning: в BottomToTop
-        // Beginning прижимает строку к низу окна, и прочитанное сверху
-        // оставалось за кадром.
+        // строкой-лестницей). Страница ставит строку по центру экрана.
         const target = feed.rowOfSourceRow(row)
         if (target >= 0)
-            log.positionViewAtIndex(target, ListView.Contain)
+            log.scrollToModelRow(target)
     }
 
     function stepSearch(delta) {
@@ -241,7 +239,7 @@ Island {
         if (target < 0)
             return
         log.autoScroll = false
-        log.positionViewAtIndex(target, ListView.Contain)
+        log.scrollToModelRow(target)
     }
 
     // Отложенный вопрос (набран в занятом ходе): строка композера, а не статус —
@@ -709,7 +707,7 @@ Island {
             y: edge.horizontal ? 0 : edge.travel
             gradient: Gradient {
                 orientation: edge.horizontal ? Gradient.Horizontal
-                                            : Gradient.Vertical
+                                             : Gradient.Vertical
                 GradientStop { position: 0.0; color: "transparent" }
                 GradientStop { position: 0.5; color: Theme.accent }
                 GradientStop { position: 1.0; color: "transparent" }
@@ -823,7 +821,13 @@ Island {
     // Превью вложения: сам диалог живёт в панели, а строка ленты — в своём
     // файле и до её id не достаёт.
     function previewImage(url) {
-        imagePreview.source = url;
+        // Страница ленты — недоверенный источник (в ней текст модели), а
+        // Image.source принимает любую строку: пускаем только картинку из
+        // data-URL или локального файла, прочие схемы (http, qrc) — мимо.
+        var s = String(url || "");
+        if (!/^data:image\//i.test(s) && !/^file:/i.test(s))
+            return;
+        imagePreview.source = s;
         imagePreview.open();
     }
 
@@ -1022,7 +1026,7 @@ Island {
             Layout.fillHeight: true
 
             // Лента снизу вверх: строки контроллера перевёрнуты (ChatFeedModel),
-            // потому что BottomToTop кладёт строку 0 к нижней кромке.
+            // чтобы свежая запись была нулевой.
             ChatFeedModel {
                 id: feed
                 source: ChatController
@@ -1034,9 +1038,10 @@ Island {
             // Лента — одна HTML-страница в WebEngine (qml/chat/ChatWebFeed.qml):
             // разметку собирает ChatFeedHtml из этой же модели, а прокрутку,
             // прилипание к низу и выделение текста держит сама страница.
-            // Имена снаружи прежние (count, atYEnd, autoScroll, contentY,
-            // positionViewAt…), поэтому «к новым», пустое состояние и отладочные
-            // хуки драйвера (main.cpp, chatLog) о подмене не знают.
+            // Наружу она отдаёт своё состояние (rowCount, scrollY, scrollHeight,
+            // atBottom, autoScroll) и управление прокруткой (scrollToTop,
+            // scrollToBottom, scrollToModelRow) — ими пользуются панель и хуки
+            // драйвера (main.cpp, chatLog).
             ChatWebFeed {
                 id: log
                 objectName: "chatLog"
@@ -1062,7 +1067,7 @@ Island {
                 // лента вернулась к низу. visible привязан к opacity, чтобы
                 // погасшая плашка не ловила клики и не мешала колесу.
                 visible: opacity > 0
-                opacity: (!log.autoScroll && log.count > 0) ? 1 : 0
+                opacity: (!log.autoScroll && log.rowCount > 0) ? 1 : 0
                 scale: 0.9 + 0.1 * opacity
                 Behavior on opacity {
                     NumberAnimation { duration: 140; easing.type: Easing.OutCubic }
@@ -1094,10 +1099,10 @@ Island {
                         // У страницы ленты низ — это конец прокрутки: свежие
                         // записи лежат внизу документа, а не в его начале.
                         log.autoScroll = true
-                        log.positionViewAtEnd()
+                        log.scrollToBottom()
                         Qt.callLater(function() {
                             if (log.autoScroll)
-                                log.positionViewAtEnd()
+                                log.scrollToBottom()
                         })
                     }
                 }
@@ -1108,7 +1113,7 @@ Island {
                 anchors.centerIn: parent
                 width: parent.width - 32
                 spacing: 10
-                visible: log.count === 0
+                visible: log.rowCount === 0
 
                 // Тихий знак над подсказкой: пустая панель не выглядит
                 // сломанной, а подсказка — повисшей в пустоте.

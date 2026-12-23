@@ -61,7 +61,7 @@ void ChatController::debugSeedFeed(const QString &modeArg)
                                            : modeArg;
     appendMessage(QStringLiteral("user"),
                   QStringLiteral("Лента чата прыгает при скролле — почему и как поправить "
-                                 "автоскролл в ListView?"));
+                                 "автоскролл в HTML-странице ленты?"));
 
     // "short" — только вопрос и ответ: так на снимке видно пузырь пользователя
     // (иначе лента прокручена вниз и он уходит за верхний край).
@@ -87,29 +87,28 @@ void ChatController::debugSeedFeed(const QString &modeArg)
         return;
     }
 
-    const QString answer = QStringLiteral(
-        "## Причина\n"
-        "`positionViewAtEnd()` вызывается раньше, чем **contentHeight** успевает "
-        "пересчитаться после вставки строки.\n\n"
-        "```qml\n"
-        "ListView {\n"
-        "    onContentHeightChanged: stickToBottom()\n"
-        "}\n"
-        "```\n\n"
-        "- держите низ только пока `atYEnd`, иначе пользователь не прочтёт историю;\n"
-        "- после `Qt.callLater` проверяйте позицию ещё раз.\n\n"
-        // Таблица: на снимке видно шапку, выравнивание колонок и границы строк.
-        "| свойство | когда читать | цена |\n"
-        "| :--- | :--- | ---: |\n"
-        "| `contentHeight` | после вставки строки | 1 кадр |\n"
-        "| `atYEnd` | перед прокруткой | 0 |\n"
-        "| `contentY` | в `onContentHeightChanged` | 1 кадр |");
+    const QString answer =
+        QStringLiteral("## Причина\n"
+                       "`scrollTop` двигают раньше, чем **scrollHeight** пересчитан.\n\n"
+                       "```js\n"
+                       "function stick() {\n"
+                       "    el.scrollTop = el.scrollHeight;\n"
+                       "}\n"
+                       "```\n\n"
+                       "- держите низ, только пока `stuck`, иначе историю не прочесть;\n"
+                       "- дожимайте низ по `ResizeObserver`, а не по таймеру.\n\n"
+                       // Таблица: на снимке видно шапку, выравнивание колонок и границы строк.
+                       "| величина | когда читать | цена |\n"
+                       "| :--- | :--- | ---: |\n"
+                       "| `scrollHeight` | после вставки строки | 1 кадр |\n"
+                       "| `stuck` | перед прокруткой | 0 |\n"
+                       "| `scrollTop` | в `ResizeObserver` | 1 кадр |");
     // Размышления шага — своя строка ленты (kind "thinking") и своя ступень
     // лестницы: на снимке видно карточку мыслей над ответом.
     const int thinkingRow = appendMessage(QStringLiteral("thinking"), QString());
     m_messages[thinkingRow].thinking =
-        QStringLiteral("Смотрю делегат: positionViewAtEnd() двигает позицию раньше, "
-                       "чем contentHeight пересчитан по новым делегатам…");
+        QStringLiteral("Смотрю страницу ленты: stick() двигает scrollTop раньше, "
+                       "чем scrollHeight пересчитан по новым строкам…");
     m_messages[thinkingRow].thinkingMs = 2400;
     const QModelIndex thinkingChanged = index(thinkingRow);
     emit dataChanged(thinkingChanged, thinkingChanged,
@@ -123,11 +122,12 @@ void ChatController::debugSeedFeed(const QString &modeArg)
     seeded.completion = 380;
     seeded.cached = 3600;
     appendMessage(QStringLiteral("usage"), ChatUsage::formatStep(2, seeded));
-    appendToolResult(QStringLiteral("search_text"),
-                     QStringLiteral("qml/panels/ChatPanel.qml:547: model: messageBody.visible ? "
-                                    "messageRow.blocks : []\n"
-                                    "qml/panels/ChatPanel.qml:799: visible: messageRow.pending"),
-                     180, true);
+    appendToolResult(
+        QStringLiteral("search_text"),
+        QStringLiteral("src/ai/ChatFeedHtml.cpp:1021: return el.scrollHeight - "
+                       "el.scrollTop - el.clientHeight;\n"
+                       "src/ai/ChatFeedHtml.cpp:1048: el.scrollTop = el.scrollHeight;"),
+        180, true);
     appendToolResult(QStringLiteral("read_file"),
                      QStringLiteral("нет такого файла: qml/ChatPane.qml"), 8, false);
     // Карточка ask_user в уже закрытом виде: кнопки на снимке не нужны,
