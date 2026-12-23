@@ -330,6 +330,12 @@ set(CHUI_TEST_QML_FILES
     # (TestCodeEditor) — ошибиться в них иначе видно только глазами. Панель
     # редактора нужна меню «Спросить об этом»: выделение и путь файла собирает она.
     ${CMAKE_SOURCE_DIR}/qml/panels/CodeEditorView.qml
+    # Плашка обзора правки агента: редактор ставит её как отдельный компонент,
+    # поэтому без файла в тестовом модуле не соберётся сам CodeEditorView.
+    ${CMAKE_SOURCE_DIR}/qml/panels/EditReviewBar.qml
+    # Список автодополнения и панель поиска — тоже части редактора.
+    ${CMAKE_SOURCE_DIR}/qml/panels/CompletionPopup.qml
+    ${CMAKE_SOURCE_DIR}/qml/panels/FindPanel.qml
     ${CMAKE_SOURCE_DIR}/qml/panels/EditorPane.qml
     # Панель чата: полоска поиска по переписке и чип выделения из меню
     # редактора (TestChatFind) — те же файлы, что в приложении.

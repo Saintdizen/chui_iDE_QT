@@ -120,20 +120,16 @@ P1.1–P1.11 закрыты и из списка удалены; открыта 
   `prepareToolFeed`, `ProjectPath::inside`, копия в `WebSocket`, CSP и
   `QWebEngineSettings` ленты, валидация аргументов JS-моста и `previewImage`
   закрыты (см. `git log`). Здесь — то, что сознательно оставлено на потом.
-  - Бинарные кадры WebSocket уходят в JSON-парсер: `src/ai/WebSocket.cpp:159`
-    пишет `m_messageOpcode`, но `:183` гасит его `Q_UNUSED`, и нагрузка
-    отдаётся в `textMessage`; `BrowserSession::onSocketText`
-    (`src/ai/BrowserSession.cpp:280`) разбирает её как JSON. Нужен отдельный
-    сигнал (`binaryMessage`) или явный отказ, а не общий поток.
-  - `shellQuote` в двух экземплярах: `src/ai/ChatControllerPrivate.h:549` и
-    `src/ai/FileTools.cpp:1425` — одно имя, разное тело, обе знают только
-    POSIX. На Windows `%1`-аргументы (`ctest`, `pytest`) уходят в `cmd` без
-    кавычек. Нужен один хелпер на проект и ветка по платформе.
-  - Эскейп по символу: `src/ai/Markdown.cpp:22` (`escape`, `codeEscape:144`) и
-    сборка разметки в `src/ai/ChatFeedHtml.cpp` идут по символам с `append` в
-    цикле. Заменить на `QString::replace` по пяти символам (или
-    `toHtmlEscaped`) с одним резервированием — поведение то же, проходов
-    меньше.
+  - Сделано: бинарные кадры WebSocket больше не уходят в `textMessage`
+    (отдельный сигнал `binaryMessage`, `src/ai/WebSocket.h`; `Q_UNUSED`
+    убран), проверка — `TestWebSocket::binaryMessageStaysOutOfText` на живом
+    сокете с `QTcpServer`. `shellQuote`/`shellProgram`/`shellArguments` — один
+    набор в `src/ai/Shell.h` (ветка по платформе есть, `files.cpp` и
+    `ChatControllerPrivate.h` берут его оттуда). `escape`/`codeEscape` в
+    `src/ai/Markdown.cpp` идут прогонами: `codeEscape` больше не собирает
+    `QString(ch)` на каждый символ.
+  - Осталось: эскейп по символу в `src/ai/ChatFeedHtml.cpp` — тот же
+    приём (прогонами).
   - Разбиение по файлам: `src/main.cpp` (2550 строк) и плоский `src/ai`
     (24 тыс. строк: `FileTools.cpp` 2462, `ProjectIndex.cpp` 1670,
     `ChatFeedHtml.cpp` 1597, `ChatControllerTurn.cpp` 1256,
@@ -316,15 +312,31 @@ P1.1–P1.11 закрыты и из списка удалены; открыта 
   - Порядок уже решён делом: браузер сделан раньше MCP, потому что права у него
     оказались те же, что у сети — тот самый список, а не отдельный разговор.
 - [ ] (P9) Оставшиеся монолиты.
-  - Осталось: прошлые заходы распиливали монолиты, эти — самые крупные из
-    оставшихся, и по строкам, и по числу объявлений. C++: `src/ai/FileTools.cpp`
-    (2389), `src/main.cpp` (2213 — один `main` и хуки смоука, просится
-    `src/smoke/*`), `src/editor/CodeEditorItem.cpp` (2105),
-    `src/ai/ProjectIndex.cpp` (1640), `src/terminal/VtScreen.cpp` (1403).
-    QML: `qml/panels/CodeEditorView.qml` (2899),
-    `qml/panels/ChatPanel.qml` (2121, 150+ сигнатур функций и свойств),
-    `qml/Main.qml` (1447), `qml/panels/ProjectPanel.qml` (1291),
-    `qml/settings/SettingsAiPage.qml` (1001).
+  - Сделано: `qml/panels/EditReviewBar.qml` вынесен из `CodeEditorView.qml`. У плашки своё состояние — какая половина правки
+    показана (было/стало) и на каком участке стоит обзор, — и ведёт она его
+    сама; редактор только говорит, к какому документу относится обзор, и
+    делает то, что плашка просит (сигналы accept/revert/close). Проверка —
+    `tools/scenarios/edit-review.jsonl` (видимость, подписи, «было/стало»,
+    приёмка по кускам; последний шаг с OCR требует tesseract).
+  - Сделано: из того же файла вынесены `qml/panels/CompletionPopup.qml`
+    (список вариантов, подсветка строки) и `qml/panels/FindPanel.qml` (оба
+    поля, счётчик, кнопки). Позиция попапа осталась в редакторе: только он
+    знает каретку и прокрутку. `CodeEditorView.qml` — 2807 → 2587 строк;
+    оба файла добавлены в `CHUI_TEST_QML_FILES` (без них тесты редактора не
+    собирались), живой прогон — `chui_drive_smoke`/`panels`/`tools`.
+  - Осталось: швов в `CodeEditorView.qml` больше не видно.
+    Шапка `qml/Main.qml` — не шов: своего состояния у неё нет, только показ и
+    вызовы `root.runMenuAction`. C++: `src/ai/FileTools.cpp` (2545),
+    `src/main.cpp` (2551 — один `main` и хуки смоука, просится `src/smoke/*`),
+    `src/editor/CodeEditorItem.cpp` (2200), `src/ai/ProjectIndex.cpp` (1670),
+    `src/terminal/VtScreen.cpp` (1412). `ChatController.h` (1475) —
+    одни объявления, без тел: пилить его = делить сам класс, это не распил.
+    QML: `qml/panels/ChatPanel.qml` (1756, 150+ сигнатур функций и свойств),
+    `qml/Main.qml` (1704), `qml/panels/ProjectPanel.qml` (1368),
+    `qml/settings/SettingsAiPage.qml` (937).
+  - Список файлов модуля в корне `CMakeLists.txt` больше не ручной: обход
+    `qml/` с `CONFIGURE_DEPENDS` (кроме `qml/style/` — у того свой qrc);
+    в `tests/CMakeLists.txt` список по-прежнему явный, там проверяемая выборка.
   - Резать по тому же правилу, что и раньше: шов — там, где у части есть своё
     состояние, а не по числу строк; после распила — `diagnostics` и `ctest`.
 - [ ] Плагины на Python. Расширения для агента и палитры команд, написанные на

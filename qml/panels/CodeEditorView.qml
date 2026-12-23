@@ -711,7 +711,6 @@ CodeEditorItem {
         if (completionIndex >= shown.length)
             completionIndex = 0
         completionPopup.visible = shown.length > 0
-        completionList.positionViewAtIndex(completionIndex, ListView.Contain)
     }
 
     function takeCompletion(position, items) {
@@ -737,7 +736,6 @@ CodeEditorItem {
         if (i >= completionShown.length)
             i = completionShown.length - 1
         completionIndex = i
-        completionList.positionViewAtIndex(i, ListView.Contain)
     }
 
     function closeCompletion() {
@@ -813,21 +811,6 @@ CodeEditorItem {
         view.cursorPosition = caret
         closeCompletion()
         view.forceActiveFocus()
-    }
-
-    // Маркер слева различает варианты по виду: искать функцию среди переменных
-    // глазами по detail — лишняя работа.
-    function completionColor(kindName) {
-        if (kindName === "function" || kindName === "method" || kindName === "constructor")
-            return Theme.yellow
-        if (kindName === "class" || kindName === "struct" || kindName === "interface"
-                || kindName === "typeParameter" || kindName === "enum" || kindName === "module")
-            return Theme.green
-        if (kindName === "keyword" || kindName === "snippet" || kindName === "operator")
-            return Theme.purple
-        if (kindName === "constant" || kindName === "enumMember" || kindName === "value")
-            return Theme.accent
-        return Theme.textSecondary
     }
 
     // Замены идут через C++ блоком правок, чтобы Ctrl+Z снимал замену целиком.
@@ -928,13 +911,8 @@ CodeEditorItem {
         }
         // Строка замены — тот же прошлый раз: поле создаётся этим же тиком,
         // поэтому текст ставим после, когда оно уже есть.
-        if (findReplaceHistory.length > 0) {
-            const last = findReplaceHistory[0]
-            Qt.callLater(() => {
-                if (replaceField && replaceField.text.length === 0)
-                    replaceField.text = last
-            })
-        }
+        if (findReplaceHistory.length > 0)
+            findPanel.setReplaceIfEmpty(findReplaceHistory[0])
         focusFindField()
     }
 
@@ -972,8 +950,7 @@ CodeEditorItem {
         if (next < 0 || next >= findReplaceHistory.length)
             return false
         findReplaceHistoryIndex = next
-        if (replaceField)
-            replaceField.text = findReplaceHistory[next]
+        findPanel.replaceText = findReplaceHistory[next]
         return true
     }
 
@@ -1009,9 +986,8 @@ CodeEditorItem {
     }
 
     function focusFindField() {
-        // Поле создаётся только при findPanelOpened: даём ему жизнь в том
-        // же тике, иначе forceActiveFocus() уйдёт в никуда.
-        Qt.callLater(() => { if (findField) findField.forceActiveFocus() })
+        // Фокус ставит сама панель: она одна знает своё поле.
+        findPanel.focusNeedle()
     }
 
     function findNext() {
@@ -2212,178 +2188,20 @@ CodeEditorItem {
     }
 
     // ── Плашка обзора правки агента (F7) ─────────────────────────────────
-    // Изменённые строки подсвечены фоном в самом документе; здесь — кто это,
-    // «было/стало», переход по участкам и приёмка по кускам. Старый текст
-    // показывает плашка, а не сам документ: подмена текста сбила бы каретку,
-    // undo и языковой сервер.
-    Rectangle {
+    // Сама плашка — в EditReviewBar.qml: у неё своё состояние (какая половина
+    // правки показана, на каком участке стоит обзор), и оно живёт в модели
+    // обзора. Редактор только говорит, к какому документу относится модель, и
+    // исполняет то, что плашка просит: приёмку, возврат и закрытие обзора.
+    EditReviewBar {
         id: reviewBar
-        objectName: "editReviewBar"
-        readonly property var model: root.review
-        readonly property var hunk: model !== null && model.current !== undefined
-                                    ? model.current : ({})
-        readonly property bool open: model !== null && model.active
-                                     && root.document !== null
-                                     && model.document === root.document
-        readonly property string shownText: {
-            if (!open || hunk.oldText === undefined)
-                return ""
-            const text = model.showBefore ? hunk.oldText : hunk.newText
-            if (text.length > 0)
-                return text
-            return model.showBefore ? qsTr("(до правки этих строк не было)")
-                                    : qsTr("(правка убрала эти строки)")
-        }
-        visible: open
-        anchors.left: parent.left
-        anchors.right: parent.right
-        anchors.bottom: parent.bottom
-        anchors.leftMargin: 8
-        anchors.rightMargin: 8
-        anchors.bottomMargin: 10
-        height: open ? barColumn.implicitHeight + 16 : 0
-        color: Theme.surfacePopup
-        border.color: Theme.border
-        border.width: 1
-        radius: Theme.radius
-        z: 12
-
-        Column {
-            id: barColumn
-            anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.top: parent.top
-            anchors.leftMargin: 10
-            anchors.rightMargin: 10
-            anchors.topMargin: 8
-            spacing: 6
-
-            Row {
-                width: parent.width
-                spacing: 14
-
-                Text {
-                    objectName: "editReviewTitle"
-                    text: reviewBar.hunk.label !== undefined ? reviewBar.hunk.label : ""
-                    color: Theme.text
-                    font.family: Theme.uiFont
-                    font.pixelSize: 11
-                }
-
-                Text {
-                    objectName: "editReviewToggle"
-                    text: reviewBar.model && reviewBar.model.showBefore
-                          ? qsTr("стало") : qsTr("было")
-                    color: toggleMouse.containsMouse ? Theme.accent : Theme.textTertiary
-                    font.family: Theme.uiFont
-                    font.pixelSize: 10
-
-                    MouseArea {
-                        id: toggleMouse
-                        anchors.fill: parent
-                        anchors.margins: -4
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: {
-                            if (reviewBar.model)
-                                reviewBar.model.toggleBefore()
-                        }
-                    }
-                }
-
-                Text {
-                    objectName: "editReviewAccept"
-                    text: qsTr("оставить")
-                    color: acceptMouse.containsMouse ? Theme.accent : Theme.textTertiary
-                    font.family: Theme.uiFont
-                    font.pixelSize: 10
-
-                    MouseArea {
-                        id: acceptMouse
-                        anchors.fill: parent
-                        anchors.margins: -4
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: root.reviewAccept()
-                    }
-                }
-
-                Text {
-                    objectName: "editReviewRevert"
-                    text: qsTr("вернуть как было")
-                    color: revertMouse.containsMouse ? Theme.accent : Theme.textTertiary
-                    font.family: Theme.uiFont
-                    font.pixelSize: 10
-
-                    // Сказано вслух: снимки делает агент (write_file/edit_file)
-                    // и сохранение из редактора. Правки из run_command и из
-                    // терминала (форматтеры, генераторы, git checkout) в них не
-                    // попадают — вернуть их этой кнопкой нельзя.
-                    ToolTip.visible: revertMouse.containsMouse
-                    ToolTip.delay: 600
-                    ToolTip.text: qsTr("Вернуть файл к снимку до правки агента. "
-                                       + "Правки из run_command и из терминала в снимки не попадают.")
-
-                    MouseArea {
-                        id: revertMouse
-                        anchors.fill: parent
-                        anchors.margins: -4
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: root.reviewRevert()
-                    }
-                }
-
-                Text {
-                    objectName: "editReviewStep"
-                    text: qsTr("F7 / Shift+F7")
-                    color: Theme.textTertiary
-                    font.family: Theme.uiFont
-                    font.pixelSize: 10
-                }
-
-                Text {
-                    objectName: "editReviewClose"
-                    text: qsTr("закрыть")
-                    color: closeMouse.containsMouse ? Theme.accent : Theme.textTertiary
-                    font.family: Theme.uiFont
-                    font.pixelSize: 10
-
-                    MouseArea {
-                        id: closeMouse
-                        anchors.fill: parent
-                        anchors.margins: -4
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: {
-                            if (reviewBar.model)
-                                reviewBar.model.close()
-                            root.syncReviewMarks()
-                        }
-                    }
-                }
-            }
-
-            Rectangle {
-                width: parent.width
-                height: Math.min(reviewText.implicitHeight + 12, 140)
-                color: Theme.codeBlockBackground
-                radius: Theme.radiusSmall
-                clip: true
-
-                Text {
-                    id: reviewText
-                    objectName: "editReviewText"
-                    x: 6
-                    y: 6
-                    width: parent.width - 12
-                    text: reviewBar.shownText
-                    color: Theme.text
-                    font.family: Theme.monoFont
-                    font.pixelSize: Theme.fontSize - 1
-                    wrapMode: Text.Wrap
-                }
-            }
+        model: root.review
+        document: root.document
+        onAcceptRequested: root.reviewAccept()
+        onRevertRequested: root.reviewRevert()
+        onCloseRequested: {
+            if (root.review)
+                root.review.close()
+            root.syncReviewMarks()
         }
     }
 
@@ -2416,13 +2234,14 @@ CodeEditorItem {
         }
     }
 
-    // Попап автодополнения — у каретки, поверх текста. Фокус остаётся в view:
-    // клик по варианту не забирает клавиатуру у редактора.
-    Rectangle {
+    // Попап автодополнения — у каретки, поверх текста. Позиция считается
+    // здесь: только редактор знает каретку и прокрутку; сам список — в
+    // CompletionPopup.qml.
+    CompletionPopup {
         id: completionPopup
-        readonly property int rowHeight: 22
-        readonly property int maxRows: 9
-        visible: false
+        items: root.completionShown
+        currentIndex: root.completionIndex
+        listFont: view.font
         x: Math.max(4, Math.min(view.cursorRectangle.x - fl.contentX,
                                 root.width - width - 4))
         // Под кареткой, а если места нет — над ней.
@@ -2433,80 +2252,9 @@ CodeEditorItem {
                 return below
             return Math.max(4, view.cursorRectangle.y - fl.contentY - height - 2)
         }
-        width: 360
-        height: Math.min(root.completionShown.length, maxRows) * rowHeight + 6
-        color: Theme.surfacePopup
-        border.color: Theme.border
-        border.width: 1
-        radius: Theme.radius
-        z: 15
-
-        ListView {
-            id: completionList
-            anchors.fill: parent
-            anchors.margins: 3
-            model: root.completionShown
-            currentIndex: root.completionIndex
-            clip: true
-            boundsBehavior: Flickable.StopAtBounds
-            ScrollBar.vertical: AppScrollBar { }
-
-            delegate: Rectangle {
-                id: completionRow
-                required property var modelData
-                required property int index
-                width: ListView.view ? ListView.view.width : 0
-                height: completionPopup.rowHeight
-                color: completionRow.index === root.completionIndex ? Theme.selection
-                                                                    : "transparent"
-
-                Text {
-                    id: kindMark
-                    anchors.left: parent.left
-                    anchors.leftMargin: 4
-                    anchors.verticalCenter: parent.verticalCenter
-                    text: "●"
-                    color: root.completionColor(completionRow.modelData.kindName)
-                    font.pixelSize: 9
-                }
-
-                Text {
-                    anchors.left: kindMark.right
-                    anchors.leftMargin: 6
-                    anchors.right: kindDetail.left
-                    anchors.rightMargin: 6
-                    anchors.verticalCenter: parent.verticalCenter
-                    text: completionRow.modelData.label
-                    color: Theme.text
-                    font.family: view.font.family
-                    font.pixelSize: view.font.pixelSize - 1
-                    elide: Text.ElideRight
-                }
-
-                Text {
-                    id: kindDetail
-                    anchors.right: parent.right
-                    anchors.rightMargin: 4
-                    anchors.verticalCenter: parent.verticalCenter
-                    width: Math.min(implicitWidth, parent.width * 0.45)
-                    text: completionRow.modelData.detail || ""
-                    color: Theme.textDim
-                    font.family: view.font.family
-                    font.pixelSize: view.font.pixelSize - 2
-                    elide: Text.ElideRight
-                    horizontalAlignment: Text.AlignRight
-                }
-
-                // Клик — выбор варианта. MouseArea без focus: клавиатура
-                // остаётся у редактора.
-                MouseArea {
-                    anchors.fill: parent
-                    onClicked: {
-                        root.completionIndex = completionRow.index
-                        root.acceptCompletion()
-                    }
-                }
-            }
+        onChosen: (index) => {
+            root.completionIndex = index
+            root.acceptCompletion()
         }
     }
 
@@ -2697,178 +2445,54 @@ CodeEditorItem {
     }
 
     // Панель поиска — поверх верхнего края, а не соседний элемент: Flickable
-    // занял весь root, и соседа класть некуда без сдвига текста.
-    Rectangle {
+    // занял весь root, и соседа класть некуда без сдвига текста. Поля,
+    // счётчик и кнопки — в FindPanel.qml; здесь то, что требует документ:
+    // подсветка, история и сама замена.
+    FindPanel {
         id: findPanel
         visible: root.findPanelOpened
         anchors.top: parent.top
         anchors.right: parent.right
         anchors.margins: 8
         width: Math.min(parent.width - 16, 460)
-        // Две строки: поиск и замена. Высота следует за содержимым, а не
-        // константа — иначе вторая строка вылезала бы за рамку.
-        height: 40 + (replaceRow.visible ? 36 : 0)
-        radius: Theme.radiusLarge
-        color: Theme.surfacePopup
-        border.color: Theme.border
-        border.width: 1
-        z: 10
+        needle: root.findNeedle
+        hitCount: root.findHits.length
+        current: root.findCurrent
+        listFont: view.font
 
-        AppTextField {
-            id: findField
-            objectName: "editorFindField"
-            anchors.left: parent.left
-            anchors.leftMargin: 8
-            anchors.verticalCenter: parent.verticalCenter
-            width: parent.width - findCount.width - 76
-            placeholderText: qsTr("Найти…")
-            text: root.findNeedle
-            selectByMouse: true
-            font.family: view.font.family
-            font.pixelSize: view.font.pixelSize
-
-            // Контекстное меню — своё, в стиле окна.
-            ContextMenu.menu: AppTextContextMenu { editor: findField }
-
-            // Набор в поле перезапускает поиск: подсветка идёт за кареткой.
-            // С паузой: пересчёт вхождений — проход по файлу плюс подсветка до
-            // 2000 мест, и на каждый символ это лишняя работа (см. searchTimer).
-            onTextChanged: {
-                root.findNeedle = text
-                root.findCurrent = -1
-                // Набрали своё — листание начинается заново. Проверка по
-                // значению, а не по факту изменения: строка из истории ставит
-                // текст сам и своё место сохраняет.
-                if (root.findHistoryIndex >= 0
-                        && root.findHistory[root.findHistoryIndex] !== text)
-                    root.findHistoryIndex = -1
-                if (root.findPanelOpened)
-                    searchTimer.restart()
-            }
-
-            Keys.onPressed: (event) => {
-                // Enter/F3 — следующее, Shift+Enter — предыдущее.
-                if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter
-                        || event.key === Qt.Key_F3) {
-                    if (event.modifiers & Qt.ShiftModifier)
-                        root.findPrev()
-                    else
-                        root.findNext()
-                    event.accepted = true
-                } else if (event.key === Qt.Key_Up || event.key === Qt.Key_Down) {
-                    // Up/Down — по истории; если листать нечего, клавиша идёт
-                    // дальше, в TextField (каретка, выделение).
-                    if (root.cycleFindHistory(event.key === Qt.Key_Up ? 1 : -1))
-                        event.accepted = true
-                } else if (event.key === Qt.Key_Escape) {
-                    root.closeFind()
-                    event.accepted = true
-                }
-            }
+        // Набор в поле перезапускает поиск: подсветка идёт за кареткой.
+        // С паузой: пересчёт вхождений — проход по файлу плюс подсветка до
+        // 2000 мест, и на каждый символ это лишняя работа (см. searchTimer).
+        onNeedleEdited: (text) => {
+            root.findNeedle = text
+            root.findCurrent = -1
+            // Набрали своё — листание начинается заново. Проверка по
+            // значению, а не по факту изменения: строка из истории ставит
+            // текст сам и своё место сохраняет.
+            if (root.findHistoryIndex >= 0
+                    && root.findHistory[root.findHistoryIndex] !== text)
+                root.findHistoryIndex = -1
+            if (root.findPanelOpened)
+                searchTimer.restart()
         }
-
-        Text {
-            id: findCount
-            anchors.right: closeButton.left
-            anchors.rightMargin: 8
-            anchors.verticalCenter: parent.verticalCenter
-            // «3 из 17»: при пустом вводе — прочерк, а не «0 из 0».
-            text: root.findHits.length === 0
-                  ? (root.findNeedle.length > 0 ? qsTr("нет") : "")
-                  : (root.findCurrent + 1) + " / " + root.findHits.length
-            color: root.findHits.length === 0 && root.findNeedle.length > 0
-                   ? Theme.red : Theme.text
-            font.family: view.font.family
-            font.pixelSize: 12
+        // Набрали свою замену — листание истории замен начинается заново.
+        // Свойство держим в согласии с полем: по нему панель отличает
+        // программную установку (история) от набора руками.
+        onReplaceEdited: (text) => {
+            findPanel.replaceText = text
+            if (root.findReplaceHistoryIndex >= 0
+                    && root.findReplaceHistory[root.findReplaceHistoryIndex] !== text)
+                root.findReplaceHistoryIndex = -1
         }
-
-        AppButton {
-            id: closeButton
-            outlined: false
-            anchors.right: parent.right
-            anchors.rightMargin: 4
-            anchors.top: parent.top
-            anchors.topMargin: 6
-            width: 28
-            height: 28
-            // Крестик один: без боковых полей подписи он по центру кнопки.
-            leftPadding: 0
-            rightPadding: 0
-            text: "×"
-            onClicked: root.closeFind()
-        }
-
-        Row {
-            id: replaceRow
-            // Не visible: false — строка показывается всегда, но при отсутствии
-            // вхождений пустует. Прятать её — значит дёргать высоту панели на
-            // каждом нажатии клавиши в поле поиска.
-            visible: true
-            anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.leftMargin: 8
-            anchors.rightMargin: 8
-            anchors.top: parent.top
-            anchors.topMargin: 42
-            spacing: 6
-
-            AppTextField {
-                id: replaceField
-                objectName: "editorReplaceField"
-                // Ширина от панели, а не от Row: у Row width — сумма детей,
-                // и parent.width здесь дал бы циклическую зависимость.
-                width: findPanel.width - replaceOne.width - replaceAllButton.width - 30
-                placeholderText: qsTr("Заменить на…")
-                selectByMouse: true
-                font.family: view.font.family
-                font.pixelSize: view.font.pixelSize
-
-                // Контекстное меню — своё, в стиле окна.
-                ContextMenu.menu: AppTextContextMenu { editor: replaceField }
-
-                // Набрали своё — листание начинается заново. Сравнение по
-                // значению: строка из истории ставит текст сама и своё место
-                // сохраняет.
-                onTextChanged: {
-                    if (root.findReplaceHistoryIndex >= 0
-                            && root.findReplaceHistory[root.findReplaceHistoryIndex] !== text)
-                        root.findReplaceHistoryIndex = -1
-                }
-
-                Keys.onPressed: (event) => {
-                    // Enter из поля замены — заменить текущее и перейти дальше,
-                    // это привычно из редакторов.
-                    if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
-                        root.replaceCurrent(text)
-                        event.accepted = true
-                    } else if (event.key === Qt.Key_Up || event.key === Qt.Key_Down) {
-                        // Тот же лист, что у поля запроса: Up — старее,
-                        // Down — свежее; нечего листать — клавиша идёт дальше.
-                        if (root.cycleReplaceHistory(event.key === Qt.Key_Up ? 1 : -1))
-                            event.accepted = true
-                    } else if (event.key === Qt.Key_Escape) {
-                        root.closeFind()
-                        event.accepted = true
-                    }
-                }
-            }
-
-            AppButton {
-                id: replaceOne
-                text: qsTr("Заменить")
-                enabled: root.findHits.length > 0
-                onClicked: root.replaceCurrent(replaceField.text)
-            }
-
-            AppButton {
-                id: replaceAllButton
-                enabled: root.findHits.length > 0
-                // Необратимая на вид операция — подтверждаем количеством:
-                // «Все (17)» лучше, чем диалог на каждый случай.
-                text: root.findHits.length > 1 ? qsTr("Все (%1)").arg(root.findHits.length) : qsTr("Все")
-                onClicked: root.replaceAll(replaceField.text)
-            }
-        }
+        onNextRequested: root.findNext()
+        onPrevRequested: root.findPrev()
+        onCloseRequested: root.closeFind()
+        // Up/Down в полях — по истории; нечего листать, и клавиша идёт
+        // дальше, в поле (каретка, выделение).
+        cycleNeedle: (delta) => root.cycleFindHistory(delta)
+        cycleReplace: (delta) => root.cycleReplaceHistory(delta)
+        onReplaceRequested: (text) => root.replaceCurrent(text)
+        onReplaceAllRequested: (text) => root.replaceAll(text)
     }
 
     // Меню действий сервера у каретки (Ctrl+.). Островок, а не Popup: фокус

@@ -55,6 +55,12 @@ find_package(Qt6 6.9 REQUIRED COMPONENTS
     Core Gui Widgets Qml Quick QuickControls2 Concurrent Network
 )
 
+# QtQuick.Dialogs в QML (FileDialog выбора проекта, вложений и папок): без
+# компонентов плагины диалогов не линкуются, и qt6_import_qml_plugins на
+# конфигурации предупреждает «qtquickdialogs2quickimplplugin ... will not be
+# linked» — в чистой установке окно выбора файла тогда не открывается.
+find_package(Qt6 6.9 QUIET COMPONENTS QuickDialogs2 QuickDialogs2QuickImpl QuickDialogs2Utils)
+
 # Только для отладочной проверки кликов (CHUI_DEBUG_CLICK).
 find_package(Qt6 6.9 QUIET COMPONENTS Test)
 
@@ -446,6 +452,9 @@ set(CHUI_APP_SOURCES
     src/ai/ProjectIndex.cpp
     src/ai/PromptOptions.h
     src/ai/PromptOptions.cpp
+    # Оболочка и кавычки для команд инструментов — один набор функций на
+    # проект: run_command, git_diff и карточка шага берут его же.
+    src/ai/Shell.h
     # Правила проекта (AGENTS.md) и файлы разговоров: текст правил уходит в
     # system, а разговор живёт в своём файле в каталоге истории.
     src/ai/ProjectRules.h
@@ -588,71 +597,20 @@ set_source_files_properties(qml/ui/Theme.qml PROPERTIES QT_QML_SINGLETON_TYPE TR
 # Файлы модуля — один список на оба бинарника: модуль у них общий (ChuiIde),
 # и расходиться списку незачем: новый экран сразу виден и продукту, и смоуку.
 #
+# Список собирается обходом qml/: новый файл подхватывается сам (CONFIGURE_DEPENDS
+# переспрашивает cmake, когда набор файлов поменялся) — «файл лежит на диске, но
+# не в модуле» больше не случается. qml/style/ исключён: это отдельный модуль
+# ChuiStyle со своим qrc (см. CHUI_QML_RESOURCES ниже).
+#
 # Раскладка по каталогам — про чтение исходников, не про имена типов: модуль
 # один, а qt_add_qml_module пишет в qmldir путь к файлу («Chevron 1.0
 # qml/ui/Chevron.qml»), поэтому тип по-прежнему зовётся Chevron и import
-# ChuiIde в QML не меняется. Новый файл — в свой раздел, в конец его группы.
-set(CHUI_QML_FILES
-        # Точка входа окна: стартовое окно выбора проекта, затем IDE.
-        qml/StartWindow.qml
-        qml/Main.qml
-        # ui/ — примитивы и оформление: то, из чего собраны панели.
-        qml/ui/Theme.qml
-        qml/ui/AppButton.qml
-        qml/ui/AppTextField.qml
-        qml/ui/AppComboBox.qml
-        qml/ui/AppSpinBox.qml
-        qml/ui/AppSwitch.qml
-        qml/ui/AppCheckBox.qml
-        qml/ui/AppDialog.qml
-        qml/ui/AppMenu.qml
-        qml/ui/AppMenuItem.qml
-        qml/ui/AppMenuSeparator.qml
-        qml/ui/AppTextContextMenu.qml
-        qml/ui/MenuList.qml
-        qml/ui/Pill.qml
-        qml/ui/PillIcon.qml
-        qml/ui/Chevron.qml
-        qml/ui/FileIcon.qml
-        qml/ui/PhaseIcon.qml
-        qml/ui/Island.qml
-        qml/ui/WindowControls.qml
-        qml/ui/AppScrollBar.qml
-        # panels/ — панели и хром окна.
-        qml/panels/CodeEditorView.qml
-        qml/panels/EditorPane.qml
-        qml/panels/ProjectPanel.qml
-        qml/panels/ProjectSearchPanel.qml
-        qml/panels/DiagnosticsPanel.qml
-        qml/panels/ReferencesPanel.qml
-        qml/panels/ChatPanel.qml
-        qml/panels/TerminalPanel.qml
-        qml/panels/RunPanel.qml
-        qml/panels/OutlinePanel.qml
-        qml/panels/PeekPanel.qml
-        qml/panels/TabStrip.qml
-        qml/panels/StatusBar.qml
-        qml/panels/CommandPalette.qml
-        qml/panels/FilePalette.qml
-        # chat/ — лента чата одной HTML-страницей (ChatWebFeed + ChatFeedHtml),
-        # композер с подсказками и шиты чата.
-        qml/chat/ChatWebFeed.qml
-        qml/chat/ComposerInput.qml
-        qml/chat/ComposerSuggest.qml
-        qml/chat/ChatThreadsSheet.qml
-        qml/chat/TurnWritesSheet.qml
-        # sheets/ — окна поверх окна, не привязанные к одной панели.
-        qml/sheets/SessionInfoSheet.qml
-        qml/sheets/DiskDiffSheet.qml
-        qml/sheets/FileHistorySheet.qml
-        qml/sheets/ApprovalsSheet.qml
-        # settings/ — окно настроек и его страницы.
-        qml/settings/SettingsDialog.qml
-        qml/settings/SettingsLspPage.qml
-        qml/settings/SettingsPythonPage.qml
-        qml/settings/SettingsAiPage.qml
-        qml/settings/SettingsEditorPage.qml
-)
+# ChuiIde в QML не меняется.
+file(GLOB_RECURSE CHUI_QML_FILES CONFIGURE_DEPENDS
+    RELATIVE ${CMAKE_CURRENT_SOURCE_DIR}
+    qml/*.qml)
+list(FILTER CHUI_QML_FILES EXCLUDE REGEX "^qml/style/")
+list(SORT CHUI_QML_FILES)
 set(CHUI_QML_RESOURCES
     qml/assets/icons.qrc
     qml/assets/fonts.qrc
