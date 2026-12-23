@@ -601,6 +601,7 @@ set(CHUI_QML_FILES
         qml/ui/AppButton.qml
         qml/ui/AppTextField.qml
         qml/ui/AppComboBox.qml
+        qml/ui/AppSpinBox.qml
         qml/ui/AppSwitch.qml
         qml/ui/AppCheckBox.qml
         qml/ui/AppDialog.qml

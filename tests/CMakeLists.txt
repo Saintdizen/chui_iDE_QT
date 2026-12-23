@@ -308,6 +308,7 @@ set(CHUI_TEST_QML_FILES
     ${CMAKE_SOURCE_DIR}/qml/ui/AppDialog.qml
     ${CMAKE_SOURCE_DIR}/qml/ui/AppTextField.qml
     ${CMAKE_SOURCE_DIR}/qml/ui/AppComboBox.qml
+    ${CMAKE_SOURCE_DIR}/qml/ui/AppSpinBox.qml
     ${CMAKE_SOURCE_DIR}/qml/ui/AppSwitch.qml
     ${CMAKE_SOURCE_DIR}/qml/ui/AppCheckBox.qml
     ${CMAKE_SOURCE_DIR}/qml/settings/SettingsDialog.qml

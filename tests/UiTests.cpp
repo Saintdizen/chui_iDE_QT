@@ -5,6 +5,8 @@
 #include "TestCommon.h"
 #include "TestSupport.h"
 
+#include <QWheelEvent>
+
 using namespace test_support;
 
 // ── Окно настроек: разделы ───────────────────────────────────────────────────
@@ -81,6 +83,7 @@ private slots:
     void opensOnRequestedSection();
     void plainOpenStartsAtFirstSection();
     void keyboardWalksSections();
+    void editorPageScrolls();
 };
 
 void TestSettingsDialog::opensOnRequestedSection()
@@ -117,6 +120,41 @@ void TestSettingsDialog::plainOpenStartsAtFirstSection()
     QVERIFY(QMetaObject::invokeMethod(window.dialog, "open"));
     QCoreApplication::processEvents();
     QCOMPARE(window.currentKey(), QStringLiteral("lsp"));
+}
+
+// Раздел «Редактор» длиннее окна настроек: поля обязаны прокручиваться
+// колесом и полосой, а не упираться в нижний край.
+void TestSettingsDialog::editorPageScrolls()
+{
+    SettingsWindow window;
+    QVERIFY(window.open());
+    QVERIFY(window.openSection(QStringLiteral("editor")));
+    QCoreApplication::processEvents();
+
+    auto *flick = qobject_cast<QQuickItem *>(
+        window.dialog->findChild<QObject *>(QStringLiteral("editorSettingsFlick")));
+    QVERIFY(flick);
+    const qreal contentHeight = flick->property("contentHeight").toReal();
+    QVERIFY2(flick->height() > 0, "у прокрутки раздела нет высоты");
+    QVERIFY2(contentHeight > flick->height(),
+             qPrintable(QStringLiteral("раздел «Редактор» не длиннее окна: %1 <= %2")
+                            .arg(contentHeight)
+                            .arg(flick->height())));
+    QCOMPARE(flick->property("contentY").toReal(), 0.0);
+
+    // Колесо — над левым краем листа: там подписи, а не поля. Ждём кадр:
+    // Flickable догоняет колесо плавно, а не в том же вызове.
+    const QPoint point = flick->mapToScene(QPointF(20, flick->height() / 2)).toPoint();
+    for (int i = 0; i < 3; ++i) {
+        QWheelEvent wheel(QPointF(point), QPointF(window.window.mapToGlobal(point)),
+                          QPoint(0, -120), QPoint(0, -120), Qt::NoButton, Qt::NoModifier,
+                          Qt::NoScrollPhase, false);
+        QCoreApplication::sendEvent(&window.window, &wheel);
+        QTest::qWait(40);
+    }
+    const qreal y = flick->property("contentY").toReal();
+    QVERIFY2(y > 0.0, "колесо не листает раздел «Редактор»");
+    QVERIFY2(y <= contentHeight - flick->height() + 0.5, "прокрутка ушла за край содержимого");
 }
 
 void TestSettingsDialog::keyboardWalksSections()

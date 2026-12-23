@@ -58,6 +58,19 @@ ComboBox {
             text: box.editable ? box.editText : box.displayText
             onTextEdited: if (box.editable)
                               box.editText = text
+
+            // Правка руками ломает биндинг text: внешние изменения editText
+            // (пресет, сброс, «Проверить») догоняем сигналом, пока поле не в фокусе.
+            Connections {
+                target: box
+                function onEditTextChanged() {
+                    if (box.editable && !edit.activeFocus)
+                        edit.text = box.editText;
+                }
+            }
+
+            Keys.onReturnPressed: box.accepted()
+            Keys.onEnterPressed: box.accepted()
         }
     }
 

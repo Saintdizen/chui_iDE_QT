@@ -23,6 +23,7 @@
 #include <QTimer>
 
 #include "ai/ChatController.h"
+#include "ai/ChatThreads.h"
 #include "app/ApplicationController.h"
 #include "app/FontRendering.h"
 #include "app/KeyboardLayout.h"

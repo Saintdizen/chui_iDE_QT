@@ -394,7 +394,7 @@ Item {
                 font.pixelSize: 11
             }
 
-            ComboBox {
+            AppComboBox {
                 id: modelBox
                 objectName: "aiModelBox"
                 Layout.fillWidth: true
@@ -418,95 +418,17 @@ Item {
                     if (modelBox.activeFocus && typed.length > 0)
                         page.draftModel = typed;
                 }
-
-                implicitHeight: 24
-                font.pixelSize: 12
-                leftPadding: 10
-                rightPadding: 28
-
-                // Поле — как AppTextField: тёмная поверхность, тонкая рамка.
-                background: Rectangle {
-                    radius: Theme.radius
-                    color: Theme.surface
-                    border.width: 1
-                    border.color: modelBox.activeFocus ? Theme.accent
-                                                       : modelBox.hovered ? Theme.borderHover : Theme.border
+                // Выбор из списка — тоже ручная правка: AppComboBox сам двигает
+                // currentIndex и editText, черновик догоняет.
+                onActivated: function(index) {
+                    const picked = String(modelBox.textAt(index)).trim();
+                    if (picked.length > 0)
+                        page.draftModel = picked;
                 }
 
-                contentItem: TextInput {
-                    leftPadding: 10
-                    // Не биндим text к editText: пользовательский ввод срывает binding,
-                    // поэтому поле синхронизирует Connections ниже.
-                    text: modelBox.editText
-                    color: Theme.text
-                    font.pixelSize: 12
-                    verticalAlignment: TextInput.AlignVCenter
-                    selectByMouse: true
-                    clip: true
-
-                    onTextEdited: modelBox.editText = text
-                    Keys.onReturnPressed: modelBox.accepted()
-                    Keys.onEnterPressed: modelBox.accepted()
-                }
-
-                indicator: Label {
-                    x: modelBox.width - 22
-                    y: (modelBox.height - height) / 2
-                    text: "⌄"
-                    color: Theme.textTertiary
-                    font.pixelSize: 12
-                }
-
-                // Попап — в цветах темы: дефолтная синяя подсветка выбивается.
-                popup: Popup {
-                    y: modelBox.height + 2
-                    width: modelBox.width
-                    padding: 1
-
-                    contentItem: ListView {
-                        clip: true
-                        implicitHeight: contentHeight
-                        model: modelBox.popup.visible ? modelBox.delegateModel : null
-                        currentIndex: modelBox.highlightedIndex
-                    }
-
-                    background: Rectangle {
-                        radius: Theme.radius
-                        color: Theme.panel
-                        border.color: Theme.border
-                    }
-                }
-
-                delegate: ItemDelegate {
-                    id: modelRow
-                    required property var modelData
-                    required property int index
-
-                    width: modelBox.width
-                    height: 26
-                    contentItem: Label {
-                        leftPadding: 8
-                        text: modelRow.modelData
-                        color: Theme.text
-                        font.pixelSize: 12
-                        verticalAlignment: Text.AlignVCenter
-                        elide: Text.ElideRight
-                    }
-                    background: Rectangle {
-                        color: modelRow.highlighted ? Theme.controlHover : "transparent"
-                    }
-                    onClicked: {
-                        modelBox.currentIndex = modelRow.index;
-                        page.draftModel = modelRow.modelData;
-                        modelBox.popup.close();
-                    }
-                }
-
-                // Черновик меняется не только руками: окно подставляет модель из
-                // настроек, чекбокс «Размышления» переключает её, а список из
-                // /models приезжает позже и сам сбрасывает поле на первый пункт —
-                // поэтому currentIndex тоже догоняет черновик, иначе ComboBox
-                // перепишет editText дефолтом.
+                // Черновик меняется не только руками: пресет, «Проверить»
+                // (availableModels), сброс — всё это приходит свойствами, и поле
+                // должно их догнать без фокуса.
                 function syncModelField() {
                     const i = modelBox.find(page.draftModel);
                     if (i !== modelBox.currentIndex && i >= 0)
@@ -521,8 +443,6 @@ Item {
                     function onDraftModelChanged() { modelBox.syncModelField(); }
                 }
 
-                // Ответ на наш же запрос /models: сначала пересчитываем binding,
-                // потом правим поле.
                 Connections {
                     target: ChatController
                     function onAvailableModelsChanged() {
@@ -688,7 +608,7 @@ Item {
                 Repeater {
                     model: ChatController.toolOptions
 
-                    delegate: CheckBox {
+                    delegate: AppCheckBox {
                         id: toolBox
                         required property var modelData
                         required property int index
@@ -725,7 +645,7 @@ Item {
                         color: Theme.textTertiary
                         font.pixelSize: 11
                     }
-                    SpinBox {
+                    AppSpinBox {
                         id: tokensBox
                         from: 0
                         to: 65536
@@ -733,70 +653,6 @@ Item {
                         editable: true
                         value: page.draftMaxTokens
                         onValueModified: page.draftMaxTokens = value
-
-                        contentItem: TextInput {
-                            text: tokensBox.textFromValue(tokensBox.value, tokensBox.locale)
-                            color: Theme.text
-                            font.pixelSize: 12
-                            leftPadding: 10
-                            rightPadding: tokensBox.up.indicator.width + 4
-                            selectionColor: Theme.accent
-                            selectedTextColor: Theme.text
-                            horizontalAlignment: Qt.AlignLeft
-                            verticalAlignment: TextInput.AlignVCenter
-                            readOnly: !tokensBox.editable
-                            validator: tokensBox.validator
-                            inputMethodHints: Qt.ImhFormattedNumbersOnly
-                            // Правка руками ломает биндинг text — возвращаем его, когда ушли из поля.
-                            onEditingFinished: {
-                                const typed = parseInt(text, 10);
-                                if (!isNaN(typed))
-                                    tokensBox.value = Math.max(tokensBox.from, Math.min(tokensBox.to, typed));
-                                text = tokensBox.textFromValue(tokensBox.value, tokensBox.locale);
-                            }
-                        }
-
-                        Binding {
-                            target: tokensBox.contentItem
-                            property: "text"
-                            value: tokensBox.textFromValue(tokensBox.value, tokensBox.locale)
-                            when: !tokensBox.contentItem.activeFocus
-                        }
-
-                        up.indicator: Item {
-                            x: tokensBox.width - width - 1
-                            y: 1
-                            width: 18
-                            height: tokensBox.height / 2 - 1
-                            Label {
-                                anchors.centerIn: parent
-                                text: "▲"
-                                color: tokensBox.up.pressed ? Theme.text : Theme.textTertiary
-                                font.pixelSize: 7
-                            }
-                        }
-
-                        down.indicator: Item {
-                            x: tokensBox.width - width - 1
-                            y: tokensBox.height / 2
-                            width: 18
-                            height: tokensBox.height / 2 - 1
-                            Label {
-                                anchors.centerIn: parent
-                                text: "▼"
-                                color: tokensBox.down.pressed ? Theme.text : Theme.textTertiary
-                                font.pixelSize: 7
-                            }
-                        }
-
-                        background: Rectangle {
-                            implicitWidth: 110
-                            implicitHeight: 24
-                            radius: Theme.radius
-                            color: Theme.surface
-                            border.width: 1
-                            border.color: tokensBox.activeFocus ? Theme.accent : Theme.border
-                        }
                     }
                 }
 
