@@ -54,7 +54,6 @@ Island {
     // Вид строки: 0 — папка, 1 — файл, 2 — проблема. Заголовки нужны только
     // для чтения списка: переходить и править по ним нечего.
     readonly property int folderKind: 0
-    readonly property int fileKind: 1
     readonly property int problemKind: 2
 
     function rowInfo(row) {
@@ -317,7 +316,7 @@ Island {
             id: rowItem
             width: list.width
             // Заголовок — одна строка, проблема — выше: в ней есть сообщение.
-            height: rowItem.kind === 2 ? 30 : 22
+            height: rowItem.kind === panel.problemKind ? 30 : 22
 
             required property int index
             required property int kind
@@ -334,7 +333,7 @@ Island {
             required property int warnings
 
             readonly property bool current: ListView.isCurrentItem
-            readonly property bool problem: kind === 2
+            readonly property bool problem: kind === panel.problemKind
             // Вложенность видно по отступу: папка → файл → строка.
             readonly property int indent: 8 + depth * 10
             // 1 — ошибка (красный), 2 — предупреждение (жёлтый), остальное — инфо.
@@ -368,9 +367,9 @@ Island {
                     text: rowItem.label
                     // Папка — путь от корня, файл — имя: путь папки виден
                     // строкой выше, а имя файла повторять незачем.
-                    color: rowItem.kind === 0 ? Theme.textSecondary : Theme.text
+                    color: rowItem.kind === panel.folderKind ? Theme.textSecondary : Theme.text
                     font.pixelSize: 11
-                    font.variableAxes: rowItem.kind === 0 ? Theme.boldAxes : Theme.textAxes
+                    font.variableAxes: rowItem.kind === panel.folderKind ? Theme.boldAxes : Theme.textAxes
                     elide: Text.ElideMiddle
                 }
 

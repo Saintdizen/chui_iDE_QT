@@ -19,28 +19,43 @@ constexpr auto kInlineCodeStyle =
 const QChar kTokenOpen = QLatin1Char('\x01');
 const QChar kTokenClose = QLatin1Char('\x02');
 
+bool isHtmlSpecial(QChar ch)
+{
+    return ch == QLatin1Char('&') || ch == QLatin1Char('<') || ch == QLatin1Char('>') ||
+           ch == QLatin1Char('"');
+}
+
+// Прогонами, а не по символу: append(QChar) на каждый знак — это проверка
+// ёмкости и запись двух байт ради каждого символа ответа модели. Текст без
+// спецсимволов возвращается как есть (QString общий на ссылке), замены —
+// обычно единицы на абзац.
 QString escape(const QString &text)
 {
+    int plainFrom = 0;
+    while (plainFrom < text.size() && !isHtmlSpecial(text.at(plainFrom)))
+        ++plainFrom;
+    if (plainFrom == text.size())
+        return text;
+
     QString out;
     out.reserve(text.size() + text.size() / 8);
-    for (const QChar ch : text) {
-        switch (ch.unicode()) {
-        case '&':
-            out += QLatin1String("&amp;");
-            break;
-        case '<':
-            out += QLatin1String("&lt;");
-            break;
-        case '>':
-            out += QLatin1String("&gt;");
-            break;
-        case '"':
-            out += QLatin1String("&quot;");
-            break;
-        default:
-            out += ch;
+    for (int i = plainFrom; i < text.size();) {
+        if (!isHtmlSpecial(text.at(i))) {
+            ++i;
+            continue;
         }
+        if (i > plainFrom)
+            out += QStringView(text).mid(plainFrom, i - plainFrom);
+        switch (text.at(i).unicode()) {
+        case '&': out += QLatin1String("&amp;"); break;
+        case '<': out += QLatin1String("&lt;"); break;
+        case '>': out += QLatin1String("&gt;"); break;
+        default: out += QLatin1String("&quot;"); break;
+        }
+        plainFrom = ++i;
     }
+    if (plainFrom < text.size())
+        out += QStringView(text).mid(plainFrom);
     return out;
 }
 
@@ -138,23 +153,36 @@ QSet<QString> keywordsFor(const QString &lang)
     return cfamily;
 }
 
-// Экранирование + сохранение пробелов: StyledText схлопывает пробельные серии,
-// а в коде отступы значимы, поэтому пробел становится &nbsp;, перевод строки —
 // <br/> (у блока rich text своего переноса нет).
+// Прогонами: прежний вариант звал escape(QString(ch)) на каждый обычный
+// символ — временный QString и аллокация на знак, то есть на блок кода в
+// сотни строк сотни выделений памяти.
 QString codeEscape(const QString &text)
 {
     QString out;
     out.reserve(text.size() * 2);
-    for (const QChar ch : text) {
-        if (ch == QLatin1Char(' '))
-            out += QLatin1String("&nbsp;");
-        else if (ch == QLatin1Char('\t'))
-            out += QLatin1String("&nbsp;&nbsp;&nbsp;&nbsp;");
-        else if (ch == QLatin1Char('\n'))
-            out += QLatin1String("<br/>");
-        else
-            out += escape(QString(ch));
+    int plainFrom = 0;
+    for (int i = 0; i < text.size(); ++i) {
+        const QChar ch = text.at(i);
+        const bool space =
+            ch == QLatin1Char(' ') || ch == QLatin1Char('\t') || ch == QLatin1Char('\n');
+        if (!space && !isHtmlSpecial(ch))
+            continue;
+        if (i > plainFrom)
+            out += QStringView(text).mid(plainFrom, i - plainFrom);
+        switch (ch.unicode()) {
+        case ' ': out += QLatin1String("&nbsp;"); break;
+        case '\t': out += QLatin1String("&nbsp;&nbsp;&nbsp;&nbsp;"); break;
+        case '\n': out += QLatin1String("<br/>"); break;
+        case '&': out += QLatin1String("&amp;"); break;
+        case '<': out += QLatin1String("&lt;"); break;
+        case '>': out += QLatin1String("&gt;"); break;
+        default: out += QLatin1String("&quot;"); break;
+        }
+        plainFrom = i + 1;
     }
+    if (plainFrom < text.size())
+        out += QStringView(text).mid(plainFrom);
     return out;
 }
 

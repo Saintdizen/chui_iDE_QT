@@ -107,7 +107,6 @@ public:
     // встаёт внутрь. false — клавишу отдаём нативному TextEdit (буквы, цифры и
     // всё, что пары не имеет): так остаются IME и его собственный undo.
     Q_INVOKABLE bool insertTyped(const QString &text);
-    Q_INVOKABLE void surroundSelection(const QString &prefix, const QString &suffix);
     Q_INVOKABLE void toggleLineComment(const QString &prefix);
     Q_INVOKABLE bool isUndoAvailable() const;
     Q_INVOKABLE bool isRedoAvailable() const;

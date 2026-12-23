@@ -323,18 +323,24 @@ void LspClient::onReadyRead()
     // Рамки: заголовки до пустой строки, дальше ровно Content-Length байт тела.
     // Читать «по сообщению» нельзя: поток режется произвольно, и в буфере может
     // оказаться половина тела или сразу три сообщения.
+    // Разбор идёт со смещением (offset), а съеденное вырезается один раз в
+    // конце: на пачке сообщений (диагностика после открытия файла) remove(0, …)
+    // на каждом кадре переписывал бы весь остаток буфера.
+    qsizetype offset = 0;
     while (true) {
-        const qsizetype headerEnd = m_buffer.indexOf("\r\n\r\n");
+        const qsizetype headerEnd = m_buffer.indexOf("\r\n\r\n", offset);
         if (headerEnd < 0) {
             // Заголовок не кончается: сервер (или тот, кто говорит вместо него)
             // льёт мусор. Буфер не растим — рамка такого размера уже не
             // сообщение LSP, и держать её в памяти незачем.
-            if (m_buffer.size() > kMaxMessageBytes) {
+            if (m_buffer.size() - offset > kMaxMessageBytes) {
                 m_buffer.clear();
+                offset = 0;
                 fail(QStringLiteral("мусор в потоке: заголовка нет за %1 КБ")
                          .arg(kMaxMessageBytes / 1024));
+                return;
             }
-            return;
+            break;
         }
 
         // Длина тела — данные от чужого процесса, а не от нас. «2147483647»
@@ -343,7 +349,7 @@ void LspClient::onReadyRead()
         // ничего не удалял, и цикл крутился вечно, занимая поток UI. Поэтому
         // разбор в qint64 и потолок на любую длину.
         qint64 length = -1;
-        const QByteArray header = m_buffer.left(headerEnd);
+        const QByteArray header = m_buffer.mid(offset, headerEnd - offset);
         for (const QByteArray &rawLine : header.split('\n')) {
             const QByteArray line = rawLine.trimmed();
             const int colon = line.indexOf(':');
@@ -358,11 +364,13 @@ void LspClient::onReadyRead()
         }
         if (length < 0) {
             m_buffer.clear();
+            offset = 0;
             fail(QStringLiteral("ответ сервера без Content-Length"));
             return;
         }
         if (length > kMaxMessageBytes) {
             m_buffer.clear();
+            offset = 0;
             fail(QStringLiteral("слишком большое сообщение LSP: %1 байт (потолок %2)")
                      .arg(length)
                      .arg(kMaxMessageBytes));
@@ -370,10 +378,10 @@ void LspClient::onReadyRead()
         }
         const qsizetype frameEnd = headerEnd + 4 + qsizetype(length);
         if (m_buffer.size() < frameEnd)
-            return;
+            break;
 
         const QByteArray body = m_buffer.mid(headerEnd + 4, qsizetype(length));
-        m_buffer.remove(0, frameEnd);
+        offset = frameEnd;
 
         QJsonParseError error{};
         const QJsonDocument document = QJsonDocument::fromJson(body, &error);
@@ -387,6 +395,8 @@ void LspClient::onReadyRead()
         ++m_received;
         handleMessage(document.object());
     }
+    if (offset > 0)
+        m_buffer.remove(0, offset);
 }
 
 void LspClient::handleMessage(const QJsonObject &message)

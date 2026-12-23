@@ -8,10 +8,13 @@ namespace ProjectPath {
 
 const QStringList &noisyNames()
 {
-    static const QStringList names{QStringLiteral(".git"),       QStringLiteral("build"),
-                                   QStringLiteral(".cache"),     QStringLiteral("node_modules"),
-                                   QStringLiteral(".venv"),      QStringLiteral("__pycache__"),
-                                   QStringLiteral(".mypy_cache")};
+    // Один список на весь проект: палитра, поиск, дерево, агент и выбор
+    // стартового файла для языкового сервера. Копии расходились — обход
+    // агента не видел .venv, а LSP брал файл из target/.
+    static const QStringList names{
+        QStringLiteral(".git"),         QStringLiteral("build"),  QStringLiteral(".cache"),
+        QStringLiteral("node_modules"), QStringLiteral(".venv"),  QStringLiteral("__pycache__"),
+        QStringLiteral(".mypy_cache"),  QStringLiteral("target"), QStringLiteral("dist")};
     return names;
 }
 

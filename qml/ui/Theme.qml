@@ -10,7 +10,6 @@ QtObject {
     readonly property color surfaceWindow: "#252526"
     readonly property color surfaceContent: "#1e1e1e"
     readonly property color surfacePopup: "#2d2d30"
-    readonly property color tabActiveBackground: "#2d2d30"
 
     // Старые имена — теперь ссылки на ступени палитры.
     readonly property color background: surfaceWindow
@@ -50,16 +49,11 @@ QtObject {
     readonly property color green: "#30d158"
     readonly property color purple: "#db34f2"
     readonly property color link: "#0098ff"
-    readonly property color accentText: textHover
-    readonly property color focusRing: accent
 
     // Выделение строки/пункта/текста — тёмная ступень того же синего.
     readonly property color selection: "#264f78"
     // Наведение на строку списка: та же ступень, что у вкладки под курсором.
     readonly property color hover: "#252526"
-    // Строка, на которой стоит отладчик.
-    readonly property color debugLine: "#183248"
-    readonly property color highlight: "#3d3a17"
     // Фон участков правки агента в редакторе (EditReviewModel): тона added /
     // deleted, сильно погашенные (альфа 40/255) — фон не спорит с буквами,
     // а помечает строку. Значения — те же, что были в C++.
@@ -75,7 +69,6 @@ QtObject {
     readonly property color error: "#e5484d"
     readonly property color warning: "#d29922"
     readonly property color info: "#5c9bd6"
-    readonly property color runAccent: "#7fd18b"
 
     // ── заливки контролов и полоса прокрутки ────────
     readonly property color control: Qt.rgba(120 / 255, 120 / 255, 128 / 255, 0.32)
@@ -142,8 +135,6 @@ QtObject {
     // Ghost-text (editor.ghostText): подсказка продолжения строки от модели.
     // По умолчанию выключено — текст файла уходит провайдеру.
     property bool editorGhostText: false
-    // Высота строки дерева проекта — настройка проводника.
-    readonly property int treeRowHeight: 24
     // Высота шапки островка: она же высота полосы табов. Одно значение на
     // редактор и терминал — их шапки не должны расходиться по высоте.
     readonly property int headerHeight: 28

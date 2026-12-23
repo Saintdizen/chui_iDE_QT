@@ -4,6 +4,9 @@
 #include "TestCommon.h"
 #include "TestSupport.h"
 
+#include <QTcpServer>
+#include <QTcpSocket>
+
 using namespace test_support;
 
 class TestWebSocket : public QObject
@@ -16,6 +19,7 @@ private slots:
     void encodeFrameMasksAndSizes();
     void decodeFramesAssemblesAndSkipsIncomplete();
     void decodeFramesRejectsControlAndReserved();
+    void binaryMessageStaysOutOfText();
 };
 
 void TestWebSocket::handshakeAcceptMatchesRfc()
@@ -158,6 +162,55 @@ void TestWebSocket::decodeFramesRejectsControlAndReserved()
     frames.clear();
     buffer = QByteArray::fromHex("8300");
     QVERIFY(!WebSocketClient::decodeFrames(&buffer, &frames, &error));
+}
+
+// Бинарный кадр не должен приходить в textMessage: вызывающий читает текст
+// как JSON и на двоичных байтах молча получил бы пустой объект.
+void TestWebSocket::binaryMessageStaysOutOfText()
+{
+    QTcpServer server;
+    QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+
+    WebSocketClient client;
+    QByteArray text;
+    QByteArray binary;
+    bool opened = false;
+    QObject::connect(&client, &WebSocketClient::opened, &client, [&opened] { opened = true; });
+    QObject::connect(&client, &WebSocketClient::textMessage, &client,
+                     [&text](const QByteArray &payload) { text += payload; });
+    QObject::connect(&client, &WebSocketClient::binaryMessage, &client,
+                     [&binary](const QByteArray &payload) { binary += payload; });
+
+    client.open(QUrl(QStringLiteral("ws://127.0.0.1:%1/devtools/page/1").arg(server.serverPort())));
+    QTRY_VERIFY_WITH_TIMEOUT(server.hasPendingConnections(), 2000);
+    QTcpSocket *peer = server.nextPendingConnection();
+    QVERIFY(peer);
+    QTRY_VERIFY_WITH_TIMEOUT(peer->bytesAvailable() > 0, 2000);
+
+    // Ключ из запроса клиента: без верного Accept рукопожатие не сойдётся.
+    const QByteArray request = peer->readAll();
+    const QByteArray marker("Sec-WebSocket-Key: ");
+    const int at = request.indexOf(marker);
+    QVERIFY2(at >= 0, request.constData());
+    QByteArray key = request.mid(at + marker.size());
+    key = key.left(key.indexOf('\n')).trimmed();
+
+    // Кадры сервера немаскированные: binary 0x82, текст 0x81, длина < 126.
+    QByteArray reply = "HTTP/1.1 101 Switching Protocols\r\n"
+                       "Upgrade: websocket\r\n"
+                       "Connection: Upgrade\r\n"
+                       "Sec-WebSocket-Accept: " +
+                       WebSocketClient::acceptFor(key) + "\r\n\r\n";
+    reply += QByteArray::fromHex("8202") + QByteArray("\x01\x02", 2);
+    reply += QByteArray::fromHex("8102") + QByteArray("{}");
+    QCOMPARE(peer->write(reply), qint64(reply.size()));
+    QTRY_VERIFY_WITH_TIMEOUT(peer->bytesToWrite() == 0, 2000);
+
+    QTRY_VERIFY_WITH_TIMEOUT(text == "{}", 2000);
+    QVERIFY(opened);
+    QCOMPARE(binary, QByteArray("\x01\x02", 2));
+    QCOMPARE(text, QByteArray("{}"));
+    peer->close();
 }
 
 class TestBrowserTools : public QObject

@@ -401,22 +401,6 @@ QString EditReviewModel::accept(int index)
     emit changed();
     return QString();
 }
-
-QString EditReviewModel::acceptAll()
-{
-    if (m_hunks.isEmpty())
-        return QString();
-    for (const Hunk &hunk : m_hunks) {
-        if (!m_accepted.contains(hunk.key()))
-            m_accepted.append(hunk.key());
-    }
-    m_hunks.clear();
-    m_current = -1;
-    emit currentChanged();
-    emit changed();
-    return QStringLiteral("правка %1 оставлена целиком").arg(m_path);
-}
-
 QString EditReviewModel::revertAll()
 {
     QTextDocument *document = m_document ? m_document->textDocument() : nullptr;

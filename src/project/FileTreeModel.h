@@ -105,7 +105,6 @@ public:
 
     Q_INVOKABLE bool isDir(const QModelIndex &index) const;
     Q_INVOKABLE QString sizeText(const QModelIndex &index) const;
-    Q_INVOKABLE QString iconText(const QModelIndex &index) const;
 
     Q_INVOKABLE void createFolder(const QModelIndex &parentIndex, const QString &name);
     Q_INVOKABLE void createFile(const QModelIndex &parentIndex, const QString &name);
@@ -160,7 +159,6 @@ public:
     // Каталог, в котором лежит путь (для «создать рядом с файлом»):
     // QFileInfo::absolutePath без лишнего перехода в QML.
     Q_INVOKABLE QString parentPathOf(const QString &path) const;
-    Q_INVOKABLE bool openInSystem(const QModelIndex &item) const;
     Q_INVOKABLE bool openPathInSystem(const QString &path) const;
 
     // Одна выборка на строку делегата вместо трёх isDir/pathOf/nameOf:

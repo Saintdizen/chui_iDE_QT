@@ -19,6 +19,7 @@
 #include "ai/ProjectIndex.h"
 #include "ai/ProjectRules.h"
 #include "ai/PromptOptions.h"
+#include "ai/Shell.h"
 #include "ai/ToolSchema.h"
 #include "ai/WebTools.h"
 #include "lsp/DiagnosticsModel.h"
@@ -523,42 +524,8 @@ constexpr int kCodeActionTimeoutMs = 5000;
 constexpr int kSkeletonTimeoutMs = 2500;
 constexpr int kCommandMaxTimeoutMs = 120000;
 
-// Оболочка, которой отдаётся команда инструмента. На Unix — /bin/sh -c
-// (единственное, что есть всегда); на Windows — cmd.exe /c, иначе run_command
-// и git_diff на нём просто не запускаются.
-inline QString shellProgram()
-{
-#ifdef Q_OS_WIN
-    return QStringLiteral("cmd.exe");
-#else
-    return QStringLiteral("/bin/sh");
-#endif
-}
-
-inline QStringList shellArguments(const QString &command)
-{
-#ifdef Q_OS_WIN
-    return {QStringLiteral("/c"), command};
-#else
-    return {QStringLiteral("-c"), command};
-#endif
-}
-
-// Путь в shell-команде: одинарные кавычки, внутренняя кавычка — через '\''.
-// Именно поэтому git_diff собирает команду сам, а не ждёт строку от модели.
-inline QString shellQuote(const QString &text)
-{
-#ifdef Q_OS_WIN
-    // cmd.exe: своих кавычек в пути не бывает, но пробелы — обычное дело.
-    QString quoted = text;
-    quoted.replace(QLatin1Char('"'), QLatin1String("\"\""));
-    return QLatin1Char('"') + quoted + QLatin1Char('"');
-#else
-    QString quoted = text;
-    quoted.replace(QLatin1String("'"), QLatin1String("'\\''"));
-    return QLatin1Char('\'') + quoted + QLatin1Char('\'');
-#endif
-}
+// shellProgram/shellArguments/shellQuote — в ai/Shell.h: ими пользуются и
+// инструменты, и контроллер, а две копии правил кавычек уже разошлись.
 
 // Подсказка по коду ответа DeepSeek: 401 — ключ, 402 — баланс, 429 — лимит и т.д.
 inline QString statusHint(int status)

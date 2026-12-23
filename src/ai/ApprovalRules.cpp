@@ -27,12 +27,20 @@ bool insideFolder(const QString &path, const QString &folder)
 // подстановка и обратная кавычка работают и внутри двойных.
 bool hasShellMeta(const QString &command)
 {
+    // В cmd.exe обратная косая черта — разделитель пути, а не экранирование,
+    // а %VAR% и ^ раскрываются даже внутри двойных кавычек; в PowerShell ещё
+    // и !...!. На POSIX всё наоборот, поэтому правила расходятся по платформе.
+#ifdef Q_OS_WIN
+    constexpr bool windowsShell = true;
+#else
+    constexpr bool windowsShell = false;
+#endif
     QChar quote;
     for (int i = 0; i < command.size(); ++i) {
         const QChar ch = command.at(i);
         const bool nextOpen = i + 1 < command.size() && command.at(i + 1) == QLatin1Char('(');
         if (!quote.isNull()) {
-            if (ch == QLatin1Char('\\') && quote == QLatin1Char('"')) {
+            if (!windowsShell && ch == QLatin1Char('\\') && quote == QLatin1Char('"')) {
                 ++i;
                 continue;
             }
@@ -43,9 +51,12 @@ bool hasShellMeta(const QString &command)
             if (quote == QLatin1Char('"') &&
                 (ch == QLatin1Char('`') || (ch == QLatin1Char('$') && nextOpen)))
                 return true;
+            if (windowsShell &&
+                (ch == QLatin1Char('%') || ch == QLatin1Char('^') || ch == QLatin1Char('!')))
+                return true;
             continue;
         }
-        if (ch == QLatin1Char('\\')) {
+        if (!windowsShell && ch == QLatin1Char('\\')) {
             ++i;
             continue;
         }
@@ -55,7 +66,10 @@ bool hasShellMeta(const QString &command)
         }
         if (ch == QLatin1Char(';') || ch == QLatin1Char('&') || ch == QLatin1Char('|') ||
             ch == QLatin1Char('<') || ch == QLatin1Char('>') || ch == QLatin1Char('\n') ||
-            ch == QLatin1Char('`'))
+            ch == QLatin1Char('\r') || ch == QLatin1Char('`'))
+            return true;
+        if (windowsShell &&
+            (ch == QLatin1Char('%') || ch == QLatin1Char('^') || ch == QLatin1Char('!')))
             return true;
         if (ch == QLatin1Char('$') && nextOpen)
             return true;

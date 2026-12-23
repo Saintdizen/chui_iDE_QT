@@ -172,10 +172,8 @@ void ChatController::startCommand(const QString &command, const QJsonObject &cal
     }
 
     m_commandCall = call;
-    m_commandText = command;
     m_commandOutput.clear();
     m_commandTruncated = false;
-    m_commandTimedOut = false;
     m_commandTimeoutMs = timeoutMs;
 
     m_command = new QProcess(this);

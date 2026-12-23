@@ -94,9 +94,8 @@ public:
     // Решение по участку. Пустая строка — сделано, иначе причина отказа.
     Q_INVOKABLE QString accept(int index);
     Q_INVOKABLE QString revert(int index);
-    // По всем участкам разом: «оставить всё» закрывает обзор, «вернуть всё»
-    // возвращает буфер к снимку целиком (одной записью undo).
-    Q_INVOKABLE QString acceptAll();
+    // Все участки разом: «вернуть всё» возвращает буфер к снимку целиком
+    // (одной записью undo).
     Q_INVOKABLE QString revertAll();
     Q_INVOKABLE void close();
     Q_INVOKABLE bool toggleBefore();

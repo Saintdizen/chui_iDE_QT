@@ -2,6 +2,7 @@
 
 #include "ai/FileHistory.h"
 #include "ai/ProjectIndex.h"
+#include "ai/Shell.h"
 #include "ai/Skeleton.h"
 #include "project/ProjectPath.h"
 
@@ -712,16 +713,14 @@ Result failure(const QString &output)
 }
 
 // Каталоги сборки и зависимостей: там тысячи сгенерированных файлов, и маска
-// «**/*.h» тянула бы их вместо кода. Те же имена, что пропускает палитра.
+// «**/*.h» тянула бы их вместо кода. Список один на весь проект —
+// ProjectPath::noisyNames(): своя копия здесь разошлась с палитрой и LSP;
+// путь — относительный, иначе шумным стало бы имя любого предка корня.
 bool inSkippedDir(const QString &path)
 {
-    static const QStringList skipped = {
-        QStringLiteral("build"),       QStringLiteral(".git"),   QStringLiteral("node_modules"),
-        QStringLiteral("__pycache__"), QStringLiteral(".cache"), QStringLiteral("target"),
-        QStringLiteral("dist")};
     const QStringList parts = path.split(QLatin1Char('/'), Qt::SkipEmptyParts);
     for (const QString &part : parts) {
-        if (skipped.contains(part))
+        if (ProjectPath::isNoisyName(part))
             return true;
     }
     return false;
@@ -888,14 +887,44 @@ int utf8Bytes(const QString &text)
 // 12 000 символов кириллицы (24 КБ) проходили как «влезает».
 QString clipToBytes(const QString &text, int limit)
 {
-    if (utf8Bytes(text) <= limit)
-        return text;
     // Пометка об обрезке — тоже вывод: при срезе ровно по бюджету она
     // добавлялась поверх него, и обещанные 12 КБ превращались в 12 КБ плюс
     // длина пометки. Поэтому срезаем по бюджете минус сама пометка.
     const QString mark = QStringLiteral("\n… ответ обрезан");
     const int keep = qMax(0, limit - utf8Bytes(mark));
-    int cut = cutByBytes(text, keep);
+    // Один проход вместо трёх (utf8Bytes + cutByBytes + поиск строки): заодно
+    // узнаём, что текст влезает целиком, и границу среза по keep. Суррогатную
+    // пару не разрываем — половина символа на конце это испорченный UTF-8,
+    // который модель прочитает как «?».
+    int bytes = 0;
+    int keepCut = 0;
+    bool overflow = false;
+    const QChar *data = text.constData();
+    const int size = text.size();
+    for (int i = 0; i < size; ++i) {
+        const ushort unit = data[i].unicode();
+        int step = 3;
+        int chars = 1;
+        if (unit < 0x80) {
+            step = 1;
+        } else if (unit < 0x800) {
+            step = 2;
+        } else if (QChar::isHighSurrogate(unit) && i + 1 < size && data[i + 1].isLowSurrogate()) {
+            step = 4;
+            chars = 2;
+        }
+        if (bytes + step > limit) {
+            overflow = true;
+            break;
+        }
+        bytes += step;
+        i += chars - 1;
+        if (bytes <= keep)
+            keepCut = i + 1;
+    }
+    if (!overflow)
+        return text;
+    int cut = keepCut;
     // Резать по границе строки: половина строки модели бесполезна, а вывод
     // инструментов и так построчный. Берём последний перевод строки в
     // отрезанной части, но не раньше половины бюджета — иначе одна длинная
@@ -1369,6 +1398,25 @@ QString skeleton(const QString &path, const QString &text)
         .arg(found.join(QLatin1Char('\n')));
 }
 
+// Каталог из маски: «src/**/*.h» → «src», «**/*.h» → пусто.
+QString globDirPart(const QString &pattern)
+{
+    QString mask = pattern.trimmed();
+    while (mask.startsWith(QLatin1String("./")))
+        mask = mask.mid(2);
+    int cut = mask.size();
+    for (int i = 0; i < mask.size(); ++i) {
+        const QChar ch = mask.at(i);
+        if (ch == QLatin1Char('*') || ch == QLatin1Char('?') || ch == QLatin1Char('[')) {
+            cut = i;
+            break;
+        }
+    }
+    const QString head = mask.left(cut);
+    const int slash = head.lastIndexOf(QLatin1Char('/'));
+    return slash > 0 ? head.left(slash) : QString();
+}
+
 QStringList globFiles(const QString &root, const QString &pattern, int limit)
 {
     QStringList files;
@@ -1383,32 +1431,50 @@ QStringList globFiles(const QString &root, const QString &pattern, int limit)
     while (mask.startsWith(QLatin1String("./")))
         mask = mask.mid(2);
 
-    QString dir = root;
     bool recursive = false;
-    // «**/» — на любую глубину. Всё остальное — обычная маска в одном каталоге.
-    if (mask.startsWith(QLatin1String("**/"))) {
-        recursive = true;
-        mask = mask.mid(3);
-    }
+    // Каталог и маска — по последнему слэшу. «**/» — на любую глубину, и стоять
+    // он может как впереди («**/*.h»), так и после каталога («sub/**/*.h»):
+    // раньше второй вид не разбирался, «**» уходил в имя каталога, и маска
+    // молча возвращала пусто.
+    QString dirPart;
     const int slash = mask.lastIndexOf(QLatin1Char('/'));
     if (slash >= 0) {
-        dir = QDir::cleanPath(root + QLatin1Char('/') + mask.left(slash));
+        dirPart = mask.left(slash);
         mask = mask.mid(slash + 1);
     }
-    if (mask.isEmpty())
+    const QString recursiveMark = QStringLiteral("**");
+    if (mask.isEmpty() || mask == recursiveMark) {
+        if (mask == recursiveMark)
+            recursive = true;
         mask = QStringLiteral("*");
-    if (!dir.startsWith(root))
+    }
+
+    QStringList kept;
+    const QStringList dirParts = dirPart.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+    for (const QString &part : dirParts) {
+        if (part == recursiveMark)
+            recursive = true;
+        else if (part != QStringLiteral("."))
+            kept.append(part);
+    }
+    const QString dir =
+        kept.isEmpty() ? root
+                       : QDir::cleanPath(root + QLatin1Char('/') + kept.join(QLatin1Char('/')));
+    // Граница проекта — по канону (ProjectPath), а не префиксом строки: корень с
+    // хвостовым «/» иначе не совпадал бы, а «/проект2» считался бы «/проект».
+    if (!ProjectPath::inside(root, dir))
         return files;
 
-    QDirIterator it(dir, {mask}, QDir::Files | QDir::NoDotAndDotDot,
+    QDirIterator it(dir, {mask}, QDir::Files | QDir::NoDotAndDotDot | QDir::NoSymLinks,
                     recursive ? QDirIterator::Subdirectories : QDirIterator::NoIteratorFlags);
+    const QString rootPrefix = root.endsWith(QLatin1Char('/')) ? root : root + QLatin1Char('/');
     // Отбор — «первые по алфавиту», а не «первые попавшиеся»: QDirIterator
     // отдаёт файлы в порядке обхода каталогов, поэтому прежний срез по limit
     // ДО сортировки выбирал набор, зависящий от порядка обхода: на одном и том
     // же дереве обзор показывал разные файлы. Обход ограничен kGlobScanLimit.
     while (it.hasNext()) {
         const QString path = it.next();
-        if (inSkippedDir(path.mid(root.size())))
+        if (inSkippedDir(path.mid(rootPrefix.size())))
             continue;
         files.append(path);
         if (files.size() >= kGlobScanLimit)
@@ -1418,39 +1484,6 @@ QStringList globFiles(const QString &root, const QString &pattern, int limit)
     if (files.size() > limit)
         files = files.mid(0, limit);
     return files;
-}
-
-// Путь внутри команды: с пробелом в имени («build dir», «Program Files»)
-// он иначе распадается на два аргумента, и шаг теряется на ровном месте.
-QString shellQuote(const QString &text)
-{
-    // Простой путь в кавычки не берём: команду читает человек, и лишние
-    // кавычки в карточке только мешают. Перевод строки — спецсимвол наравне
-    // с `;`: без кавычек он разделяет команды, а фильтр теста (suite/function)
-    // приходит от модели и потом уходит в run_command как есть.
-#ifdef Q_OS_WIN
-    static const QString special = QStringLiteral(" \t\r\n\"&|<>^()%");
-#else
-    static const QString special = QStringLiteral(" \t\r\n'\"$`\\&|;<>()*?[]#~");
-#endif
-    bool needsQuotes = text.isEmpty();
-    for (const QChar ch : text) {
-        if (special.contains(ch)) {
-            needsQuotes = true;
-            break;
-        }
-    }
-    if (!needsQuotes)
-        return text;
-#ifdef Q_OS_WIN
-    QString quoted = text;
-    quoted.replace(QLatin1Char('"'), QLatin1String("\"\""));
-    return QLatin1Char('"') + quoted + QLatin1Char('"');
-#else
-    QString quoted = text;
-    quoted.replace(QLatin1String("'"), QLatin1String("'\\''"));
-    return QLatin1Char('\'') + quoted + QLatin1Char('\'');
-#endif
 }
 
 // Имя теста из фильтра: класс и функция через разделитель. Пусто — фильтра нет.
@@ -1803,16 +1836,20 @@ Result run(const Context &context, const QString &name, const QJsonObject &argum
             QString line = all.at(i - 1);
             // Строка минифицированного файла бывает длиннее всего бюджета:
             // режем её сами и честно помечаем, а не отдаём клипу весь вывод.
-            if (utf8Bytes(line) > budget) {
+            int lineBytes = utf8Bytes(line);
+            if (lineBytes > budget) {
                 line = line.left(cutByBytes(line, budget)) + QStringLiteral(" …");
+                lineBytes = utf8Bytes(line);
                 lineCut = true;
             }
-            const QString numberedLine = QStringLiteral("%1|%2").arg(i, 5).arg(line);
-            const int lineBytes = utf8Bytes(numberedLine) + 1; // +1 — перевод строки
-            if (shownLast >= first && used + lineBytes > budget)
+            // «%1|» — номер в пять знаков и разделитель, шесть ASCII-байт, плюс
+            // перевод строки. Считать их по готовой строке значило бы прогонять
+            // весь текст второй раз на каждую строку файла.
+            const int totalBytes = lineBytes + 6 + 1;
+            if (shownLast >= first && used + totalBytes > budget)
                 break;
-            numbered.append(numberedLine);
-            used += lineBytes;
+            numbered.append(QStringLiteral("%1|%2").arg(i, 5).arg(line));
+            used += totalBytes;
             shownLast = i;
         }
 
@@ -2099,8 +2136,8 @@ Result run(const Context &context, const QString &name, const QJsonObject &argum
             if (!existing.exists()) {
                 exists = false;
             } else if (!existing.open(QIODevice::ReadOnly)) {
-                return failure(QStringLiteral("не открылся %1: %2")
-                                   .arg(path, existing.errorString()));
+                return failure(
+                    QStringLiteral("не открылся %1: %2").arg(path, existing.errorString()));
             } else {
                 raw = existing.readAll();
             }
@@ -2161,10 +2198,11 @@ Result run(const Context &context, const QString &name, const QJsonObject &argum
         if (!out.commit())
             return failure(QStringLiteral("не записался %1: %2").arg(path, out.errorString()));
         Result result;
-        result.output = QStringLiteral("записано: %1 (%2 байт, %3)")
-                            .arg(path)
-                            .arg(content.size())
-                            .arg(exists ? QStringLiteral("перезапись") : QStringLiteral("новый файл"));
+        result.output =
+            QStringLiteral("записано: %1 (%2 байт, %3)")
+                .arg(path)
+                .arg(content.size())
+                .arg(exists ? QStringLiteral("перезапись") : QStringLiteral("новый файл"));
         if (!snapError.isEmpty()) {
             result.output += QStringLiteral("\nснимок прежней версии не сделан: %1 — "
                                             "откатить эту запись будет нечем")
@@ -2196,7 +2234,8 @@ Result run(const Context &context, const QString &name, const QJsonObject &argum
         // задача (откат пришлось бы собирать из множества снимков), а для дерева
         // есть run_command rm -r при полном доступе.
         if (info.isDir())
-            return failure(QStringLiteral("%1 — каталог: delete_file удаляет только файлы").arg(path));
+            return failure(
+                QStringLiteral("%1 — каталог: delete_file удаляет только файлы").arg(path));
         QFile file(filePath);
         if (!file.open(QIODevice::ReadOnly))
             return failure(QStringLiteral("не открылся %1: %2").arg(path, file.errorString()));
@@ -2212,7 +2251,8 @@ Result run(const Context &context, const QString &name, const QJsonObject &argum
         // удалённого файла больше негде взять, а без снимка такое удаление
         // необратимо. Отказ лучше молчаливой потери.
         QString snapError;
-        const QString snapshotId = FileHistory::save(context.root, filePath, raw, false, &snapError);
+        const QString snapshotId =
+            FileHistory::save(context.root, filePath, raw, false, &snapError);
         if (snapshotId.isEmpty()) {
             return failure(QStringLiteral("удаление %1 отменено: снимок для отката не сделан (%2)")
                                .arg(path, snapError));
@@ -2220,9 +2260,10 @@ Result run(const Context &context, const QString &name, const QJsonObject &argum
         if (!QFile::remove(filePath))
             return failure(QStringLiteral("%1 не удалился").arg(path));
         Result result;
-        result.output = QStringLiteral("удалено: %1 (%2 байт) — «вернуть как было» восстановит файл")
-                            .arg(path)
-                            .arg(raw.size());
+        result.output =
+            QStringLiteral("удалено: %1 (%2 байт) — «вернуть как было» восстановит файл")
+                .arg(path)
+                .arg(raw.size());
         result.snapshotId = snapshotId;
         result.stampPath = key;
         // Файла больше нет, и пустой отпечаток — именно это состояние диска:
@@ -2249,8 +2290,8 @@ Result run(const Context &context, const QString &name, const QJsonObject &argum
         if (!destinationInside)
             return failure(QStringLiteral("путь вне проекта: %1").arg(destination));
         if (sourcePath == targetPath)
-            return failure(QStringLiteral("move_file: path и destination — один и тот же файл: %1")
-                               .arg(path));
+            return failure(
+                QStringLiteral("move_file: path и destination — один и тот же файл: %1").arg(path));
         const QFileInfo info(sourcePath);
         if (!info.exists())
             return failure(QStringLiteral("нет такого файла: %1").arg(path));
@@ -2319,13 +2360,23 @@ Result run(const Context &context, const QString &name, const QJsonObject &argum
         // нумерованы как у read_file, но диапазон здесь не задаётся: цель —
         // быстро понять, где что лежит, а не читать файл целиком.
         const QString pattern = arguments.value(QStringLiteral("pattern")).toString();
-        const int limit = qBound(1, arguments.value(QStringLiteral("limit"))
-                                       .toInt(kGlobFileLimit), 20);
+        const int limit =
+            qBound(1, arguments.value(QStringLiteral("limit")).toInt(kGlobFileLimit), 20);
         // Просим на один файл больше потолка: иначе «12 файлов» и «12 из 300»
         // выглядят для модели одинаково (у search_text для этого есть more).
         const QStringList matched = globFiles(context.root, pattern, limit + 1);
-        if (matched.isEmpty())
+        if (matched.isEmpty()) {
+            // Маска в ссылку, ведущую за пределы проекта: обход туда не пустил,
+            // но ответить надо про границу, а не «ничего не нашлось».
+            const QString head = globDirPart(pattern);
+            if (!head.isEmpty()) {
+                bool ok = false;
+                resolveInProject(context.root, head, &ok);
+                if (!ok)
+                    return failure(QStringLiteral("путь вне проекта: %1").arg(head));
+            }
             return failure(QStringLiteral("по маске %1 ничего не нашлось").arg(pattern));
+        }
         const bool more = matched.size() > limit;
         const QStringList found = more ? matched.mid(0, limit) : matched;
 

@@ -741,14 +741,6 @@ QString FileTreeModel::sizeText(const QModelIndex &index) const
     return QLocale().formattedDataSize(bytes, 1, QLocale::DataSizeTraditionalFormat);
 }
 
-QString FileTreeModel::iconText(const QModelIndex &index) const
-{
-    const QModelIndex src = sourceOf(index);
-    if (!src.isValid())
-        return {};
-    return m_fs->isDir(src) ? QStringLiteral("\u25A0") : QStringLiteral("\u25A1");
-}
-
 // --- файловые операции ------------------------------------------------------
 
 void FileTreeModel::createFolder(const QModelIndex &parentIndex, const QString &name)
@@ -760,8 +752,8 @@ void FileTreeModel::createFolder(const QModelIndex &parentIndex, const QString &
         return;
     }
     if (!isPlainName(clean)) {
-        emit operationFailed(tr("Имя папки не может содержать «/» и не быть «.» или «..»: %1")
-                                 .arg(clean));
+        emit operationFailed(
+            tr("Имя папки не может содержать «/» и не быть «.» или «..»: %1").arg(clean));
         return;
     }
     const QString target = QDir(dir).filePath(clean);
@@ -790,8 +782,8 @@ void FileTreeModel::createFile(const QModelIndex &parentIndex, const QString &na
         return;
     }
     if (!isPlainName(clean)) {
-        emit operationFailed(tr("Имя файла не может содержать «/» и не быть «.» или «..»: %1")
-                                 .arg(clean));
+        emit operationFailed(
+            tr("Имя файла не может содержать «/» и не быть «.» или «..»: %1").arg(clean));
         return;
     }
     const QString target = QDir(dir).filePath(clean);
@@ -1177,11 +1169,6 @@ int FileTreeModel::movePaths(const QStringList &paths, const QString &targetDir)
 int FileTreeModel::copyPaths(const QStringList &paths, const QString &targetDir)
 {
     return transferPaths(paths, targetDir, false);
-}
-
-bool FileTreeModel::openInSystem(const QModelIndex &item) const
-{
-    return openPathInSystem(pathOf(item));
 }
 
 bool FileTreeModel::openPathInSystem(const QString &path) const

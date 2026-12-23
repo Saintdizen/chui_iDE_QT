@@ -78,6 +78,10 @@ public:
 signals:
     void opened();
     void textMessage(const QByteArray &payload);
+    // Бинарные сообщения — отдельным сигналом: CDP шлёт только текст, и
+    // пихать двоичный мусор в textMessage значило бы отдавать его
+    // JSON-парсеру вызывающего. Не подписан — сообщение отброшено.
+    void binaryMessage(const QByteArray &payload);
     void failed(const QString &error);
     void closed();
 

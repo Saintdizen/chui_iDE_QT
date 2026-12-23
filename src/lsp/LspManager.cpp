@@ -597,11 +597,9 @@ QString LspManager::firstFileWithServer() const
 {
     if (m_root.isEmpty())
         return {};
-    // Служебные каталоги — те же, что у индекса проекта: в build и .git искать
-    // исходник с сервером бессмысленно, а обход там дорогой.
-    static const QStringList skip{QStringLiteral("build"), QStringLiteral(".git"),
-                                  QStringLiteral("node_modules"), QStringLiteral(".cache"),
-                                  QStringLiteral("__pycache__")};
+    // Служебные каталоги — общий список проекта (ProjectPath::noisyNames):
+    // своя копия здесь разошлась с палитрой и агентом и не знала про .venv,
+    // поэтому «первым файлом с сервером» мог оказаться файл из чужого venv.
     QStringList queue{m_root};
     int seen = 0;
     while (!queue.isEmpty() && seen < 500) {
@@ -610,7 +608,7 @@ QString LspManager::firstFileWithServer() const
             QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks);
         for (const QFileInfo &entry : entries) {
             if (entry.isDir()) {
-                if (!skip.contains(entry.fileName()))
+                if (!ProjectPath::isNoisyName(entry.fileName()))
                     queue.append(entry.absoluteFilePath());
                 continue;
             }

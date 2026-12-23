@@ -178,10 +178,12 @@ void WebSocketClient::onReadyRead()
         QByteArray complete = std::move(m_message);
         m_message = QByteArray();
         m_inMessage = false;
-        // Двоичные сообщения CDP не использует, но и терять их молча нельзя:
-        // сигнал тот же, а разбирать их — дело того, кто позвал.
-        Q_UNUSED(m_messageOpcode);
-        emit textMessage(complete);
+        // Двоичное — своим сигналом: в textMessage его отдавать нельзя,
+        // вызывающий читает текст как JSON и молча получил бы мусор.
+        if (m_messageOpcode == Opcode::Binary)
+            emit binaryMessage(complete);
+        else
+            emit textMessage(complete);
     }
 }
 

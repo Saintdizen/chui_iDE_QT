@@ -246,7 +246,6 @@ bool ChatController::startSkeletonFromServer(const QJsonObject &call, const QJso
     m_skelCall = call;
     m_skelPath = absolute;
     m_skelArguments = arguments;
-    m_skelSeq = ++m_toolSeq;
     m_skelTimer->start();
     m_lsp->requestDocumentSymbol(absolute);
     return true;
@@ -565,7 +564,6 @@ bool ChatController::startFormatAfterEdit(const QJsonObject &call, const QString
     m_formatUndo = undo;
     m_formatOk = true;
     m_formatElapsedMs = int(m_toolClock.elapsed());
-    m_formatSeq = ++m_toolSeq;
     m_formatTimer->start();
     // Конец диапазона — начало строки после изменённой: так сервер видит
     // последнюю строку целиком, а не до её начала. Если такая строка уже за

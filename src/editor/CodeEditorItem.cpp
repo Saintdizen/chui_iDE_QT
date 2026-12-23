@@ -704,34 +704,6 @@ bool CodeEditorItem::insertTyped(const QString &text)
     return applyAtCarets(edits);
 }
 
-void CodeEditorItem::surroundSelection(const QString &prefix, const QString &suffix)
-{
-    dropExtraCursors();
-    QTextCursor cursor = editCursor();
-    if (cursor.isNull())
-        return;
-    cursor.beginEditBlock();
-    if (!cursor.hasSelection()) {
-        // Пустое выделение — вставляем пару и ставим каретку между скобками.
-        const int at = cursor.position();
-        cursor.insertText(prefix + suffix);
-        cursor.setPosition(at + prefix.size());
-    } else {
-        // Сначала суффикс, потом префикс: после вставки суффикса позиции
-        // выделения смещаются, и вставка префикса «до» их не ломает.
-        const int from = cursor.selectionStart();
-        const int to = cursor.selectionEnd();
-        cursor.setPosition(to);
-        cursor.insertText(suffix);
-        cursor.setPosition(from);
-        cursor.insertText(prefix);
-        cursor.setPosition(from + prefix.size());
-        cursor.setPosition(to + prefix.size(), QTextCursor::KeepAnchor);
-    }
-    cursor.endEditBlock();
-    pushCursor(cursor);
-}
-
 void CodeEditorItem::toggleLineComment(const QString &prefix)
 {
     if (prefix.isEmpty())
