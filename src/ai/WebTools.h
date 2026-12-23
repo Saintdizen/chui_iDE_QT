@@ -57,13 +57,6 @@ QString checkUrl(const QString &url, QString *normalized = nullptr);
 // любой IP-литерал из loopback/link-local/site-local/ULA/multicast.
 bool isLocalHost(const QString &host);
 
-// Та же машина, а не сеть: localhost, *.localhost и loopback-литералы
-// (127.0.0.0/8, ::1), а также 0.0.0.0/:: (адрес «любой интерфейс» — как цель
-// соединения это она же). Приватная сеть (192.168.*, 10.*, *.local) сюда не
-// входит: туда запрос идёт по проводу, и для заметки о ключе по открытому http
-// это уже чужая машина.
-bool isLoopbackHost(const QString &host);
-
 // HTML в простой текст: комментарии и служебные блоки (script/style/noscript/
 // template/svg/head/iframe/object) выбрасываются, блочные теги дают перевод
 // строки, остальные теги — ничего, сущности декодируются, пустые строки

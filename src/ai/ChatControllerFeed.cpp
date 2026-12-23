@@ -250,6 +250,32 @@ QVariantList ChatController::attachmentChips(const Message &message) const
     return chips;
 }
 
+// Превью открывает только вложение-картинка этой переписки: url сверяется с
+// тем, что собрал бы attachmentChips. Нужно потому, что data-url приходит из
+// недоверенной страницы ленты строкой, а Image.source по file: открыл бы
+// любой файл с диска.
+bool ChatController::isAttachmentPreview(const QString &url) const
+{
+    if (url.isEmpty())
+        return false;
+    const QString wanted = QUrl(url).toString();
+    for (const Message &message : m_messages) {
+        for (const QVariant &value : message.attachments) {
+            const QVariantMap file = value.toMap();
+            if (file.value(QStringLiteral("type")).toString() != QLatin1String("image"))
+                continue;
+            const QString path = file.value(QStringLiteral("path")).toString();
+            if (path.isEmpty())
+                continue;
+            const QString preview =
+                QUrl::fromLocalFile(QDir(m_projectRoot).absoluteFilePath(path)).toString();
+            if (preview == wanted)
+                return true;
+        }
+    }
+    return false;
+}
+
 QVariant ChatController::data(const QModelIndex &index, int role) const
 {
     if (!index.isValid() || index.row() < 0 || index.row() >= m_messages.size())

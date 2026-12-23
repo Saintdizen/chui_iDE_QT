@@ -861,6 +861,15 @@ void TestWebTools::checkUrlAllowsOnlyPublicHttp()
           QStringLiteral("http://[::ffff:169.254.169.254]/")}) {
         QVERIFY2(!WebTools::checkUrl(bad).isEmpty(), qPrintable(bad));
     }
+    // IPv4 в сокращённой записи: QHostAddress такие не разбирает, а getaddrinfo
+    // разворачивает в 127.0.0.1 — это тоже локальный адрес, а не «имя хоста».
+    for (const QString &bad :
+         {QStringLiteral("http://2130706433/"), QStringLiteral("http://127.1/"),
+          QStringLiteral("http://0x7f.0.0.1/"), QStringLiteral("http://0x7f000001/"),
+          QStringLiteral("http://0177.0.0.1/"), QStringLiteral("http://127.0.1/")}) {
+        QVERIFY2(!WebTools::checkUrl(bad).isEmpty(), qPrintable(bad));
+    }
+
     // Логин в URL — это пароль в открытом виде, нестандартный порт — обход
     // «только веб».
     QVERIFY(!WebTools::checkUrl(QStringLiteral("https://user:pass@example.com/")).isEmpty());
@@ -875,20 +884,6 @@ void TestWebTools::checkUrlAllowsOnlyPublicHttp()
     QVERIFY(WebTools::isLocalHost(QStringLiteral("::ffff:10.1.2.3")));
     QVERIFY(WebTools::isLocalHost(QStringLiteral("::ffff:169.254.169.254")));
     QVERIFY(!WebTools::isLocalHost(QStringLiteral("::ffff:8.8.8.8")));
-
-    // «Та же машина» — уже, чем «локальный или приватный»: для заметки о ключе
-    // по открытому http своя сеть — тоже чужая машина (192.168.*, 10.*, *.local).
-    for (const QString &same :
-         {QStringLiteral("localhost"), QStringLiteral("LOCALHOST."),
-          QStringLiteral("sub.localhost"), QStringLiteral("127.0.0.1"), QStringLiteral("[::1]"),
-          QStringLiteral("0.0.0.0"), QStringLiteral("[::ffff:127.0.0.1]")}) {
-        QVERIFY2(WebTools::isLoopbackHost(same), qPrintable(same));
-    }
-    for (const QString &other :
-         {QStringLiteral("192.168.1.50"), QStringLiteral("10.1.2.3"), QStringLiteral("box.local"),
-          QStringLiteral("api.example.com"), QStringLiteral("[::ffff:192.168.1.50]")}) {
-        QVERIFY2(!WebTools::isLoopbackHost(other), qPrintable(other));
-    }
 }
 
 void TestWebTools::htmlToTextKeepsTextAndDropsMarkup()

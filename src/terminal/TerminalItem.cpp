@@ -41,6 +41,18 @@ QColor paletteColor(int index)
     return QColor(gray, gray, gray);
 }
 
+// Кодпоинт ячейки в строку: BMP — одним QChar, остальное — через fromUcs4.
+// fromUcs4 на каждую ячейку аллоцировал QString, а в кадре таких ячеек сотни.
+inline void appendCodepoint(QString &out, char32_t codepoint)
+{
+    if (codepoint < 0x10000) {
+        out += QChar(ushort(codepoint));
+        return;
+    }
+    const char32_t point = codepoint;
+    out += QString::fromUcs4(&point, 1);
+}
+
 bool isWordChar(char32_t ch)
 {
     return (ch >= U'a' && ch <= U'z') || (ch >= U'A' && ch <= U'Z') || (ch >= U'0' && ch <= U'9') ||
@@ -497,21 +509,23 @@ void TerminalItem::paint(QPainter *painter)
                 if (!hasWide) {
                     QString text;
                     text.reserve(end - column);
-                    for (int c = column; c < end; ++c) {
-                        const char32_t codepoint = screen->cellAt(row, c).ch;
-                        text += QString::fromUcs4(&codepoint, 1);
-                    }
+                    for (int c = column; c < end; ++c)
+                        appendCodepoint(text, screen->cellAt(row, c).ch);
                     painter->drawText(QPointF(column * m_cellWidth, baseline), text);
                 } else {
                     // Широкий символ занимает две ячейки: строкой такую пачку
                     // рисовать нельзя, иначе всё после него сползёт влево.
+                    // Буфер глифа один на прогон: fromUcs4 на каждую ячейку
+                    // давал по аллокации на кадр.
+                    QString glyph;
+                    glyph.reserve(2);
                     for (int c = column; c < end; ++c) {
                         const VtScreen::Cell cell = screen->cellAt(row, c);
                         if (cell.wide == 2 || cell.ch == U' ')
                             continue;
-                        const char32_t codepoint = cell.ch;
-                        painter->drawText(QPointF(c * m_cellWidth, baseline),
-                                          QString::fromUcs4(&codepoint, 1));
+                        glyph.clear();
+                        appendCodepoint(glyph, cell.ch);
+                        painter->drawText(QPointF(c * m_cellWidth, baseline), glyph);
                     }
                 }
 

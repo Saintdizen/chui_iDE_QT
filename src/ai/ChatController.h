@@ -398,6 +398,10 @@ public:
     bool visionAuto() const { return !m_settings.visionManual && visionKnown(); }
     QString projectRoot() const { return m_projectRoot; }
     void setProjectRoot(const QString &root);
+    // Можно ли открыть url в окне превью: только вложение картинки из текущей
+    // переписки. Лента — недоверенная страница (в ней текст модели), а
+    // Image.source по file: открыл бы любой файл с диска.
+    Q_INVOKABLE bool isAttachmentPreview(const QString &url) const;
     void setMode(const QString &mode);
     void setAccess(const QString &access);
     void setEffort(const QString &effort);
@@ -1246,10 +1250,8 @@ private:
     QTimer *m_commandTimeout = nullptr;
     QByteArray m_commandOutput;
     QJsonObject m_commandCall;
-    QString m_commandText;
     int m_commandTimeoutMs = 0;
     bool m_commandTruncated = false;
-    bool m_commandTimedOut = false;
     // Живой GET сетевых инструментов: без указателя «стоп» не оборвал бы
     // запрос, а таймаут не закрыл бы вызов. Один на контроллер — вызовы шага
     // идут строго по очереди.
@@ -1329,7 +1331,6 @@ private:
     QJsonObject m_skelCall;
     QString m_skelPath;
     QJsonObject m_skelArguments; // для отката в FileTools по таймауту
-    quint64 m_skelSeq = 0;
     QTimer *m_skelTimer = nullptr;
     // call_hierarchy: ожидание двух ответов сервера; поля те же, что у ссылок.
     QJsonObject m_callCall;
@@ -1361,7 +1362,6 @@ private:
     bool m_checkOk = true;
     UndoInfo m_checkUndo;
     QTimer *m_checkTimer = nullptr;
-    quint64 m_formatSeq = 0;
     // Откат вызова, который ждёт форматирования: сервер переписывает файл ещё
     // раз, поэтому отпечаток в undo обновляется по результату форматирования
     // (снимок при этом тот же — прежний текст правки).

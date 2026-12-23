@@ -822,10 +822,15 @@ Island {
     // файле и до её id не достаёт.
     function previewImage(url) {
         // Страница ленты — недоверенный источник (в ней текст модели), а
-        // Image.source принимает любую строку: пускаем только картинку из
-        // data-URL или локального файла, прочие схемы (http, qrc) — мимо.
+        // Image.source принимает любую строку. Растр — только data:image
+        // (миниатюры ChatFeedHtml), локальный файл — только вложение
+        // картинки из этой переписки (спрашиваем контроллер): иначе модель
+        // просит показать любой файл с диска, включая ключи и конфиги.
         var s = String(url || "");
-        if (!/^data:image\//i.test(s) && !/^file:/i.test(s))
+        var remote = /^data:image\/(png|jpeg|gif|webp);base64,/i.test(s);
+        var local = /^file:/i.test(s)
+                && ChatController && ChatController.isAttachmentPreview(s);
+        if (!remote && !local)
             return;
         imagePreview.source = s;
         imagePreview.open();

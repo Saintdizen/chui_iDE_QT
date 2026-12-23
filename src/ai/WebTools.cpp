@@ -168,6 +168,11 @@ bool looksLikeHtml(const QByteArray &body, const QString &contentType)
 
 namespace WebTools {
 
+// Правила разбора хоста живут ниже checkUrl (там же, где isLocalHost):
+// предварительные объявления, чтобы проверка шла до них.
+static QString plainHostName(const QString &host);
+static bool plainHostAllowed(const QString &name);
+
 QString checkUrl(const QString &url, QString *normalized)
 {
     const QString trimmed = url.trimmed();
@@ -195,6 +200,13 @@ QString checkUrl(const QString &url, QString *normalized)
         return QStringLiteral("в url нет хоста");
     if (isLocalHost(host))
         return QStringLiteral("локальные и приватные адреса недоступны: %1").arg(host);
+    // Хост — либо IP-литерал, который мы умеем проверить, либо обычное имя.
+    // Всё прочее (числовая запись IPv4, мусорные символы) резолвер может понять
+    // по-своему, и тогда проверка выше относилась бы не к тому адресу.
+    const QString plainHost = plainHostName(host);
+    QHostAddress literalAddress;
+    if (!literalAddress.setAddress(plainHost) && !plainHostAllowed(plainHost))
+        return QStringLiteral("хост не похож ни на имя, ни на IP-адрес: %1").arg(host);
     const int port = parsed.port();
     if (port != -1 && port != 80 && port != 443)
         return QStringLiteral("порт %1 не разрешён: только 80 и 443").arg(port);
@@ -217,25 +229,35 @@ static QString plainHostName(const QString &host)
     return name;
 }
 
-bool isLoopbackHost(const QString &host)
+// Хост, который резолвер читает как IPv4 «другой записью»: 2130706433, 127.1,
+// 0x7f.0.0.1, 0177.0.0.1, 0x7f000001. QHostAddress такие не разбирает, поэтому
+// isLocalHost видит «обычное имя», а getaddrinfo внутри QNetworkAccessManager
+// отдаёт 127.0.0.1 — SSRF в обход запрета. Числовая последняя метка — признак
+// именно такой записи, а не имени хоста.
+static bool numericHostName(const QString &name)
 {
-    const QString name = plainHostName(host);
-    if (name.isEmpty())
+    static const QRegularExpression numeric(QStringLiteral("^(0x[0-9a-f]+|[0-9]+)$"));
+    const QString last = name.section(QLatin1Char('.'), -1);
+    return numeric.match(last).hasMatch();
+}
+
+// Хост, который вообще может быть именем: буквы/цифры/дефис/точка (не-ASCII
+// пропускаем ради IDN), без пробелов, управляющих, процентов и «@» — то есть
+// без того, чем обычно обходят проверку хоста. IPv4 в сокращённой записи не
+// проходит сюда же: это не имя, а адрес.
+static bool plainHostAllowed(const QString &name)
+{
+    if (name.isEmpty() || name.size() > 253)
         return false;
-    if (name == QLatin1String("localhost") || name.endsWith(QLatin1String(".localhost")))
-        return true;
-    QHostAddress address;
-    if (!address.setAddress(name))
+    if (numericHostName(name))
         return false;
-    // ::ffff:127.0.0.1 — это IPv4 в IPv6-обёртке: без разворота проверки ниже
-    // его не видят.
-    bool mapped = false;
-    const quint32 mappedV4 = address.toIPv4Address(&mapped);
-    if (mapped)
-        address = QHostAddress(mappedV4);
-    // 0.0.0.0 и :: — «любой интерфейс»: как цель соединения это та же машина.
-    return address.isLoopback() || address == QHostAddress(QHostAddress::AnyIPv4) ||
-           address == QHostAddress(QHostAddress::AnyIPv6);
+    for (const QChar ch : name) {
+        if (ch.unicode() >= 0x80)
+            continue;
+        if (!(ch.isLetterOrNumber() || ch == QLatin1Char('-') || ch == QLatin1Char('.')))
+            return false;
+    }
+    return true;
 }
 
 bool isLocalHost(const QString &host)
