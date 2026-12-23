@@ -106,6 +106,9 @@ ComboBox {
         width: box.popup.availableWidth
         height: 26
         padding: 0
+        // Без этого row.hovered всегда false и Popup не ведёт highlightedIndex
+        // за курсором: клавиатура работает, мышь — нет.
+        hoverEnabled: box.hoverEnabled
         highlighted: box.highlightedIndex === row.index
 
         contentItem: Text {
@@ -115,6 +118,9 @@ ComboBox {
             color: row.highlighted ? Theme.text : Theme.textSecondary
             font.family: Theme.uiFont
             font.pixelSize: 12
+            // Текущий пункт помечен начертанием, как в штатном делегате:
+            // подсветка ходит за курсором и сама по себе его не показывает.
+            font.weight: box.currentIndex === row.index ? Font.DemiBold : Font.Normal
             font.variableAxes: Theme.textAxes
             verticalAlignment: Text.AlignVCenter
             elide: Text.ElideRight

@@ -21,22 +21,27 @@ Item {
     // сохраняется кнопкой окна (commit).
     property var controller: null
 
-    // Черновик: те же значения по умолчанию, что у EditorSettings.
-    property var draft: ({
-                             fontSize: 13,
-                             wrapLines: false,
-                             indentWidth: 4,
-                             autoClosingBrackets: "languageDefined",
-                             autoClosingDelete: true,
-                             autoSurround: true,
-                             trimTrailingWhitespace: false,
-                             insertFinalNewline: false,
-                             formatOnSave: false,
-                             autosaveSeconds: 0,
-                             autosaveMode: "off",
-                             ghostText: false,
-                             autoOpenDroppedFile: true
-                         })
+    // Значения по умолчанию — одна правда для черновика, reload() и кнопки
+    // сброса. Те же, что у EditorSettings в src/editor: расходиться нельзя,
+    // иначе сброс теряет ключи (autoOpenDroppedFile уже терял).
+    readonly property var editorDefaults: ({
+                                               fontSize: 13,
+                                               wrapLines: false,
+                                               indentWidth: 4,
+                                               autoClosingBrackets: "languageDefined",
+                                               autoClosingDelete: true,
+                                               autoSurround: true,
+                                               trimTrailingWhitespace: false,
+                                               insertFinalNewline: false,
+                                               formatOnSave: false,
+                                               autosaveSeconds: 0,
+                                               autosaveMode: "off",
+                                               ghostText: false,
+                                               autoOpenDroppedFile: true
+                                           })
+
+    // Черновик: копия умолчаний, дальше меняется только через update()/reload().
+    property var draft: Object.assign({}, page.editorDefaults)
 
     // Периоды автосохранения: 0 — выключено. Секунды — те же, что в editor.ini.
     readonly property var autosaveChoices: [0, 15, 30, 60, 120, 300]
@@ -53,23 +58,21 @@ Item {
     readonly property int minFontSize: 9
     readonly property int maxFontSize: 32
 
-    function reload() {
-        const settings = page.controller ? page.controller.editorSettings() : ({})
-        draft = {
-            fontSize: settings.fontSize || 13,
-            wrapLines: settings.wrapLines === true,
-            indentWidth: settings.indentWidth || 4,
-            autoClosingBrackets: settings.autoClosingBrackets || "languageDefined",
-            autoClosingDelete: settings.autoClosingDelete !== false,
-            autoSurround: settings.autoSurround !== false,
-            trimTrailingWhitespace: settings.trimTrailingWhitespace === true,
-            insertFinalNewline: settings.insertFinalNewline === true,
-            formatOnSave: settings.formatOnSave === true,
-            autosaveSeconds: settings.autosaveSeconds || 0,
-            autosaveMode: settings.autosaveMode || "off",
-            ghostText: settings.ghostText === true,
-            autoOpenDroppedFile: settings.autoOpenDroppedFile !== false
+    // Значения из editor.ini поверх умолчаний: ключа нет или он не того типа —
+    // берём умолчание, чтобы в черновик не попал undefined.
+    function draftFromSettings(settings) {
+        const defaults = page.editorDefaults
+        const source = settings || ({})
+        const next = {}
+        for (const key in defaults) {
+            const value = source[key]
+            next[key] = typeof value === typeof defaults[key] ? value : defaults[key]
         }
+        return next
+    }
+
+    // Списки показывают черновик: индексы — из тех же draft-значений.
+    function syncBoxes() {
         indentBox.currentIndex = page.draft.indentWidth - 1
         autosaveBox.currentIndex = Math.max(0,
                                             page.autosaveChoices.indexOf(page.draft.autosaveSeconds))
@@ -77,6 +80,17 @@ Item {
                                                 page.autosaveModes.indexOf(page.draft.autosaveMode))
         autoCloseBox.currentIndex = Math.max(0,
                                              page.autocloseModes.indexOf(page.draft.autoClosingBrackets))
+    }
+
+    function reload() {
+        draft = page.draftFromSettings(page.controller ? page.controller.editorSettings() : ({}))
+        page.syncBoxes()
+    }
+
+    // Сброс — в черновике: файл пишет только «Сохранить» окна.
+    function resetDefaults() {
+        draft = Object.assign({}, page.editorDefaults)
+        page.syncBoxes()
     }
 
     function update(key, value) {
@@ -166,27 +180,7 @@ Item {
 
                 AppButton {
                     text: qsTr("По умолчанию")
-                    // Сброс — в черновике: файл пишет только «Сохранить» окна.
-                    onClicked: {
-                        page.draft = {
-                            fontSize: 13,
-                            wrapLines: false,
-                            indentWidth: 4,
-                            autoClosingBrackets: "languageDefined",
-                            autoClosingDelete: true,
-                            autoSurround: true,
-                            trimTrailingWhitespace: false,
-                            insertFinalNewline: false,
-                            formatOnSave: false,
-                            autosaveSeconds: 0,
-                            autosaveMode: "off",
-                            ghostText: false
-                        }
-                        indentBox.currentIndex = 3
-                        autosaveBox.currentIndex = 0
-                        autosaveModeBox.currentIndex = 0
-                        autoCloseBox.currentIndex = 2
-                    }
+                    onClicked: page.resetDefaults()
                 }
             }
 

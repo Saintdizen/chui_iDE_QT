@@ -1262,8 +1262,15 @@ ApplicationWindow {
     Shortcut { sequences: ["Ctrl+Shift+O"]; onActivated: root.openOutline() }
     // F5 — активный файл: .py идёт через python, .js/.mjs/.cjs — через node
     // (разбирается в контроллере), Ctrl+Shift+T — тесты проекта.
+    // Пока открыт терминал, то же сочетание — новая вкладка оболочки
+    // (TerminalPanel): два активных Shortcut на одну клавишу Qt отдаёт
+    // только одному, поэтому здесь оно выключено, а не «проигрывает молча».
     Shortcut { sequences: ["F5"]; onActivated: root.runFile() }
-    Shortcut { sequences: ["Ctrl+Shift+T"]; onActivated: root.runTests() }
+    Shortcut {
+        sequences: ["Ctrl+Shift+T"]
+        enabled: !root.terminalVisible
+        onActivated: root.runTests()
+    }
     Shortcut { sequences: ["F6"]; onActivated: root.toggleRun() }
     // Форматирование активного файла: Shift+Alt+F, как в VS Code. Для Python —
     // ruff, для прочих языков — сервер.

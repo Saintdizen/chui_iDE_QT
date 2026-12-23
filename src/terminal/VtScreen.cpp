@@ -130,10 +130,19 @@ void VtScreen::resize(int columns, int rows)
     m_columns = columns;
     m_rows = rows;
 
+    // Сужение могло разрезать пару широкого символа: лид wide==1 в последнем
+    // столбце остаётся без хвоста, и рендер рисует обрезанный глиф.
+    const auto fitLine = [columns](Line &line) {
+        const bool cut = line.size() > columns;
+        line.resize(columns);
+        if (cut && line.at(columns - 1).wide == 1)
+            line[columns - 1] = Cell();
+    };
+
     for (QVector<Line> *buffer : {&m_mainCells, &m_altCells}) {
         const bool main = buffer == &m_mainCells;
         for (Line &line : *buffer)
-            line.resize(columns);
+            fitLine(line);
         if (rows < oldRows) {
             const int drop = oldRows - rows;
             for (int i = 0; i < drop && !buffer->isEmpty(); ++i) {
@@ -152,7 +161,7 @@ void VtScreen::resize(int columns, int rows)
 
     // История живёт в текущей ширине: иначе cellAt() читал бы чужой stride.
     for (Line &line : m_scrollback)
-        line.resize(columns);
+        fitLine(line);
 
     m_scrollTop = 0;
     m_scrollBottom = m_rows - 1;
