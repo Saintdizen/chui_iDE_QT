@@ -147,13 +147,14 @@ int main(int argc, char *argv[])
     // только при создании приложения — поэтому до QApplication.
     QCoreApplication::setAttribute(Qt::AA_ShareOpenGLContexts);
 
-    // CHUI_SOFT_WEB=1 — софтверный композитинг WebEngine. Нужен там, где
-    // Chromium не успевает пересоздавать GPU-текстуру на каждом шаге ресайза
-    // панели чата и в кадр попадает прежняя, растянутая по новой ширине.
-    // По умолчанию выключено: на CPU тяжёлые CSS-анимации и видео дороже.
+    // Софтверный композитинг WebEngine включён по умолчанию: Chromium не
+    // успевает пересоздавать GPU-текстуру на каждом шаге ресайза панели чата,
+    // и в кадр попадает прежняя, растянутая по новой ширине. CHUI_SOFT_WEB=0
+    // возвращает GPU-композитинг — он выгоднее, если лента крутит тяжёлые
+    // CSS-анимации и видео: на CPU это дороже.
     // Флаги дописываются к уже заданным в окружении, а не затирают их.
     const QByteArray softWeb = qgetenv("CHUI_SOFT_WEB");
-    if (!softWeb.isEmpty() && softWeb != "0") {
+    if (softWeb != "0") {
         QByteArray flags = qgetenv("QTWEBENGINE_CHROMIUM_FLAGS");
         if (!flags.contains("--disable-gpu-compositing")) {
             if (!flags.isEmpty())

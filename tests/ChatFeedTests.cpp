@@ -5,6 +5,7 @@
 #include "TestCommon.h"
 #include "TestSupport.h"
 
+#include "ai/ChatFeedHtml.h"
 #include "ai/ChatFeedModel.h"
 
 using namespace test_support;
@@ -146,6 +147,7 @@ private slots:
     void groupingFoldsToolRun();
     void groupingNeedsThinking();
     void dataChangedReachesTheStep();
+    void expandedGroupShowsItsCards();
 };
 
 void TestChatFeedModel::reversesRowsAndKeepsSourceRow()
@@ -441,11 +443,14 @@ void TestChatFeedModel::dataChangedReachesTheStep()
     source.setText(0, QStringLiteral("a.txt!"));
     QCOMPARE(stepChanged.count(), 1);
     QCOMPARE(stepChanged.first().at(0).value<QModelIndex>().row(), 0);
-    // Самая свежая строка шага не менялась — строка ленты молчит.
-    QCOMPARE(feedChanged.count(), 0);
+    // И сама строка ленты: HTML-лента собирает шаг из всех ступеней, и по
+    // подписи строки решает, перерисовывать ли карточку — поэтому о любой
+    // ступени шаг говорит и наружу, а не только о самой свежей.
+    QCOMPARE(feedChanged.count(), 1);
 
     source.setText(1, QStringLiteral("b.txt!"));
-    QCOMPARE(feedChanged.count(), 1);
+    QCOMPARE(stepChanged.count(), 2);
+    QCOMPARE(feedChanged.count(), 2);
 }
 
 // Группировка вызовов шага (TASKS.md, P6): подряд идущие вызовы одной
@@ -554,13 +559,122 @@ void TestChatFeedModel::groupingNeedsThinking()
         withThinking->data(withThinking->index(1, 0), ChatFeedStepModel::GroupFirstRole).toBool(),
         true);
 }
+// Клик по карточке внутри шага: раскрытая группа обязана показать карточки
+// своих вызовов, а не пустое тело. Заодно проверяется, что строка ленты
+// перерисовывается от изменения любой ступени шага, а не только самой свежей.
+void TestChatFeedModel::expandedGroupShowsItsCards()
+{
+    MiniFeedModel source;
+    source.append(QStringLiteral("tool"), QStringLiteral("a.txt"));
+    source.append(QStringLiteral("tool"), QStringLiteral("b.txt"));
+    source.append(QStringLiteral("tool"), QStringLiteral("c.txt"));
+
+    ChatFeedModel feed;
+    feed.setSource(&source);
+    feed.setGrouping(QStringLiteral("always"));
+
+    ChatFeedHtml page;
+    QSignalSpy synced(&page, &ChatFeedHtml::sync);
+    page.setSource(&feed);
+
+    auto stepHtml = [&synced]() {
+        const QVariantList rows = synced.last().at(1).toList();
+        for (const QVariant &value : rows) {
+            const QVariantMap row = value.toMap();
+            if (row.value(QStringLiteral("kind")).toString() == QLatin1String("tool"))
+                return row.value(QStringLiteral("html")).toString();
+        }
+        return QString();
+    };
+
+    QMetaObject::invokeMethod(&page, "flush");
+    QVERIFY(!synced.isEmpty());
+    const QString folded = stepHtml();
+    QVERIFY(folded.contains(QStringLiteral("groupCard")));
+    QCOMPARE(folded.count(QStringLiteral("data-act=\"tool\"")), 0);
+
+    // Раскрытие группы — флаг на первом вызове, как его ставит toggleGroup.
+    synced.clear();
+    source.setGroupExpanded(0, true);
+    QMetaObject::invokeMethod(&page, "flush");
+    QVERIFY(!synced.isEmpty());
+    const QString open = stepHtml();
+    QVERIFY(open.contains(QStringLiteral("groupCard")));
+    QCOMPARE(open.count(QStringLiteral("data-act=\"tool\"")), 2);
+}
+
+// Значки ленты: имя инструмента → файл значка (это правило жило в
+// qml/ui/ToolIcon.qml, пока ленту рисовали QML-делегаты) и сами значки в
+// разметке страницы. Имена инструментов берём из схемы: новый инструмент без
+// своего значка — красный тест.
+class TestFeedIcons : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void everyToolHasItsOwnIcon();
+    void unknownIsGeneric();
+    void rowsCarryIcons();
+};
+
+void TestFeedIcons::everyToolHasItsOwnIcon()
+{
+    const QJsonArray tools = ToolSchema::definitions(QStringLiteral("full"));
+    QVERIFY2(tools.size() > 15, "схема инструментов пуста — список имён не проверить");
+
+    for (const QJsonValue &value : tools) {
+        const QString name = value.toObject()
+                                 .value(QStringLiteral("function"))
+                                 .toObject()
+                                 .value(QStringLiteral("name"))
+                                 .toString();
+        QVERIFY2(!name.isEmpty(), "в схеме инструмент без имени");
+        const QString file = ChatFeedHtml::iconFileForTool(name);
+        QVERIFY2(file != QStringLiteral("tool-generic.svg"),
+                 qPrintable(QStringLiteral("%1 остался без своего значка").arg(name)));
+        QVERIFY2(QFile::exists(QStringLiteral(":/icons/") + file),
+                 qPrintable(QStringLiteral("нет в :/icons: %1 (для %2)").arg(file, name)));
+    }
+}
+
+void TestFeedIcons::unknownIsGeneric()
+{
+    QCOMPARE(ChatFeedHtml::iconFileForTool(QStringLiteral("не_инструмент")),
+             QStringLiteral("tool-generic.svg"));
+    QVERIFY2(QFile::exists(QStringLiteral(":/icons/tool-generic.svg")),
+             "нет в :/icons: tool-generic.svg");
+}
+
+// Разметка несёт пустой span с классом ico-<файл>, а форму значку даёт маска
+// из SVG в CSS страницы: без неё span был бы просто пустым местом.
+void TestFeedIcons::rowsCarryIcons()
+{
+    MiniFeedModel source;
+    source.append(QStringLiteral("user"), QStringLiteral("вопрос"));
+    source.append(QStringLiteral("tool"), QStringLiteral("a.txt"));
+
+    ChatFeedModel feed;
+    feed.setSource(&source);
+
+    ChatFeedHtml page;
+    page.setSource(&feed);
+    const QString doc = page.document();
+
+    QVERIFY2(doc.contains(QStringLiteral("ico ico-tool-")), "у карточки вызова нет значка");
+    QVERIFY2(doc.contains(QStringLiteral("ico ico-pill-copy")), "у «копировать» нет значка");
+    QVERIFY2(doc.contains(QStringLiteral("mask-image: url(data:image/svg+xml;base64,")),
+             "в CSS страницы нет масок значков");
+}
 
 namespace test_support {
 
 int runTestChatFeedModel(int argc, char **argv)
 {
     TestChatFeedModel test;
-    return QTest::qExec(&test, argc, argv);
+    int failed = QTest::qExec(&test, argc, argv);
+    TestFeedIcons icons;
+    failed += QTest::qExec(&icons, argc, argv);
+    return failed;
 }
 
 } // namespace test_support

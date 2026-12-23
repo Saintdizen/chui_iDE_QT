@@ -306,60 +306,6 @@ void TestFileIcons::everyIconIsInResources()
                  qPrintable(QStringLiteral("нет в :/icons: %1").arg(name)));
 }
 
-// Значок инструмента в шапке карточки вызова: имя → файл значка живёт в
-// ToolIcon.qml (как у FileIcon) и проверяется экземпляром того же компонента.
-// Имена берём из схемы: новый инструмент без своего значка — красный тест.
-class TestToolIcons : public QObject
-{
-    Q_OBJECT
-
-private slots:
-    void everyToolHasItsOwnIcon();
-    void unknownIsGeneric();
-};
-
-// Экземпляр ToolIcon из того же QML-модуля, что поднимает приложение:
-// свойство iconFile — ровно то, что уходит в Image.source.
-static QString iconFileForTool(const QString &tool)
-{
-    QQmlEngine engine;
-    QQmlComponent component(&engine);
-    component.setData(QByteArrayLiteral("import QtQuick\n"
-                                        "import ChuiIde\n"
-                                        "ToolIcon { }\n"),
-                      QUrl());
-    QScopedPointer<QObject> icon(component.create());
-    if (!icon)
-        return QStringLiteral("<не собрался: %1>").arg(component.errorString());
-    icon->setProperty("tool", tool);
-    return icon->property("iconFile").toString();
-}
-
-void TestToolIcons::everyToolHasItsOwnIcon()
-{
-    const QJsonArray tools = ToolSchema::definitions(QStringLiteral("full"));
-    QVERIFY2(tools.size() > 15, "схема инструментов пуста — список имён не проверить");
-
-    for (const QJsonValue &value : tools) {
-        const QString name = value.toObject().value(QStringLiteral("function"))
-                                 .toObject().value(QStringLiteral("name")).toString();
-        QVERIFY2(!name.isEmpty(), "в схеме инструмент без имени");
-        const QString file = iconFileForTool(name);
-        QVERIFY2(file != QStringLiteral("tool-generic.svg"),
-                 qPrintable(QStringLiteral("%1 остался без своего значка").arg(name)));
-        QVERIFY2(QFile::exists(QStringLiteral(":/icons/") + file),
-                 qPrintable(QStringLiteral("нет в :/icons: %1 (для %2)").arg(file, name)));
-    }
-}
-
-void TestToolIcons::unknownIsGeneric()
-{
-    QCOMPARE(iconFileForTool(QStringLiteral("не_инструмент")),
-             QStringLiteral("tool-generic.svg"));
-    QVERIFY2(QFile::exists(QStringLiteral(":/icons/tool-generic.svg")),
-             "нет в :/icons: tool-generic.svg");
-}
-
 // Python-инструменты: откуда берётся интерпретатор и что в выводе pytest
 // считается упавшим тестом. Оба — без запуска pytest и без окна.
 class TestPython : public QObject
@@ -1967,12 +1913,6 @@ int runTestFindHistory(int argc, char **argv)
 int runTestFileIcons(int argc, char **argv)
 {
     TestFileIcons test;
-    return QTest::qExec(&test, argc, argv);
-}
-
-int runTestToolIcons(int argc, char **argv)
-{
-    TestToolIcons test;
     return QTest::qExec(&test, argc, argv);
 }
 

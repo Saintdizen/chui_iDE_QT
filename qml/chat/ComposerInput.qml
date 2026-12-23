@@ -9,7 +9,7 @@ import ChuiIde
 // подсказок «/» и «@», Ctrl+V с файлом в буфере.
 //
 // Вёрстка не знает ни панели, ни ChatController: набранный текст — alias,
-// решения уходят сигналами (как у MessageBody и ToolCallCard), поэтому поле
+// решения уходят сигналами (как у ChatPanel), поэтому поле
 // поднимает тест без панели и без сети (TestComposerInput).
 ScrollView {
     id: field

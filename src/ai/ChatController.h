@@ -990,7 +990,7 @@ private:
     // потому что лента держится за низ. Пустую заглушку прошлого шага убираем.
     // Строка размышлений шага открывается РАНЬШЕ строки ответа: в ленте она
     // стоит над ответом и над карточками вызовов, а ChatFeedModel собирает её
-    // с ними в одну лестницу (см. FeedStepRow). Пустую заглушку (модель без
+    // с ними в одну лестницу (её рисует ChatFeedHtml). Пустую заглушку (модель без
     // размышлений) убирает finishThinkingRow.
     int beginThinkingRow(int beforeRow);
     int insertMessageRow(int row, const QString &kind, const QString &text, bool pending);

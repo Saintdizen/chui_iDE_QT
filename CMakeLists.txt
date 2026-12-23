@@ -614,9 +614,6 @@ set(CHUI_QML_FILES
         qml/ui/Chevron.qml
         qml/ui/FileIcon.qml
         qml/ui/PhaseIcon.qml
-        qml/ui/ToolIcon.qml
-        qml/ui/StepList.qml
-        qml/ui/StepRail.qml
         qml/ui/Island.qml
         qml/ui/WindowControls.qml
         qml/ui/AppScrollBar.qml
@@ -636,28 +633,9 @@ set(CHUI_QML_FILES
         qml/panels/StatusBar.qml
         qml/panels/CommandPalette.qml
         qml/panels/FilePalette.qml
-        # chat/ — лента чата: карточки хода, тело ответа, композер и его шиты.
-        # Строки ленты: вид выбирает DelegateChooser по роли kind (см. ChatPanel),
-        # оболочка у всех одна — FeedRow, тело — FeedBody.
+        # chat/ — лента чата одной HTML-страницей (ChatWebFeed + ChatFeedHtml),
+        # композер с подсказками и шиты чата.
         qml/chat/ChatWebFeed.qml
-        qml/chat/FeedRow.qml
-        qml/chat/FeedBody.qml
-        qml/chat/FeedActionButton.qml
-        qml/chat/FeedAttachmentChip.qml
-        qml/chat/QuestionActions.qml
-        qml/chat/FeedUserRow.qml
-        qml/chat/FeedAnswerRow.qml
-        qml/chat/FeedStepRow.qml
-        qml/chat/FeedPromptRow.qml
-        qml/chat/FeedUsageRow.qml
-        qml/chat/FeedNoticeRow.qml
-        qml/chat/FeedErrorRow.qml
-        qml/chat/PromptCard.qml
-        qml/chat/ToolCallCard.qml
-        qml/chat/ThinkingCard.qml
-        qml/chat/GroupCallCard.qml
-        qml/chat/MessageBody.qml
-        qml/chat/ChatTable.qml
         qml/chat/ComposerInput.qml
         qml/chat/ComposerSuggest.qml
         qml/chat/ChatThreadsSheet.qml

@@ -63,6 +63,112 @@ QString actButton(const QString &act, int row, const QString &inner,
     return out;
 }
 
+} // namespace
+
+// Значок инструмента: имя → файл в :/icons. Правило было в qml/ui/ToolIcon.qml
+// (значок рисовала QML-лента), переехало сюда — разметку теперь собирает этот
+// файл. Незнакомый инструмент получает общий знак: карточка без значка ломала
+// бы шапку сильнее, чем неточный значок.
+QString ChatFeedHtml::iconFileForTool(const QString &tool)
+{
+    static const QHash<QString, QString> files = {
+        {QStringLiteral("list_dir"), QStringLiteral("tool-list-dir.svg")},
+        {QStringLiteral("read_file"), QStringLiteral("tool-read-file.svg")},
+        {QStringLiteral("read_files"), QStringLiteral("tool-read-files.svg")},
+        {QStringLiteral("file_skeleton"), QStringLiteral("tool-file-skeleton.svg")},
+        {QStringLiteral("search_text"), QStringLiteral("tool-search-text.svg")},
+        {QStringLiteral("find_symbol"), QStringLiteral("tool-find-symbol.svg")},
+        {QStringLiteral("find_references"), QStringLiteral("tool-find-references.svg")},
+        {QStringLiteral("call_hierarchy"), QStringLiteral("tool-call-hierarchy.svg")},
+        {QStringLiteral("diagnostics"), QStringLiteral("tool-diagnostics.svg")},
+        {QStringLiteral("edit_file"), QStringLiteral("tool-edit-file.svg")},
+        {QStringLiteral("write_file"), QStringLiteral("tool-write-file.svg")},
+        {QStringLiteral("delete_file"), QStringLiteral("tool-delete-file.svg")},
+        {QStringLiteral("move_file"), QStringLiteral("tool-move-file.svg")},
+        {QStringLiteral("rename_symbol"), QStringLiteral("tool-rename-symbol.svg")},
+        {QStringLiteral("code_action"), QStringLiteral("tool-code-action.svg")},
+        {QStringLiteral("run_command"), QStringLiteral("tool-run-command.svg")},
+        {QStringLiteral("test_command"), QStringLiteral("tool-test-command.svg")},
+        {QStringLiteral("git_diff"), QStringLiteral("tool-git-diff.svg")},
+        {QStringLiteral("web_fetch"), QStringLiteral("tool-web-fetch.svg")},
+        {QStringLiteral("web_answer"), QStringLiteral("tool-web-answer.svg")},
+        {QStringLiteral("browser"), QStringLiteral("tool-browser.svg")},
+        {QStringLiteral("ask_user"), QStringLiteral("tool-ask-user.svg")},
+    };
+    const auto it = files.constFind(tool);
+    return it == files.constEnd() ? QStringLiteral("tool-generic.svg") : it.value();
+}
+
+// Значок в разметке: пустой span, форму ему даёт CSS-маска из файла значка,
+// цвет — currentColor, то есть тот же, что у подписи рядом (у QML-значков это
+// делал MultiEffect).
+QString ChatFeedHtml::iconHtml(const QString &file, bool accent)
+{
+    const QString name = file.endsWith(QLatin1String(".svg")) ? file.left(file.size() - 4) : file;
+    return QStringLiteral("<span class=\"ico ico-") + name +
+           (accent ? QStringLiteral(" accent") : QString()) + QStringLiteral("\"></span>");
+}
+
+// Файлы значков — белый контур на сетке 24×24: цвет им отдаёт не файл, а
+// маска. Содержимое SVG кладётся в страницу data-URL'ом (base64 — чтобы не
+// возиться с экранированием): странице не нужны ни ресурсы, ни лишние запросы.
+QString ChatFeedHtml::iconCss()
+{
+    static const QString css = [] {
+        const QStringList files = {
+            QStringLiteral("tool-ask-user.svg"),
+            QStringLiteral("tool-browser.svg"),
+            QStringLiteral("tool-call-hierarchy.svg"),
+            QStringLiteral("tool-code-action.svg"),
+            QStringLiteral("tool-delete-file.svg"),
+            QStringLiteral("tool-diagnostics.svg"),
+            QStringLiteral("tool-edit-file.svg"),
+            QStringLiteral("tool-file-skeleton.svg"),
+            QStringLiteral("tool-find-references.svg"),
+            QStringLiteral("tool-find-symbol.svg"),
+            QStringLiteral("tool-generic.svg"),
+            QStringLiteral("tool-git-diff.svg"),
+            QStringLiteral("tool-list-dir.svg"),
+            QStringLiteral("tool-move-file.svg"),
+            QStringLiteral("tool-read-file.svg"),
+            QStringLiteral("tool-read-files.svg"),
+            QStringLiteral("tool-rename-symbol.svg"),
+            QStringLiteral("tool-run-command.svg"),
+            QStringLiteral("tool-search-text.svg"),
+            QStringLiteral("tool-test-command.svg"),
+            QStringLiteral("tool-write-file.svg"),
+            QStringLiteral("tool-web-answer.svg"),
+            QStringLiteral("tool-web-fetch.svg"),
+            QStringLiteral("pill-bulb.svg"),
+            QStringLiteral("pill-check.svg"),
+            QStringLiteral("pill-copy.svg"),
+            QStringLiteral("pill-edit.svg"),
+            QStringLiteral("pill-goto.svg"),
+            QStringLiteral("pill-retry.svg"),
+            QStringLiteral("pill-undo.svg"),
+        };
+        QString out = QStringLiteral(
+            ".ico { display: inline-block; flex: none; width: 12px; height: 12px;\n"
+            "    background-color: currentColor; -webkit-mask-repeat: no-repeat;\n"
+            "    mask-repeat: no-repeat; -webkit-mask-position: center; mask-position: center;\n"
+            "    -webkit-mask-size: contain; mask-size: contain; }\n"
+            "/* Идущий вызов и живые размышления — акцентом, как у QML-значков: */\n"
+            ".ico.accent { color: var(--accent); }\n");
+        for (const QString &file : files) {
+            QFile svg(QStringLiteral(":/icons/") + file);
+            if (!svg.open(QIODevice::ReadOnly))
+                continue;
+            const QString url = QStringLiteral("url(data:image/svg+xml;base64,") +
+                                QString::fromLatin1(svg.readAll().toBase64()) + QLatin1Char(')');
+            const QString name = file.left(file.size() - 4);
+            out += QStringLiteral(".ico-") + name + QStringLiteral(" { -webkit-mask-image: ") +
+                   url + QStringLiteral("; mask-image: ") + url + QStringLiteral("; }\n");
+        }
+        return out;
+    }();
+    return css;
+}
+
 // Дифф приходит строками «+ добавлено / - удалено / @@ хунк». Красим построчно:
 // в моноширинном блоке цвет читается быстрее, чем значок в начале строки.
 QString diffHtml(const QString &diff)
@@ -80,15 +186,15 @@ QString diffHtml(const QString &diff)
     return out;
 }
 
-} // namespace
-
 ChatFeedHtml::ChatFeedHtml(QObject *parent) : QObject(parent)
 {
     // Токены ответа приходят чаще, чем нужно перерисовывать страницу: копим их
     // и отдаём одним пакетом. Задержка на глаз не видна, а сборка строк за тик
     // — одна, а не тридцать.
     m_timer.setSingleShot(true);
-    m_timer.setInterval(33);
+    // 16 мс — кадр 60 Гц: стрим доезжает без задержки, а сборка строк идёт
+    // раз в кадр, а не по токену.
+    m_timer.setInterval(16);
     connect(&m_timer, &QTimer::timeout, this, &ChatFeedHtml::flush);
 }
 
@@ -261,8 +367,9 @@ QString ChatFeedHtml::blocksHtml(const QVariantList &blocks) const
             if (!lang.isEmpty())
                 out +=
                     QStringLiteral("<span class=\"lang\">") + esc(lang) + QStringLiteral("</span>");
-            out +=
-                QStringLiteral("<button class=\"act copy\" data-act=\"copy\">копировать</button>");
+            out += QStringLiteral("<button class=\"act copy\" data-act=\"copy\">") +
+                   iconHtml(QStringLiteral("pill-copy.svg")) +
+                   QStringLiteral("<span class=\"lbl\">копировать</span></button>");
             out += QStringLiteral("<pre>") + html + QStringLiteral("</pre></div>");
         } else if (kind == QLatin1String("item")) {
             const int depth = block.value(QStringLiteral("depth")).toInt();
@@ -336,8 +443,8 @@ QString ChatFeedHtml::promptHtml(const QModelIndex &index,
 }
 
 // Одна ступень шага: карточка размышлений, карточка вызова или сводка группы.
-QString ChatFeedHtml::stepRowHtml(const QModelIndex &index,
-                                  const QHash<QByteArray, int> &roles) const
+QString ChatFeedHtml::stepRowHtml(const QModelIndex &index, const QHash<QByteArray, int> &roles,
+                                  bool member) const
 {
     const QString kind = role(index, roles, "kind").toString();
     const int row = role(index, roles, "sourceRow").toInt();
@@ -350,7 +457,7 @@ QString ChatFeedHtml::stepRowHtml(const QModelIndex &index,
 
     // Группа вызовов (TASKS.md, P6): подряд идущие вызовы — одна сводка,
     // раскрытая показывает под собой свои карточки.
-    if (groupSize > 1) {
+    if (groupSize > 1 && !member) {
         if (!groupFirst)
             return QString(); // остальных членов группы рисует голова
         // Номера строк всей группы: поиск по переписке находит совпадение
@@ -387,7 +494,7 @@ QString ChatFeedHtml::stepRowHtml(const QModelIndex &index,
                 const QModelIndex sibling = model->index(i, 0);
                 if (role(sibling, roles, "groupKey").toInt() != groupKey)
                     break;
-                out += stepRowHtml(sibling, roles);
+                out += stepRowHtml(sibling, roles, true);
             }
             out += QStringLiteral("</div>");
         }
@@ -397,12 +504,16 @@ QString ChatFeedHtml::stepRowHtml(const QModelIndex &index,
 
     if (kind == QLatin1String("thinking")) {
         const bool expanded = role(index, roles, "thinkingExpanded").toBool();
+        const bool thinkingPending = role(index, roles, "pending").toBool();
         QString out = QStringLiteral("<div class=\"card thinkCard");
         if (expanded)
             out += QStringLiteral(" expanded");
         out += QStringLiteral("\" data-src=\"") + QString::number(row) + QStringLiteral("\">");
-        QString head = QStringLiteral("<span class=\"chevron\"></span>"
-                                      "<span class=\"name\">Размышления</span>");
+        // Шапка та же, что у карточки вызова: [лампа] [Размышления] [время]
+        // [шеврон]; лампа горит акцентом, пока модель думает.
+        QString head = QStringLiteral("<span class=\"chevron\"></span>") +
+                       iconHtml(QStringLiteral("pill-bulb.svg"), thinkingPending) +
+                       QStringLiteral("<span class=\"name\">Размышления</span>");
         const QString ms = msText(role(index, roles, "thinkingMs").toInt());
         if (!ms.isEmpty())
             head += QStringLiteral("<span class=\"meta\">") + esc(ms) + QStringLiteral("</span>");
@@ -430,7 +541,11 @@ QString ChatFeedHtml::stepRowHtml(const QModelIndex &index,
     if (expanded)
         out += QStringLiteral(" expanded");
     out += QStringLiteral("\" data-src=\"") + QString::number(row) + QStringLiteral("\">");
-    QString head = QStringLiteral("<span class=\"chevron\"></span><span class=\"status");
+    // [значок инструмента] [имя] [подпись] [время] [статус] [шеврон]: значок
+    // у каждого вызова свой, у идущего — акцентом, у остальных приглушённый.
+    QString head = QStringLiteral("<span class=\"chevron\"></span>") +
+                   iconHtml(iconFileForTool(name), pending) +
+                   QStringLiteral("<span class=\"status");
     if (pending)
         head += QStringLiteral(" pending");
     else if (!ok)
@@ -464,7 +579,11 @@ QString ChatFeedHtml::stepRowHtml(const QModelIndex &index,
                 const QString path = target.value(QStringLiteral("path")).toString();
                 const QString label = target.value(QStringLiteral("label")).toString();
                 const int line = target.value(QStringLiteral("line")).toInt();
-                out += actButton(QStringLiteral("open"), row, esc(label), QStringLiteral("target"),
+                out += actButton(QStringLiteral("open"), row,
+                                 iconHtml(QStringLiteral("pill-goto.svg")) +
+                                     QStringLiteral("<span class=\"lbl\">") + esc(label) +
+                                     QStringLiteral("</span>"),
+                                 QStringLiteral("target"),
                                  attr(QStringLiteral("data-path"), path) +
                                      attr(QStringLiteral("data-line"), QString::number(line)));
             }
@@ -472,9 +591,13 @@ QString ChatFeedHtml::stepRowHtml(const QModelIndex &index,
         }
         if (!undo.isEmpty()) {
             out += QStringLiteral("<div class=\"actions\">");
-            out += actButton(QStringLiteral("accept"), row, QStringLiteral("Оставить"),
+            out += actButton(QStringLiteral("accept"), row,
+                             iconHtml(QStringLiteral("pill-check.svg")) +
+                                 QStringLiteral("<span class=\"lbl\">Оставить</span>"),
                              QStringLiteral("pill"));
-            out += actButton(QStringLiteral("revert"), row, QStringLiteral("Вернуть как было"),
+            out += actButton(QStringLiteral("revert"), row,
+                             iconHtml(QStringLiteral("pill-undo.svg")) +
+                                 QStringLiteral("<span class=\"lbl\">Вернуть как было</span>"),
                              QStringLiteral("pill danger"));
             out += QStringLiteral("</div>");
         }
@@ -527,15 +650,21 @@ QString ChatFeedHtml::rowHtml(const QModelIndex &index, const QHash<QByteArray, 
                QStringLiteral("</p>");
 
     if (kind == QLatin1String("user")) {
-        // Свой вопрос — облачко у правого края (Theme.chatBubble).
+        // Свой вопрос — облачко у правого края (--bubble в pageCss).
         QString out = QStringLiteral("<div class=\"wrap own\"><div class=\"bubble\">") + body +
                       attachmentsHtml(chips) + QStringLiteral("</div>");
-        // Строка действий под пузырём (QuestionActions): копировать, править,
-        // ещё раз — те же три, что были у делегата.
+        // Строка действий под пузырём: копировать, править, ещё раз — три
+        // кнопки-значка, как у прежних пилюль.
         out += QStringLiteral("<div class=\"actions\">");
-        out += actButton(QStringLiteral("copyQuestion"), row, QStringLiteral("копировать"));
-        out += actButton(QStringLiteral("edit"), row, QStringLiteral("править"));
-        out += actButton(QStringLiteral("retry"), row, QStringLiteral("ещё раз"));
+        out += actButton(QStringLiteral("copyQuestion"), row,
+                         iconHtml(QStringLiteral("pill-copy.svg")) +
+                             QStringLiteral("<span class=\"lbl\">копировать</span>"));
+        out += actButton(QStringLiteral("edit"), row,
+                         iconHtml(QStringLiteral("pill-edit.svg")) +
+                             QStringLiteral("<span class=\"lbl\">править</span>"));
+        out += actButton(QStringLiteral("retry"), row,
+                         iconHtml(QStringLiteral("pill-retry.svg")) +
+                             QStringLiteral("<span class=\"lbl\">ещё раз</span>"));
         out += QStringLiteral("</div></div>");
         return out;
     }
@@ -556,10 +685,12 @@ QString ChatFeedHtml::rowHtml(const QModelIndex &index, const QHash<QByteArray, 
         out += actButton(QStringLiteral("continue"), row, QStringLiteral("продолжить"),
                          QStringLiteral("more"));
     // Копирование готового ответа — тем же действием, что было в пилюле
-    // действий под ответом (FeedAnswerRow).
+    // действий под ответом: значок «копировать», он же «галочка» на отзыв.
     if (kind == QLatin1String("assistant") && !body.isEmpty())
         out += QStringLiteral("<div class=\"actions\">") +
-               actButton(QStringLiteral("copyAnswer"), row, QStringLiteral("копировать")) +
+               actButton(QStringLiteral("copyAnswer"), row,
+                         iconHtml(QStringLiteral("pill-copy.svg")) +
+                             QStringLiteral("<span class=\"lbl\">копировать</span>")) +
                QStringLiteral("</div>");
     out += QStringLiteral("</div></div>");
     return out;
@@ -720,15 +851,33 @@ body.density-compact .row.quiet { display: none; }
 body.density-detailed { --gap: 12px; }
 /* Обводка строки, к которой прыгнул поиск по переписке. */
 .hit { outline: 1px solid var(--accent); outline-offset: 2px; border-radius: 8px; }
-/* Свежая строка въезжает снизу и проявляется — как у прежнего делегата. */
-.row.fresh { animation: freshIn 220ms ease-out both; }
-@keyframes freshIn { from { opacity: 0; transform: translateY(6px); } }
+/* Свежая строка въезжает снизу и проявляется — как у прежнего делегата.
+   Анимируются только opacity и transform: их ведёт композитор, вёрстка не
+   пересчитывается (в софт-рендере это заметнее всего). */
+.row.fresh { animation: freshIn 260ms cubic-bezier(.22, .61, .36, 1) both; }
+@keyframes freshIn { from { opacity: 0; transform: translate3d(0, 6px, 0); } }
+/* Тело только что раскрытой карточки: короткий выезд сверху и проявление.
+   Класс ставит reconcile — один раз, в момент раскрытия. */
+.reveal { animation: cardIn 180ms cubic-bezier(.22, .61, .36, 1) both; }
+@keyframes cardIn { from { opacity: 0; transform: translate3d(0, -4px, 0); } }
+@media (prefers-reduced-motion: reduce) {
+    .row.fresh, .reveal { animation: none; }
+    .chevron, .act.head { transition: none; }
+}
 ::-webkit-scrollbar { width: 10px; height: 10px; }
 ::-webkit-scrollbar-thumb { background: #4a4a4f; border-radius: 5px; }
 ::-webkit-scrollbar-track { background: transparent; }
 
+/* Строка — самостоятельная единица вёрстки: правка в одной не заставляет
+   пересчитывать соседние. */
 #feed { display: flex; flex-direction: column; gap: var(--gap); }
-.row { display: block; }
+.row { display: block; contain: layout style; }
+/* Длинная переписка: строки вне окна браузер не верстает и не красит, пока
+   они не подъедут к видимой области, поэтому прокрутка сотен строк не
+   пересчитывает всю ленту. Размер запоминается после первого показа (auto),
+   так что полоса прокрутки не скачет. Класс вешается из reconcile только на
+   длинной ленте — короткую лишний раз не трогаем. */
+#feed.long .row { content-visibility: auto; contain-intrinsic-size: auto 44px; }
 
 .wrap { display: flex; flex-direction: column; align-items: flex-start; }
 .wrap.own { align-items: flex-end; }
@@ -759,13 +908,15 @@ body.density-detailed { --gap: 12px; }
     font-size: 10px; text-transform: uppercase; letter-spacing: .4px;
 }
 .code pre, pre.out, pre.think, pre.diff {
-    margin: 0; padding: 8px 10px; background: transparent;
+    margin: 0; padding: 6px 8px; background: transparent;
     font-family: "JetBrains Mono", ui-monospace, monospace;
     font-size: 11.5px; line-height: 1.5; white-space: normal;
     overflow-x: auto;
 }
-pre.out, pre.think, pre.diff { background: var(--code); border-radius: 6px; }
-pre.think, pre.out { white-space: pre-wrap; color: var(--dim); }
+/* Подложка — только у кода в ответе и у диффа: вывод инструмента и
+   размышления лежат прямо на фоне ленты, без карточки. */
+pre.diff { background: var(--code); border-radius: 6px; }
+pre.think, pre.out { white-space: pre-wrap; color: var(--dim); padding: 2px 0; }
 .code .copy { position: absolute; top: 4px; right: 6px; color: var(--faint); font-size: 10px; }
 
 .d-add { color: var(--ok); }
@@ -781,22 +932,33 @@ table.md th, table.md td {
 }
 table.md th { background: var(--popup); font-weight: 600; }
 
+/* Карточка шага без фона и обводки: содержимое лежит прямо в ленте,
+   отделяет его только отступ. */
 .card {
-    width: 100%; background: var(--card); border: 1px solid var(--border);
-    border-radius: 8px; margin: 0 0 6px; overflow: hidden;
+    width: 100%; background: none; border: none;
+    border-radius: 8px; margin: 0 0 2px; overflow: hidden;
 }
 .card:last-child { margin-bottom: 0; }
-.act { background: none; border: none; color: inherit; font: inherit; cursor: pointer; padding: 0; }
+.act {
+    display: inline-flex; align-items: center; gap: 4px;
+    background: none; border: none; color: inherit; font: inherit; cursor: pointer; padding: 0;
+}
 .act.head {
-    display: flex; align-items: center; gap: 8px;
-    width: 100%; padding: 7px 10px; text-align: left;
+    display: flex; align-items: center; gap: 6px;
+    width: 100%; padding: 4px 6px; text-align: left;
+    border-radius: 6px;
+    transition: background-color 120ms linear;
 }
 .act.head:hover { background: rgba(255, 255, 255, .04); }
+/* Значок шапки тише имени: имя остаётся ярким, значок лишь помечает вызов
+   (тот же довод, что у шины исхода в QML-карточке). */
+.act.head .ico { color: var(--dim); }
+.act.head .ico.accent { color: var(--accent); }
 .chevron {
     flex: none; width: 0; height: 0;
     border-left: 4px solid var(--faint);
     border-top: 4px solid transparent; border-bottom: 4px solid transparent;
-    transition: transform 120ms ease-out;
+    transition: transform 160ms cubic-bezier(.22, .61, .36, 1);
 }
 .card.expanded .chevron { transform: rotate(90deg); }
 .status { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--ok); }
@@ -808,9 +970,9 @@ table.md th { background: var(--popup); font-weight: 600; }
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .meta { flex: none; margin-left: auto; color: var(--faint); font-size: 11px; }
-.cardHead { display: flex; align-items: center; gap: 8px; padding: 7px 10px 0; }
-.cardBody { padding: 0 10px 10px; display: flex; flex-direction: column; gap: 6px; }
-.groupBody { padding: 6px 8px 8px; display: flex; flex-direction: column; gap: 6px; }
+.cardHead { display: flex; align-items: center; gap: 6px; padding: 4px 6px 0; }
+.cardBody { padding: 0 6px 4px; display: flex; flex-direction: column; gap: 4px; }
+.groupBody { padding: 4px 6px 4px; display: flex; flex-direction: column; gap: 4px; }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 .chip {
     padding: 2px 8px; border-radius: 9px; background: var(--popup);
@@ -832,7 +994,7 @@ table.md th { background: var(--popup); font-weight: 600; }
     background: var(--accent); animation: blink 900ms steps(2, start) infinite;
 }
 @keyframes blink { to { visibility: hidden; } }
-)CSS");
+)CSS") + iconCss();
 }
 
 QString ChatFeedHtml::pageJs()
@@ -846,6 +1008,7 @@ QString ChatFeedHtml::pageJs()
     var slack = 32;
     var bridge = null;
     var reportQueued = false;
+    var lastReport = '';
     // До какого времени scroll после смены ширины считается вёрсткой, а не
     // человеком (см. watchResize и обработчик scroll).
     var resizeGuard = 0;
@@ -867,6 +1030,14 @@ QString ChatFeedHtml::pageJs()
             reportQueued = false;
             if (!bridge)
                 return;
+            // Одинаковый отчёт (скролл шёл, а числа те же) в QML не шлём:
+            // каждое такое сообщение — переход через WebChannel и
+            // пересчёт свойств панели.
+            var now = (stuck ? '1' : '0') + '|'
+                + Math.round(scroller().scrollTop) + '|' + nodes.size;
+            if (now === lastReport)
+                return;
+            lastReport = now;
             bridge.report(stuck, Math.round(scroller().scrollTop), nodes.size);
         }, 0);
     }
@@ -894,14 +1065,91 @@ QString ChatFeedHtml::pageJs()
         observer.observe(document.documentElement);
         observer.observe(feed);
     }
+    function rowClassName(item) {
+        return 'row row-' + (item.kind || '') + (item.quiet ? ' quiet' : '');
+    }
     function makeRow(item) {
         var el = document.createElement('div');
-        el.className = 'row row-' + (item.kind || '');
-        if (item.quiet)
-            el.className += ' quiet';
+        el.className = rowClassName(item);
         el.dataset.id = item.id;
         el.innerHTML = item.html || '';
         return el;
+    }
+    // Тела раскрытых карточек строки: по их числу видно, раскрылась ли
+    // карточка сейчас или у неё просто обновился вывод.
+    function openBodies(root) {
+        var list = [];
+        if (!root)
+            return list;
+        var bodies = root.querySelectorAll('.cardBody, .groupBody');
+        for (var i = 0; i < bodies.length; ++i) {
+            var body = bodies[i];
+            var head = body.classList.contains('groupBody')
+                ? body.previousElementSibling
+                : body.parentElement;
+            if (head && head.classList.contains('expanded'))
+                list.push(body);
+        }
+        return list;
+    }
+    // Точечная правка разметки строки: дерево из шаблона сравнивается с живым
+    // по позициям, совпавшие узлы остаются на месте (у них меняются только
+    // атрибуты и текст), лишние удаляются, недостающие вставляются. Подмена
+    // innerHTML на каждом тике стрима пересоздавала всю строку — с картинками
+    // вложений, блоками кода и выделением текста, — и каждый раз перекраивала
+    // вёрстку целиком. Теперь тик ответа правит один текстовый узел.
+    function morph(el, html) {
+        var tpl = document.createElement('template');
+        tpl.innerHTML = html;
+        patchChildren(el, tpl.content);
+    }
+    function sameNode(a, b) {
+        if (a.nodeType !== b.nodeType)
+            return false;
+        // У элементов сверяем только тег: class и данные досинхронизирует
+        // patchNode, поэтому «expanded» или «pending» не пересоздают узел.
+        return a.nodeType !== 1 || a.tagName === b.tagName;
+    }
+    function patchNode(a, b) {
+        if (a.nodeType !== 1) {
+            if (a.nodeValue !== b.nodeValue)
+                a.nodeValue = b.nodeValue;
+            return;
+        }
+        var attrs = b.attributes;
+        for (var i = 0; i < attrs.length; ++i) {
+            if (a.getAttribute(attrs[i].name) !== attrs[i].value)
+                a.setAttribute(attrs[i].name, attrs[i].value);
+        }
+        if (a.attributes.length > attrs.length) {
+            for (var j = a.attributes.length - 1; j >= 0; --j) {
+                if (!b.hasAttribute(a.attributes[j].name))
+                    a.removeAttribute(a.attributes[j].name);
+            }
+        }
+        patchChildren(a, b);
+    }
+    function patchChildren(parent, src) {
+        var cur = parent.firstChild;
+        var want = src.firstChild;
+        while (want) {
+            var next = want.nextSibling;
+            if (!cur) {
+                parent.appendChild(want);
+            } else if (sameNode(cur, want)) {
+                patchNode(cur, want);
+                cur = cur.nextSibling;
+            } else {
+                parent.replaceChild(want, cur);
+                cur = want.nextSibling;
+            }
+            want = next;
+        }
+        while (cur) {
+            var gone = cur;
+            cur = cur.nextSibling;
+            parent.removeChild(gone);
+        }
     }
     function reconcile(payload) {
         var removed = payload.removed || [];
@@ -912,14 +1160,22 @@ QString ChatFeedHtml::pageJs()
             if (node) { node.remove(); nodes.delete(id); }
         });
         rows.forEach(function (item) {
-            var el = makeRow(item);
             var old = nodes.get(item.id);
-            if (old) {
-                old.replaceWith(el);
-            } else {
-                feed.appendChild(el);
+            if (!old) {
+                var created = makeRow(item);
+                feed.appendChild(created);
+                nodes.set(item.id, created);
+                return;
             }
-            nodes.set(item.id, el);
+            // Строку обновляем на месте: подмена узла сбрасывала выделение и
+            // лишний раз перекраивала вёрстку на каждом тике стрима.
+            var wasOpen = openBodies(old).length;
+            if (old.className !== rowClassName(item))
+                old.className = rowClassName(item);
+            morph(old, item.html || '');
+            var bodies = openBodies(old);
+            for (var i = wasOpen; i < bodies.length; ++i)
+                bodies[i].classList.add('reveal');
         });
         // Модель отдаёт свежее сверху, глазами читаем снизу вверх: в DOM
         // порядок обратный, поэтому прокрутка остаётся обычной (низ — конец).
@@ -941,6 +1197,10 @@ QString ChatFeedHtml::pageJs()
             });
         }
         order = want;
+        // Длинная лента: строки за окном не верстаются до подъезда к нему
+        // (см. #feed.long в стилях). Порог — чтобы короткую переписку и
+        // сценарии со скриншотами это не задевало.
+        feed.classList.toggle('long', nodes.size > 60);
         if (stuck)
             stick();
         // Контент короче окна — прокрутки нет, и кадр сам не обновляется:
@@ -997,6 +1257,8 @@ QString ChatFeedHtml::pageJs()
             report();
         },
         // Свежая строка (дописанная в конец) въезжает снизу и проявляется.
+        // Запуск через Web Animations: без принудительного reflow (offsetWidth),
+        // который на длинной ленте перекраивал вёрстку перед каждым кадром.
         setFresh: function (on) {
             var marked = document.querySelectorAll('.row.fresh');
             for (var i = 0; i < marked.length; ++i)
@@ -1007,8 +1269,14 @@ QString ChatFeedHtml::pageJs()
             for (var j = rows.length - 1; j >= 0; --j) {
                 if (rows[j].offsetParent === null)
                     continue;
-                void rows[j].offsetWidth;
-                rows[j].classList.add('fresh');
+                if (rows[j].animate) {
+                    rows[j].animate([
+                        { opacity: 0, transform: 'translate3d(0, 6px, 0)' },
+                        { opacity: 1, transform: 'none' }
+                    ], { duration: 260, easing: 'cubic-bezier(.22, .61, .36, 1)' });
+                } else {
+                    rows[j].classList.add('fresh');
+                }
                 break;
             }
         },
@@ -1063,6 +1331,26 @@ QString ChatFeedHtml::pageJs()
         report();
     }, { passive: true });
 
+    // Отзыв на копирование — как у прежней пилюли: на мгновение «галочка»
+    // вместо «копировать» и подпись «скопировано». Меняем только подпись и
+    // класс значка: разметка кнопки (она же ключ строки) остаётся прежней.
+    function copied(el) {
+        var lbl = el.querySelector('.lbl');
+        var ico = el.querySelector('.ico');
+        var was = lbl ? lbl.textContent : '';
+        var hadCopy = ico ? ico.classList.contains('ico-pill-copy') : false;
+        if (lbl)
+            lbl.textContent = 'скопировано';
+        if (hadCopy)
+            ico.classList.replace('ico-pill-copy', 'ico-pill-check');
+        setTimeout(function () {
+            if (lbl)
+                lbl.textContent = was;
+            if (hadCopy)
+                ico.classList.replace('ico-pill-check', 'ico-pill-copy');
+        }, 900);
+    }
+
     document.addEventListener('click', function (ev) {
         var el = ev.target.closest ? ev.target.closest('[data-act]') : null;
         if (!el || !bridge)
@@ -1074,22 +1362,19 @@ QString ChatFeedHtml::pageJs()
         case 'copy': {
             var pre = el.parentElement ? el.parentElement.querySelector('pre') : null;
             bridge.copyCode(pre ? pre.textContent : '');
-            var was = el.textContent;
-            el.textContent = 'скопировано';
-            setTimeout(function () { el.textContent = was; }, 900);
+            copied(el);
             break;
         }
         case 'copyAnswer': {
             var body = el.closest('.wrap') ? el.closest('.wrap').querySelector('.body') : null;
             bridge.copyCode(body ? body.innerText.trim() : '');
-            var label = el.textContent;
-            el.textContent = 'скопировано';
-            setTimeout(function () { el.textContent = label; }, 900);
+            copied(el);
             break;
         }
         case 'copyQuestion': {
             var own = el.closest('.wrap') ? el.closest('.wrap').querySelector('.bubble') : null;
             bridge.copyCode(own ? own.innerText.trim() : '');
+            copied(el);
             break;
         }
         case 'edit': bridge.editQuestion(row); break;

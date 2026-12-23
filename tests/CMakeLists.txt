@@ -274,10 +274,10 @@ target_link_libraries(chui_tests PRIVATE
     chui_warnings
 )
 
-# Вёрстка карточки вопроса проверяется живьём, а не скриншотом: те же QML-файлы
+# Части панели чата проверяются живьём, а не скриншотом: те же QML-файлы
 # собираются в модуль ChuiIde, который тест поднимает движком без окна
-# (см. TestPromptCard). Файлы берутся из qml/ приложения — копий нет, поэтому
-# разъехаться с боевой вёрсткой нечему.
+# (см. TestComposerInput, TestComposerSuggest, TestChatFind). Файлы берутся из
+# qml/ приложения — копий нет, поэтому разъехаться с боевой вёрсткой нечему.
 find_package(Qt6 6.5 REQUIRED COMPONENTS Quick QuickControls2)
 # Файлы берутся по абсолютному пути, поэтому каждому нужен alias: без него
 # ресурс получает абсолютный путь и URL компонента в тесте с ним не совпадёт.
@@ -285,39 +285,16 @@ set(CHUI_TEST_QML_FILES
     ${CMAKE_SOURCE_DIR}/qml/ui/Theme.qml
     ${CMAKE_SOURCE_DIR}/qml/ui/AppButton.qml
     ${CMAKE_SOURCE_DIR}/qml/ui/AppScrollBar.qml
-    ${CMAKE_SOURCE_DIR}/qml/chat/PromptCard.qml
-    # Карточка вызова инструмента, строка вопроса и тело ответа блоками
-    # markdown: части панели чата вынесены в свои файлы (TestToolCallCard,
-    # TestQuestionActions, TestMessageBody) — без них ChatPanel в тестовом
-    # модуле не соберётся.
-    ${CMAKE_SOURCE_DIR}/qml/chat/ToolCallCard.qml
-    ${CMAKE_SOURCE_DIR}/qml/chat/ThinkingCard.qml
-    ${CMAKE_SOURCE_DIR}/qml/chat/GroupCallCard.qml
-    ${CMAKE_SOURCE_DIR}/qml/chat/QuestionActions.qml
-    ${CMAKE_SOURCE_DIR}/qml/chat/MessageBody.qml
-    # Лента снизу вверх: строки-делегаты (DelegateChooser по роли kind), их
-    # оболочка, тело и мелкие части — без них ChatPanel не соберётся.
-    # Сама лента — HTML-страница в WebEngine: без неё панель чата в тестовом
-    # модуле не соберётся (ChatPanel ставит ChatWebFeed).
+    # Сама лента — HTML-страница в WebEngine (разметку собирает ChatFeedHtml):
+    # без неё панель чата в тестовом модуле не соберётся (ChatPanel ставит
+    # ChatWebFeed).
     ${CMAKE_SOURCE_DIR}/qml/chat/ChatWebFeed.qml
-    ${CMAKE_SOURCE_DIR}/qml/chat/FeedRow.qml
-    ${CMAKE_SOURCE_DIR}/qml/chat/FeedBody.qml
-    ${CMAKE_SOURCE_DIR}/qml/chat/FeedActionButton.qml
-    ${CMAKE_SOURCE_DIR}/qml/chat/FeedAttachmentChip.qml
-    ${CMAKE_SOURCE_DIR}/qml/chat/FeedUserRow.qml
-    ${CMAKE_SOURCE_DIR}/qml/chat/FeedAnswerRow.qml
-    ${CMAKE_SOURCE_DIR}/qml/chat/FeedStepRow.qml
-    ${CMAKE_SOURCE_DIR}/qml/chat/FeedPromptRow.qml
-    ${CMAKE_SOURCE_DIR}/qml/chat/FeedUsageRow.qml
-    ${CMAKE_SOURCE_DIR}/qml/chat/FeedNoticeRow.qml
-    ${CMAKE_SOURCE_DIR}/qml/chat/FeedErrorRow.qml
     # Поле ввода композера и список подсказок «/» и «@» (TestComposerInput,
     # TestComposerSuggest): тоже части панели чата.
     ${CMAKE_SOURCE_DIR}/qml/chat/ComposerInput.qml
     ${CMAKE_SOURCE_DIR}/qml/chat/ComposerSuggest.qml
     ${CMAKE_SOURCE_DIR}/qml/ui/Pill.qml
     ${CMAKE_SOURCE_DIR}/qml/ui/PillIcon.qml
-    ${CMAKE_SOURCE_DIR}/qml/chat/ChatTable.qml
     # Контекстное меню поля ввода: карточка подключает его своему TextArea,
     # без файлов AppMenu* модуль в тесте не соберётся.
     ${CMAKE_SOURCE_DIR}/qml/ui/AppMenu.qml
@@ -392,11 +369,6 @@ set(CHUI_TEST_QML_FILES
     # Иконки стадии хода (PhaseIcon) — его второй ряд; без них модуль не соберётся.
     ${CMAKE_SOURCE_DIR}/qml/panels/StatusBar.qml
     ${CMAKE_SOURCE_DIR}/qml/ui/PhaseIcon.qml
-    # Значок инструмента в шапке карточки вызова (ToolCallCard → ToolIcon);
-    # карта «имя → файл» проверяется тестом (TestToolIcons).
-    ${CMAKE_SOURCE_DIR}/qml/ui/ToolIcon.qml
-    ${CMAKE_SOURCE_DIR}/qml/ui/StepList.qml
-    ${CMAKE_SOURCE_DIR}/qml/ui/StepRail.qml
 )
 foreach(_chui_qml IN LISTS CHUI_TEST_QML_FILES)
     get_filename_component(_chui_qml_name ${_chui_qml} NAME)

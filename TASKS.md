@@ -7,7 +7,7 @@ P1.1–P1.11 закрыты и из списка удалены; открыта 
 ### P1.12 — Лента чата: HTML-страница в WebEngine (открыта)
 
 Лента переехала с QML-делегатов на одну HTML-страницу: `qml/chat/ChatWebFeed.qml`
-(`WebEngineView`) + разметка из `src/ai/ChatFeedHtml.{h,cpp}` (собирается из тех
+(`Item` с обрезкой и `WebEngineView` внутри) + разметка из `src/ai/ChatFeedHtml.{h,cpp}` (собирается из тех
 же блоков `Markdown::blocks`, что рисовали делегаты). Композер, «к новым»,
 пустое состояние и диалоги остались в `qml/panels/ChatPanel.qml`; наружу
 `ChatWebFeed` отдаёт прежние имена (`count`, `atYEnd`, `contentY`, `autoScroll`,
@@ -22,8 +22,8 @@ P1.1–P1.11 закрыты и из списка удалены; открыта 
 Сделано — переезд и то, чего не хватало странице против делегатов:
 
 - Вид ленты: `density-compact` ужимает зазор и прячет служебные строки — цену
-  шага (`row-usage`) и «тихий» шаг (`row.quiet`, роль `stepQuiet`), как их
-  прятал делегат (`FeedUsageRow`/`FeedStepRow` → `folded`); `detailed`
+  шага (`row-usage`) и «тихий» шаг (`row.quiet`, роль `stepQuiet`) — как их
+  прятала свёрнутая строка шага; `detailed`
   раздвигает зазор. Смена плотности в настройках едет на страницу сразу
   (`ChatWebFeed.onDensityChanged` → `window.chui.setDensity`), а не после
   перезагрузки. Для этого роль `stepQuiet` добавлена в подпись строки и в
@@ -31,38 +31,51 @@ P1.1–P1.11 закрыты и из списка удалены; открыта 
 - Обводка найденной строки: `ChatPanel.searchHitRow` → `setSearchHit(row)`;
   совпадение может лежать в любой ступени шага, поэтому карточки шага несут
   `data-src` с номерами своих строк (у сводки группы — через пробел).
-- «Свежая строка»: страница въезжает на 6 px и проявляется (`freshIn`, 220 мс),
-  как делегат. `ChatWebFeed` держит `lastCount` и на росте `count` заводит
-  `freshRow = 0`.
+- «Свежая строка»: страница въезжает на 6 px и проявляется (`freshIn`, 260 мс,
+  `cubic-bezier(.22,.61,.36,1)`; запуск через WAAPI `el.animate`, без
+  принудительного reflow). `ChatWebFeed` держит `lastCount` и на росте `count`
+  заводит `freshRow = 0`.
 - Прокрутка: `scrollToModelRow(row)` (это `positionViewAtIndex` панели — переход
   к найденной строке) и `scrollTo(y)` в странице появились; до этого QML звал
   их, а в `window.chui` их не было, и «перехода к совпадению» не происходило.
+- Размер страницы в ресайзе: `ChatWebFeed` отдаёт `WebEngineView`
+  `pageWidth`/`pageHeight`, и они идут за геометрией обёртки сразу — таймера
+  и `commitSize()` нет: лента переливается вместе с ручкой сплита. Ценой
+  короткой (круг-два) растяжки прежней текстуры, пока Chromium отдаёт кадр
+  нового размера. Обрезка и подложка-фон у обёртки остались. Проба драйвером:
+  `set chatIsland width 560` → `pageWidth` сразу совпадает с шириной ленты.
 - Драйвер: команда `feedAct` (`{"cmd":"feedAct","act":"tool","row":4}`) поверх
   `ChatWebFeed::activate(act, row, value)` → `window.chui.act` → щелчок по
   `[data-act][data-row]`, то есть тот же обработчик, что у мыши. Проверено
   пробой: `act:"edit"` на своём вопросе кладёт его текст в композер.
+- Значки ленты переехали со QML-компонентов на страницу: `ChatFeedHtml` кладёт
+  SVG из `qml/assets/` в CSS-маску (`data:`-URL), цвет даёт `currentColor`.
+  Значит инструмент в шапке карточки вызова (`ChatFeedHtml::iconFileForTool`,
+  было в `qml/ui/ToolIcon.qml`), лампа размышлений и значки кнопок действий
+  (копировать/править/ещё раз/перейти/оставить/вернуть) — на месте. Отзыв на
+  копирование снова меняет значок на галочку (`copied()` в `pageJs`).
+- Старая лента удалена: QML-делегаты (`FeedRow`, `FeedBody`, `MessageBody`,
+  `ToolCallCard`, `ThinkingCard`, `PromptCard`, `GroupCallCard`, `Feed*Row.qml`,
+  `ChatTable`, `StepList`, `StepRail`), значки `ToolIcon`, тесты этих
+  компонентов (`tests/ChatUiTests.cpp` держит только пилюлю, разметку,
+  композер и поиск по переписке), токены `Theme.chat*` (остался
+  `chatMetaFontSize`) и сценарии драйвера, которые искали строки ленты по
+  именам QML-объектов. Проверки ленты теперь в `tests/ChatFeedTests.cpp`:
+  разметка по модели и значки (`TestFeedIcons`).
 
 Осталось:
 
 - Перевести сценарии драйвера, которые ищут и нажимают элементы ленты
-  по именам QML-объектов (`chat-ask-search`, `chat-attachments`, `chat-batch`,
-  `chat-approval`, `chat-threads`, `approval-card`, `edit-review`,
-  `file-history`, `undo-step-back`), на `feedAct` плюс `ocr`/`expect` по
-  состоянию панели и контроллера: в дереве QML текста ленты больше нет.
+  по именам QML-объектов (`chat-threads`, `edit-review`, `file-history`,
+  `undo-step-back` — эти имена ещё есть в QML), на `feedAct` плюс `ocr`/`expect`
+  по состоянию панели и контроллера там, где речь о строках ленты: в дереве QML
+  текста ленты больше нет. Сценарии про старую ленту уже удалены.
   `feedAct` уже есть, `chat-feed` и `chat-feed-short` переведены (число строк
   спрашиваем у `chatLog`, текст читаем с кадра), их эталоны пересняты.
   Действия разметки: `tool`/`thinking`/`group` (шапка карточки), `copy`,
   `copyAnswer`, `edit`, `retry`, `continue`, `accept`, `revert`, `answer`,
   `open`, `preview`; проверка результата — текст на кадре (`ocr`) или свойства
   панели/контроллера (`expect`), а не `find` по имени делегата.
-- Старые делегаты (`FeedRow`, `FeedBody`, `MessageBody`,
-  `ToolCallCard`, `ThinkingCard`, `PromptCard`, `GroupCallCard`,
-  `Feed*Row.qml`, `ChatTable`) в ленте больше не участвуют и держатся только
-  тестами частей (`tests/ChatUiTests.cpp`). Решить: удалить вместе с тестами
-  делегатов (и заменить их проверками `ChatFeedHtml`: разметка строки по
-  модели) или оставить как проверку разметки `Markdown::blocks`. Пока
-  оставлены: `chui_ide_qmllint` на них даёт только Info об импортах.
-
 
 ### Понижено с P1 (не задача высокого приоритета)
 

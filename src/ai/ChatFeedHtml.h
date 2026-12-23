@@ -40,6 +40,11 @@ public:
     // ушло в неё, больше не в ней — следующий sync пришлёт всё заново.
     Q_INVOKABLE void pageReloaded();
 
+    // Значок инструмента в шапке карточки вызова: имя инструмента → файл
+    // в :/icons. Правило жило в qml/ui/ToolIcon.qml, но разметку ленты теперь
+    // собирает этот файл, и знать про значки больше некому.
+    static QString iconFileForTool(const QString &tool);
+
 signals:
     void sourceChanged();
     void densityChanged();
@@ -52,12 +57,20 @@ private slots:
 
 private:
     void schedule();
+    // Значок строки: span с классом файла значка; форму даёт CSS-маска из
+    // SVG (см. iconCss), цвет — currentColor, то есть тот же, что у подписи.
+    // accent — значок идёт акцентом: так помечен идущий вызов и живые мысли.
+    static QString iconHtml(const QString &file, bool accent = false);
+    static QString iconCss();
     static QVariant role(const QModelIndex &index, const QHash<QByteArray, int> &roles,
                          const char *name);
     QString rowId(const QModelIndex &index, const QHash<QByteArray, int> &roles) const;
     QString rowHtml(const QModelIndex &index, const QHash<QByteArray, int> &roles) const;
     QString stepHtml(QAbstractItemModel *step) const;
-    QString stepRowHtml(const QModelIndex &index, const QHash<QByteArray, int> &roles) const;
+    // member — строка-член раскрытой группы: рисуется своей карточкой, а не
+    // сводкой группы (сводку рисует голова).
+    QString stepRowHtml(const QModelIndex &index, const QHash<QByteArray, int> &roles,
+                        bool member = false) const;
     QString promptHtml(const QModelIndex &index, const QHash<QByteArray, int> &roles) const;
     QString rowSignature(const QModelIndex &index, const QHash<QByteArray, int> &roles) const;
     QString blocksHtml(const QVariantList &blocks) const;

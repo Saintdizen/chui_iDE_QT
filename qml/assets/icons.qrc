@@ -21,8 +21,9 @@
         <file alias="file-css.svg">file-css.svg</file>
         <file alias="file-image.svg">file-image.svg</file>
         <file alias="file-license.svg">file-license.svg</file>
-        <!-- Значки инструментов агента: белый контур, цвет даёт ToolIcon.
-             Один файл на инструмент, у незнакомого — tool-generic.svg. -->
+        <!-- Значки инструментов агента: белый контур, цвет даёт маска в
+             ChatFeedHtml (значок рисует HTML-лента). Один файл на инструмент,
+             у незнакомого — tool-generic.svg. -->
         <file alias="tool-generic.svg">tool-generic.svg</file>
         <file alias="tool-list-dir.svg">tool-list-dir.svg</file>
         <file alias="tool-read-file.svg">tool-read-file.svg</file>

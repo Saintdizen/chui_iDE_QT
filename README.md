@@ -158,11 +158,8 @@ CHUI_DEBUG_DUMP=1 ./build/chui_smoke src/main.cpp   # печатает диаг�
 ./run.sh --drive tools/scenarios/smoke.jsonl          # offscreen
 ./run.sh --drive-x11 :99 tools/scenarios/layout-ru.jsonl   # свой Xvfb: X-мышь/клавиатура, раскладка ОС
 ./run.sh --drive-display tools/scenarios/smoke.jsonl  # то же, что --drive-x11 с дисплеем :99
-./run.sh --drive tools/scenarios/chat-approval.jsonl  # карточка подтверждения
-./run.sh --drive tools/scenarios/approval-card.jsonl   # она же: кнопки, ключ, длинная команда
 ./run.sh --drive tools/scenarios/approvals-sheet.jsonl  # окно «Правила подтверждений»
 ./run.sh --drive tools/scenarios/ai-profiles.jsonl     # профили провайдеров в разделе AI
-./run.sh --drive tools/scenarios/chat-attachments.jsonl  # вложения в пузыре и «продолжить ход»
 ./run.sh --drive tools/scenarios/folding.jsonl         # сворачивание по отступу и направляющие
 CHUI_DRIVE_ROOT=/tmp/chui-drive-review/project \
     ./run.sh --drive tools/scenarios/edit-review.jsonl     # дифф правки агента в редакторе
@@ -170,16 +167,10 @@ CHUI_DRIVE_ROOT=/tmp/chui-drive-multibuf/project \
     ./run.sh --drive tools/scenarios/multi-buffer.jsonl    # мультибуфер: поиск и «Проблемы»
 CHUI_DRIVE_ROOT=/tmp/chui-drive-history/project \
     ./run.sh --drive tools/scenarios/file-history.jsonl    # окно «История файла»
-CHUI_DRIVE_ROOT=/tmp/chui-drive-rewrite/project \
-    ./run.sh --drive tools/scenarios/rewrite.jsonl          # «Переписать выделенное…»
-CHUI_DRIVE_ROOT=/tmp/chui-drive-ask/project \
-    ./run.sh --drive tools/scenarios/chat-ask-search.jsonl  # «Спросить об этом», поиск по переписке, дифф в ленте
 CHUI_DRIVE_ROOT=/tmp/chui-drive-undo/project \
     ./run.sh --drive tools/scenarios/undo-step-back.jsonl   # «шаг назад» в стеке снимков
 CHUI_DRIVE_ROOT=/tmp/chui-drive-threads/project \
     ./run.sh --drive tools/scenarios/chat-threads.jsonl      # «Разговоры»: отбор по проекту, переименование
-CHUI_DRIVE_ROOT=/tmp/chui-drive-batch/project \
-    ./run.sh --drive tools/scenarios/chat-batch.jsonl        # пачка вызовов в статусбаре
 CHUI_DRIVE_ROOT=/tmp/chui-drive-notes/project \
     ./run.sh --drive tools/scenarios/settings-notes.jsonl    # заметки о настройках (композер и раздел AI)
 CHUI_DRIVE_ROOT=/tmp/chui-drive-lsp/project \
@@ -265,11 +256,27 @@ Ini-файлы, снимок сессии и состояние дерева п�
 дерева — отдельно для каждого корня проекта, поэтому открытие второго проекта
 не стирает первый.
 
-`CHUI_SOFT_WEB=1` — софтверный композитинг ленты чата (WebEngine):
+Софтверный композитинг ленты чата (WebEngine) включён по умолчанию:
 `--disable-gpu-compositing` дописывается к `QTWEBENGINE_CHROMIUM_FLAGS`.
-Нужен, если на быстром перетаскивании ручки панели чата правый край ленты
-дрожит (Chromium не успевает пересоздать GPU-текстуру под новую ширину).
-По умолчанию выключено: на CPU тяжёлые CSS-анимации и видео дороже.
+Он нужен, потому что на быстром перетаскивании ручки панели чата правый
+край ленты дрожит (Chromium не успевает пересоздать GPU-текстуру под новую
+ширину). `CHUI_SOFT_WEB=0` возвращает GPU-композитинг — он выгоднее, если
+в ленте тяжёлые CSS-анимации и видео: на CPU это дороже.
+
+Значки ленты (знак инструмента в шапке карточки вызова, лампа размышлений,
+кнопки действий) — те же файлы `qml/assets/*.svg`, что у остального
+интерфейса, но рисует их страница: `ChatFeedHtml` кладёт содержимое SVG в
+CSS-маску (`data:`-URL в base64), а цвет даёт `currentColor`, поэтому значок
+красится тем же токеном, что и подпись рядом, и обходится без MultiEffect.
+Правило «имя инструмента → файл значка» живёт в
+`ChatFeedHtml::iconFileForTool` и проверяется `TestFeedIcons` в
+`tests/ChatFeedTests.cpp` по списку инструментов из схемы: новый инструмент
+без своего значка — красный тест.
+
+Ширина и высота страницы ленты (`ChatWebFeed.pageWidth/pageHeight`) уходят в
+WebEngine сразу вслед за ручкой сплита, без задержки. Цена — на ходу, пока
+Chromium отдаёт кадр нового размера (на круг-два позже геометрии
+QML-элемента), Qt коротко растягивает прежнюю текстуру под новый размер.
 
 ## Открытый проект считается доверенным кодом
 

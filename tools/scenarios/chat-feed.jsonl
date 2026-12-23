@@ -4,7 +4,7 @@
 # Запуск:
 #   ./run.sh --drive tools/scenarios/chat-feed.jsonl
 #
-# Это не проверка поведения (её держат chat-ask-search и chat-approval), а
+# Это не проверка поведения (её держит chui_tests), а
 # отпечаток вида: снимок сравнивается с эталоном tools/baselines/offscreen/
 # chat-feed.png через drive-run.py --compare chat-feed. Сдвинулась лента —
 # дифф покажет, где именно.

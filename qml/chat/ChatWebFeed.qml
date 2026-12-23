@@ -12,8 +12,14 @@ import ChuiIde
 // только сама лента. Наружу компонент отдаёт те же имена, что были у ListView
 // (count, atYEnd, contentY, positionViewAtBeginning, positionViewAtIndex…):
 // панель и отладочные хуки драйвера (main.cpp, chatLog) о подмене не знают.
-WebEngineView {
-    id: view
+//
+// Корень — не сам WebEngineView, а обёртка с обрезкой и фоном: размер
+// страницы (pageWidth/pageHeight) уходит в WebEngine сразу, вслед за ручкой
+// сплита, без задержки. Кадр нового размера Chromium отдаёт на круг-два
+// позже геометрии QML-элемента, поэтому на ходу Qt коротко растягивает
+// прежнюю текстуру — но ждать остановки ручки лента не должна.
+Item {
+    id: root
 
     // ChatFeedModel — строки ленты.
     property var source: null
@@ -42,30 +48,62 @@ WebEngineView {
 
     objectName: "chatLog"
     // Обрезка по краю ленты — как было у ListView: строка не вылезает за
-    // пределы островка при прокрутке.
+    // пределы островка при прокрутке и при ресайзе.
     clip: true
+
+    // Фон островка под страницей: пока документ не загружен, чужого цвета
+    // в просвете между краем островка и страницей видно не должно быть.
+    Rectangle {
+        anchors.fill: parent
+        color: Theme.islandBg
+    }
+
+    // ── размер страницы ────────────────────────────────────────────────────
+    // Ширина и высота, по которым Chromium верстает документ. Идут за
+    // геометрией обёртки сразу, без таймера: лента обязана переливаться
+    // вместе с ручкой сплита.
+    property real pageWidth: Math.max(0, Math.round(width))
+    property real pageHeight: Math.max(0, Math.round(height))
+
+    // ── страница ───────────────────────────────────────────────────────────
+    WebEngineView {
+        id: web
+
+        x: 0
+        y: 0
+        width: root.pageWidth
+        height: root.pageHeight
+
+        webChannel: channel
+
+        onLoadingChanged: function (loadRequest) {
+            if (loadRequest.status !== WebEngineView.LoadSucceededStatus) {
+                root.pageReady = false;
+                return;
+            }
+            root.pageReady = true;
+            // Страница только что получила документ; всё, что случилось за
+            // время загрузки, доедет полным набором строк.
+            builder.pageReloaded();
+            // Плотность и обводка найденной строки — из состояния панели:
+            // в свежем документе их ещё нет.
+            root.applyDecor();
+        }
+    }
 
     ChatFeedHtml {
         id: builder
-        source: view.source
-        density: view.density
+        source: root.source
+        density: root.density
     }
-
-    webChannel: channel
 
     WebChannel {
         id: channel
         registeredObjects: [bridge]
     }
 
-    // qwebchannel.js в мир страницы: без него мост не поднять. В Qt 6.11
-    // WebEngineScript стал значимым типом: не элемент QML, а значение, и
-    // список скриптов у страницы только для чтения — скрипт добавляется в
-    // collection (см. Component.onCompleted ниже).
-
-    // ── связь со страницей ─────────────────────────────────────────────────
-    // Мост для кликов: страница зовёт функции моста, разметка при этом ничего
-    // не знает ни о панели, ни о контроллере.
+    // qwebchannel.js в мир страницы кладёт userScripts (см. Component.onCompleted):
+    // без него новый мир не знает, что такое QWebChannel.
     QtObject {
         id: bridge
         objectName: "bridge"
@@ -75,81 +113,81 @@ WebEngineView {
 
         // Отчёт страницы: приклеена ли лента к низу, где прокрутка, сколько строк.
         function report(stuck, y, rows) {
-            view.reporting = true;
-            view.atYEnd = !!stuck;
+            root.reporting = true;
+            root.atYEnd = !!stuck;
             // Отлипла лента от низа или нет — знает только страница (она
             // смотрит на расстояние до низа), а панели это нужно для плашки
             // «к новым» и её клика.
-            view.autoScroll = !!stuck;
-            view.pageY = Number(y);
-            view.contentY = Number(y);
-            view.count = Number(rows);
-            view.reporting = false;
+            root.autoScroll = !!stuck;
+            root.pageY = Number(y);
+            root.contentY = Number(y);
+            root.count = Number(rows);
+            root.reporting = false;
         }
 
         function copyCode(text) {
-            if (view.host)
-                view.host.copyToClipboard(String(text));
+            if (root.host)
+                root.host.copyToClipboard(String(text));
         }
 
         function toggleTool(row) {
-            if (view.controller)
-                view.controller.toggleTool(Number(row));
+            if (root.controller)
+                root.controller.toggleTool(Number(row));
         }
 
         function toggleThinking(row) {
-            if (view.controller)
-                view.controller.toggleThinking(Number(row));
+            if (root.controller)
+                root.controller.toggleThinking(Number(row));
         }
 
         function toggleGroup(row) {
-            if (view.controller)
-                view.controller.toggleGroup(Number(row));
+            if (root.controller)
+                root.controller.toggleGroup(Number(row));
         }
 
         function toggleDiff(row) {
-            if (view.controller)
-                view.controller.toggleToolDiff(Number(row));
+            if (root.controller)
+                root.controller.toggleToolDiff(Number(row));
         }
 
         function acceptWrite(row) {
-            if (view.controller)
-                view.controller.acceptToolWrite(Number(row));
+            if (root.controller)
+                root.controller.acceptToolWrite(Number(row));
         }
 
         function revertWrite(row) {
-            if (view.controller)
-                view.controller.revertToolWrite(Number(row));
+            if (root.controller)
+                root.controller.revertToolWrite(Number(row));
         }
 
         function continueAnswer(row) {
-            if (view.controller)
-                view.controller.continueAnswer(Number(row));
+            if (root.controller)
+                root.controller.continueAnswer(Number(row));
         }
 
         function answerPrompt(row, value) {
-            if (view.controller)
-                view.controller.answerPrompt(Number(row), String(value));
+            if (root.controller)
+                root.controller.answerPrompt(Number(row), String(value));
         }
 
         function openPath(path, line) {
-            if (view.host)
-                view.host.gotoRequested(String(path), Number(line));
+            if (root.host)
+                root.host.gotoRequested(String(path), Number(line));
         }
 
         function previewImage(url) {
-            if (view.host)
-                view.host.previewImage(String(url));
+            if (root.host)
+                root.host.previewImage(String(url));
         }
 
         function editQuestion(row) {
-            if (view.host)
-                view.host.beginEditQuestion(Number(row));
+            if (root.host)
+                root.host.beginEditQuestion(Number(row));
         }
 
         function retryQuestion(row) {
-            if (view.controller)
-                view.controller.retryQuestion(Number(row));
+            if (root.controller)
+                root.controller.retryQuestion(Number(row));
         }
     }
 
@@ -158,12 +196,12 @@ WebEngineView {
     // сбрасывала бы прокрутку и выделение. Дальше идут только изменения.
     function reload() {
         pageReady = false;
-        loadHtml(builder.document(), "chui://feed/");
+        web.loadHtml(builder.document(), "chui://feed/");
     }
 
     function callPage(script) {
         if (pageReady)
-            runJavaScript(script);
+            web.runJavaScript(script);
     }
 
     // Оформление, которое живёт не в разметке, а в состоянии панели:
@@ -210,10 +248,10 @@ WebEngineView {
         Qt.callLater(function () {
             // Пока вызов ждал, страница уже отчиталась своим значением или
             // панель уехала дальше: старое y вернуло бы ленту назад.
-            if (view.reporting || !view.pageReady || view.contentY !== y
-                    || y === view.pageY)
+            if (root.reporting || !root.pageReady || root.contentY !== y
+                    || y === root.pageY)
                 return;
-            view.callPage("window.chui && window.chui.scrollTo(" + Number(y) + ")");
+            root.callPage("window.chui && window.chui.scrollTo(" + Number(y) + ")");
         });
     }
 
@@ -239,53 +277,39 @@ WebEngineView {
     Timer {
         id: revealTimer
         interval: 220
-        onTriggered: view.freshRow = -1
+        onTriggered: root.freshRow = -1
     }
 
     // Поиск по переписке: строка, к которой прыгнули, обведена акцентом —
     // иначе после перехода непонятно, какое из одинаковых сообщений нашлось.
     Connections {
-        target: view.host
+        target: root.host
         function onSearchHitRowChanged() {
-            view.callPage("window.chui && window.chui.setSearchHit("
-                          + Number(view.host ? view.host.searchHitRow : -1) + ")");
+            root.callPage("window.chui && window.chui.setSearchHit("
+                          + Number(root.host ? root.host.searchHitRow : -1) + ")");
         }
     }
 
     // Перезагрузка — отложенно: source приезжает биндингом ещё во время
     // сборки компонента, и звать сборку документа из обработчика сигнала
     // значит работать с недоделанным деревом.
-    onSourceChanged: Qt.callLater(view.reload)
+    onSourceChanged: Qt.callLater(root.reload)
 
     Connections {
         target: builder
         function onSync(order, rows, removed) {
-            if (!view.pageReady)
+            if (!root.pageReady)
                 return;
             var payload = JSON.stringify({ order: order, rows: rows, removed: removed });
-            view.runJavaScript("window.chui && window.chui.sync(" + payload + ")");
+            root.callPage("window.chui && window.chui.sync(" + payload + ")");
         }
-    }
-
-    onLoadingChanged: function (loadRequest) {
-        if (loadRequest.status !== WebEngineView.LoadSucceededStatus) {
-            pageReady = false;
-            return;
-        }
-        pageReady = true;
-        // Страница только что получила документ; всё, что случилось за время
-        // загрузки, доедет полным набором строк.
-        builder.pageReloaded();
-        // Плотность и обводка найденной строки — из состояния панели:
-        // в свежем документе их ещё нет.
-        applyDecor();
     }
 
     Component.onCompleted: {
         // Скрипт моста — до первой загрузки документа. Список скриптов у
         // страницы только для чтения, поэтому он присваивается целиком через
         // collection: значение — значимый тип webEngineScript, а не элемент.
-        userScripts.collection = [
+        web.userScripts.collection = [
                     {
                         name: "qwebchannel",
                         sourceUrl: "qrc:///qtwebchannel/qwebchannel.js",
@@ -294,6 +318,6 @@ WebEngineView {
                         runsOnSubFrames: false
                     }
                 ];
-        Qt.callLater(view.reload);
+        Qt.callLater(root.reload);
     }
 }

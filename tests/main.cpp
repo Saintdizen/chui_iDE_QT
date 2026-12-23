@@ -63,17 +63,9 @@ int main(int argc, char **argv)
     failed += test_support::runTestModelCaps(argc, argv);
     failed += test_support::runTestContextBudget(argc, argv);
     failed += test_support::runTestChatController(argc, argv);
-    failed += test_support::runTestPromptCard(argc, argv);
     failed += test_support::runTestFileIcons(argc, argv);
-    failed += test_support::runTestToolIcons(argc, argv);
     failed += test_support::runTestMarkdown(argc, argv);
-    failed += test_support::runTestChatTable(argc, argv);
-    failed += test_support::runTestToolCallCard(argc, argv);
-    failed += test_support::runTestGroupCallCard(argc, argv);
-    failed += test_support::runTestQuestionActions(argc, argv);
-    failed += test_support::runTestMessageBody(argc, argv);
     failed += test_support::runTestChatFeedModel(argc, argv);
-    failed += test_support::runTestFeedLook(argc, argv);
     failed += test_support::runTestComposerInput(argc, argv);
     failed += test_support::runTestComposerSuggest(argc, argv);
     failed += test_support::runTestVtScreen(argc, argv);

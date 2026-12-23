@@ -691,8 +691,10 @@ void ChatFeedModel::onSourceDataChanged(const QModelIndex &topLeft, const QModel
         // Вызов внутри шага — своей строке его модели.
         if (step.model)
             step.model->notify(sourceRow, roles);
-        // Роли строки шага читаются с самой свежей его строки.
-        if (step.first == sourceRow)
-            emit dataChanged(index(row, topLeft.column()), index(row, bottomRight.column()), roles);
+        // Роли строки шага читаются с самой свежей его строки, но лента (HTML)
+        // собирает шаг из всех ступеней: её подпись и разметка зависят и от
+        // прочих строк, поэтому наружу говорим о любой из них — иначе клик по
+        // карточке внутри шага не перерисовывал бы её.
+        emit dataChanged(index(row, topLeft.column()), index(row, bottomRight.column()), roles);
     }
 }

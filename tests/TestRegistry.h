@@ -28,23 +28,11 @@ int runTestDiagnostics(int argc, char **argv);
 int runTestModelCaps(int argc, char **argv);
 int runTestContextBudget(int argc, char **argv);
 int runTestChatController(int argc, char **argv);
-int runTestPromptCard(int argc, char **argv);
 int runTestFileIcons(int argc, char **argv);
-// Значок инструмента в шапке карточки вызова: имя → файл значка (ToolIcon).
-int runTestToolIcons(int argc, char **argv);
 int runTestMarkdown(int argc, char **argv);
-int runTestChatTable(int argc, char **argv);
-// Карточка вызова инструмента, строка вопроса и тело ответа — части панели
-// чата, вынесенные в свои файлы.
-int runTestToolCallCard(int argc, char **argv);
-// Карточка-сводка группы вызовов шага (GroupCallCard.qml).
-int runTestGroupCallCard(int argc, char **argv);
-int runTestQuestionActions(int argc, char **argv);
-int runTestMessageBody(int argc, char **argv);
-// Лента снизу вверх: перевёрнутая модель контроллера (ChatFeedModel).
+// Лента снизу вверх: перевёрнутая модель контроллера (ChatFeedModel),
+// HTML-разметка строк (ChatFeedHtml) и значки её шапок.
 int runTestChatFeedModel(int argc, char **argv);
-// Отпечаток вида ленты: кегль, интерлиньяж, шина и светодиод карточек.
-int runTestFeedLook(int argc, char **argv);
 // Поле ввода композера и список подсказок «/» и «@» — тоже части панели.
 int runTestComposerInput(int argc, char **argv);
 int runTestComposerSuggest(int argc, char **argv);
