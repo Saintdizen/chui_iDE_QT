@@ -1,11 +1,10 @@
 #include "TerminalProcess.h"
 
+#include "TerminalLimits.h"
+
 #include <QtCore/QFile>
 #include <QtCore/QStandardPaths>
 #include <QtCore/QTimer>
-
-#include <algorithm>
-
 #if defined(Q_OS_UNIX)
 #include <QtCore/QSocketNotifier>
 
@@ -41,10 +40,7 @@ QString systemErrorText(const QString &what)
 
 } // namespace
 
-TerminalProcess::TerminalProcess(QObject *parent)
-    : QObject(parent)
-{
-}
+TerminalProcess::TerminalProcess(QObject *parent) : QObject(parent) {}
 
 TerminalProcess::~TerminalProcess()
 {
@@ -101,8 +97,8 @@ bool TerminalProcess::start(const QString &program, const QStringList &arguments
         executable = resolved;
     }
 
-    m_columns = std::clamp(columns, 1, 1000);
-    m_rows = std::clamp(rows, 1, 1000);
+    m_columns = TerminalLimits::clampColumns(columns);
+    m_rows = TerminalLimits::clampRows(rows);
 
     int master = ::posix_openpt(O_RDWR | O_NOCTTY);
     if (master < 0) {
@@ -253,8 +249,7 @@ void TerminalProcess::flushPending()
     if (m_master < 0)
         return;
     while (!m_pending.isEmpty()) {
-        const ssize_t written =
-            ::write(m_master, m_pending.constData(), size_t(m_pending.size()));
+        const ssize_t written = ::write(m_master, m_pending.constData(), size_t(m_pending.size()));
         if (written > 0) {
             m_pending.remove(0, int(written));
             continue;
@@ -284,8 +279,8 @@ void TerminalProcess::write(const QByteArray &data)
 
 void TerminalProcess::resize(int columns, int rows)
 {
-    m_columns = std::clamp(columns, 1, 1000);
-    m_rows = std::clamp(rows, 1, 1000);
+    m_columns = TerminalLimits::clampColumns(columns);
+    m_rows = TerminalLimits::clampRows(rows);
     if (m_master < 0)
         return;
     struct winsize size = {};
@@ -327,7 +322,9 @@ void TerminalProcess::checkChild()
         return;
     int status = 0;
     const pid_t result = ::waitpid(pid_t(m_pid), &status, WNOHANG);
-    if (result == 0 || result < 0) {
+    // waitpid с WNOHANG отдаёт пид, 0 («ещё жив») или -1 (ошибка);
+    // всё, кроме своего пида, — не завершение.
+    if (result != pid_t(m_pid)) {
         if (result < 0 && errno == ECHILD)
             finish(m_exitCode);
         return;
@@ -398,7 +395,8 @@ using CreatePseudoConsoleFn = HRESULT(WINAPI *)(COORD, HANDLE, HANDLE, DWORD, HP
 using ResizePseudoConsoleFn = HRESULT(WINAPI *)(HPCON, COORD);
 using ClosePseudoConsoleFn = void(WINAPI *)(HPCON);
 
-struct ConPtyApi {
+struct ConPtyApi
+{
     CreatePseudoConsoleFn create = nullptr;
     ResizePseudoConsoleFn resize = nullptr;
     ClosePseudoConsoleFn close = nullptr;
@@ -412,12 +410,12 @@ ConPtyApi conPtyApi()
     HMODULE kernel = ::GetModuleHandleW(L"kernel32.dll");
     if (!kernel)
         return api;
-    api.create = reinterpret_cast<CreatePseudoConsoleFn>(
-        ::GetProcAddress(kernel, "CreatePseudoConsole"));
-    api.resize = reinterpret_cast<ResizePseudoConsoleFn>(
-        ::GetProcAddress(kernel, "ResizePseudoConsole"));
-    api.close = reinterpret_cast<ClosePseudoConsoleFn>(
-        ::GetProcAddress(kernel, "ClosePseudoConsole"));
+    api.create =
+        reinterpret_cast<CreatePseudoConsoleFn>(::GetProcAddress(kernel, "CreatePseudoConsole"));
+    api.resize =
+        reinterpret_cast<ResizePseudoConsoleFn>(::GetProcAddress(kernel, "ResizePseudoConsole"));
+    api.close =
+        reinterpret_cast<ClosePseudoConsoleFn>(::GetProcAddress(kernel, "ClosePseudoConsole"));
     return api;
 }
 
@@ -432,8 +430,8 @@ QString winErrorText(const QString &what)
 // кавычку и склеивается со следующим аргументом.
 QString quoteArgument(const QString &argument)
 {
-    if (!argument.isEmpty() && !argument.contains(QLatin1Char(' ')) && !argument.contains(QLatin1Char('\t'))
-        && !argument.contains(QLatin1Char('"')))
+    if (!argument.isEmpty() && !argument.contains(QLatin1Char(' ')) &&
+        !argument.contains(QLatin1Char('\t')) && !argument.contains(QLatin1Char('"')))
         return argument;
     QString quoted;
     quoted.reserve(argument.size() + 2);
@@ -479,8 +477,8 @@ bool TerminalProcess::start(const QString &program, const QStringList &arguments
         return false;
     }
 
-    m_columns = std::clamp(columns, 1, 1000);
-    m_rows = std::clamp(rows, 1, 1000);
+    m_columns = TerminalLimits::clampColumns(columns);
+    m_rows = TerminalLimits::clampRows(rows);
 
     SECURITY_ATTRIBUTES security = {};
     security.nLength = sizeof security;
@@ -490,8 +488,8 @@ bool TerminalProcess::start(const QString &program, const QStringList &arguments
     HANDLE inputWrite = nullptr;
     HANDLE outputRead = nullptr;
     HANDLE outputWrite = nullptr;
-    if (!::CreatePipe(&inputRead, &inputWrite, &security, 0)
-        || !::CreatePipe(&outputRead, &outputWrite, &security, 0)) {
+    if (!::CreatePipe(&inputRead, &inputWrite, &security, 0) ||
+        !::CreatePipe(&outputRead, &outputWrite, &security, 0)) {
         if (error)
             *error = winErrorText(tr("CreatePipe"));
         if (inputRead || inputWrite)
@@ -500,8 +498,8 @@ bool TerminalProcess::start(const QString &program, const QStringList &arguments
     }
 
     HPCON console = nullptr;
-    const HRESULT created = api.create(COORD{SHORT(m_columns), SHORT(m_rows)},
-                                       inputRead, outputWrite, 0, &console);
+    const HRESULT created =
+        api.create(COORD{SHORT(m_columns), SHORT(m_rows)}, inputRead, outputWrite, 0, &console);
     ::CloseHandle(inputRead);
     ::CloseHandle(outputWrite);
     if (FAILED(created)) {
@@ -522,12 +520,13 @@ bool TerminalProcess::start(const QString &program, const QStringList &arguments
     ::InitializeProcThreadAttributeList(nullptr, 1, 0, &attributeSize);
     startup.lpAttributeList = static_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(
         ::HeapAlloc(::GetProcessHeap(), 0, attributeSize));
-    bool attributesReady = startup.lpAttributeList
-        && ::InitializeProcThreadAttributeList(startup.lpAttributeList, 1, 0, &attributeSize);
+    bool attributesReady =
+        startup.lpAttributeList &&
+        ::InitializeProcThreadAttributeList(startup.lpAttributeList, 1, 0, &attributeSize);
     if (attributesReady) {
         attributesReady = ::UpdateProcThreadAttribute(startup.lpAttributeList, 0,
-                                                     PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, console,
-                                                     sizeof console, nullptr, nullptr);
+                                                      PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, console,
+                                                      sizeof console, nullptr, nullptr);
     }
 
     std::wstring environmentBlock;
@@ -543,12 +542,13 @@ bool TerminalProcess::start(const QString &program, const QStringList &arguments
     std::wstring cwd = workingDirectory.toStdWString();
 
     PROCESS_INFORMATION process = {};
-    const BOOL started = attributesReady
-        ? ::CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE,
-                           EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
-                           environmentBlock.data(), cwd.empty() ? nullptr : cwd.c_str(),
-                           &startup.StartupInfo, &process)
-        : FALSE;
+    const BOOL started =
+        attributesReady
+            ? ::CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE,
+                               EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+                               environmentBlock.data(), cwd.empty() ? nullptr : cwd.c_str(),
+                               &startup.StartupInfo, &process)
+            : FALSE;
     const DWORD startError = started ? 0 : ::GetLastError();
 
     if (startup.lpAttributeList) {
@@ -581,8 +581,8 @@ bool TerminalProcess::start(const QString &program, const QStringList &arguments
         std::vector<char> buffer(65536);
         for (;;) {
             DWORD read = 0;
-            const BOOL ok = ::ReadFile(outputHandle, buffer.data(), DWORD(buffer.size()),
-                                       &read, nullptr);
+            const BOOL ok =
+                ::ReadFile(outputHandle, buffer.data(), DWORD(buffer.size()), &read, nullptr);
             if (!ok || read == 0)
                 break;
             const QByteArray data(buffer.data(), int(read));
@@ -598,9 +598,8 @@ bool TerminalProcess::start(const QString &program, const QStringList &arguments
             QList<QByteArray> chunk;
             {
                 std::unique_lock<std::mutex> lock(m_writeMutex);
-                m_writeWake.wait(lock, [this] {
-                    return m_writeStop.load() || !m_writeQueue.isEmpty();
-                });
+                m_writeWake.wait(lock,
+                                 [this] { return m_writeStop.load() || !m_writeQueue.isEmpty(); });
                 if (m_writeStop.load())
                     return;
                 chunk.swap(m_writeQueue);
@@ -630,17 +629,11 @@ bool TerminalProcess::start(const QString &program, const QStringList &arguments
     return true;
 }
 
-void TerminalProcess::onReadable()
-{
-}
+void TerminalProcess::onReadable() {}
 
-void TerminalProcess::onWritable()
-{
-}
+void TerminalProcess::onWritable() {}
 
-void TerminalProcess::flushPending()
-{
-}
+void TerminalProcess::flushPending() {}
 
 void TerminalProcess::write(const QByteArray &data)
 {
@@ -655,8 +648,8 @@ void TerminalProcess::write(const QByteArray &data)
 
 void TerminalProcess::resize(int columns, int rows)
 {
-    m_columns = std::clamp(columns, 1, 1000);
-    m_rows = std::clamp(rows, 1, 1000);
+    m_columns = TerminalLimits::clampColumns(columns);
+    m_rows = TerminalLimits::clampRows(rows);
     const ConPtyApi api = conPtyApi();
     if (!m_running || !m_pseudoConsole || !api.valid())
         return;

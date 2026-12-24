@@ -444,6 +444,9 @@ QString ChatFeedHtml::blocksHtml(const QVariantList &blocks) const
                    QStringLiteral("</span>");
             out += QStringLiteral("<span class=\"it\">") + html + QStringLiteral("</span></div>");
         } else if (kind == QLatin1String("table")) {
+            // Ячейки приходят уже готовым html из Markdown::blocks (inlineHtml):
+            // это единственный источник блоков table, и таблица здесь не
+            // экранируется повторно — иначе <b> внутри ячейки стал бы текстом.
             const QVariantList header = block.value(QStringLiteral("header")).toList();
             const QVariantList rows = block.value(QStringLiteral("rows")).toList();
             out += QStringLiteral("<div class=\"tableWrap\"><table class=\"md\">");

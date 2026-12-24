@@ -1,6 +1,7 @@
 #include "ai/FileTools.h"
 
 #include "ai/FileHistory.h"
+#include "ai/FileToolsText.h"
 #include "ai/ProjectIndex.h"
 #include "ai/Shell.h"
 #include "ai/Skeleton.h"
@@ -24,6 +25,9 @@
 namespace FileTools {
 namespace {
 
+// Текстовые помощники (нормализация EOL, байтовые бюджеты, LSP-позиции)
+// живут отдельным юнитом: им не нужны ни Context, ни файлы.
+using namespace FileTools::text;
 // Сколько совпадений отдаёт search_text: больше модель всё равно не читает,
 // а контекст шага дорожает с каждой строкой. 60 × 160 символов — до 10 КБ
 // на один поиск; 30 совпадений хватает, чтобы увидеть картину и сузить запрос.
@@ -41,16 +45,6 @@ constexpr int kGlobScanLimit = 2000;
 // одна — в истории правок, где тем же отпечатком подписан снимок.
 using FileHistory::fingerprint;
 
-// Текст файла в том виде, в каком его видит модель: CRLF и одиночный CR — как \n
-// (эквивалент QIODevice::Text, но байты для отпечатка читаются без флагов).
-QString toLf(const QString &text)
-{
-    QString normalized = text;
-    normalized.replace(QLatin1String("\r\n"), QLatin1String("\n"));
-    normalized.replace(QLatin1Char('\r'), QLatin1Char('\n'));
-    return normalized;
-}
-
 // Отпечаток защищает только от гонки с инструментами: файл могла изменить
 // команда (`git checkout`, скрипт) уже после read_file, и base_sha1 у модели
 // устарел бы — а без base_sha1 правка молча легла бы поверх чужого
@@ -66,29 +60,6 @@ QString staleRead(const Context &context, const QString &key, const QString &dis
                           "файл могла изменить команда run_command или другой инструмент; "
                           "перечитай файл и повтори правку; файл не изменён")
         .arg(key, it.value(), disk);
-}
-
-int indentWidth(const QString &line)
-{
-    int width = 0;
-    for (const QChar c : line) {
-        if (c == QLatin1Char(' '))
-            ++width;
-        else if (c == QLatin1Char('\t'))
-            width += 4;
-        else
-            break;
-    }
-    return width;
-}
-
-bool startsWithOneOf(const QString &text, const QStringList &prefixes)
-{
-    for (const QString &prefix : prefixes) {
-        if (text.startsWith(prefix))
-            return true;
-    }
-    return false;
 }
 
 // Ветки и вызовы внутри тел функций: в скелет они не нужны, хотя тоже
@@ -195,14 +166,6 @@ struct FileText
     bool bom = false;
     bool crlf = false;
 };
-
-// Модель присылает фрагменты с \n, а его find мог быть скопирован из файла
-// с CRLF: без нормализации одинаковый текст не совпал бы.
-void normalizeEol(QString *text)
-{
-    text->replace(QLatin1String("\r\n"), QLatin1String("\n"));
-    text->replace(QLatin1Char('\r'), QLatin1Char('\n'));
-}
 
 FileText decode(const QByteArray &raw)
 {
@@ -747,61 +710,6 @@ QString ctestDir(const QString &root)
     return QString();
 }
 
-// Смещение LSP-позиции (строка и колонка с нуля) в индекс QString. character
-// в LSP считается в единицах UTF-16 — как и QString, поэтому это просто счёт
-// до конца строки. -1 — позиция за пределами текста.
-int offsetAtLspPosition(const QString &text, int line, int character)
-{
-    int offset = 0;
-    for (int current = 0; current < line; ++current) {
-        const int next = text.indexOf(QLatin1Char('\n'), offset);
-        if (next < 0)
-            return -1;
-        offset = next + 1;
-    }
-    int remaining = qMax(0, character);
-    while (remaining > 0 && offset < text.size() && text.at(offset) != QLatin1Char('\n')) {
-        ++offset;
-        --remaining;
-    }
-    // Колонка за концом строки — не позиция, а ошибка в ответе сервера.
-    return remaining > 0 ? -1 : offset;
-}
-
-} // namespace
-
-namespace {
-
-// Сколько символов влезает в байтовый бюджет: возвращает границу среза.
-// Суррогатную пару не разрываем — половина символа на конце вывода это
-// испорченный UTF-8, который модель прочитает как «?».
-int cutByBytes(const QString &text, int limit)
-{
-    int used = 0;
-    int cut = 0;
-    const QChar *data = text.constData();
-    const int size = text.size();
-    while (cut < size) {
-        const ushort unit = data[cut].unicode();
-        int step = 3;
-        int chars = 1;
-        if (unit < 0x80) {
-            step = 1;
-        } else if (unit < 0x800) {
-            step = 2;
-        } else if (QChar::isHighSurrogate(unit) && cut + 1 < size &&
-                   data[cut + 1].isLowSurrogate()) {
-            step = 4;
-            chars = 2;
-        }
-        if (used + step > limit)
-            break;
-        used += step;
-        cut += chars;
-    }
-    return cut;
-}
-
 } // namespace
 
 // Ключ журнала чтения: путь так, как его видит модель, — относительно корня.
@@ -883,19 +791,14 @@ int utf8Bytes(const QString &text)
 
 // Сколько текста уходит модели, а не в карточку: мегабайтный лог не должен
 // превратить шаг агента в дорогой запрос. Граница — в байтах UTF-8: бюджет
-// обещан в килобайтах, а QString::size() считает единицы UTF-16, поэтому
-// 12 000 символов кириллицы (24 КБ) проходили как «влезает».
+// обещан в килобайтах, а QString::size() считает единицы UTF-16.
 QString clipToBytes(const QString &text, int limit)
 {
-    // Пометка об обрезке — тоже вывод: при срезе ровно по бюджету она
-    // добавлялась поверх него, и обещанные 12 КБ превращались в 12 КБ плюс
-    // длина пометки. Поэтому срезаем по бюджете минус сама пометка.
     const QString mark = QStringLiteral("\n… ответ обрезан");
     const int keep = qMax(0, limit - utf8Bytes(mark));
-    // Один проход вместо трёх (utf8Bytes + cutByBytes + поиск строки): заодно
-    // узнаём, что текст влезает целиком, и границу среза по keep. Суррогатную
-    // пару не разрываем — половина символа на конце это испорченный UTF-8,
-    // который модель прочитает как «?».
+    // Один проход: заодно узнаём, что текст влезает целиком, и границу среза
+    // по keep. Суррогатную пару не разрываем — половина символа это испорченный
+    // UTF-8, который модель прочитает как «?».
     int bytes = 0;
     int keepCut = 0;
     bool overflow = false;
@@ -925,10 +828,9 @@ QString clipToBytes(const QString &text, int limit)
     if (!overflow)
         return text;
     int cut = keepCut;
-    // Резать по границе строки: половина строки модели бесполезна, а вывод
-    // инструментов и так построчный. Берём последний перевод строки в
-    // отрезанной части, но не раньше половины бюджета — иначе одна длинная
-    // первая строка (минифицированный файл) съела бы весь вывод.
+    // Резать по границе строки: половина строки модели бесполезна. Берём
+    // последний перевод строки в отрезанной части, но не раньше половины
+    // бюджета — иначе одна длинная первая строка съела бы весь вывод.
     const int lineBreak = text.lastIndexOf(QLatin1Char('\n'), cut);
     if (lineBreak > cut / 2)
         cut = lineBreak;
@@ -1628,21 +1530,26 @@ Result applyServerEdits(const Context &context, const QVariantList &files)
         plan.text = plan.source.text;
 
         const QVariantList rawEdits = file.value(QStringLiteral("edits")).toList();
+        // Таблица начал строк — одна на файл: иначе каждый вызов искал бы строку
+        // с начала текста, а проверка конца файла — ещё и считала бы переводы
+        // строк по всему тексту на каждую правку.
+        const QVector<int> lineStarts = lineStartsOf(plan.text);
+        const int linesAfterLast = lineStarts.size();
         for (const QVariant &rawEdit : rawEdits) {
             const QVariantMap edit = rawEdit.toMap();
-            const int start =
-                offsetAtLspPosition(plan.text, edit.value(QStringLiteral("line")).toInt(),
-                                    edit.value(QStringLiteral("character")).toInt());
+            const int start = offsetAtLspPosition(plan.text, lineStarts,
+                                                  edit.value(QStringLiteral("line")).toInt(),
+                                                  edit.value(QStringLiteral("character")).toInt());
             const int endLine = edit.value(QStringLiteral("endLine")).toInt();
             const int endCharacter = edit.value(QStringLiteral("endCharacter")).toInt();
-            int end = offsetAtLspPosition(plan.text, endLine, endCharacter);
+            int end = offsetAtLspPosition(plan.text, lineStarts, endLine, endCharacter);
             // Конец файла серверы кодируют по-разному: qmlls в
             // textDocument/formatting ставит конец файла строкой сразу за
             // последней (её номера в файле уже нет). Читаем такую позицию как
             // конец файла — иначе форматирование QML не применилось бы вовсе
             // («строка вне файла»). Выдумкой это не считается: позиция ровно на
             // одну строку за последней, а не любые числа.
-            if (end < 0 && endCharacter == 0 && endLine == plan.text.count(QLatin1Char('\n')) + 1) {
+            if (end < 0 && endCharacter == 0 && endLine == linesAfterLast) {
                 end = plan.text.size();
             }
             if (start < 0 || end < 0 || end < start) {
@@ -1657,11 +1564,15 @@ Result applyServerEdits(const Context &context, const QVariantList &files)
         if (plan.edits.isEmpty())
             continue;
 
-        // По возрастанию начала — так видно перекрытие, а применяем в обратном
-        // порядке: правка не меняет координаты тех, что левее.
-        std::sort(plan.edits.begin(), plan.edits.end(), [](const auto &left, const auto &right) {
-            return left.first.first < right.first.first;
-        });
+        // По возрастанию начала — так видно перекрытие. Сортировка устойчивая и с
+        // концом вторым ключом: две вставки в одну позицию идут в порядке
+        // сервера, а не как повезёт (вставки в ту же точку не перекрытие).
+        std::stable_sort(plan.edits.begin(), plan.edits.end(),
+                         [](const auto &left, const auto &right) {
+                             if (left.first.first != right.first.first)
+                                 return left.first.first < right.first.first;
+                             return left.first.second < right.first.second;
+                         });
         for (int i = 1; i < plan.edits.size(); ++i) {
             if (plan.edits.at(i).first.first < plan.edits.at(i - 1).first.second) {
                 return failure(QStringLiteral("%1: правки сервера перекрываются — "
@@ -1669,10 +1580,18 @@ Result applyServerEdits(const Context &context, const QVariantList &files)
                                    .arg(plan.key));
             }
         }
-        for (int i = plan.edits.size() - 1; i >= 0; --i) {
-            const auto &edit = plan.edits.at(i);
-            plan.text.replace(edit.first.first, edit.first.second - edit.first.first, edit.second);
+        // Сборка одним проходом: replace в цикле переписывал бы весь текст на
+        // каждую правку, а формат большого файла присылает их сотнями.
+        QString rebuilt;
+        rebuilt.reserve(plan.text.size());
+        int copied = 0;
+        for (const auto &edit : plan.edits) {
+            rebuilt += QStringView(plan.text).mid(copied, edit.first.first - copied);
+            rebuilt += edit.second;
+            copied = edit.first.second;
         }
+        rebuilt += QStringView(plan.text).mid(copied);
+        plan.text = rebuilt;
         plans.append(plan);
     }
 

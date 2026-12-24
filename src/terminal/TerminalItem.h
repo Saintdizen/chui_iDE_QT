@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+
 #include <QQmlEngine>
 #include <QtCore/QTimer>
 #include <QtGui/QColor>
@@ -146,6 +148,11 @@ private:
 
     TerminalSession *m_session = nullptr;
     QFont m_font;
+    // Четыре варианта начертания (обычный, жирный, курсив, жирный курсив):
+    // runFont() зовётся на каждый прогон текста в каждом кадре, а сборка QFont
+    // с осью веса — дорогая операция. Сбрасываются в applyFont().
+    mutable std::array<QFont, 4> m_runFonts;
+    mutable bool m_runFontsValid = false;
     QColor m_background = QColor(0x1e, 0x1e, 0x1e);
     QColor m_foreground = QColor(0xd4, 0xd4, 0xd4);
     QColor m_cursorColor = QColor(0xd4, 0xd4, 0xd4);

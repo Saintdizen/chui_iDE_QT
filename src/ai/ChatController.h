@@ -1046,8 +1046,10 @@ private:
     void startWeb(const QJsonObject &call, const QString &name, const QJsonObject &arguments);
     // Один GET. Редиректы разбираются вручную: каждый следующий адрес обязан
     // снова пройти WebTools::checkUrl, иначе приватный адрес достаточно было бы
-    // отдать публичным редиректом.
+    // отдать публичным редиректом. Резолв имени — в пуле агента, поэтому
+    // настоящий запрос уходит из sendWebRequest.
     void requestWeb(const QUrl &url, int hop);
+    void sendWebRequest(const QUrl &url);
     void handleWebReply(QNetworkReply *reply);
     // Завершение вызова: таймер долой, результат — модели и в карточку.
     void finishWeb(const QString &output, bool ok);
@@ -1058,6 +1060,8 @@ private:
     // тоже уводит запрос наружу. Сам вызов асинхронный и закрывается сигналом
     // finished сессии.
     void startBrowser(const QJsonObject &call, const QJsonObject &arguments);
+    // Запуск после проверки адреса (и резолва имени для open).
+    void launchBrowser(const QString &action, const QJsonObject &arguments);
     void finishBrowser(const QString &output, bool ok);
     // «Стоп»: бросить вызов и погасить браузер с его группой процессов.
     void abortBrowser();
@@ -1288,6 +1292,9 @@ private:
     // к чему относится найденный факт.
     QString m_webQuery;
     int m_webHop = 0;
+    // Номер резолва: ответ DNS из прошлого запроса (или после «стоп») не
+    // должен уйти в сеть по чужому вызову.
+    quint64 m_webResolveSeq = 0;
     int m_webStatus = 0;
     QString m_webContentType;
     // web_answer: тело — JSON Instant Answer, а не страница для разбора в текст.
@@ -1306,6 +1313,9 @@ private:
     int m_browserBudgetMs = 0;
     qint64 m_browserSpentMs = 0;
     QElapsedTimer m_browserClock;
+    // Номер резолва имени для browser open: как у web_fetch, ответ DNS из
+    // прошлого вызова не должен запускать браузер.
+    quint64 m_browserResolveSeq = 0;
     // Номер запуска файлового инструмента: по нему finished понимает, что его
     // результат устарел (нажали «стоп» или начался новый ход). Указатель на
     // задачу для этого не годится — брошенные задачи доживают в пуле потоков.
@@ -1313,14 +1323,38 @@ private:
     // Диагностика (см. setDiagnostics): срез модели в UI-потоке, без запроса.
     DiagnosticsModel *m_diagnostics = nullptr;
 
+    // Висящий запрос к языковому серверу: ответ приходит сигналом, а не сразу,
+    // поэтому между запросом и ответом живёт его состояние — сам вызов
+    // инструмента, место, о котором спросили, и поколение (его сдвигают «стоп» и
+    // новый ход: пришедший после отмены ответ ничего не завершает). Место нужно
+    // ещё и потому, что тем же сигналом отвечает сервер на запрос редактора:
+    // чужой ответ вызов агента не закрывает.
+    struct PendingServerCall
+    {
+        QJsonObject call; // пусто — не ждём
+        QString path;
+        int line = 0;
+        int character = 0;
+        quint64 seq = 0;
+
+        bool waiting() const { return !call.isEmpty(); }
+        void reset()
+        {
+            call = QJsonObject();
+            path.clear();
+            line = 0;
+            character = 0;
+        }
+        bool samePlace(const QString &p, int l, int c) const
+        {
+            return path == p && line == l && character == c;
+        }
+    };
+
     // Языковой сервер (см. setLsp) и висящий запрос ссылок: ответ приходит
     // сигналом, а вызов инструмента завершается им, а не сразу.
     LspManager *m_lsp = nullptr;
-    QJsonObject m_refCall; // вызов, ожидающий ответа; пусто — не ждём
-    QString m_refPath; // о каком месте спрашивали (ответ — только по нему)
-    int m_refLine = 0;
-    int m_refCharacter = 0;
-    quint64 m_refSeq = 0; // поколение вызова: «стоп» и новый ход его сдвигают
+    PendingServerCall m_ref; // find_references
     // find_symbol: ответ на workspace/symbol. Позиции нет — свой ответ от
     // чужого отличаем по имени запроса (сервер отвечает тем же сигналом).
     QJsonObject m_symbolCall;
@@ -1332,17 +1366,11 @@ private:
     QString m_skelPath;
     QJsonObject m_skelArguments; // для отката в FileTools по таймауту
     QTimer *m_skelTimer = nullptr;
-    // call_hierarchy: ожидание двух ответов сервера; поля те же, что у ссылок.
-    QJsonObject m_callCall;
-    QString m_callPath;
-    int m_callLine = 0;
-    int m_callCharacter = 0;
+    // call_hierarchy: ожидание ответа сервера; состояние — как у ссылок.
+    PendingServerCall m_call;
     // Направление спрашивали (incoming — кто зовёт, outgoing — кого зовёт):
     // тем же сигналом отвечает сервер и на запрос редактора.
     bool m_callOutgoing = false;
-    quint64 m_callSeq = 0;
-    // rename_symbol: вызов ждёт два ответа сервера подряд, поэтому состояние
-    // живёт между ними. m_renamePrepared отличает ответ rename от prepareRename.
     // Форматирование после правки: вызов ждёт ответа сервера не дольше
     // kFormatTimeoutMs. m_formatPath — абсолютный путь, по нему же сверяется
     // ответ: сигналом ходит и редактор.
@@ -1375,21 +1403,15 @@ private:
     QSet<QString> m_diagPending;
     quint64 m_diagSeq = 0;
     QTimer *m_diagTimer = nullptr;
-    QJsonObject m_renameCall;
-    QString m_renamePath;
-    int m_renameLine = 0;
-    int m_renameCharacter = 0;
+    // rename_symbol: вызов ждёт два ответа сервера подряд, поэтому состояние
+    // живёт между ними. m_renamePrepared отличает ответ rename от prepareRename.
+    PendingServerCall m_rename;
     QString m_renameNewName;
-    quint64 m_renameSeq = 0;
     bool m_renamePrepared = false;
     // code_action: два ответа сервера подряд, состояние живёт между ними.
     // m_actionApplied отличает ответ на применение действия от списка: сигналы
     // разные, но проверка позиции у них общая.
-    QJsonObject m_actionCall;
-    QString m_actionPath;
-    int m_actionLine = 0;
-    int m_actionCharacter = 0;
-    quint64 m_actionSeq = 0;
+    PendingServerCall m_action;
     int m_actionIndex = 0;
     bool m_actionApplied = false;
     QTimer *m_actionTimer = nullptr;

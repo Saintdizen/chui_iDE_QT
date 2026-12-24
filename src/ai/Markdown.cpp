@@ -1,5 +1,7 @@
 #include "ai/Markdown.h"
 
+#include "editor/SyntaxColors.h"
+
 #include <QRegularExpression>
 #include <QRegularExpressionMatch>
 #include <QSet>
@@ -15,14 +17,15 @@ constexpr auto kInlineCodeStyle =
 
 // Управляющие символы-обёртки токена, в который прячется инлайн-код: пока код
 // в токене, звёздочки и подчёркивания внутри `QString::arg` не считаются
-// разметкой.
+// разметкой. Из текста модели они вычищаются в escape(): иначе ответ с
+// «\x011\x02» подменился бы чужим code-span’ом или пропал бы вовсе.
 const QChar kTokenOpen = QLatin1Char('\x01');
 const QChar kTokenClose = QLatin1Char('\x02');
 
 bool isHtmlSpecial(QChar ch)
 {
     return ch == QLatin1Char('&') || ch == QLatin1Char('<') || ch == QLatin1Char('>') ||
-           ch == QLatin1Char('"');
+           ch == QLatin1Char('"') || ch == kTokenOpen || ch == kTokenClose;
 }
 
 // Прогонами, а не по символу: append(QChar) на каждый знак — это проверка
@@ -39,6 +42,9 @@ QString escape(const QString &text)
 
     QString out;
     out.reserve(text.size() + text.size() / 8);
+    // Прогон до первого спецсимвола: цикл ниже начинается с него же, а без
+    // этой строки начало абзаца терялось целиком.
+    out += QStringView(text).left(plainFrom);
     for (int i = plainFrom; i < text.size();) {
         if (!isHtmlSpecial(text.at(i))) {
             ++i;
@@ -50,6 +56,8 @@ QString escape(const QString &text)
         case '&': out += QLatin1String("&amp;"); break;
         case '<': out += QLatin1String("&lt;"); break;
         case '>': out += QLatin1String("&gt;"); break;
+        case 0x01:
+        case 0x02: break; // обёртки токена — не текст
         default: out += QLatin1String("&quot;"); break;
         }
         plainFrom = ++i;
@@ -66,15 +74,13 @@ QString codeSpan(const QString &escapedCode)
 }
 
 // ── подсветка кода в блоках ``` ────────────────────────────────────────────
-// Цвета — те же, что в подсветке редактора (src/editor/CppHighlighter.cpp):
-// ответ модели и открытый файл читаются одинаково. HTML собирается здесь, до
-// QML (StyledText), исходник блока остаётся в поле text — кнопка «копировать»
-// от подсветки не зависит и берёт текст как есть.
-constexpr auto kKeywordColor = "#569cd6";
-constexpr auto kStringColor = "#ce9178";
-constexpr auto kNumberColor = "#b5cea8";
-constexpr auto kCommentColor = "#6a9955";
-constexpr auto kPreprocessorColor = "#c586c0";
+// Цвета — общие с подсветкой редактора (src/editor/SyntaxColors.h): один
+// набор на C++-правила, дерево разбора и разбор ответа модели.
+constexpr auto kKeywordColor = SyntaxColors::keyword;
+constexpr auto kStringColor = SyntaxColors::string;
+constexpr auto kNumberColor = SyntaxColors::number;
+constexpr auto kCommentColor = SyntaxColors::comment;
+constexpr auto kPreprocessorColor = SyntaxColors::preprocessor;
 
 enum class CommentStyle { Slash, Hash, Dash, None };
 

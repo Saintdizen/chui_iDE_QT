@@ -29,7 +29,9 @@ QString applyChanges(const QString &text, const QVector<LspClient::TextChange> &
     for (const LspClient::TextChange &change : changes) {
         const int position = qBound(0, change.position, out.size());
         const int removed = qBound(0, change.removed, out.size() - position);
-        out = out.left(position) + change.text + out.mid(position + removed);
+        // replace на месте: left() + text + mid() строили две копии всего
+        // документа на каждую правку пачки.
+        out.replace(position, removed, change.text);
     }
     return out;
 }

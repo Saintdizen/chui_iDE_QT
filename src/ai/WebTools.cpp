@@ -5,6 +5,7 @@
 #include <QAbstractSocket>
 #include <QHash>
 #include <QHostAddress>
+#include <QHostInfo>
 #include <QJsonArray>
 #include <QJsonValue>
 #include <QRegularExpression>
@@ -214,6 +215,31 @@ QString checkUrl(const QString &url, QString *normalized)
     // фрагмент не превратит адрес в «…/#».
     if (normalized)
         *normalized = QString::fromUtf8(parsed.toEncoded(QUrl::RemoveFragment));
+    return QString();
+}
+
+QString checkResolvedHost(const QUrl &url)
+{
+    const QString host = url.host();
+    if (host.isEmpty())
+        return QString();
+    // IP-литерал и заведомо локальные имена уже отсеяны checkUrl: резолвить
+    // нечего, а «localhost» резолвится в себя же.
+    QHostAddress literal;
+    if (literal.setAddress(plainHostName(host)))
+        return QString();
+    const QHostInfo info = QHostInfo::fromName(host);
+    // Не резолвится — пусть запрос сам скажет свою ошибку: отказ «нет DNS» из
+    // агента выглядел бы как запрет, а это просто недоступный сайт.
+    if (info.error() != QHostInfo::NoError)
+        return QString();
+    for (const QHostAddress &address : info.addresses()) {
+        // isLocalHost работает и по IP-литералу: loopback, link-local
+        // (169.254.169.254), site-local, ULA, multicast, IPv6-маппинг IPv4.
+        if (isLocalHost(address.toString()))
+            return QStringLiteral("хост %1 ведёт в локальный или приватный адрес (%2)")
+                .arg(host, address.toString());
+    }
     return QString();
 }
 

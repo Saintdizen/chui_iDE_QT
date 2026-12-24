@@ -57,6 +57,12 @@ QString checkUrl(const QString &url, QString *normalized = nullptr);
 // любой IP-литерал из loopback/link-local/site-local/ULA/multicast.
 bool isLocalHost(const QString &host);
 
+// Резолв имени: строка «localtest.me» выглядит приличным доменом, а ведёт в
+// 127.0.0.1 — checkUrl этого не видит, потому что проверяет только литералы.
+// Пустая строка — все адреса публичные, иначе причина отказа. Резолв
+// блокирующий: звать из рабочего потока, а не из UI.
+QString checkResolvedHost(const QUrl &url);
+
 // HTML в простой текст: комментарии и служебные блоки (script/style/noscript/
 // template/svg/head/iframe/object) выбрасываются, блочные теги дают перевод
 // строки, остальные теги — ничего, сущности декодируются, пустые строки

@@ -63,6 +63,11 @@ int main(int argc, char **argv)
     failed += test_support::runTestModelCaps(argc, argv);
     failed += test_support::runTestContextBudget(argc, argv);
     failed += test_support::runTestChatController(argc, argv);
+    failed += test_support::runTestChatEdits(argc, argv);
+    failed += test_support::runTestChatBatch(argc, argv);
+    failed += test_support::runTestChatApproval(argc, argv);
+    failed += test_support::runTestChatWebTools(argc, argv);
+    failed += test_support::runTestChatContext(argc, argv);
     failed += test_support::runTestFileIcons(argc, argv);
     failed += test_support::runTestMarkdown(argc, argv);
     failed += test_support::runTestChatFeedModel(argc, argv);

@@ -263,15 +263,17 @@ QVariantMap ApplicationController::replacePreview(const QString &needle, const Q
 
     // Битый шаблон — пустой план и причина в skipped: панель покажет её вместо
     // «заменять нечего», иначе человек правит не тот тумблер.
-    if (regex && !QRegularExpression(needle).isValid()) {
-        answer.insert(QStringLiteral("rows"), QVariantList());
-        answer.insert(
-            QStringLiteral("skipped"),
-            QStringList{
-                QStringLiteral("битый шаблон: %1").arg(QRegularExpression(needle).errorString())});
-        answer.insert(QStringLiteral("files"), 0);
-        answer.insert(QStringLiteral("total"), 0);
-        return answer;
+    if (regex) {
+        const QRegularExpression compiled(needle);
+        if (!compiled.isValid()) {
+            answer.insert(QStringLiteral("rows"), QVariantList());
+            answer.insert(
+                QStringLiteral("skipped"),
+                QStringList{QStringLiteral("битый шаблон: %1").arg(compiled.errorString())});
+            answer.insert(QStringLiteral("files"), 0);
+            answer.insert(QStringLiteral("total"), 0);
+            return answer;
+        }
     }
 
     // Файлы — из текущего результата поиска, а не обход проекта заново:

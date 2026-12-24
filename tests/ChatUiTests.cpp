@@ -182,6 +182,10 @@ private slots:
     void pipesWithoutDelimiterStayText();
     void ruleAfterParagraphStaysRule();
     void indentedLineContinuesItem();
+    // Служебные обёртки inline-кода из ответа модели вычищаются, а не
+    // подменяются чужим code-span’ом; ячейки таблицы экранированы.
+    void inlineCodeTokensFromAnswerAreStripped();
+    void tableCellsAreEscaped();
 };
 
 void TestMarkdown::tableBecomesCellBlock()
@@ -280,6 +284,50 @@ void TestMarkdown::indentedLineContinuesItem()
 
     // Пустая строка отрывает текст от пункта: это уже абзац.
     QCOMPARE(blocks.at(2).toMap().value(QStringLiteral("kind")).toString(), QStringLiteral("text"));
+}
+
+void TestMarkdown::inlineCodeTokensFromAnswerAreStripped()
+{
+    // В ответе есть code-span и рядом «токены» из тех же \x01/\x02, которыми
+    // разметка прячет код. Такой ввод подменялся чужим code-span’ом или
+    // стирался: теперь служебные символы вычищает escape(). Строку собираем из
+    // QChar, а не литерой «\x010»: в C++ это hex-escape до 0x10.
+    const QString open = QString(QChar(0x01));
+    const QString close = QString(QChar(0x02));
+    const QVariantList blocks =
+        Markdown::blocks(QStringLiteral("`int a = 1;` и ") + open + QStringLiteral("0") + close +
+                         QStringLiteral(" и ещё ") + open + QStringLiteral("текст") + close);
+
+    QCOMPARE(blocks.size(), 1);
+    const QString html = blocks.at(0).toMap().value(QStringLiteral("html")).toString();
+    QVERIFY2(!html.contains(open), qPrintable(html));
+    QVERIFY2(!html.contains(close), qPrintable(html));
+    // Начало абзаца не теряется, code-span на месте, а «токен» из ответа
+    // остался просто буквой «0».
+    QVERIFY2(html.contains(QStringLiteral("<span")), qPrintable(html));
+    QVERIFY2(html.contains(QStringLiteral("int a = 1;")), qPrintable(html));
+    QVERIFY2(html.contains(QStringLiteral(" и 0 и ещё текст")), qPrintable(html));
+
+    // Текст до первого спецсимвола раньше терялся целиком: цикл escape()
+    // начинался с него же и не копировал начальный прогон.
+    QCOMPARE(Markdown::inlineHtml(QStringLiteral("a<b & c")), QStringLiteral("a&lt;b &amp; c"));
+}
+
+void TestMarkdown::tableCellsAreEscaped()
+{
+    // Контракт «ячейка таблицы — готовый html из Markdown»: ChatFeedHtml кладёт
+    // её в разметку без экранирования, значит тег из ответа не должен пройти.
+    const QVariantList blocks = Markdown::blocks(
+        QStringLiteral("| a | b |\n| --- | --- |\n| <img src=x onerror=alert(1)> | текст |\n"));
+
+    QCOMPARE(blocks.size(), 1);
+    const QVariantMap table = blocks.at(0).toMap();
+    const QVariantList rows = table.value(QStringLiteral("rows")).toList();
+    QCOMPARE(rows.size(), 1);
+    const QVariantList row = rows.at(0).toList();
+    const QString cell = row.at(0).toString();
+    QVERIFY2(!cell.contains(QStringLiteral("<img")), qPrintable(cell));
+    QVERIFY2(cell.contains(QStringLiteral("&lt;img")), qPrintable(cell));
 }
 
 // Поле ввода композера (qml/chat/ComposerInput.qml) и список подсказок «/» и «@»

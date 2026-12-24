@@ -106,6 +106,30 @@ void ChatController::requestWeb(const QUrl &url, int hop)
     m_webUrl = url;
     m_webHop = hop;
 
+    // Строка уже прошла WebTools::checkUrl, но имя вроде localtest.me ведёт в
+    // 127.0.0.1: нужен резолв. Он блокирующий, поэтому в пуле агента, а не в
+    // UI-потоке; ответ DNS из прошлого вызова отсекается номером.
+    const quint64 seq = ++m_webResolveSeq;
+    auto *watcher = new QFutureWatcher<QString>(this);
+    connect(watcher, &QFutureWatcher<QString>::finished, this, [this, watcher, url, seq] {
+        watcher->deleteLater();
+        if (seq != m_webResolveSeq || m_webCall.isEmpty())
+            return;
+        const QString refusal = watcher->result();
+        if (!refusal.isEmpty()) {
+            qInfo("[INFO] WEB отказ %s: %s", qUtf8Printable(url.toString()),
+                  qUtf8Printable(refusal));
+            finishWeb(refusal, false);
+            return;
+        }
+        sendWebRequest(url);
+    });
+    watcher->setFuture(
+        QtConcurrent::run(m_agentPool, [url] { return WebTools::checkResolvedHost(url); }));
+}
+
+void ChatController::sendWebRequest(const QUrl &url)
+{
     QNetworkRequest request{url};
     // Редиректы — вручную: NoLessSafeRedirectPolicy сходил бы по адресу, который
     // WebTools не проверял (публичная ссылка на localhost обошла бы запрет).
@@ -292,6 +316,8 @@ void ChatController::abortWeb()
 {
     if (m_webTimeout)
         m_webTimeout->stop();
+    // Резолв в полёте тоже отменяется: его ответ уже не должен уйти в сеть.
+    ++m_webResolveSeq;
     if (!m_webReply)
         return;
     QNetworkReply *reply = m_webReply;
@@ -345,10 +371,10 @@ void ChatController::startBrowser(const QJsonObject &call, const QJsonObject &ar
     // Аргументы проверяются до запуска: подъём Chrome — это секунды, и тратить
     // их на вызов без адреса или с номером элемента, которого никто не видел,
     // незачем. Проверка повторяется в сессии — там адрес уже уходит в браузер.
+    QString openUrl;
     if (action == QLatin1String("open")) {
-        QString normalized;
-        const QString urlRefusal = BrowserTools::checkPageUrl(
-            arguments.value(QStringLiteral("url")).toString(), &normalized);
+        const QString urlRefusal =
+            BrowserTools::checkPageUrl(arguments.value(QStringLiteral("url")).toString(), &openUrl);
         if (!urlRefusal.isEmpty()) {
             completeCallAsync(call, urlRefusal, 0, false);
             return;
@@ -369,6 +395,34 @@ void ChatController::startBrowser(const QJsonObject &call, const QJsonObject &ar
         }
     }
 
+    m_browserCall = call;
+    m_browserClock.start();
+    if (action != QLatin1String("open")) {
+        launchBrowser(action, arguments);
+        return;
+    }
+    // Адрес проверен по строке, но имя вроде localtest.me ведёт в 127.0.0.1:
+    // резолв — в пуле агента, как у web_fetch, и только потом запуск Chrome.
+    const quint64 seq = ++m_browserResolveSeq;
+    auto *watcher = new QFutureWatcher<QString>(this);
+    connect(watcher, &QFutureWatcher<QString>::finished, this,
+            [this, watcher, action, arguments, seq] {
+                watcher->deleteLater();
+                if (seq != m_browserResolveSeq || m_browserCall.isEmpty())
+                    return;
+                const QString refused = watcher->result();
+                if (!refused.isEmpty()) {
+                    finishBrowser(refused, false);
+                    return;
+                }
+                launchBrowser(action, arguments);
+            });
+    watcher->setFuture(QtConcurrent::run(
+        m_agentPool, [url = QUrl(openUrl)] { return WebTools::checkResolvedHost(url); }));
+}
+
+void ChatController::launchBrowser(const QString &action, const QJsonObject &arguments)
+{
     if (!m_browser) {
         // Сессия одна на контроллер: вызовы шага идут строго по очереди, и
         // страница между ними должна остаться той же (open → click → снимок).
@@ -381,8 +435,6 @@ void ChatController::startBrowser(const QJsonObject &call, const QJsonObject &ar
                 setStatus(text);
         });
     }
-    m_browserCall = call;
-    m_browserClock.start();
     qInfo("[INFO] BROWSER start %s",
           qUtf8Printable(BrowserTools::describeAction(action, arguments)));
     m_browser->run(action, arguments);
@@ -409,10 +461,12 @@ void ChatController::finishBrowser(const QString &output, bool ok)
 void ChatController::abortBrowser()
 {
     m_browserCall = QJsonObject();
+    // Резолв в полёте тоже отменяется: его ответ не должен запустить Chrome.
+    ++m_browserResolveSeq;
     if (m_browserClock.isValid()) {
         m_browserSpentMs += m_browserClock.elapsed();
         m_browserClock.invalidate();
     }
     if (m_browser)
         m_browser->abort();
-}
+    }

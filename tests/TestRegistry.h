@@ -28,6 +28,18 @@ int runTestDiagnostics(int argc, char **argv);
 int runTestModelCaps(int argc, char **argv);
 int runTestContextBudget(int argc, char **argv);
 int runTestChatController(int argc, char **argv);
+// Правки файлов и откаты: форматирование, диагностика, «вернуть как было»,
+// точка стопа, ревизия правок хода (ChatAgentEditTests.cpp).
+int runTestChatEdits(int argc, char **argv);
+// Пачки вызовов шага, правка вопроса и «ещё раз» (ChatAgentBatchTests.cpp).
+int runTestChatBatch(int argc, char **argv);
+// Подтверждения агента и браузер (ChatAgentApprovalTests.cpp).
+int runTestChatApproval(int argc, char **argv);
+// Сетевые инструменты агента: web_answer и web_fetch (ChatAgentWebTests.cpp).
+int runTestChatWebTools(int argc, char **argv);
+// Контекст хода: ужимание старых выводов и аргументов, потолок пачки, окно
+// истории по токенам, блок контекста на поздних шагах (ChatAgentContextTests.cpp).
+int runTestChatContext(int argc, char **argv);
 int runTestFileIcons(int argc, char **argv);
 int runTestMarkdown(int argc, char **argv);
 // Лента снизу вверх: перевёрнутая модель контроллера (ChatFeedModel),

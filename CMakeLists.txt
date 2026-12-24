@@ -350,6 +350,8 @@ set(CHUI_APP_SOURCES
     # строк компиляторов и инструментов — чистые строки, без окна.
     src/app/OutputLinks.h
     src/app/OutputLinks.cpp
+    # Единая отрисовка шрифта: ось веса вместо отдельных файлов начертаний.
+    src/app/FontRendering.h
     # «Глаза» без дисплея: обход сцены и проверка геометрии по objectName
     # (CHUI_DEBUG_UI: сценарии и ключи — в src/main.cpp).
     src/app/UiProbe.h
@@ -366,6 +368,8 @@ set(CHUI_APP_SOURCES
     src/editor/CodeEditorItem.cpp
     src/editor/CppHighlighter.h
     src/editor/CppHighlighter.cpp
+    # Палитра подсветки: одна на правила, дерево разбора и разбор markdown.
+    src/editor/SyntaxColors.h
     # Граница слова в коде ([A-Za-z0-9_]): одно правило для подсветки и для
     # редактора — слово под кареткой, Ctrl+D, правка во всех каретках.
     src/editor/WordChars.h
@@ -443,6 +447,8 @@ set(CHUI_APP_SOURCES
     src/ai/ModelCaps.h
     src/ai/ModelCaps.cpp
     src/ai/FileTools.h
+    src/ai/FileToolsText.h
+    src/ai/FileToolsText.cpp
     src/ai/FileTools.cpp
     # Снимки файла перед правкой агента: последняя версия живёт в каталоге
     # приложения, поэтому откат есть и в дереве без git.
@@ -511,6 +517,8 @@ set(CHUI_APP_SOURCES
     src/ai/ChatControllerDebug.cpp
     src/terminal/VtScreen.h
     src/terminal/VtScreen.cpp
+    # Пределы размера терминала (колонки и строки): одни на экран и на PTY.
+    src/terminal/TerminalLimits.h
     src/terminal/TerminalProcess.h
     src/terminal/TerminalProcess.cpp
     src/terminal/CommandLineTracker.h
@@ -641,8 +649,13 @@ if(TARGET Qt6::Test)
     target_sources(chui_smoke PRIVATE
         src/app/WindowDriver.h
         src/app/WindowDriver.cpp
+        # Сценарии CHUI_DEBUG_* и драйвер окна: отдельным юнитом, а не в
+        # src/main.cpp — в продукт он не входит вовсе (см. src/smoke/SmokeHooks.h).
+        src/smoke/SmokeHooks.h
+        src/smoke/SmokeHooks.cpp
     )
-    # CHUI_SMOKE — сценарии в src/main.cpp, CHUI_DEBUG_HOOKS — отладочные входы
+    # CHUI_SMOKE — вызовы смоук-хуков в src/main.cpp (сам юнит — SmokeHooks.cpp),
+    # CHUI_DEBUG_HOOKS — отладочные входы
     # моделей (ChatController::debug*, пропуск боевой сессии в смоуке): их зовут
     # и смоук, и тесты, а продукт собирается без них.
     target_compile_definitions(chui_smoke PRIVATE

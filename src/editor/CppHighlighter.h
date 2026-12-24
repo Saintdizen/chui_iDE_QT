@@ -117,10 +117,11 @@ private:
     // берёт из них только свою строку (двоичный поиск).
     QVector<SemanticToken> m_semantic;
     // Диагностика, отсортированная по начальной строке. Многострочные диапазоны
-    // не дают двоичного поиска: highlightBlock отбирает те, что накрывают его
-    // строку, и обрывает перебор на первой записи ниже (m_diagnosticLastLine —
-    // быстрый отказ для блоков после последней диагностики).
+    // не дают обычного двоичного поиска, поэтому рядом лежит префикс-максимум
+    // endLine: по нему видно, до какой записи назад диапазоны ещё накрывают
+    // строку блока, и перебор не начинается с нуля на каждый блок.
     QVector<DiagnosticSpan> m_diagnostics;
+    QVector<int> m_diagnosticMaxEnd;
     int m_diagnosticLastLine = -1;
     QTextCharFormat m_commentFormat;
     QTextCharFormat m_preprocessorFormat;

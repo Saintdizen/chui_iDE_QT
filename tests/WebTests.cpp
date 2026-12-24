@@ -259,9 +259,17 @@ void TestBrowserTools::pageUrlReusesWebPolicy()
         QVERIFY2(!BrowserTools::checkPageUrl(bad).isEmpty(), qPrintable(bad));
     }
     // Локальные схемы открывает только сессия и только по флагу живого теста.
-    QVERIFY(!BrowserTools::checkSessionUrl(QStringLiteral("file:///tmp/a.html")).isEmpty());
+    const QString tempPage =
+        QUrl::fromLocalFile(QDir::tempPath() + QStringLiteral("/a.html")).toString();
+    QVERIFY(!BrowserTools::checkSessionUrl(tempPage).isEmpty());
     qputenv("CHUI_BROWSER_TEST_URLS", "1");
-    QVERIFY(BrowserTools::checkSessionUrl(QStringLiteral("file:///tmp/a.html")).isEmpty());
+    QVERIFY(BrowserTools::checkSessionUrl(tempPage).isEmpty());
+    // Флаг — только временный каталог: ни /etc/passwd, ни домашний файл.
+    QVERIFY(!BrowserTools::checkSessionUrl(QStringLiteral("file:///etc/passwd")).isEmpty());
+    QVERIFY(!BrowserTools::checkSessionUrl(
+                 QUrl::fromLocalFile(QDir::homePath() + QStringLiteral("/a.html")).toString())
+                 .isEmpty());
+    QVERIFY(BrowserTools::checkSessionUrl(QStringLiteral("data:text/html,<b>hi</b>")).isEmpty());
     // И с флагом localhost остаётся запрещён: флаг — про схемы, не про хосты.
     QVERIFY(!BrowserTools::checkSessionUrl(QStringLiteral("http://127.0.0.1/")).isEmpty());
     qunsetenv("CHUI_BROWSER_TEST_URLS");

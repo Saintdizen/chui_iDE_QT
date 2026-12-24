@@ -1,5 +1,7 @@
 #include "VtScreen.h"
 
+#include "TerminalLimits.h"
+
 #include <algorithm>
 
 namespace {
@@ -56,8 +58,8 @@ VtScreen::Color indexedColor(int index)
 
 VtScreen::VtScreen(int columns, int rows)
 {
-    m_columns = std::clamp(columns, 1, 1000);
-    m_rows = std::clamp(rows, 1, 400);
+    m_columns = TerminalLimits::clampColumns(columns);
+    m_rows = TerminalLimits::clampRows(rows);
     reset();
 }
 
@@ -121,8 +123,8 @@ void VtScreen::clearScrollback()
 
 void VtScreen::resize(int columns, int rows)
 {
-    columns = std::clamp(columns, 1, 1000);
-    rows = std::clamp(rows, 1, 400);
+    columns = TerminalLimits::clampColumns(columns);
+    rows = TerminalLimits::clampRows(rows);
     if (columns == m_columns && rows == m_rows)
         return;
 

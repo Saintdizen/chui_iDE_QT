@@ -151,25 +151,25 @@ void ChatController::startReferences(const QJsonObject &call, const QJsonObject 
 
     // Ожидание ответа: позиция запоминается (по ней отличаем свой ответ от
     // чужого), номер поколения — чтобы «стоп» или новый ход его отменили.
-    m_refCall = call;
-    m_refPath = absolute;
-    m_refLine = line - 1;
-    m_refCharacter = character - 1;
-    m_refSeq = ++m_toolSeq;
-    m_lsp->requestReferences(absolute, m_refLine, m_refCharacter);
+    m_ref.call = call;
+    m_ref.path = absolute;
+    m_ref.line = line - 1;
+    m_ref.character = character - 1;
+    m_ref.seq = ++m_toolSeq;
+    m_lsp->requestReferences(absolute, m_ref.line, m_ref.character);
 }
 
 void ChatController::finishReferences(const QString &path, int line, int character,
                                       const QVariantList &locations)
 {
-    if (m_refCall.isEmpty() || !m_busy || m_refSeq != m_toolSeq)
+    if (!m_ref.waiting() || !m_busy || m_ref.seq != m_toolSeq)
         return;
     // Ответ мог прийти на запрос редактора (он спрашивает тем же сигналом) —
     // чужое место вызов агента не завершает.
-    if (path != m_refPath || line != m_refLine || character != m_refCharacter)
+    if (!m_ref.samePlace(path, line, character))
         return;
-    const QJsonObject call = m_refCall;
-    m_refCall = QJsonObject();
+    const QJsonObject call = m_ref.call;
+    m_ref.reset();
     const int elapsedMs = int(m_toolClock.elapsed());
     qInfo("[INFO] TOOL find_references ok=1 %dms refs=%d", elapsedMs, int(locations.size()));
     // Карточка готовится в фоне, как у остальных инструментов: шаговый цикл
@@ -357,26 +357,26 @@ void ChatController::startCallHierarchy(const QJsonObject &call, const QJsonObje
         return;
     }
 
-    m_callCall = call;
-    m_callPath = absolute;
-    m_callLine = line - 1;
-    m_callCharacter = character - 1;
+    m_call.call = call;
+    m_call.path = absolute;
+    m_call.line = line - 1;
+    m_call.character = character - 1;
     m_callOutgoing = outgoing;
-    m_callSeq = ++m_toolSeq;
-    m_lsp->requestCallHierarchy(absolute, m_callLine, m_callCharacter, m_callOutgoing);
+    m_call.seq = ++m_toolSeq;
+    m_lsp->requestCallHierarchy(absolute, m_call.line, m_call.character, m_callOutgoing);
 }
 
 void ChatController::finishCallHierarchy(const QString &path, int line, int character,
                                          const QVariantMap &hierarchy)
 {
-    if (m_callCall.isEmpty() || !m_busy || m_callSeq != m_toolSeq)
+    if (!m_call.waiting() || !m_busy || m_call.seq != m_toolSeq)
         return;
     // Тем же сигналом отвечает сервер и на запрос редактора — чужое место
     // вызов агента не завершает.
-    if (path != m_callPath || line != m_callLine || character != m_callCharacter)
+    if (!m_call.samePlace(path, line, character))
         return;
-    const QJsonObject call = m_callCall;
-    m_callCall = QJsonObject();
+    const QJsonObject call = m_call.call;
+    m_call.reset();
     const int elapsedMs = int(m_toolClock.elapsed());
     const bool available = hierarchy.value(QStringLiteral("available")).toBool();
     const int count = hierarchy.value(QStringLiteral("calls")).toList().size();
@@ -749,11 +749,11 @@ void ChatController::resetPendingCalls()
     // Ответ старого запроса в чужой шаг не пишется: поколение сдвинуто, а
     // сам вызов забыт. Таймеры гасим: сработав, они искали бы ответ на
     // вызов, которого уже нет.
-    m_refCall = QJsonObject();
+    m_ref.reset();
     m_skelCall = QJsonObject();
     m_skelTimer->stop();
-    m_callCall = QJsonObject();
-    m_renameCall = QJsonObject();
+    m_call.reset();
+    m_rename.reset();
     m_renamePrepared = false;
     m_diagCall = QJsonObject();
     m_diagPending.clear();
@@ -821,28 +821,28 @@ void ChatController::startRename(const QJsonObject &call, const QJsonObject &arg
         return;
     }
 
-    m_renameCall = call;
-    m_renamePath = absolute;
-    m_renameLine = line - 1;
-    m_renameCharacter = character - 1;
+    m_rename.call = call;
+    m_rename.path = absolute;
+    m_rename.line = line - 1;
+    m_rename.character = character - 1;
     m_renameNewName = newName;
     m_renamePrepared = false;
-    m_renameSeq = ++m_toolSeq;
-    m_lsp->requestPrepareRename(absolute, m_renameLine, m_renameCharacter);
+    m_rename.seq = ++m_toolSeq;
+    m_lsp->requestPrepareRename(absolute, m_rename.line, m_rename.character);
 }
 
 void ChatController::finishPrepareRename(const QString &path, int line, int character,
                                          const QVariantMap &info)
 {
-    if (m_renameCall.isEmpty() || !m_busy || m_renamePrepared || m_renameSeq != m_toolSeq)
+    if (!m_rename.waiting() || !m_busy || m_renamePrepared || m_rename.seq != m_toolSeq)
         return;
     // Чужой ответ (этим сигналом может пользоваться и редактор) вызов не завершает.
-    if (path != m_renamePath || line != m_renameLine || character != m_renameCharacter)
+    if (!m_rename.samePlace(path, line, character))
         return;
 
     if (!info.value(QStringLiteral("available")).toBool()) {
-        const QJsonObject call = m_renameCall;
-        m_renameCall = QJsonObject();
+        const QJsonObject call = m_rename.call;
+        m_rename.reset();
         QString message = info.value(QStringLiteral("message")).toString();
         if (message.isEmpty())
             message = QStringLiteral("в этой позиции переименовать нельзя");
@@ -855,19 +855,19 @@ void ChatController::finishPrepareRename(const QString &path, int line, int char
     // Позиция годная — просим сами правки. m_renamePrepared отличает ответ
     // rename от ответа подготовки: сигналом приходят оба и подряд.
     m_renamePrepared = true;
-    m_lsp->requestRename(m_renamePath, m_renameLine, m_renameCharacter, m_renameNewName);
+    m_lsp->requestRename(m_rename.path, m_rename.line, m_rename.character, m_renameNewName);
 }
 
 void ChatController::finishRename(const QString &path, int line, int character,
                                   const QVariantMap &edit)
 {
-    if (m_renameCall.isEmpty() || !m_busy || !m_renamePrepared || m_renameSeq != m_toolSeq)
+    if (!m_rename.waiting() || !m_busy || !m_renamePrepared || m_rename.seq != m_toolSeq)
         return;
-    if (path != m_renamePath || line != m_renameLine || character != m_renameCharacter)
+    if (!m_rename.samePlace(path, line, character))
         return;
 
-    const QJsonObject call = m_renameCall;
-    m_renameCall = QJsonObject();
+    const QJsonObject call = m_rename.call;
+    m_rename.reset();
     m_renamePrepared = false;
 
     if (!edit.value(QStringLiteral("available")).toBool()) {
@@ -970,37 +970,37 @@ void ChatController::startCodeAction(const QJsonObject &call, const QJsonObject 
     const QVariantList diagnostics =
         m_diagnostics ? m_diagnostics->codeActionContext(absolute, line - 1) : QVariantList();
 
-    m_actionCall = call;
-    m_actionPath = absolute;
-    m_actionLine = line - 1;
-    m_actionCharacter = character - 1;
+    m_action.call = call;
+    m_action.path = absolute;
+    m_action.line = line - 1;
+    m_action.character = character - 1;
     m_actionIndex = index;
     m_actionApplied = false;
-    m_actionSeq = ++m_toolSeq;
+    m_action.seq = ++m_toolSeq;
     m_actionTimer->start();
-    m_lsp->requestCodeActions(absolute, m_actionLine, m_actionCharacter, diagnostics);
+    m_lsp->requestCodeActions(absolute, m_action.line, m_action.character, diagnostics);
 }
 
 void ChatController::finishCodeActions(const QString &path, int line, int character,
                                        const QVariantList &actions)
 {
-    if (m_actionCall.isEmpty() || !m_busy || m_actionApplied || m_actionSeq != m_toolSeq)
+    if (!m_action.waiting() || !m_busy || m_actionApplied || m_action.seq != m_toolSeq)
         return;
     // Чужой ответ (этим сигналом может пользоваться и редактор) вызов не завершает.
-    if (path != m_actionPath || line != m_actionLine || character != m_actionCharacter)
+    if (!m_action.samePlace(path, line, character))
         return;
 
     const QString relative = QDir(m_projectRoot).relativeFilePath(path);
     if (m_actionIndex <= 0) {
         m_actionTimer->stop();
-        const QJsonObject call = m_actionCall;
-        m_actionCall = QJsonObject();
+        const QJsonObject call = m_action.call;
+        m_action.reset();
         const int elapsedMs = int(m_toolClock.elapsed());
         if (actions.isEmpty()) {
             completeCallAsync(call,
                               QStringLiteral("%1:%2 — сервер не предложил быстрых правок")
                                   .arg(relative)
-                                  .arg(m_actionLine + 1),
+                                  .arg(m_action.line + 1),
                               elapsedMs, false);
             return;
         }
@@ -1022,7 +1022,7 @@ void ChatController::finishCodeActions(const QString &path, int line, int charac
                           QStringLiteral("%1:%2 — быстрые правки:\n%3\n"
                                          "повтори вызов с index, чтобы применить выбранное")
                               .arg(relative)
-                              .arg(m_actionLine + 1)
+                              .arg(m_action.line + 1)
                               .arg(lines.join(QLatin1Char('\n'))),
                           elapsedMs, true);
         return;
@@ -1032,20 +1032,20 @@ void ChatController::finishCodeActions(const QString &path, int line, int charac
     // применения от списка: сигналы разные, а проверка позиции у них общая.
     m_actionApplied = true;
     m_actionTimer->start();
-    m_lsp->requestApplyCodeAction(m_actionPath, m_actionLine, m_actionCharacter, m_actionIndex);
+    m_lsp->requestApplyCodeAction(m_action.path, m_action.line, m_action.character, m_actionIndex);
 }
 
 void ChatController::finishCodeActionEdit(const QString &path, int line, int character,
                                           const QVariantMap &edit)
 {
-    if (m_actionCall.isEmpty() || !m_busy || !m_actionApplied || m_actionSeq != m_toolSeq)
+    if (!m_action.waiting() || !m_busy || !m_actionApplied || m_action.seq != m_toolSeq)
         return;
-    if (path != m_actionPath || line != m_actionLine || character != m_actionCharacter)
+    if (!m_action.samePlace(path, line, character))
         return;
 
     m_actionTimer->stop();
-    const QJsonObject call = m_actionCall;
-    m_actionCall = QJsonObject();
+    const QJsonObject call = m_action.call;
+    m_action.reset();
     m_actionApplied = false;
 
     const QString relative = QDir(m_projectRoot).relativeFilePath(path);
@@ -1097,10 +1097,10 @@ void ChatController::finishCodeActionEdit(const QString &path, int line, int cha
 // иначе шаг агента висел бы на промолчавшем сервере.
 void ChatController::timeoutCodeAction()
 {
-    if (m_actionCall.isEmpty())
+    if (!m_action.waiting())
         return;
-    const QJsonObject call = m_actionCall;
-    m_actionCall = QJsonObject();
+    const QJsonObject call = m_action.call;
+    m_action.reset();
     m_actionApplied = false;
     completeCallAsync(
         call,

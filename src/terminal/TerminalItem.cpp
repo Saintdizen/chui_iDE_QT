@@ -221,8 +221,8 @@ QVariantMap TerminalItem::linkMap(const OutputLinks::Link &link) const
 
 void TerminalItem::applyFont()
 {
+    m_runFontsValid = false;
     const QFontMetricsF metrics(m_font);
-    m_cellWidth = std::max(1.0, metrics.horizontalAdvance(QLatin1Char('M')));
     m_cellHeight = std::max(1.0, std::ceil(metrics.height()));
     m_ascent = metrics.ascent();
     updateGridSize();
@@ -370,12 +370,18 @@ void TerminalItem::geometryChange(const QRectF &newGeometry, const QRectF &oldGe
 
 QFont TerminalItem::runFont(quint16 attrs) const
 {
-    QFont font = m_font;
-    if (attrs & VtScreen::AttrBold)
-        FontRendering::setWeight(font, FontRendering::kBoldWeight);
-    if (attrs & VtScreen::AttrItalic)
-        font.setItalic(true);
-    return font;
+    const int index = (attrs & VtScreen::AttrBold ? 1 : 0) | (attrs & VtScreen::AttrItalic ? 2 : 0);
+    if (!m_runFontsValid) {
+        for (int i = 0; i < 4; ++i) {
+            m_runFonts[i] = m_font;
+            if (i & 1)
+                FontRendering::setWeight(m_runFonts[i], FontRendering::kBoldWeight);
+            if (i & 2)
+                m_runFonts[i].setItalic(true);
+        }
+        m_runFontsValid = true;
+    }
+    return m_runFonts[index];
 }
 
 QColor TerminalItem::colorFor(const VtScreen::Color &color, bool background) const

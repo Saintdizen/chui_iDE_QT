@@ -1,5 +1,6 @@
 #include "editor/CppHighlighter.h"
 
+#include "editor/SyntaxColors.h"
 #include "editor/WordChars.h"
 
 #include <QHash>
@@ -33,29 +34,29 @@ QTextCharFormat makeFormat(const QColor &color, bool bold = false, bool italic =
 bool semanticFormat(const QString &type, QTextCharFormat *format)
 {
     static const QHash<QString, QTextCharFormat> formats = {
-        {QStringLiteral("keyword"), makeFormat(QColor(QStringLiteral("#569cd6")), true)},
-        {QStringLiteral("modifier"), makeFormat(QColor(QStringLiteral("#569cd6")), true)},
-        {QStringLiteral("type"), makeFormat(QColor(QStringLiteral("#4ec9b0")))},
-        {QStringLiteral("class"), makeFormat(QColor(QStringLiteral("#4ec9b0")))},
-        {QStringLiteral("struct"), makeFormat(QColor(QStringLiteral("#4ec9b0")))},
-        {QStringLiteral("enum"), makeFormat(QColor(QStringLiteral("#4ec9b0")))},
-        {QStringLiteral("interface"), makeFormat(QColor(QStringLiteral("#4ec9b0")))},
-        {QStringLiteral("namespace"), makeFormat(QColor(QStringLiteral("#4ec9b0")))},
-        {QStringLiteral("typeParameter"), makeFormat(QColor(QStringLiteral("#4ec9b0")))},
-        {QStringLiteral("function"), makeFormat(QColor(QStringLiteral("#dcdcaa")))},
-        {QStringLiteral("method"), makeFormat(QColor(QStringLiteral("#dcdcaa")))},
-        {QStringLiteral("variable"), makeFormat(QColor(QStringLiteral("#9cdcfe")))},
-        {QStringLiteral("parameter"), makeFormat(QColor(QStringLiteral("#9cdcfe")))},
-        {QStringLiteral("property"), makeFormat(QColor(QStringLiteral("#9cdcfe")))},
-        {QStringLiteral("enumMember"), makeFormat(QColor(QStringLiteral("#9cdcfe")))},
-        {QStringLiteral("event"), makeFormat(QColor(QStringLiteral("#9cdcfe")))},
-        {QStringLiteral("number"), makeFormat(QColor(QStringLiteral("#b5cea8")))},
-        {QStringLiteral("string"), makeFormat(QColor(QStringLiteral("#ce9178")))},
-        {QStringLiteral("regexp"), makeFormat(QColor(QStringLiteral("#ce9178")))},
-        {QStringLiteral("comment"), makeFormat(QColor(QStringLiteral("#6a9955")), false, true)},
-        {QStringLiteral("macro"), makeFormat(QColor(QStringLiteral("#c586c0")))},
-        {QStringLiteral("decorator"), makeFormat(QColor(QStringLiteral("#c586c0")))},
-        {QStringLiteral("operator"), makeFormat(QColor(QStringLiteral("#d4d4d4")))},
+        {QStringLiteral("keyword"), makeFormat(QColor(SyntaxColors::keyword), true)},
+        {QStringLiteral("modifier"), makeFormat(QColor(SyntaxColors::keyword), true)},
+        {QStringLiteral("type"), makeFormat(QColor(SyntaxColors::type))},
+        {QStringLiteral("class"), makeFormat(QColor(SyntaxColors::type))},
+        {QStringLiteral("struct"), makeFormat(QColor(SyntaxColors::type))},
+        {QStringLiteral("enum"), makeFormat(QColor(SyntaxColors::type))},
+        {QStringLiteral("interface"), makeFormat(QColor(SyntaxColors::type))},
+        {QStringLiteral("namespace"), makeFormat(QColor(SyntaxColors::type))},
+        {QStringLiteral("typeParameter"), makeFormat(QColor(SyntaxColors::type))},
+        {QStringLiteral("function"), makeFormat(QColor(SyntaxColors::function))},
+        {QStringLiteral("method"), makeFormat(QColor(SyntaxColors::function))},
+        {QStringLiteral("variable"), makeFormat(QColor(SyntaxColors::variable))},
+        {QStringLiteral("parameter"), makeFormat(QColor(SyntaxColors::variable))},
+        {QStringLiteral("property"), makeFormat(QColor(SyntaxColors::variable))},
+        {QStringLiteral("enumMember"), makeFormat(QColor(SyntaxColors::variable))},
+        {QStringLiteral("event"), makeFormat(QColor(SyntaxColors::variable))},
+        {QStringLiteral("number"), makeFormat(QColor(SyntaxColors::number))},
+        {QStringLiteral("string"), makeFormat(QColor(SyntaxColors::string))},
+        {QStringLiteral("regexp"), makeFormat(QColor(SyntaxColors::string))},
+        {QStringLiteral("comment"), makeFormat(QColor(SyntaxColors::comment), false, true)},
+        {QStringLiteral("macro"), makeFormat(QColor(SyntaxColors::preprocessor))},
+        {QStringLiteral("decorator"), makeFormat(QColor(SyntaxColors::preprocessor))},
+        {QStringLiteral("operator"), makeFormat(QColor(SyntaxColors::plain))},
     };
     const auto it = formats.constFind(type);
     if (it == formats.constEnd())
@@ -68,15 +69,14 @@ bool semanticFormat(const QString &type, QTextCharFormat *format)
 // токенами: три источника цвета не должны давать разные оттенки одного понятия.
 const QTextCharFormat &astFormat(Ast::Kind kind)
 {
-    static const QTextCharFormat keyword = makeFormat(QColor(QStringLiteral("#569cd6")), true);
-    static const QTextCharFormat type = makeFormat(QColor(QStringLiteral("#4ec9b0")));
-    static const QTextCharFormat function = makeFormat(QColor(QStringLiteral("#dcdcaa")));
-    static const QTextCharFormat variable = makeFormat(QColor(QStringLiteral("#9cdcfe")));
-    static const QTextCharFormat number = makeFormat(QColor(QStringLiteral("#b5cea8")));
-    static const QTextCharFormat string = makeFormat(QColor(QStringLiteral("#ce9178")));
-    static const QTextCharFormat comment =
-        makeFormat(QColor(QStringLiteral("#6a9955")), false, true);
-    static const QTextCharFormat preprocessor = makeFormat(QColor(QStringLiteral("#c586c0")));
+    static const QTextCharFormat keyword = makeFormat(QColor(SyntaxColors::keyword), true);
+    static const QTextCharFormat type = makeFormat(QColor(SyntaxColors::type));
+    static const QTextCharFormat function = makeFormat(QColor(SyntaxColors::function));
+    static const QTextCharFormat variable = makeFormat(QColor(SyntaxColors::variable));
+    static const QTextCharFormat number = makeFormat(QColor(SyntaxColors::number));
+    static const QTextCharFormat string = makeFormat(QColor(SyntaxColors::string));
+    static const QTextCharFormat comment = makeFormat(QColor(SyntaxColors::comment), false, true);
+    static const QTextCharFormat preprocessor = makeFormat(QColor(SyntaxColors::preprocessor));
 
     switch (kind) {
     case Ast::Kind::Keyword: return keyword;
@@ -135,53 +135,49 @@ bool isWordStartChar(QChar c)
 QColor diagnosticColor(int severity)
 {
     switch (severity) {
-    case 1:
-        return QColor(QStringLiteral("#f14c4c"));
-    case 2:
-        return QColor(QStringLiteral("#cca700"));
-    default:
-        return QColor(QStringLiteral("#3794ff"));
+    case 1: return QColor(SyntaxColors::diagnosticError);
+    case 2: return QColor(SyntaxColors::diagnosticWarning);
+    default: return QColor(SyntaxColors::diagnosticInfo);
     }
 }
 } // namespace
 
-CppHighlighter::CppHighlighter(QTextDocument *parent)
-    : QSyntaxHighlighter(parent)
+CppHighlighter::CppHighlighter(QTextDocument *parent) : QSyntaxHighlighter(parent)
 {
-    const QColor keywordColor(QStringLiteral("#569cd6"));
-    const QColor typeColor(QStringLiteral("#4ec9b0"));
-    const QColor stringColor(QStringLiteral("#ce9178"));
-    const QColor numberColor(QStringLiteral("#b5cea8"));
-    const QColor functionColor(QStringLiteral("#dcdcaa"));
+    const QColor keywordColor(SyntaxColors::keyword);
+    const QColor typeColor(SyntaxColors::type);
+    const QColor stringColor(SyntaxColors::string);
+    const QColor numberColor(SyntaxColors::number);
+    const QColor functionColor(SyntaxColors::function);
 
-    m_commentFormat = makeFormat(QColor(QStringLiteral("#6a9955")), false, true);
-    m_preprocessorFormat = makeFormat(QColor(QStringLiteral("#c586c0")));
+    m_commentFormat = makeFormat(QColor(SyntaxColors::comment), false, true);
+    m_preprocessorFormat = makeFormat(QColor(SyntaxColors::preprocessor));
 
     const QStringList keywords = {
-        QStringLiteral("alignas"), QStringLiteral("alignof"), QStringLiteral("auto"),
-        QStringLiteral("bool"), QStringLiteral("break"), QStringLiteral("case"),
-        QStringLiteral("catch"), QStringLiteral("char"), QStringLiteral("class"),
-        QStringLiteral("const"), QStringLiteral("consteval"), QStringLiteral("constexpr"),
-        QStringLiteral("constinit"), QStringLiteral("continue"), QStringLiteral("co_await"),
-        QStringLiteral("co_return"), QStringLiteral("co_yield"), QStringLiteral("decltype"),
-        QStringLiteral("default"), QStringLiteral("delete"), QStringLiteral("do"),
-        QStringLiteral("double"), QStringLiteral("else"), QStringLiteral("enum"),
-        QStringLiteral("explicit"), QStringLiteral("export"), QStringLiteral("extern"),
-        QStringLiteral("false"), QStringLiteral("float"), QStringLiteral("for"),
-        QStringLiteral("friend"), QStringLiteral("goto"), QStringLiteral("if"),
-        QStringLiteral("inline"), QStringLiteral("int"), QStringLiteral("long"),
-        QStringLiteral("mutable"), QStringLiteral("namespace"), QStringLiteral("new"),
-        QStringLiteral("noexcept"), QStringLiteral("nullptr"), QStringLiteral("operator"),
-        QStringLiteral("private"), QStringLiteral("protected"), QStringLiteral("public"),
-        QStringLiteral("register"), QStringLiteral("return"), QStringLiteral("short"),
-        QStringLiteral("signed"), QStringLiteral("sizeof"), QStringLiteral("static"),
+        QStringLiteral("alignas"),       QStringLiteral("alignof"),     QStringLiteral("auto"),
+        QStringLiteral("bool"),          QStringLiteral("break"),       QStringLiteral("case"),
+        QStringLiteral("catch"),         QStringLiteral("char"),        QStringLiteral("class"),
+        QStringLiteral("const"),         QStringLiteral("consteval"),   QStringLiteral("constexpr"),
+        QStringLiteral("constinit"),     QStringLiteral("continue"),    QStringLiteral("co_await"),
+        QStringLiteral("co_return"),     QStringLiteral("co_yield"),    QStringLiteral("decltype"),
+        QStringLiteral("default"),       QStringLiteral("delete"),      QStringLiteral("do"),
+        QStringLiteral("double"),        QStringLiteral("else"),        QStringLiteral("enum"),
+        QStringLiteral("explicit"),      QStringLiteral("export"),      QStringLiteral("extern"),
+        QStringLiteral("false"),         QStringLiteral("float"),       QStringLiteral("for"),
+        QStringLiteral("friend"),        QStringLiteral("goto"),        QStringLiteral("if"),
+        QStringLiteral("inline"),        QStringLiteral("int"),         QStringLiteral("long"),
+        QStringLiteral("mutable"),       QStringLiteral("namespace"),   QStringLiteral("new"),
+        QStringLiteral("noexcept"),      QStringLiteral("nullptr"),     QStringLiteral("operator"),
+        QStringLiteral("private"),       QStringLiteral("protected"),   QStringLiteral("public"),
+        QStringLiteral("register"),      QStringLiteral("return"),      QStringLiteral("short"),
+        QStringLiteral("signed"),        QStringLiteral("sizeof"),      QStringLiteral("static"),
         QStringLiteral("static_assert"), QStringLiteral("static_cast"), QStringLiteral("struct"),
-        QStringLiteral("switch"), QStringLiteral("template"), QStringLiteral("this"),
-        QStringLiteral("thread_local"), QStringLiteral("throw"), QStringLiteral("true"),
-        QStringLiteral("try"), QStringLiteral("typedef"), QStringLiteral("typeid"),
-        QStringLiteral("typename"), QStringLiteral("union"), QStringLiteral("unsigned"),
-        QStringLiteral("using"), QStringLiteral("virtual"), QStringLiteral("void"),
-        QStringLiteral("volatile"), QStringLiteral("wchar_t"), QStringLiteral("while"),
+        QStringLiteral("switch"),        QStringLiteral("template"),    QStringLiteral("this"),
+        QStringLiteral("thread_local"),  QStringLiteral("throw"),       QStringLiteral("true"),
+        QStringLiteral("try"),           QStringLiteral("typedef"),     QStringLiteral("typeid"),
+        QStringLiteral("typename"),      QStringLiteral("union"),       QStringLiteral("unsigned"),
+        QStringLiteral("using"),         QStringLiteral("virtual"),     QStringLiteral("void"),
+        QStringLiteral("volatile"),      QStringLiteral("wchar_t"),     QStringLiteral("while"),
     };
     const QTextCharFormat keywordFormat = makeFormat(keywordColor, true);
     m_words.reserve(keywords.size() + 16);
@@ -191,11 +187,11 @@ CppHighlighter::CppHighlighter(QTextDocument *parent)
     // Типы Qt и стандартной библиотеки — эвристика по «заглавной» первой букве
     // вынесена в отдельное правило ниже, здесь явные частые типы.
     const QStringList types = {
-        QStringLiteral("size_t"), QStringLiteral("int8_t"), QStringLiteral("int16_t"),
-        QStringLiteral("int32_t"), QStringLiteral("int64_t"), QStringLiteral("uint8_t"),
-        QStringLiteral("uint16_t"), QStringLiteral("uint32_t"), QStringLiteral("uint64_t"),
-        QStringLiteral("string"), QStringLiteral("vector"), QStringLiteral("map"),
-        QStringLiteral("set"), QStringLiteral("shared_ptr"), QStringLiteral("unique_ptr"),
+        QStringLiteral("size_t"),   QStringLiteral("int8_t"),     QStringLiteral("int16_t"),
+        QStringLiteral("int32_t"),  QStringLiteral("int64_t"),    QStringLiteral("uint8_t"),
+        QStringLiteral("uint16_t"), QStringLiteral("uint32_t"),   QStringLiteral("uint64_t"),
+        QStringLiteral("string"),   QStringLiteral("vector"),     QStringLiteral("map"),
+        QStringLiteral("set"),      QStringLiteral("shared_ptr"), QStringLiteral("unique_ptr"),
     };
     const QTextCharFormat typeFormat = makeFormat(typeColor);
     for (const QString &t : types)
@@ -231,10 +227,9 @@ void CppHighlighter::highlightBlock(const QString &text)
     // слой угадал по форме (тип переменной, объявление против использования).
     if (!m_semantic.isEmpty()) {
         const int blockNumber = currentBlock().blockNumber();
-        auto token = std::lower_bound(m_semantic.cbegin(), m_semantic.cend(), blockNumber,
-                                      [](const SemanticToken &value, int line) {
-                                          return value.line < line;
-                                      });
+        auto token = std::lower_bound(
+            m_semantic.cbegin(), m_semantic.cend(), blockNumber,
+            [](const SemanticToken &value, int line) { return value.line < line; });
         for (; token != m_semantic.cend() && token->line == blockNumber; ++token) {
             const int start = qBound(0, token->character, len);
             const int count = qMin(token->length, len - start);
@@ -261,8 +256,8 @@ CppHighlighter::Lexeme CppHighlighter::lexemeAt(int position) const
     if (!block.isValid() || !block.layout())
         return Lexeme::Code;
     const int column = position - block.position();
-    const QColor stringColor(QStringLiteral("#ce9178"));
-    const QColor commentColor(QStringLiteral("#6a9955"));
+    const QColor stringColor(SyntaxColors::string);
+    const QColor commentColor(SyntaxColors::comment);
     // Последний накрывающий формат побеждает — тем же порядком красит и
     // сама подсветка. Форматы без цвета букв (волна диагностики) пропускаем:
     // они не меняют, строка это или код.
@@ -539,13 +534,26 @@ void CppHighlighter::applyDiagnostics(int textLength,
     if (blockNumber > m_diagnosticLastLine)
         return;
 
-    for (const DiagnosticSpan &span : std::as_const(m_diagnostics)) {
-        // Записи отсортированы по началу: дошли до следующей строки — выходим.
-        if (span.line > blockNumber)
-            break;
+    // Последняя запись с началом не ниже строки блока: дальше диапазонов,
+    // которые ещё могут её накрывать, быть не может.
+    int low = 0;
+    int high = int(m_diagnostics.size());
+    while (low < high) {
+        const int mid = (low + high) / 2;
+        if (m_diagnostics.at(mid).line <= blockNumber)
+            low = mid + 1;
+        else
+            high = mid;
+    }
+    // Назад — пока префикс-максимум endLine не упадёт выше строки блока.
+    int first = low;
+    while (first > 0 && m_diagnosticMaxEnd.at(first - 1) >= blockNumber)
+        --first;
+    // Вперёд: порядок наложения подчёркиваний прежний (последний побеждает).
+    for (int index = first; index < low; ++index) {
+        const DiagnosticSpan &span = m_diagnostics.at(index);
         if (span.endLine < blockNumber)
             continue;
-
         // Хвост строки-начала и голова строки-конца обрезаются по колонкам,
         // средние строки диапазона подчёркиваются целиком.
         int start = (span.line == blockNumber) ? span.character : 0;
@@ -620,8 +628,14 @@ void CppHighlighter::setDiagnostics(const QVector<DiagnosticSpan> &spans)
                          return left.character < right.character;
                      });
     m_diagnosticLastLine = -1;
-    for (const DiagnosticSpan &span : std::as_const(m_diagnostics))
+    m_diagnosticMaxEnd.resize(m_diagnostics.size());
+    int maxEnd = -1;
+    for (int i = 0; i < m_diagnostics.size(); ++i) {
+        const DiagnosticSpan &span = m_diagnostics.at(i);
         m_diagnosticLastLine = qMax(m_diagnosticLastLine, qMax(span.line, span.endLine));
+        maxEnd = qMax(maxEnd, span.endLine);
+        m_diagnosticMaxEnd[i] = maxEnd;
+    }
     collect(m_diagnostics);
 
     QTextDocument *doc = document();

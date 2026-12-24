@@ -106,6 +106,8 @@ private slots:
     void editsAppliedFromEnd();
     void columnPastLineEndMeansLineEnd();
     void overlappingEditsChangeNothing();
+    // Две вставки в одну позицию: порядок задаёт сервер, а не std::sort.
+    void insertsAtSamePositionKeepOrder();
 };
 
 // editor.ini: умолчания, запись-чтение и границы. Путь подменяется
@@ -2091,6 +2093,28 @@ void TestDocumentEdits::overlappingEditsChangeNothing()
     // И без документа — честное «нет», а не падение.
     QVERIFY(
         !applyLspEditsToBuffer(nullptr, QVariantList{lspEdit(0, 0, 0, 0, QStringLiteral("x"))}));
+}
+
+// Две чистые вставки в одну точку раньше сортировались std::sort без второго
+// ключа: порядок получался случайным, и текст после правки зависел от раскладки
+// сортировки. Сервер прислал «ab» и «cd» — в документе должно быть «abcd».
+void TestDocumentEdits::insertsAtSamePositionKeepOrder()
+{
+    QTextDocument document;
+    document.setPlainText(QStringLiteral("int a = 1;\n"));
+
+    const QVariantList edits{lspEdit(0, 4, 0, 4, QStringLiteral("ab")),
+                             lspEdit(0, 4, 0, 4, QStringLiteral("cd"))};
+    QVERIFY(applyLspEditsToBuffer(&document, edits));
+    // Позиция 4 — перед «a»: вставки встали подряд, в порядке ответа сервера.
+    QCOMPARE(document.toPlainText(), QStringLiteral("int abcda = 1;\n"));
+
+    // Обратный порядок в ответе — обратный порядок в тексте.
+    document.setPlainText(QStringLiteral("int a = 1;\n"));
+    const QVariantList reversed{lspEdit(0, 4, 0, 4, QStringLiteral("cd")),
+                                lspEdit(0, 4, 0, 4, QStringLiteral("ab"))};
+    QVERIFY(applyLspEditsToBuffer(&document, reversed));
+    QCOMPARE(document.toPlainText(), QStringLiteral("int cdaba = 1;\n"));
 }
 
 // Поле «Заменить на…» открывается с прошлой заменой и листает историю, как

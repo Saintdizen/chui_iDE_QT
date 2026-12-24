@@ -3,6 +3,7 @@
 #include "ai/WebTools.h"
 
 #include <QDebug>
+#include <QDir>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonValue>
@@ -87,12 +88,26 @@ QString checkSessionUrl(const QString &url, QString *normalized)
     if (qEnvironmentVariableIntValue("CHUI_BROWSER_TEST_URLS") == 1) {
         const QUrl parsed(trimmed);
         const QString scheme = parsed.scheme();
-        if (scheme == QLatin1String("file") || scheme == QLatin1String("data") ||
-            trimmed == QLatin1String("about:blank")) {
+        if (scheme == QLatin1String("file")) {
+            // file:// — только из временного каталога: тестовая страница лежит
+            // рядом с QTemporaryDir, а ссылка на /etc/passwd или домашний файл
+            // через флаг открывать ничего не должна.
+            const QString path = QDir::cleanPath(parsed.toLocalFile());
+            const QString temp = QDir::cleanPath(QDir::tempPath());
+            if (!path.startsWith(temp + QLatin1Char('/'))) {
+                return QStringLiteral("file:// разрешён только из временного каталога: %1")
+                    .arg(path);
+            }
             if (normalized)
                 *normalized = trimmed;
             return QString();
         }
+        if (scheme == QLatin1String("data") || trimmed == QLatin1String("about:blank")) {
+            if (normalized)
+                *normalized = trimmed;
+            return QString();
+        }
+        return checkPageUrl(trimmed, normalized);
     }
     return checkPageUrl(trimmed, normalized);
 }

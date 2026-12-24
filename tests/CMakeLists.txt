@@ -11,6 +11,11 @@ add_executable(chui_tests
     AiTests.cpp
     ChatFeedTests.cpp
     ChatAgentTests.cpp
+    ChatAgentEditTests.cpp
+    ChatAgentBatchTests.cpp
+    ChatAgentApprovalTests.cpp
+    ChatAgentWebTests.cpp
+    ChatAgentContextTests.cpp
     ChatUiTests.cpp
     ProjectTests.cpp
     TerminalTests.cpp
@@ -25,6 +30,7 @@ add_executable(chui_tests
     WebTests.cpp
     TestCommon.h
     TestSupport.h
+    AgentFixtures.h
     LspFixtures.h
     TestRegistry.h
     ${CMAKE_SOURCE_DIR}/src/app/ClipboardHelper.cpp
@@ -135,6 +141,7 @@ add_executable(chui_tests
     # — без окна и без сети.
     ${CMAKE_SOURCE_DIR}/src/ai/ApprovalRules.cpp
     ${CMAKE_SOURCE_DIR}/src/ai/ModelCaps.cpp
+    ${CMAKE_SOURCE_DIR}/src/ai/FileToolsText.cpp
     ${CMAKE_SOURCE_DIR}/src/ai/FileTools.cpp
     # Снимки прежней версии файла перед правкой (кнопка «вернуть как было»):
     # каталог истории подменяется CHUI_HISTORY_DIR — тесты не пишут в боевой.

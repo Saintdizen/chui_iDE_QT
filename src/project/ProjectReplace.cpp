@@ -95,16 +95,26 @@ struct Hit
     QString text;
 };
 
-// Шаблон регулярки: тумблеры те же, что у литерала. «Целое слово» оборачивает
-// весь шаблон в границы слова: разбирать его на части и проверять границы
-// у каждого куска незачем.
-QRegularExpression makePattern(const QString &needle, const ProjectReplace::Options &options)
+// Скомпилированный шаблон — один на весь запрос: plan(), preview() и apply()
+// пользуются одним и тем же, а сборка QRegularExpression из строки недаром.
+// Тумблеры те же, что у литерала: «целое слово» оборачивает весь шаблон.
+struct Pattern
 {
-    const QString source =
-        options.wholeWord ? QStringLiteral("\\b(?:%1)\\b").arg(needle) : needle;
-    return QRegularExpression(source, options.caseSensitive
-                                          ? QRegularExpression::NoPatternOption
-                                          : QRegularExpression::CaseInsensitiveOption);
+    QRegularExpression regex;
+    bool valid = true;
+};
+
+Pattern compilePattern(const QString &needle, const ProjectReplace::Options &options)
+{
+    Pattern out;
+    if (!options.regex)
+        return out;
+    const QString source = options.wholeWord ? QStringLiteral("\\b(?:%1)\\b").arg(needle) : needle;
+    out.regex = QRegularExpression(source, options.caseSensitive
+                                               ? QRegularExpression::NoPatternOption
+                                               : QRegularExpression::CaseInsensitiveOption);
+    out.valid = out.regex.isValid();
+    return out;
 }
 
 // Подстановка захватов в текст замены: \1…\9 — группы, \\ — буквальный слэш.
@@ -136,17 +146,16 @@ QString expandReplacement(const QString &pattern, const QRegularExpressionMatch 
 // Совпадения в тексте — литералом или регуляркой, сразу с текстом замены.
 // Дальше plan/apply не знают, чем искали: работают с Hit.
 QVector<Hit> findHits(const QString &text, const QString &needle, const QString &replacement,
-                      const ProjectReplace::Options &options)
+                      const ProjectReplace::Options &options, const Pattern &pattern)
 {
     QVector<Hit> hits;
     if (needle.isEmpty() || text.isEmpty())
         return hits;
 
     if (options.regex) {
-        const QRegularExpression pattern = makePattern(needle, options);
-        if (!pattern.isValid())
+        if (!pattern.valid)
             return hits; // битый шаблон: панель скажет причину, здесь — ни одного совпадения
-        auto matches = pattern.globalMatch(text);
+        auto matches = pattern.regex.globalMatch(text);
         while (matches.hasNext()) {
             const QRegularExpressionMatch match = matches.next();
             if (match.capturedLength() == 0)
@@ -280,12 +289,11 @@ namespace ProjectReplace {
 
 int countMatches(const QString &text, const QString &needle, const Options &options)
 {
-    return int(findHits(text, needle, QString(), options).size());
+    return int(findHits(text, needle, QString(), options, compilePattern(needle, options)).size());
 }
 
 Plan plan(const QString &root, const QStringList &paths, const QString &needle,
-          const QString &replacement, const Options &options,
-          const QStringList &protectedPaths)
+          const QString &replacement, const Options &options, const QStringList &protectedPaths)
 {
     Plan result;
     result.needle = needle;
@@ -293,7 +301,8 @@ Plan plan(const QString &root, const QStringList &paths, const QString &needle,
     result.options = options;
     if (needle.isEmpty() || paths.isEmpty())
         return result;
-
+    // Шаблон собирается один раз на весь план: у preview() и plan() он один.
+    const Pattern pattern = compilePattern(needle, options);
     QString base = root;
     // Корень «/» не срезаем целиком: пустая строка выключила бы проверку
     // «внутри проекта» ниже, и замена по панели пошла бы куда угодно.
@@ -303,8 +312,7 @@ Plan plan(const QString &root, const QStringList &paths, const QString &needle,
     // Корень канонизируется один раз: проверка «внутри проекта» идёт по
     // развёрнутым ссылкам — симлинк `link -> /etc`, лежащий в дереве, иначе
     // выглядел бы обычным подкаталогом, и замена по панели ушла бы наружу.
-    const QString canonicalRoot =
-        base.isEmpty() ? QString() : ProjectPath::canonical(base);
+    const QString canonicalRoot = base.isEmpty() ? QString() : ProjectPath::canonical(base);
     const QSet<QString> protectedCanonical = canonicalSet(protectedPaths);
 
     QStringList seen;
@@ -314,19 +322,16 @@ Plan plan(const QString &root, const QStringList &paths, const QString &needle,
             continue;
         seen.append(path);
 
-        const QString prefix = base.endsWith(QLatin1Char('/'))
-                                   ? base
-                                   : base + QLatin1Char('/');
-        const QString shown = (!base.isEmpty() && path.startsWith(prefix))
-                                  ? path.mid(prefix.size())
-                                  : path;
+        const QString prefix = base.endsWith(QLatin1Char('/')) ? base : base + QLatin1Char('/');
+        const QString shown =
+            (!base.isEmpty() && path.startsWith(prefix)) ? path.mid(prefix.size()) : path;
         // Замена — только внутри корня проекта: путь из QML не доверенный
         // источник, а писать за пределы проекта панель не имеет права.
         // Сверка каноническая, но сам путь в плане остаётся тем, что пришёл:
         // по нему ведётся запись, и так его показывает панель.
         const QString canonicalFile = ProjectPath::canonical(path);
-        if (!canonicalRoot.isEmpty()
-            && !ProjectPath::insideCanonical(canonicalRoot, canonicalFile)) {
+        if (!canonicalRoot.isEmpty() &&
+            !ProjectPath::insideCanonical(canonicalRoot, canonicalFile)) {
             result.skipped.append(QStringLiteral("%1: вне проекта").arg(shown));
             continue;
         }
@@ -344,7 +349,7 @@ Plan plan(const QString &root, const QStringList &paths, const QString &needle,
             continue;
         }
 
-        const QVector<Hit> hits = findHits(text, needle, replacement, options);
+        const QVector<Hit> hits = findHits(text, needle, replacement, options, pattern);
         if (hits.isEmpty())
             continue; // совпадений уже нет: заменять нечего, это не пропуск
 
@@ -368,7 +373,8 @@ Plan plan(const QString &root, const QStringList &paths, const QString &needle,
         change.before = preview(line);
         // Превью считается по самой строке: у регулярки совпадение может идти
         // через перевод строки, а в панели всё равно видна строка его начала.
-        change.after = preview(applyHits(line, findHits(line, needle, replacement, options)));
+        change.after =
+            preview(applyHits(line, findHits(line, needle, replacement, options, pattern)));
 
         result.total += change.count;
         result.files.append(change);
@@ -382,6 +388,7 @@ Report apply(const Plan &plan)
     if (plan.isEmpty() || plan.needle.isEmpty())
         return report;
 
+    const Pattern pattern = compilePattern(plan.needle, plan.options);
     for (const FileChange &change : plan.files) {
         QString text;
         QString why;
@@ -394,7 +401,8 @@ Report apply(const Plan &plan)
 
         // Текст перечитывается заново: между показом плана и подтверждением
         // файл мог измениться (правка в редакторе, git checkout, сборка).
-        const QVector<Hit> hits = findHits(text, plan.needle, plan.replacement, plan.options);
+        const QVector<Hit> hits =
+            findHits(text, plan.needle, plan.replacement, plan.options, pattern);
         if (hits.isEmpty()) {
             report.failed.append(
                 QStringLiteral("%1: совпадений больше нет").arg(change.file));
