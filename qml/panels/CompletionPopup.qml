@@ -52,7 +52,7 @@ Rectangle {
     radius: Theme.radius
     z: 15
 
-    ListView {
+    AppListView {
         id: completionList
         anchors.fill: parent
         anchors.margins: 3

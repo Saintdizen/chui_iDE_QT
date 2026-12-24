@@ -26,6 +26,7 @@ add_executable(chui_tests
     EditorTests.cpp
     AppTests.cpp
     UiTests.cpp
+    ThemeTests.cpp
     DriverTests.cpp
     WebTests.cpp
     TestCommon.h
@@ -292,6 +293,17 @@ set(CHUI_TEST_QML_FILES
     ${CMAKE_SOURCE_DIR}/qml/ui/Theme.qml
     ${CMAKE_SOURCE_DIR}/qml/ui/AppButton.qml
     ${CMAKE_SOURCE_DIR}/qml/ui/AppScrollBar.qml
+    # Общий шаг колеса для всего, что прокручивается: AppWheel считает смещение,
+    # обёртки подменяют Flickable/ScrollView/ListView/TreeView. Без них ни одна
+    # прокручиваемая панель в тестовом модуле не соберётся.
+    ${CMAKE_SOURCE_DIR}/qml/ui/AppWheel.qml
+    ${CMAKE_SOURCE_DIR}/qml/ui/AppFlickable.qml
+    ${CMAKE_SOURCE_DIR}/qml/ui/AppScrollView.qml
+    ${CMAKE_SOURCE_DIR}/qml/ui/AppListView.qml
+    ${CMAKE_SOURCE_DIR}/qml/ui/AppTreeView.qml
+    ${CMAKE_SOURCE_DIR}/qml/ui/Theme.qml
+    ${CMAKE_SOURCE_DIR}/qml/ui/AppButton.qml
+    ${CMAKE_SOURCE_DIR}/qml/ui/AppScrollBar.qml
     # Сама лента — HTML-страница в WebEngine (разметку собирает ChatFeedHtml):
     # без неё панель чата в тестовом модуле не соберётся (ChatPanel ставит
     # ChatWebFeed).
@@ -396,6 +408,9 @@ qt_add_qml_module(chui_tests
     QML_FILES ${CHUI_TEST_QML_FILES}
 )
 target_link_libraries(chui_tests PRIVATE Qt6::Quick Qt6::QuickControls2)
+# Корень исходников — стражу дисциплины токенов (tests/ThemeTests.cpp):
+# он читает qml/** с диска — то, что лежит в исходниках, а не в ресурсе.
+target_compile_definitions(chui_tests PRIVATE CHUI_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 
 # Значки проводника — в тестовом ресурсе тоже: TestFileIcons сверяет, что
 # каждое имя файла из карт FileIcon.qml есть в qrc. Опечатка в имени значка

@@ -1089,8 +1089,9 @@ private slots:
     void crumbsFollowNesting();
     // Ctrl+Shift+O: список объявлений, фильтр в поле и переход к символу.
     void outlineJumpsToSymbol();
-    // Крошки над текстом и закреплённая строка — обе из той же карты.
-    void breadcrumbsAndStickyFollowCaret();
+    // Над текстом нет ни полосы крошек, ни закреплённой строки: редактор
+    // занимает панель целиком.
+    void noHeaderAboveText();
 };
 
 void TestFileSymbols::rowsAndFilterFromSymbols()
@@ -1325,7 +1326,9 @@ void TestFileSymbols::outlineJumpsToSymbol()
     QCOMPARE(view->property("cursorPosition").toInt(), expected);
 }
 
-void TestFileSymbols::breadcrumbsAndStickyFollowCaret()
+// Над текстом нет шапок: ни полосы крошек, ни закреплённой строки —
+// редактор занимает панель от самого верха.
+void TestFileSymbols::noHeaderAboveText()
 {
     const QString path = QStringLiteral("/tmp/chui-crumbs.cpp");
     CodeDocument document(path);
@@ -1341,14 +1344,12 @@ void TestFileSymbols::breadcrumbsAndStickyFollowCaret()
                                         "import ChuiIde\n"
                                         "EditorPane {\n"
                                         "    id: pane\n"
-                                        // Размер явно: закреплённая строка зависит от
-                                        // прокрутки, а прокрутка — от высоты панели.
                                         "    width: 600; height: 400\n"
                                         "    property var doc: null\n"
-                                        "    property var map: null\n"
+                                        "    property var symbols: null\n"
                                         "    controller: QtObject {\n"
                                         "        property var activeDocument: pane.doc\n"
-                                        "        property var fileSymbols: pane.map\n"
+                                        "        property var fileSymbols: pane.symbols\n"
                                         "        property int tabCount: 1\n"
                                         "    }\n"
                                         "}\n"),
@@ -1356,83 +1357,29 @@ void TestFileSymbols::breadcrumbsAndStickyFollowCaret()
     QScopedPointer<QObject> pane(component.create());
     QVERIFY2(pane, qUtf8Printable(component.errorString()));
     pane->setProperty("doc", QVariant::fromValue(static_cast<QObject *>(&document)));
-    pane->setProperty("map", QVariant::fromValue(static_cast<QObject *>(&map)));
+    pane->setProperty("symbols", QVariant::fromValue(static_cast<QObject *>(&map)));
 
     QQuickWindow window;
     window.resize(600, 400);
-    auto *item = qobject_cast<QQuickItem *>(pane.data());
-    QVERIFY(item);
-    item->setParentItem(window.contentItem());
+    auto *paneItem = qobject_cast<QQuickItem *>(pane.data());
+    QVERIFY(paneItem);
+    paneItem->setParentItem(window.contentItem());
     window.show();
 
     QObject *editor = pane->findChild<QObject *>(QStringLiteral("codeEditor"));
     QVERIFY2(editor, "в панели нет редактора");
-    QObject *view = nullptr;
-    for (QObject *child : pane->findChildren<QObject *>()) {
-        if (child->property("cursorPosition").isValid() &&
-            child->property("tabStopDistance").isValid()) {
-            view = child;
-            break;
-        }
-    }
-    QVERIFY2(view, "в редакторе нет TextEdit");
-    QTRY_COMPARE(view->property("text").toString(), document.contents());
+    auto *editorItem = qobject_cast<QQuickItem *>(editor);
+    QVERIFY(editorItem);
 
-    auto positionOfLine = [editor](int line) {
-        int position = -1;
-        QMetaObject::invokeMethod(editor, "positionAtLine", Q_RETURN_ARG(int, position),
-                                  Q_ARG(int, line));
-        return position;
-    };
-
-    // Каретка в первой строке класса — одна крошка, и это класс.
-    view->setProperty("cursorPosition", positionOfLine(1));
-    QTRY_COMPARE(pane->property("crumbs").value<QVariantList>().size(), 1);
-    QCOMPARE(pane->property("crumbs")
-                 .value<QVariantList>()
-                 .at(0)
-                 .toMap()
-                 .value(QStringLiteral("name"))
-                 .toString(),
-             QStringLiteral("ChatController"));
-
-    // Каретка внутри метода — цепочка из двух, от внешнего к внутреннему.
-    view->setProperty("cursorPosition", positionOfLine(5));
-    QTRY_COMPARE(pane->property("crumbs").value<QVariantList>().size(), 2);
-    const QVariantList chain = pane->property("crumbs").value<QVariantList>();
-    QCOMPARE(chain.at(1).toMap().value(QStringLiteral("name")).toString(), QStringLiteral("send"));
-
-    // Щелчок по крошке — к её объявлению (строка из карты, с единицы).
-    QVERIFY(QMetaObject::invokeMethod(pane.data(), "gotoCrumb", Q_ARG(QVariant, 0)));
-    QCOMPARE(view->property("cursorPosition").toInt(), positionOfLine(1));
-
-    // Строка вне объявлений — крошек нет, полоса пустая (но место под неё
-    // остаётся: иначе текст прыгал бы при движении каретки).
-    view->setProperty("cursorPosition", positionOfLine(22));
-    QTRY_COMPARE(pane->property("crumbs").value<QVariantList>().size(), 0);
-
-    QQuickItem *viewItem = qobject_cast<QQuickItem *>(view);
-    QVERIFY(viewItem);
-    // Прокрутка — не прямой родитель текста: дети Flickable живут внутри его
-    // contentItem, а у того contentY — уже не свойство прокрутки.
-    QQuickItem *flick = viewItem->parentItem();
-    while (flick && !flick->property("contentHeight").isValid())
-        flick = flick->parentItem();
-    QVERIFY2(flick, "у текста нет прокрутки");
-    flick->setProperty("contentY", 160.0);
-    QTRY_VERIFY(editor->property("topLine").toInt() > 1);
-    // Шапка класса и шапка метода уже над экраном — закреплённая строка их называет.
-    QTRY_VERIFY(editor->property("stickyCrumbs").value<QVariantList>().size() > 0);
-    QObject *sticky = editor->findChild<QObject *>(QStringLiteral("editorStickyLine"));
-    QVERIFY2(sticky, "в редакторе нет закреплённой строки");
-    QVERIFY(sticky->property("height").toReal() > 0);
-
-    // Вернулись в начало файла — показывать нечего, и место не занято.
-    flick->setProperty("contentY", 0.0);
-    QTRY_COMPARE(editor->property("stickyCrumbs").value<QVariantList>().size(), 0);
-    QTRY_COMPARE(sticky->property("height").toReal(), 0.0);
+    // Редактор занимает панель от верха до низа: над текстом нет места под
+    // шапку — есть только общее поле в 4 пикселя.
+    QTRY_COMPARE(editorItem->y(), 4.0);
+    QCOMPARE(editorItem->height(), paneItem->height() - 8.0);
+    QVERIFY2(pane->findChild<QObject *>(QStringLiteral("editorBreadcrumbs")) == nullptr,
+             "над текстом осталась полоса крошек");
+    QVERIFY2(editor->findChild<QObject *>(QStringLiteral("editorStickyLine")) == nullptr,
+             "в редакторе осталась закреплённая строка");
 }
-
 
 // Запуск проверок этого файла: по функции на класс, чтобы порядок
 // прогонов в main остался прежним. Класс объявлен в этом файле, поэтому moc

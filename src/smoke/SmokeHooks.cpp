@@ -1766,51 +1766,12 @@ void installHooks(QApplication &app, QQmlApplicationEngine &engine,
                       controller.fileSymbols()->count(),
                       controller.fileSymbols()->fromServer() ? "сервера" : "своего разбора",
                       qUtf8Printable(controller.fileSymbols()->note()));
-                auto crumbsOf = [&]() {
-                    QObject *pane = root->findChild<QObject *>(QStringLiteral("editorBreadcrumbs"));
-                    return pane ? pane->property("height").toReal() : -1.0;
-                };
-                qInfo("UI-OUTLINE крошки высота=%.0f", crumbsOf());
-
                 openHook("openOutline");
                 QObject *model = root->findChild<QObject *>(QStringLiteral("outlineList"));
                 qInfo("UI-OUTLINE строк в островке=%d",
                       model ? model->property("count").toInt() : -1);
-                // Закреплённая строка: файл прокручивается внутрь объявления,
-                // и над текстом появляется его шапка (место сверху занято).
-                if (QObject *scroller = root->findChild<QObject *>(QStringLiteral("codeEditor"))) {
-                    const QVariant view = scroller->property("view");
-                    QQuickItem *flick = nullptr;
-                    if (auto *viewItem = qobject_cast<QQuickItem *>(view.value<QObject *>())) {
-                        flick = viewItem->parentItem();
-                        while (flick && !flick->property("contentHeight").isValid())
-                            flick = flick->parentItem();
-                    }
-                    if (flick) {
-                        // Ищем положение, где шапка объявления уже над экраном:
-                        // на каком именно пикселе это случится — дело карты.
-                        QObject *sticky =
-                            root->findChild<QObject *>(QStringLiteral("editorStickyLine"));
-                        for (double y = 0; y <= 1200; y += 120) {
-                            flick->setProperty("contentY", y);
-                            QTest::qWait(80);
-                            if (scroller->property("stickyCrumbs").value<QVariantList>().size() > 0)
-                                break;
-                        }
-                        qInfo("UI-OUTLINE закреплённая строка=%d высота=%.0f",
-                              int(scroller->property("stickyCrumbs").value<QVariantList>().size()),
-                              sticky ? sticky->property("height").toReal() : -1.0);
-                        // Вернулись в начало — строка ушла, место свободно.
-                        flick->setProperty("contentY", 0.0);
-                        QTest::qWait(120);
-                        qInfo("UI-OUTLINE в начале: строка=%d высота=%.0f",
-                              int(scroller->property("stickyCrumbs").value<QVariantList>().size()),
-                              sticky ? sticky->property("height").toReal() : -1.0);
-                    }
-                }
                 inspect("UI-OUTLINE",
-                        {QStringLiteral("outlinePanel"), QStringLiteral("outlineList"),
-                         QStringLiteral("editorBreadcrumbs")});
+                        {QStringLiteral("outlinePanel"), QStringLiteral("outlineList")});
             };
             // Снимок сессии: вкладки, несохранённый буфер, вид записи и место
             // каретки после восстановления — числа, которые иначе видно только

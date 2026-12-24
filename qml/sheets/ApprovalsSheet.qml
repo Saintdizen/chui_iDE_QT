@@ -110,7 +110,7 @@ AppDialog {
             border.color: Theme.border
             clip: true
 
-            ListView {
+            AppListView {
                 id: ruleList
                 objectName: "approvalRuleList"
                 anchors.fill: parent

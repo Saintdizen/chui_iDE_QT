@@ -711,7 +711,7 @@ Rectangle {
             }
         }
 
-        ListView {
+        AppListView {
             id: results
             Layout.fillWidth: true
             Layout.fillHeight: true
@@ -832,7 +832,7 @@ Rectangle {
                 wrapMode: Text.WordWrap
             }
 
-            ListView {
+            AppListView {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 clip: true

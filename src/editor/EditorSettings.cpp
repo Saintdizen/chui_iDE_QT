@@ -24,6 +24,12 @@ static int boundedAutosave(int value)
     return qBound(0, value, EditorSettings::kMaxAutosaveSeconds);
 }
 
+static int boundedScrollWheelLines(int value)
+{
+    return qBound(EditorSettings::kMinScrollWheelLines, value,
+                  EditorSettings::kMaxScrollWheelLines);
+}
+
 QString EditorSettings::autocloseModeName(AutocloseMode mode)
 {
     switch (mode) {
@@ -145,6 +151,10 @@ EditorSettings EditorSettings::load()
     settings.autoOpenDroppedFile =
         ini.value(QStringLiteral("autoOpenDroppedFile"), settings.autoOpenDroppedFile).toBool();
     ini.endGroup();
+    ini.beginGroup(QStringLiteral("window"));
+    settings.scrollWheelLines = boundedScrollWheelLines(
+        ini.value(QStringLiteral("scrollWheelLines"), settings.scrollWheelLines).toInt());
+    ini.endGroup();
     return settings;
 }
 
@@ -171,6 +181,9 @@ bool EditorSettings::save(QString *error) const
     ini.endGroup();
     ini.beginGroup(QStringLiteral("explorer"));
     ini.setValue(QStringLiteral("autoOpenDroppedFile"), autoOpenDroppedFile);
+    ini.endGroup();
+    ini.beginGroup(QStringLiteral("window"));
+    ini.setValue(QStringLiteral("scrollWheelLines"), boundedScrollWheelLines(scrollWheelLines));
     ini.endGroup();
     return SettingsFile::commit(ini, path, error);
 }

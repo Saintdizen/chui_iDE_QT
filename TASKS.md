@@ -109,6 +109,55 @@ P1.1–P1.11 закрыты и из списка удалены; открыта 
   месте, и это осознанный UX-ограничитель, а не защита: достаточно комментария
   в коде, отдельной задачи не тянет.
 
+## Дизайн-система UI — этапы (открыты)
+
+Разбор UI-слоя по трём уровням изоляции (токены → атомы → виджеты) дал план.
+Делать строго по порядку; этап закрывается, когда `diagnostics` чист,
+сборка идёт, `ctest` зелёный, `chui_ide_qmllint` молчит. Имена типов
+(`AppButton`, `Theme`, `Island`, …) не меняем: на них завязаны панели, тесты
+и смоук-сценарии — переезд файла меняет только путь в `qmldir`.
+
+- [ ] ДС-0. Страж дисциплины токенов. Новый тест `tests/ThemeTests.cpp`
+  обходит `qml/**` (кроме `Theme.qml`) и валит прогон на `"#…"` и на
+  `Qt.rgba(`; пока долг не закрыт, у файлов-должников список допусков с
+  числами и счётчик не имеет права расти. Каталог исходников тесту —
+  дефайн `CHUI_SOURCE_DIR` у `chui_tests`. Второй страж — цель
+  `chui_ide_qmllint` (пустой вывод).
+- [ ] ДС-1. Разложить уровни по каталогам, имена типов не меняя:
+  `qml/ui/tokens/Theme.qml`, `qml/ui/atoms/` (App*, Chevron, Pill, PillIcon,
+  PhaseIcon), `qml/ui/containers/` (Island, MenuList, WindowControls,
+  AppDialog, AppTextContextMenu), доменный `FileIcon.qml` — из `qml/ui/` в
+  `qml/panels/` рядом с деревом проекта. Списки путей — в `CMakeLists.txt`
+  (`Theme` — синглтон; `set_source_files_properties`) и в
+  `tests/CMakeLists.txt`; `GLOB_RECURSE` подхватит сам.
+- [ ] ДС-2. Токены — только токены. Настройки редактора (`editor*`,
+  `scrollWheelLines`) уходят из `Theme.qml` в синглтон настроек (или в
+  `Q_PROPERTY` контроллера), в `Theme` всё `readonly` и ни одного
+  императивного присваивания из `Main.qml`. Полутона становятся токенами
+  (`accentWash`, `dangerWash`, `onAccentText`, `addedFill`, `removedFill`,
+  `overlayScrim`, `textFaint`), все 11 `Qt.rgba` и `"#ffffff"` у
+  вызывающих заменяются на них, список допусков ДС-0 пустеет и удаляется.
+  Только после этого `Theme` можно делать сменяемой (тёмная/светлая).
+- [ ] ДС-3. Отдельный модуль `ChuiUi`. `qt_add_qml_module(chui_ui URI ChuiUi)`
+  со своим каталогом сборки: токены, атомы, контейнеры. В `ChuiIde`
+  остаются панели, экраны и домен; они получают `import ChuiUi`. UI-модуль
+  не знает про проекты, ФС и настройки. Осторожно: `chui_app_target` отдаёт
+  один список файлов продукту и смоуку, `qml/style/ToolTip.qml` импортирует
+  `ChuiIde` — переводить на `ChuiUi`; `tests/CMakeLists.txt` алиасит qml
+  плоско — алиасы переписать.
+- [ ] ДС-4. Закрыть поверхность атомов. У `App*` запрещённое к
+  переопределению (`radius`, `padding`, `color`) — через `readonly`-
+  производные или внутренний `T.Button`; особые кнопки (сборка с зелёной
+  иконкой) — отдельными файлами-наследниками `AppButton`, а не флагами.
+  Добить оставшиеся сырые `ToolButton`/`Popup`/`TextField`/`TextArea` в
+  `panels/`, `chat/`, `Main.qml`.
+- [ ] ДС-5. ViewModels вместо карт контроллера. `editorSettings()`,
+  `panelVisibility()`, `savePanelVisibility()` — на `Q_PROPERTY` + `NOTIFY`
+  (`EditorSettingsViewModel`, `LayoutViewModel`); из `Main.qml` уходят
+  `applyEditorSettings`/`applyPanelVisibility`/`savePanelVisibility`. Затем
+  распил `Main.qml` (1705 строк) на `WorkspaceView`/`HeaderBar`/`StatusBar`
+  по шву «своё состояние», как в P2-пункте про распил.
+
 ## Ниже P1 — как было (P2 и дальше)
 
 Дальше — прежний список без изменений: пункты не перепроверялись при этой

@@ -146,7 +146,7 @@ ComboBox {
         implicitHeight: Math.min(contentItem.implicitHeight + topPadding + bottomPadding, 280)
         padding: 4
 
-        contentItem: ListView {
+        contentItem: AppListView {
             clip: true
             implicitHeight: contentHeight
             model: box.popup.visible ? box.delegateModel : null

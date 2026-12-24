@@ -82,6 +82,7 @@ int main(int argc, char **argv)
     failed += test_support::runTestBrowserTools(argc, argv);
     failed += test_support::runTestBrowserSession(argc, argv);
     failed += test_support::runTestPill(argc, argv);
+    failed += test_support::runTestWheelStep(argc, argv);
     failed += test_support::runTestSettingsDialog(argc, argv);
     failed += test_support::runTestProjectPath(argc, argv);
     failed += test_support::runTestSettingsFile(argc, argv);
@@ -120,6 +121,7 @@ int main(int argc, char **argv)
     failed += test_support::runTestOutputLinks(argc, argv);
     failed += test_support::runTestKeyboardLayout(argc, argv);
     failed += test_support::runTestWindowDriver(argc, argv);
+    failed += test_support::runTestThemeDiscipline(argc, argv);
 #if defined(Q_OS_UNIX)
     failed += test_support::runTestTerminalPty(argc, argv);
 #endif

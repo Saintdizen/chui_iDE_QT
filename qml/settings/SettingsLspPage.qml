@@ -95,7 +95,7 @@ Item {
             wrapMode: Text.Wrap
         }
 
-        ListView {
+        AppListView {
             id: list
             // Имя — драйверу окна: карточка JS/TS с подсказкой initHint —
             // четвёртая в списке, и до неё надо докрутить (синтетическое

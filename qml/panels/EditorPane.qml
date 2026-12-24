@@ -150,26 +150,6 @@ Rectangle {
         return pane.controller.fileSymbols
     }
 
-    // Цепочка объявлений, накрывающих каретку: от внешнего к внутреннему.
-    readonly property var crumbs: {
-        const map = pane.symbolMap()
-        if (!map || !editor.visible || !editor.document)
-            return []
-        // mapRevision прочитан ради связи: карта сменилась — крошки надо
-        // пересчитать, даже если строк в ней столько же.
-        if (map.mapRevision < 0 || map.path !== editor.document.filePath)
-            return []
-        return map.crumbs(editor.cursorLine)
-    }
-
-    // Щелчок по крошке: строка — из карты, она уже с единицы (как gotoLine).
-    function gotoCrumb(index) {
-        const chain = pane.crumbs
-        if (index < 0 || index >= chain.length)
-            return
-        editor.gotoLine(chain[index].line)
-    }
-
     // Ctrl+Shift+O: островок карты файла. Карту спрашиваем заново — правки в
     // буфере сдвигают строки, а клавиша нажимается про «где что сейчас».
     function openOutline() {
@@ -229,85 +209,13 @@ Rectangle {
             editor.redo()
     }
 
-    // Полоса крошек — над текстом, под полосой вкладок: путь от внешнего
-    // объявления к тому, в котором стоит каретка. Место под неё оставлено
-    // всегда, пока открыт файл: если показывать её только при непустой
-    // цепочке, текст прыгал бы вверх-вниз при движении каретки между
-    // объявлениями.
-    Rectangle {
-        id: breadcrumbBar
-        objectName: "editorBreadcrumbs"
-        anchors.top: parent.top
-        anchors.left: parent.left
-        anchors.right: parent.right
-        height: visible ? 22 : 0
-        visible: editor.visible
-        color: "transparent"
-
-        Flickable {
-            id: crumbStrip
-            anchors.fill: parent
-            anchors.leftMargin: 8
-            anchors.rightMargin: 8
-            contentWidth: crumbRow.width
-            contentHeight: height
-            // Длинная цепочка (файл → пространство имён → класс → метод) не
-            // влезает в узкий редактор: прокручивается вбок, а не обрезается.
-            flickableDirection: Flickable.HorizontalFlick
-            boundsBehavior: Flickable.StopAtBounds
-            clip: true
-
-            Row {
-                id: crumbRow
-                height: crumbStrip.height
-                spacing: 4
-
-                Repeater {
-                    model: pane.crumbs
-
-                    delegate: Row {
-                        id: crumbItem
-                        required property int index
-                        required property var modelData
-                        height: crumbRow.height
-                        spacing: 4
-
-                        Text {
-                            anchors.verticalCenter: parent.verticalCenter
-                            // Последняя крошка — та, где каретка: она светлее.
-                            text: crumbItem.modelData.name
-                            color: crumbItem.index === pane.crumbs.length - 1
-                                   ? Theme.text : Theme.textSecondary
-                            font.family: Theme.monoFont
-                            font.pixelSize: Theme.editorFontSize - 2
-                        }
-
-                        Text {
-                            anchors.verticalCenter: parent.verticalCenter
-                            visible: crumbItem.index < pane.crumbs.length - 1
-                            text: "›"
-                            color: Theme.textDim
-                            font.pixelSize: Theme.editorFontSize - 2
-                        }
-
-                        TapHandler {
-                            onTapped: pane.gotoCrumb(crumbItem.index)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     CodeEditorView {
         id: editor
         objectName: "codeEditor"
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.bottom: parent.bottom
-        // Крошки занимают место сверху: текст начинается под ними, а не уходит
-        // под них (когда крошек нет, высота полосы — 0).
-        anchors.top: breadcrumbBar.bottom
+        anchors.top: parent.top
         // Поля вокруг текста: слева 8, остальные 4. Слева больше, потому что
         // шапка островка (полоса табов) сама отступает от края на 8, и при
         // общем поле 4 первая строка кода выглядела прижатой к рамке — слева
@@ -356,7 +264,7 @@ Rectangle {
     // Карта файла островком (Ctrl+Shift+O): список объявлений с фильтром.
     OutlinePanel {
         id: outlinePanel
-        anchors.top: breadcrumbBar.bottom
+        anchors.top: parent.top
         anchors.left: parent.left
         anchors.topMargin: 4
         anchors.leftMargin: 8
@@ -373,7 +281,7 @@ Rectangle {
     // отрывок вокруг объявления. Шире списка символов: отрывок читают глазами.
     PeekPanel {
         id: peekPanel
-        anchors.top: breadcrumbBar.bottom
+        anchors.top: parent.top
         anchors.left: parent.left
         anchors.topMargin: 4
         anchors.leftMargin: 8

@@ -134,7 +134,7 @@ Popup {
             color: Theme.border
         }
 
-        ListView {
+        AppListView {
             id: list
             objectName: "commandPaletteList"
             width: parent.width

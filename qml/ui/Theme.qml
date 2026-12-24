@@ -135,6 +135,12 @@ QtObject {
     // Ghost-text (editor.ghostText): подсказка продолжения строки от модели.
     // По умолчанию выключено — текст файла уходит провайдеру.
     property bool editorGhostText: false
+    // Шаг колеса мыши для всего окна (window.scrollWheelLines в editor.ini):
+    // сколько «строк» проезжает содержимое за один щелчок. 3 — как у Qt
+    // (styleHints().wheelScrollLines), больше — быстрее. Читает AppWheel —
+    // единственное место, где считается смещение, поэтому шаг один на все
+    // Flickable/ScrollView/ListView/TreeView окна.
+    property int scrollWheelLines: 3
     // Высота шапки островка: она же высота полосы табов. Одно значение на
     // редактор и терминал — их шапки не должны расходиться по высоте.
     readonly property int headerHeight: 28

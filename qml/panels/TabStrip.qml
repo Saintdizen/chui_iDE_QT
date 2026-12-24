@@ -24,7 +24,7 @@ Rectangle {
     property int menuIndex: -1
     property string menuPath: ""
 
-    ListView {
+    AppListView {
         id: tabList
         anchors.fill: parent
         // Отступ полосы от левого края островка — как у чипа сверху (3 px):

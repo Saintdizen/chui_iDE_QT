@@ -107,7 +107,7 @@ Island {
         }
     }
 
-    ListView {
+    AppListView {
         id: list
         anchors.fill: parent
         anchors.margins: 4

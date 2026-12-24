@@ -220,7 +220,7 @@ Island {
 
             // Вкладки сессий: заголовок из терминала (OSC), иначе имя оболочки
             // с номером. Полоса прокручивается, когда вкладок много.
-            ListView {
+            AppListView {
                 id: tabList
                 Layout.fillWidth: true
                 Layout.minimumWidth: 0
@@ -506,7 +506,7 @@ Island {
                 wrapMode: Text.Wrap
             }
 
-            ListView {
+            AppListView {
                 id: historyList
                 width: parent.width
                 // Высота по числу строк, но не выше разумного: история бывает

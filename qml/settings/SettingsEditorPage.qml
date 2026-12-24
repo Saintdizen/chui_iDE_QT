@@ -37,7 +37,8 @@ Item {
                                                autosaveSeconds: 0,
                                                autosaveMode: "off",
                                                ghostText: false,
-                                               autoOpenDroppedFile: true
+                                               autoOpenDroppedFile: true,
+                                               scrollWheelLines: 3
                                            })
 
     // Черновик: копия умолчаний, дальше меняется только через update()/reload().
@@ -57,6 +58,8 @@ Item {
     // Границы — из C++ (EditorSettings): одна правда на окно, файл и редактор.
     readonly property int minFontSize: 9
     readonly property int maxFontSize: 32
+    readonly property int minScrollWheelLines: 1
+    readonly property int maxScrollWheelLines: 20
 
     // Значения из editor.ini поверх умолчаний: ключа нет или он не того типа —
     // берём умолчание, чтобы в черновик не попал undefined.
@@ -121,12 +124,13 @@ Item {
                                                autosaveSeconds: page.draft.autosaveSeconds,
                                                autosaveMode: page.draft.autosaveMode,
                                                ghostText: page.draft.ghostText,
-                                               autoOpenDroppedFile: page.draft.autoOpenDroppedFile
+                                               autoOpenDroppedFile: page.draft.autoOpenDroppedFile,
+                                               scrollWheelLines: page.draft.scrollWheelLines
                                            })
     }
 
     // Раздел длиннее окна: поля прокручиваются, как в листе, только с полосой.
-    Flickable {
+    AppFlickable {
         id: flick
         objectName: "editorSettingsFlick"
         anchors.fill: parent
@@ -593,6 +597,45 @@ Item {
                 Layout.fillWidth: true
                 implicitHeight: 1
                 color: Theme.border
+            }
+
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("Прокрутка колесом (всё окно)")
+                color: Theme.textDim
+                font.pixelSize: 11
+                font.variableAxes: Theme.boldAxes
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                AppSpinBox {
+                    id: wheelBox
+                    from: page.minScrollWheelLines
+                    to: page.maxScrollWheelLines
+                    value: page.draft.scrollWheelLines
+                    onValueModified: page.update("scrollWheelLines", value)
+                }
+
+                Label {
+                    Layout.fillWidth: true
+                    text: qsTr("строк за один щелчок колеса")
+                    color: Theme.textSecondary
+                    font.pixelSize: Theme.fontSize
+                    wrapMode: Text.WordWrap
+                }
+            }
+
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("Шаг один на всё окно: панели, списки, настройки и редактор "
+                           + "листает AppWheel (Theme.scrollWheelLines). 3 — как у Qt; "
+                           + "лента переписки и терминал крутятся своим шагом.")
+                color: Theme.textTertiary
+                font.pixelSize: 10
+                wrapMode: Text.WordWrap
             }
 
             Label {

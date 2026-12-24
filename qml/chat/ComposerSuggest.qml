@@ -34,7 +34,7 @@ Rectangle {
     border.color: Theme.border
     z: 10
 
-    ListView {
+    AppListView {
         id: suggestList
         objectName: "composerSuggestList"
         anchors.fill: parent

@@ -87,6 +87,7 @@ ApplicationWindow {
         Theme.editorAutoClosingDelete = settings.autoClosingDelete !== false
         Theme.editorAutoSurround = settings.autoSurround !== false
         Theme.editorGhostText = settings.ghostText === true
+        Theme.scrollWheelLines = settings.scrollWheelLines || 3
         root.autosaveMode = settings.autosaveMode || "off"
         root.autosaveMs = (settings.autosaveSeconds || 0) * 1000
     }

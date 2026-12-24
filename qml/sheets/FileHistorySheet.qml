@@ -82,7 +82,7 @@ AppDialog {
                 border.color: Theme.border
                 clip: true
 
-                ListView {
+                AppListView {
                     id: versionList
                     objectName: "historyVersionList"
                     anchors.fill: parent
@@ -213,7 +213,7 @@ AppDialog {
                         }
                     }
 
-                    ListView {
+                    AppListView {
                         id: diffList
                         objectName: "historyDiffList"
                         Layout.fillWidth: true

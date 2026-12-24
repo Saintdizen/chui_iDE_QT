@@ -119,7 +119,7 @@ Rectangle {
             color: Theme.border
         }
 
-        ListView {
+        AppListView {
             id: list
             objectName: "outlineList"
             width: parent.width

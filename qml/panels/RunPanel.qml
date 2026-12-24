@@ -177,7 +177,7 @@ Island {
 
     // Упавшие тесты: строка на тест. Показываем только когда есть что
     // показывать — иначе вывод занимал бы всю высоту панели.
-    ListView {
+    AppListView {
         id: failureList
         width: parent.width
         height: Math.min(contentHeight, Math.max(0, panel.height * 0.45))
@@ -231,7 +231,7 @@ Island {
     // Вывод целиком: TextEdit, а не Label — нужны выделение и копирование
     // (traceback люди пересылают), и без переносов по словам: в traceback
     // важны отступы.
-    Flickable {
+    AppFlickable {
         id: flick
         anchors.left: parent.left
         anchors.right: parent.right

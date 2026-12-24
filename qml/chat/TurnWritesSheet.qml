@@ -85,7 +85,7 @@ AppDialog {
                 border.color: Theme.border
                 clip: true
 
-                ListView {
+                AppListView {
                     id: fileList
                     objectName: "turnWritesList"
                     anchors.fill: parent
@@ -145,7 +145,7 @@ AppDialog {
                 border.color: Theme.border
                 clip: true
 
-                ScrollView {
+                AppScrollView {
                     id: diffScroll
                     anchors.fill: parent
                     anchors.margins: 8

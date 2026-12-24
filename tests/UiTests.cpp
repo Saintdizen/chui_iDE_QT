@@ -143,7 +143,7 @@ void TestSettingsDialog::editorPageScrolls()
     QCOMPARE(flick->property("contentY").toReal(), 0.0);
 
     // Колесо — над левым краем листа: там подписи, а не поля. Ждём кадр:
-    // Flickable догоняет колесо плавно, а не в том же вызове.
+    // AppFlickable листает сразу, но раскладке и полосе нужен кадр.
     const QPoint point = flick->mapToScene(QPointF(20, flick->height() / 2)).toPoint();
     for (int i = 0; i < 3; ++i) {
         QWheelEvent wheel(QPointF(point), QPointF(window.window.mapToGlobal(point)),
@@ -1311,11 +1311,173 @@ void TestKeyboardLayout::plainLetterGoesThrough()
     qApp->removeEventFilter(&filter);
 }
 
+// ── общий шаг колеса ─────────────────────────────────────────────────────────
+// Прокручиваемое в окне листается через обёртки (AppFlickable/AppScrollView/
+// AppListView/AppTreeView), а смещение считает один AppWheel по
+// Theme.scrollWheelLines. Проверяем то, ради чего обёртки и заведены: умолчание
+// совпадает со штатным шагом Qt, новое значение применяется ко всем типам
+// сразу и без перезапуска, у края колесо не «съедается», а Ctrl+колесо,
+// занятое потомком (зум шрифта в редакторе), прокрутку не трогает.
+class TestWheelStep : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    void stepFollowsThemeSetting();
+
+private:
+    struct Scene
+    {
+        QQmlEngine engine;
+        std::unique_ptr<QObject> object;
+        std::unique_ptr<QQuickWindow> window;
+        QQuickItem *flick = nullptr;
+        QQuickItem *list = nullptr;
+        QQuickItem *scroll = nullptr;
+        QQuickItem *text = nullptr;
+
+        bool open();
+        void wheel(const QPointF &pos, int notches,
+                   Qt::KeyboardModifiers modifiers = Qt::NoModifier);
+        qreal contentY(QQuickItem *item) const;
+    };
+};
+
+bool TestWheelStep::Scene::open()
+{
+    // Разметка — боевыми типами модуля ChuiIde: копий файлов нет, поэтому
+    // проверяется ровно то, что рисует окно.
+    QQmlComponent component(&engine);
+    component.setData(QByteArrayLiteral(R"(
+import QtQuick
+import ChuiIde
+
+Item {
+    id: root
+    width: 480
+    height: 320
+    property int lines: 3
+    property int ctrlWheels: 0
+    Binding { target: Theme; property: "scrollWheelLines"; value: root.lines }
+
+    AppFlickable {
+        objectName: "flick"
+        x: 0; y: 0; width: 160; height: 320
+        contentWidth: 160
+        contentHeight: 2000
+        Rectangle {
+            objectName: "text"
+            width: 160; height: 2000
+            color: "#202020"
+            WheelHandler {
+                acceptedModifiers: Qt.ControlModifier
+                onWheel: (event) => root.ctrlWheels += 1
+            }
+        }
+    }
+
+    AppListView {
+        objectName: "list"
+        x: 160; y: 0; width: 160; height: 320
+        model: 100
+        delegate: Item { width: 160; height: 40 }
+    }
+
+    AppScrollView {
+        objectName: "scroll"
+        x: 320; y: 0; width: 160; height: 320
+        // Высоту содержимого ScrollView считает по implicitHeight детей.
+        Item { implicitWidth: 160; implicitHeight: 2000 }
+    }
+}
+)"),
+                      QUrl());
+    object.reset(component.create());
+    if (!object) {
+        qWarning("сцена колеса не собралась: %s", qUtf8Printable(component.errorString()));
+        return false;
+    }
+
+    window = std::make_unique<QQuickWindow>();
+    window->resize(500, 340);
+    auto *root = qobject_cast<QQuickItem *>(object.get());
+    if (!root)
+        return false;
+    root->setParentItem(window->contentItem());
+    root->setPosition(QPointF(8, 8));
+    window->show();
+    QTest::qWait(60); // кадр раскладки: без него у списка нет высоты содержимого
+
+    flick = root->findChild<QQuickItem *>(QStringLiteral("flick"));
+    list = root->findChild<QQuickItem *>(QStringLiteral("list"));
+    scroll = root->findChild<QQuickItem *>(QStringLiteral("scroll"));
+    text = root->findChild<QQuickItem *>(QStringLiteral("text"));
+    return flick && list && scroll && text;
+}
+
+void TestWheelStep::Scene::wheel(const QPointF &pos, int notches, Qt::KeyboardModifiers modifiers)
+{
+    for (int i = 0; i < notches; ++i) {
+        // Как у настоящего колеса мыши: угол поворота без пиксельной дельты.
+        QWheelEvent wheel(pos, window->mapToGlobal(pos.toPoint()), QPoint(), QPoint(0, -120),
+                          Qt::NoButton, modifiers, Qt::NoScrollPhase, false);
+        QCoreApplication::sendEvent(window.get(), &wheel);
+        QCoreApplication::processEvents();
+    }
+}
+
+qreal TestWheelStep::Scene::contentY(QQuickItem *item) const
+{
+    // У ScrollView листается внутренний Flickable — он и есть contentItem.
+    const QVariant value = item->property("contentY");
+    return value.isValid() ? value.toReal() : 0.0;
+}
+
+void TestWheelStep::stepFollowsThemeSetting()
+{
+    Scene scene;
+    QVERIFY(scene.open());
+
+    // Один щелчок — 3 «строки» по 12 px, как у штатного Flickable: умолчание
+    // новым шагом не стало.
+    scene.wheel(QPointF(80, 160), 1);
+    QCOMPARE(scene.contentY(scene.flick), 36.0);
+
+    // Настройка из окна («Редактор» → прокрутка) меняет шаг всем типам сразу:
+    // Theme читает один AppWheel, поэтому и список, и ScrollView едут так же.
+    scene.object->setProperty("lines", 6);
+    QCoreApplication::processEvents();
+    scene.wheel(QPointF(80, 160), 1);
+    QCOMPARE(scene.contentY(scene.flick), 36.0 + 72.0);
+    scene.wheel(QPointF(240, 160), 1);
+    QCOMPARE(scene.contentY(scene.list), 72.0);
+    QQuickItem *scrollFlick = scene.scroll->property("contentItem").value<QQuickItem *>();
+    QVERIFY(scrollFlick);
+    scene.wheel(QPointF(400, 160), 1);
+    QCOMPARE(scene.contentY(scrollFlick), 72.0);
+
+    // За край содержимого прокрутка не уходит: у края она просто упирается.
+    scene.wheel(QPointF(80, 160), 60);
+    QCOMPARE(scene.contentY(scene.flick), 2000.0 - 320.0);
+
+    // Ctrl+колесо занято потомком (зум шрифта в редакторе) — прокрутка молчит,
+    // хотя обработчик шага объявлен на самом Flickable.
+    scene.wheel(QPointF(80, 160), 1, Qt::ControlModifier);
+    QCOMPARE(scene.object->property("ctrlWheels").toInt(), 1);
+    QCOMPARE(scene.contentY(scene.flick), 2000.0 - 320.0);
+}
+
 // Запуск проверок этого файла: по функции на класс, чтобы порядок
 // прогонов в main остался прежним. Класс объявлен в этом файле, поэтому moc
 // видит его целиком, а имя функции видно main через TestRegistry.h.
 
 namespace test_support {
+
+int runTestWheelStep(int argc, char **argv)
+{
+    TestWheelStep test;
+    return QTest::qExec(&test, argc, argv);
+}
 
 int runTestSettingsDialog(int argc, char **argv)
 {

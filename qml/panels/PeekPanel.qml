@@ -190,7 +190,7 @@ Rectangle {
         }
 
         // Цели, если их несколько: путь, строка и сама строка файла.
-        ListView {
+        AppListView {
             id: targetList
             objectName: "peekTargets"
             width: parent.width
@@ -266,7 +266,7 @@ Rectangle {
         // Тело: отрывок файла вокруг объявления — номера строк и текст, строка
         // объявления подсвечена. Читать отрывок глазами дешевле, чем открывать
         // чужой файл вкладкой.
-        ListView {
+        AppListView {
             id: previewList
             objectName: "peekPreview"
             width: parent.width

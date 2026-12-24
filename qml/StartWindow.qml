@@ -372,7 +372,7 @@ ApplicationWindow {
                     border.width: 1
                     border.color: Theme.border
 
-                    ListView {
+                    AppListView {
                         id: recentList
                         anchors.fill: parent
                         anchors.margins: 6

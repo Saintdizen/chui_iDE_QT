@@ -91,7 +91,7 @@ AppDialog {
             border.color: Theme.border
             clip: true
 
-            ListView {
+            AppListView {
                 id: diffList
                 objectName: "diskDiffList"
                 anchors.fill: parent

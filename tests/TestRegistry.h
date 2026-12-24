@@ -58,6 +58,8 @@ int runTestBrowserTools(int argc, char **argv);
 int runTestBrowserSession(int argc, char **argv);
 int runTestPill(int argc, char **argv);
 int runTestSettingsDialog(int argc, char **argv);
+// Общий шаг колеса: обёртки прокрутки читают Theme.scrollWheelLines.
+int runTestWheelStep(int argc, char **argv);
 int runTestProjectPath(int argc, char **argv);
 // Файл настроек узла: путь из окружения, каталог и проверенная запись ini.
 int runTestSettingsFile(int argc, char **argv);
@@ -108,4 +110,6 @@ int runTestKeyboardLayout(int argc, char **argv);
 // настоящим offscreen-окном (и один заход через локальный сокет).
 int runTestWindowDriver(int argc, char **argv);
 int runTestTerminalPty(int argc, char **argv);
+// Дисциплина токенов темы: жёсткие цвета в qml — только в Theme.qml.
+int runTestThemeDiscipline(int argc, char **argv);
 } // namespace test_support

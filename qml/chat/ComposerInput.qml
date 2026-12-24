@@ -11,7 +11,7 @@ import ChuiIde
 // Вёрстка не знает ни панели, ни ChatController: набранный текст — alias,
 // решения уходят сигналами (как у ChatPanel), поэтому поле
 // поднимает тест без панели и без сети (TestComposerInput).
-ScrollView {
+AppScrollView {
     id: field
 
     // Текст и каретка — alias: панель пишет их сама (подстановка вопроса

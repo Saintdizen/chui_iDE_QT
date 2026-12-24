@@ -333,7 +333,7 @@ Rectangle {
         }
 
         // Дерево файлов
-        TreeView {
+        AppTreeView {
             id: treeView
             objectName: "treeView"
             Layout.fillWidth: true

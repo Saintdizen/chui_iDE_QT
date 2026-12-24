@@ -9,9 +9,10 @@
 // python.ini (QStandardPaths::AppConfigLocation/editor.ini); CHUI_EDITOR_INI
 // подменяет путь — тесты и портативный запуск не трогают боевой файл.
 //
-// Здесь же — единственная настройка проводника (группа «explorer»): отдельный
-// девятый файл ради одного ключа развёл бы правило «где лежит настройка»,
-// а окно настроек у дерева уже есть — страница редактора.
+// Здесь же — единственная настройка проводника (группа «explorer») и шаг
+// колеса мыши для всего окна (группа «window»): отдельный девятый файл ради
+// пары ключей развёл бы правило «где лежит настройка», а окно настроек у них
+// уже есть — страница редактора.
 //
 // Почему отдельный файл, а не Theme.qml: Theme — константы оформления всего
 // окна (чат, панели, статусбар), и менять их из настроек редактора значило бы
@@ -86,6 +87,12 @@ struct EditorSettings
     // только ложится в дерево, открытого не появляется.
     bool autoOpenDroppedFile = true;
 
+    // Шаг колеса мыши для всего окна (window.scrollWheelLines в ini): сколько
+    // «строк» проезжает содержимое за один щелчок. 3 — как у Qt
+    // (styleHints().wheelScrollLines), больше — быстрее. Читает Theme
+    // (scrollWheelLines), считает смещение AppWheel — единственное место.
+    int scrollWheelLines = 3;
+
     // Границы допустимого — одни на загрузку, сохранение и зум в редакторе:
     // иначе из ini можно было бы получить шрифт в 1 px или отступ в 40.
     static constexpr int kMinFontSize = 9;
@@ -93,6 +100,10 @@ struct EditorSettings
     static constexpr int kMinIndent = 1;
     static constexpr int kMaxIndent = 8;
     static constexpr int kMaxAutosaveSeconds = 600;
+    // Колесо: 1 строка на щелчок — еле-еле, 20 — страница за два щелчка;
+    // больше — уже не прокрутка, а телепорт.
+    static constexpr int kMinScrollWheelLines = 1;
+    static constexpr int kMaxScrollWheelLines = 20;
 
     static QString filePath();
     static EditorSettings load();

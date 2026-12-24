@@ -90,6 +90,7 @@ QVariantMap ApplicationController::editorSettings() const
                EditorSettings::autosaveModeName(settings.autosaveMode));
     map.insert(QStringLiteral("ghostText"), settings.ghostText);
     map.insert(QStringLiteral("autoOpenDroppedFile"), settings.autoOpenDroppedFile);
+    map.insert(QStringLiteral("scrollWheelLines"), settings.scrollWheelLines);
     map.insert(QStringLiteral("path"), EditorSettings::filePath());
     return map;
 }
@@ -128,6 +129,8 @@ bool ApplicationController::saveEditorSettings(const QVariantMap &values)
         settings.ghostText = values.value(QStringLiteral("ghostText")).toBool();
     if (values.contains(QStringLiteral("autoOpenDroppedFile")))
         settings.autoOpenDroppedFile = values.value(QStringLiteral("autoOpenDroppedFile")).toBool();
+    if (values.contains(QStringLiteral("scrollWheelLines")))
+        settings.scrollWheelLines = values.value(QStringLiteral("scrollWheelLines")).toInt();
 
     QString error;
     if (!settings.save(&error)) {

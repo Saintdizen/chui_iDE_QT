@@ -201,7 +201,7 @@ AppDialog {
             border.color: Theme.border
             clip: true
 
-            ListView {
+            AppListView {
                 id: list
                 objectName: "threadsList"
                 anchors.fill: parent

@@ -163,7 +163,7 @@ Item {
     }
 
     // Раздел длиннее окна: поля прокручиваются, как в листе, только с полосой.
-    Flickable {
+    AppFlickable {
         id: flick
         objectName: "aiSettingsFlick"
         anchors.fill: parent

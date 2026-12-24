@@ -1332,103 +1332,12 @@ CodeEditorItem {
     readonly property int cursorLine: lineAt(view.cursorPosition)
     readonly property int cursorColumn: columnAt(view.cursorPosition)
 
-    // ── Карта файла: закреплённая строка ────────────────────────────
-    // Первая видимая строка (с единицы) — по прокрутке, а не по каретке: по ней
-    // карта и решает, шапка какого объявления уехала вверх.
-    readonly property int topLine: fl.contentY <= 0
-                                   ? 1
-                                   : root.lineAt(view.positionAt(0, fl.contentY + 1))
-
-    // Карта из контроллера. Есть она не у всех: в тестах редактор собирается
-    // с заглушкой контроллера, у которой своих свойств может и не быть.
-    function symbolMap() {
-        if (!root.controller || root.controller.fileSymbols === undefined)
-            return null
-        return root.controller.fileSymbols
-    }
-
-    // Цепочка объявлений над первой видимой строкой. Показывается, только когда
-    // шапка самого внутреннего из них уже уехала вверх: иначе строка повторяла
-    // бы текст, который и так на экране. Модель — как editor.stickyScroll.
-    // defaultModel в VS Code: сперва карта объявлений (outline), а если её нет
-    // (файл без символов, смоук без контроллера) — откат на отступы (та же
-    // вложенность, по которой у нас работает сворачивание).
-    readonly property var stickyCrumbs: {
-        const map = root.symbolMap()
-        if (map && root.document && map.mapRevision >= 0
-                && map.path === root.document.filePath) {
-            const chain = map.crumbs(root.topLine)
-            if (chain.length > 0 && chain[chain.length - 1].line < root.topLine)
-                return chain
-        }
-        // Откат: отступы. Цепочка длиннее одной строки — иначе незачем:
-        // одинаковый текст в строке и на верху экрана ничего не добавляет.
-        const byIndent = root.indentChainAt(root.topLine)
-        return byIndent.length >= 2 ? byIndent : []
-    }
-
-    // Клик по закреплённой строке — к объявлению, которое она называет.
-    function gotoSticky() {
-        const chain = root.stickyCrumbs
-        if (chain.length === 0)
-            return
-        root.gotoLine(chain[chain.length - 1].line)
-    }
-
-    // Закреплённая строка занимает место сверху (как sticky scroll в VS Code):
-    // текст начинается ниже неё, а не уходит под неё. Высота 0, когда
-    // показывать нечего.
-    Rectangle {
-        id: stickyBar
-        objectName: "editorStickyLine"
-        anchors.top: parent.top
-        anchors.left: parent.left
-        anchors.right: parent.right
-        height: visible ? stickyLabel.implicitHeight + 6 : 0
-        visible: root.stickyCrumbs.length > 0
-        color: Theme.islandBg
-        z: 1
-
-        Text {
-            id: stickyLabel
-            anchors.left: parent.left
-            anchors.leftMargin: 8
-            anchors.right: parent.right
-            anchors.rightMargin: 8
-            anchors.verticalCenter: parent.verticalCenter
-            text: {
-                const chain = root.stickyCrumbs
-                const names = []
-                for (let i = 0; i < chain.length; ++i)
-                    names.push(chain[i].name)
-                return names.join(" › ")
-            }
-            color: Theme.textSecondary
-            font.family: Theme.monoFont
-            font.pixelSize: Theme.editorFontSize - 1
-            elide: Text.ElideRight
-        }
-
-        Rectangle {
-            anchors.bottom: parent.bottom
-            width: parent.width
-            height: 1
-            color: Theme.border
-        }
-
-        TapHandler {
-            onTapped: root.gotoSticky()
-        }
-    }
-
-    Flickable {
+    AppFlickable {
         id: fl
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.bottom: parent.bottom
-        // Закреплённая строка отнимает место у прокрутки, а не висит над
-        // текстом: иначе строка под ней пропадала бы из виду.
-        anchors.top: stickyBar.bottom
+        anchors.top: parent.top
         // Весь скролл — только здесь; клипает текст тоже Flickable.
         clip: true
         // +scrollMargin: запас справа и снизу, иначе каретка липнет к рамке
